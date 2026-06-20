@@ -14,12 +14,15 @@ AFRAME.registerComponent('websocket-panel', {
 
     // Runtime control settings shown in VR.
     this.workspaceScale = '1:1 (Normal)';
-    this.gripperTriggerMode = 'Press Trigger to Close';
+    this.gripperTriggerMode = 'Press Trigger to Open';
+    this.motionSmoothing = 'Balanced';
+    this.motionSmoothingPresets = ['Off', 'Light', 'Balanced', 'Smooth', 'Very Smooth'];
     
     // Bind methods
     this.onConnectButtonAction = this.onConnectButtonAction.bind(this);
     this.onScaleButtonAction = this.onScaleButtonAction.bind(this);
     this.onTriggerModeButtonAction = this.onTriggerModeButtonAction.bind(this);
+    this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
     this.onResetButtonAction = this.onResetButtonAction.bind(this);
     this.onPassthroughButtonAction = this.onPassthroughButtonAction.bind(this);
     this.onConnectionChange = this.onConnectionChange.bind(this);
@@ -111,15 +114,30 @@ AFRAME.registerComponent('websocket-panel', {
     this.triggerModeButton.setAttribute('vr-button', {
       width: width * 0.7,
       height: height * 0.09,
-      color: '#9C27B0',
+      color: '#E91E63',
       hoverColor: '#BA68C8',
       pressedColor: '#6A1B9A',
-      text: 'Trigger: Close',
+      text: 'Trigger: Open',
       textWidth: width * 1.5
     });
     this.triggerModeButton.setAttribute('position', `0 ${-height * 0.09} 0.015`);
     this.triggerModeButton.addEventListener('button-action', this.onTriggerModeButtonAction);
     this.panel.appendChild(this.triggerModeButton);
+
+    // Motion smoothing preset toggle button
+    this.smoothingButton = document.createElement('a-entity');
+    this.smoothingButton.setAttribute('vr-button', {
+      width: width * 0.7,
+      height: height * 0.09,
+      color: '#2196F3',
+      hoverColor: '#26C6DA',
+      pressedColor: '#00838F',
+      text: 'Smooth: Balanced',
+      textWidth: width * 1.5
+    });
+    this.smoothingButton.setAttribute('position', `0 ${-height * 0.21} 0.015`);
+    this.smoothingButton.addEventListener('button-action', this.onSmoothingButtonAction);
+    this.panel.appendChild(this.smoothingButton);
     
     // Reset button using vr-button component
     this.resetButton = document.createElement('a-entity');
@@ -129,11 +147,11 @@ AFRAME.registerComponent('websocket-panel', {
       color: '#FF9800',
       hoverColor: '#FFB74D',
       pressedColor: '#E65100',
-      text: 'Reset: Hold Stick',
+      text: 'Reset: Hold Right Stick',
       textWidth: width * 1.5,
       disabled: true
     });
-    this.resetButton.setAttribute('position', `0 ${-height * 0.21} 0.015`);
+    this.resetButton.setAttribute('position', `0 ${-height * 0.33} 0.015`);
     
     // Listen for reset button action event
     this.resetButton.addEventListener('button-action', this.onResetButtonAction);
@@ -151,7 +169,7 @@ AFRAME.registerComponent('websocket-panel', {
       text: 'Passthrough: OFF',
       textWidth: width * 1.5
     });
-    this.passthroughButton.setAttribute('position', `0 ${-height * 0.33} 0.015`);
+    this.passthroughButton.setAttribute('position', `0 ${-height * 0.45} 0.015`);
     
     // Listen for passthrough button action event
     this.passthroughButton.addEventListener('button-action', this.onPassthroughButtonAction);
@@ -187,7 +205,8 @@ AFRAME.registerComponent('websocket-panel', {
 
     window.webSocketManager.sendRuntimeSettings(
       this.workspaceScale,
-      this.gripperTriggerMode
+      this.gripperTriggerMode,
+      this.motionSmoothing
     );
   },
 
@@ -216,6 +235,27 @@ AFRAME.registerComponent('websocket-panel', {
       const isOpen = this.gripperTriggerMode === 'Press Trigger to Open';
       buttonComponent.setText(isOpen ? 'Trigger: Open' : 'Trigger: Close');
       buttonComponent.setColor(isOpen ? '#E91E63' : '#9C27B0');
+    }
+
+    this.sendCurrentRuntimeSettings();
+  },
+
+  onSmoothingButtonAction: function(event) {
+    const currentIndex = this.motionSmoothingPresets.indexOf(this.motionSmoothing);
+    const nextIndex = (currentIndex + 1) % this.motionSmoothingPresets.length;
+    this.motionSmoothing = this.motionSmoothingPresets[nextIndex];
+
+    const buttonComponent = this.smoothingButton.components['vr-button'];
+    if (buttonComponent) {
+      buttonComponent.setText(`Smooth: ${this.motionSmoothing}`);
+      const colors = {
+        'Off': '#00BCD4',
+        'Light': '#4CAF50',
+        'Balanced': '#2196F3',
+        'Smooth': '#FF9800',
+        'Very Smooth': '#E91E63'
+      };
+      buttonComponent.setColor(colors[this.motionSmoothing] || '#00BCD4');
     }
 
     this.sendCurrentRuntimeSettings();
@@ -255,7 +295,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.isResetting = false;
       if (buttonComponent) {
         buttonComponent.setDisabled(false);
-        buttonComponent.setText('Reset');
+        buttonComponent.setText('Reset: Hold Right Stick');
       }
     }
   },
@@ -312,7 +352,7 @@ AFRAME.registerComponent('websocket-panel', {
     const resetButtonComponent = this.resetButton.components['vr-button'];
     if (resetButtonComponent && !this.isResetting) {
       resetButtonComponent.setDisabled(true);
-      resetButtonComponent.setText('Reset: Hold Stick');
+      resetButtonComponent.setText('Reset: Hold Right Stick');
     }
   },
 
@@ -326,6 +366,9 @@ AFRAME.registerComponent('websocket-panel', {
     }
     if (this.triggerModeButton) {
       this.triggerModeButton.removeEventListener('button-action', this.onTriggerModeButtonAction);
+    }
+    if (this.smoothingButton) {
+      this.smoothingButton.removeEventListener('button-action', this.onSmoothingButtonAction);
     }
     // Reset virtual button has no action listener; reset uses thumbstick hold.
     this.passthroughButton.removeEventListener('button-action', this.onPassthroughButtonAction);

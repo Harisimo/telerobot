@@ -222,3 +222,6 @@ ssl_cert/server.crt
 
 # Local environment/secrets
 .env
+
+# Local backup archives
+*.zip

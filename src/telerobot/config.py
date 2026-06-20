@@ -79,7 +79,8 @@ class TeleopConfig:
     precision_mode: str = "1:1 (Normal)"
     position_scale: float = 1.0
     rotation_scale: float = 1.0
-    gripper_trigger_mode: str = "Press Trigger to Close"
+    gripper_trigger_mode: str = "Press Trigger to Open"
+    motion_smoothing: str = "Balanced"
 
 
 @dataclass
@@ -178,7 +179,8 @@ def load_config(path: str | Path) -> RobotConfig:
         precision_mode=precision_mode,
         position_scale=teleop_section.get("position_scale", default_position_scale),
         rotation_scale=teleop_section.get("rotation_scale", default_rotation_scale),
-        gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Close"),
+        gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Open"),
+        motion_smoothing=teleop_section.get("motion_smoothing", "Balanced"),
     )
 
     robot_section = raw.get("robot", {})

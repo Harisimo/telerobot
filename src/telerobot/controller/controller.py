@@ -56,8 +56,9 @@ class Controller(ABC):
         self._runtime_gripper_trigger_mode = getattr(
             self.cfg.teleop,
             "gripper_trigger_mode",
-            "Press Trigger to Close",
+            "Press Trigger to Open",
         )
+        self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
 
     def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
@@ -76,6 +77,7 @@ class Controller(ABC):
             position_scale=self._runtime_position_scale,
             rotation_scale=self._runtime_rotation_scale,
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
+            motion_smoothing=self._runtime_motion_smoothing,
         )
 
     def _iter_vr_processors(self):
@@ -92,6 +94,7 @@ class Controller(ABC):
         position_scale: float | None = None,
         rotation_scale: float | None = None,
         gripper_trigger_mode: str | None = None,
+        motion_smoothing: str | None = None,
     ) -> bool:
         """Apply and remember live teleop settings.
 
@@ -106,8 +109,11 @@ class Controller(ABC):
 
         if gripper_trigger_mode is not None:
             if gripper_trigger_mode not in ("Press Trigger to Close", "Press Trigger to Open"):
-                gripper_trigger_mode = "Press Trigger to Close"
+                gripper_trigger_mode = "Press Trigger to Open"
             self._runtime_gripper_trigger_mode = gripper_trigger_mode
+
+        if motion_smoothing is not None:
+            self._runtime_motion_smoothing = str(motion_smoothing or "Balanced")
 
         any_changed = False
 
@@ -118,6 +124,7 @@ class Controller(ABC):
                         position_scale=self._runtime_position_scale,
                         rotation_scale=self._runtime_rotation_scale,
                         gripper_trigger_mode=self._runtime_gripper_trigger_mode,
+                        motion_smoothing=self._runtime_motion_smoothing,
                     )
                     any_changed = any_changed or changed
 

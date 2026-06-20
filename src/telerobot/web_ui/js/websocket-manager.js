@@ -191,7 +191,7 @@ class WebSocketManager {
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode) {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced') {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
@@ -200,7 +200,8 @@ class WebSocketManager {
     const payload = {
       type: 'runtime_settings',
       workspace_scale: workspaceScale,
-      gripper_trigger_mode: gripperTriggerMode
+      gripper_trigger_mode: gripperTriggerMode,
+      motion_smoothing: motionSmoothing
     };
 
     try {

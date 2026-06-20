@@ -7,37 +7,54 @@ import cv2
 
 
 def can_open_camera(spec):
-    index = int(spec["index"])
+    import time
+
+    raw_index = spec["index"]
     width = int(spec.get("width", 640))
     height = int(spec.get("height", 480))
     fps = int(spec.get("fps", 30))
     fourcc = str(spec.get("fourcc", "MJPG"))
+    backend = str(spec.get("backend", "V4L2")).upper()
 
-    for _attempt in range(1, 4):
-        cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+    # Windows Camera Bridge uses an HTTP MJPEG URL instead of a numeric /dev/video index.
+    # Give the bridge a few seconds to produce its first frames.
+    if isinstance(raw_index, str) and raw_index.startswith(("http://", "https://")):
+        deadline = time.time() + 10.0
 
-        if cap.isOpened():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            cap.set(cv2.CAP_PROP_FPS, fps)
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        while time.time() < deadline:
+            cap = cv2.VideoCapture(raw_index)
 
-            ok, frame = cap.read()
-            actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            if cap.isOpened():
+                for _ in range(10):
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        cap.release()
+                        return True
+                    time.sleep(0.1)
+
             cap.release()
+            time.sleep(0.3)
 
-            if ok and frame is not None and actual_w == width and actual_h == height:
-                return True
+        return False
 
-        try:
-            cap.release()
-        except Exception:
-            pass
+    index = int(raw_index)
+    cap_backend = cv2.CAP_V4L2 if backend == "V4L2" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(index, cap_backend)
 
-        time.sleep(0.5)
+    if not cap.isOpened():
+        return False
 
-    return False
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, fps)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+
+    ok, frame = cap.read()
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    cap.release()
+
+    return bool(ok and frame is not None and actual_w == width and actual_h == height)
 
 
 def main():

@@ -66,14 +66,17 @@ class WebSocketServer:
                 if isinstance(data, dict) and data.get("type") == "runtime_settings":
                     workspace_scale = data.get("workspace_scale")
                     gripper_trigger_mode = data.get("gripper_trigger_mode")
+                    motion_smoothing = data.get("motion_smoothing", "Off")
 
+                    valid_smoothing_presets = ("Off", "Light", "Balanced", "Smooth", "Very Smooth")
                     if workspace_scale in ("1:1 (Normal)", "2:1 (Delicate)") and gripper_trigger_mode in (
                         "Press Trigger to Close",
                         "Press Trigger to Open",
-                    ):
+                    ) and motion_smoothing in valid_smoothing_presets:
                         self.last_runtime_settings = {
                             "workspace_scale": workspace_scale,
                             "gripper_trigger_mode": gripper_trigger_mode,
+                            "motion_smoothing": motion_smoothing,
                         }
                     else:
                         print(f"⚠️ Ignored invalid runtime settings message: {data}")

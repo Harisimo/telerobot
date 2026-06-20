@@ -406,6 +406,23 @@ if ($LASTEXITCODE -ne 0) {
     throw "Windows launcher dependency install failed."
 }
 
+Write-Step "Checking Windows Camera Bridge dependency"
+
+cmd /c "$PythonCmd -c \"import cv2; print('opencv-python/cv2 OK')\""
+
+if ($LASTEXITCODE -eq 0) {
+    Write-Ok "opencv-python is available for Windows Camera Bridge"
+} else {
+    Write-Warn "opencv-python is missing. Installing Windows Camera Bridge dependency..."
+    cmd /c "$PythonCmd -m pip install opencv-python"
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install opencv-python. Windows Camera Bridge will not work without it."
+    }
+
+    Write-Ok "Installed opencv-python for Windows Camera Bridge"
+}
+
 Write-Step "Preparing Ubuntu WSL system packages"
 
 Write-Host "You may be asked for your Ubuntu sudo password."

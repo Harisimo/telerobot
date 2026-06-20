@@ -38,8 +38,37 @@ class CameraStreamTrack(VideoStreamTrack):
         self.frame_lock = threading.Lock()
         
     def update_frame(self, frame: np.ndarray):
+        """Store a normalized RGB uint8 frame for WebRTC.
+
+        OpenCV/USB camera frames are commonly BGR. WebRTC output below uses
+        av.VideoFrame.from_ndarray(..., format="rgb24"), so normalize here.
+        """
+        normalized = None
+
+        if frame is not None:
+            try:
+                arr = np.asarray(frame)
+
+                if arr.ndim == 2:
+                    arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+                elif arr.ndim == 3 and arr.shape[2] == 4:
+                    arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2RGB)
+                elif arr.ndim == 3 and arr.shape[2] == 3:
+                    arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+                else:
+                    arr = None
+
+                if arr is not None:
+                    if arr.dtype != np.uint8:
+                        arr = np.clip(arr, 0, 255).astype(np.uint8)
+
+                    normalized = np.ascontiguousarray(arr)
+
+            except Exception:
+                normalized = None
+
         with self.frame_lock:
-            self.current_frame = frame.copy() if frame is not None else None
+            self.current_frame = normalized
     
     async def recv(self):
         pts, time_base = await self.next_timestamp()

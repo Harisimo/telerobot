@@ -4,6 +4,7 @@ import builtins
 import logging
 import os
 import time
+import threading
 import yaml
 
 import cv2
@@ -137,6 +138,182 @@ def load_runtime_settings(path: Path) -> dict:
     except Exception:
         return {}
 
+def camera_source_from_obj(cam):
+    """Best-effort extraction of OpenCV camera index/path from LeRobot camera objects."""
+    for attr in ("index_or_path", "camera_index", "index", "source", "path"):
+        value = getattr(cam, attr, None)
+        if value is not None:
+            return value
+
+    config = getattr(cam, "config", None)
+    if config is not None:
+        for attr in ("index_or_path", "camera_index", "index", "source", "path"):
+            value = getattr(config, attr, None)
+            if value is not None:
+                return value
+
+    if hasattr(cam, "__dict__"):
+        for key, value in cam.__dict__.items():
+            if key in ("index_or_path", "camera_index", "index", "source", "path") and value is not None:
+                return value
+
+    return None
+
+
+def is_url_camera_source(source):
+    return isinstance(source, str) and source.startswith(("http://", "https://"))
+
+
+def bridge_snapshot_url(source):
+    """Convert bridge MJPEG URL to latest-frame snapshot URL."""
+    if not is_url_camera_source(source):
+        return source
+    return source.replace("/video.mjpg?", "/snapshot.jpg?")
+
+
+def read_bridge_snapshot(source):
+    """Read one latest JPEG snapshot from the Windows Camera Bridge."""
+    import urllib.request
+
+    url = bridge_snapshot_url(source)
+
+    with urllib.request.urlopen(url, timeout=0.5) as response:
+        data = response.read()
+
+    arr = np.frombuffer(data, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
+
+class LatestUrlCameraReader:
+    """Continuously read a URL camera and keep only the newest frame.
+
+    For Windows Camera Bridge URLs, snapshot polling is used by default because
+    /snapshot.jpg always returns the newest bridge frame and avoids MJPEG stream
+    buffering inside OpenCV.
+    """
+
+    def __init__(self, source):
+        self.source = source
+        self.cap = None
+        self.lock = threading.Lock()
+        self.latest_frame = None
+        self.running = False
+        self.frame_count = 0
+        self.reader_fps = 0.0
+        self._fps_window_start = time.perf_counter()
+        self._fps_window_count = 0
+        # Use continuous MJPEG reader by default.
+        # Snapshot polling was tested and caused much lower FPS due to per-frame HTTP overhead.
+        self.mode = "mjpeg"
+
+        if self.mode == "snapshot":
+            # Probe snapshot endpoint briefly before starting the reader thread.
+            open_deadline = time.time() + 10.0
+            while time.time() < open_deadline:
+                try:
+                    frame = read_bridge_snapshot(source)
+                    if frame is not None:
+                        with self.lock:
+                            self.latest_frame = frame
+                        self.running = True
+                        break
+                except Exception:
+                    pass
+
+                time.sleep(0.1)
+        else:
+            # Generic URL camera fallback: OpenCV MJPEG reader.
+            open_deadline = time.time() + 10.0
+
+            while time.time() < open_deadline:
+                cap = cv2.VideoCapture(source)
+
+                if cap.isOpened():
+                    self.cap = cap
+                    self.running = True
+                    break
+
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+                time.sleep(0.25)
+
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+        if self.running:
+            self.thread.start()
+
+    def _record_frame(self, frame):
+        now = time.perf_counter()
+        with self.lock:
+            self.latest_frame = frame
+            self.frame_count += 1
+            self._fps_window_count += 1
+
+            elapsed = now - self._fps_window_start
+            if elapsed >= 1.0:
+                instant_fps = self._fps_window_count / elapsed
+                if self.reader_fps <= 0:
+                    self.reader_fps = instant_fps
+                else:
+                    self.reader_fps = self.reader_fps * 0.8 + instant_fps * 0.2
+
+                self._fps_window_start = now
+                self._fps_window_count = 0
+
+    def _loop(self):
+        while self.running:
+            if self.mode == "snapshot":
+                try:
+                    frame = read_bridge_snapshot(self.source)
+                    if frame is not None:
+                        self._record_frame(frame)
+                    else:
+                        time.sleep(0.005)
+                except Exception:
+                    time.sleep(0.01)
+                continue
+
+            ok, frame = self.cap.read()
+            if ok and frame is not None:
+                self._record_frame(frame)
+            else:
+                time.sleep(0.005)
+
+    def read_latest(self):
+        with self.lock:
+            if self.latest_frame is None:
+                return None
+            return self.latest_frame.copy()
+
+    def get_reader_fps(self):
+        with self.lock:
+            return float(self.reader_fps or 0.0)
+
+    def release(self):
+        self.running = False
+        try:
+            if self.cap is not None:
+                self.cap.release()
+        except Exception:
+            pass
+
+
+def auto_accept_existing_calibration(prompt=""):
+    """Auto-press ENTER for LeRobot calibration prompts in non-interactive launcher mode."""
+    try:
+        if prompt:
+            print(prompt, end="", flush=True)
+    except Exception:
+        pass
+
+    print("\nAuto-accepting existing calibration file in non-interactive launcher mode.", flush=True)
+    return ""
+
+
 def main():
     logger = get_logger()
 
@@ -187,6 +364,17 @@ def main():
 
     duo_robot, cfg = load_robot(args.config)
 
+    if getattr(args, "calibrate_only", False):
+        try:
+            duo_robot.connect()
+            print("Calibration-only mode complete. Exiting before server/teleop starts.")
+        finally:
+            try:
+                duo_robot.disconnect()
+            except Exception:
+                pass
+        return
+
     camera_server = setup_webxr_server(duo_robot, logger, dataset_configured=cfg.dataset is not None)
     teleop_device = setup_websocket_server()
 
@@ -194,49 +382,70 @@ def main():
     dataset = setup_dataset(duo_robot, cfg, logger)
 
     # --- DUMMY MODE HARDWARE BYPASS ---
-    if args.dummy:
-        log_message(logger, "⚠️ RUNNING IN DUMMY MODE: Bypassing physical robot connection.")
-        if mock_cameras:
-            log_message(logger, "🎥 MOCK CAMERA MODE: Generating synthetic multi-camera streams.")
-    else:
-        pass
-
     original_input = builtins.input
+    bridge_url_cameras_for_manual_read = {}
 
-    def auto_accept_existing_calibration(prompt=""):
-        if "Press ENTER to use provided calibration file" in str(prompt):
-            print(str(prompt))
-            print("Auto-accepting existing calibration file in non-interactive launcher mode.")
-            return ""
-        return original_input(prompt)
-
-    if not getattr(args, "calibrate_only", False) and not sys.stdin.isatty():
-        builtins.input = auto_accept_existing_calibration
-
-    try:
-        duo_robot.connect()
-    finally:
+    if args.dummy:
         builtins.input = original_input
+        if debug_logs:
+            log_message(logger, "Dummy Mode: skipped physical robot connection.")
+    else:
+        if not getattr(args, "calibrate_only", False) and not sys.stdin.isatty():
+            builtins.input = auto_accept_existing_calibration
 
-    if getattr(args, "calibrate_only", False):
-        print("Calibration-only mode complete. Exiting before server/teleop starts.")
         try:
-            duo_robot.disconnect()
-        except Exception:
-            pass
-        return
+            # Windows Camera Bridge cameras are HTTP/MJPEG URLs.
+            # LeRobot's OpenCVCamera tries to set capture width/height/fourcc on connect(),
+            # which can fail for URL streams. Temporarily remove URL cameras during
+            # physical robot connection, then restore them so TeLeRobot's low-latency
+            # URL reader handles them in the main camera streaming loop.
+            if getattr(duo_robot, "cameras", None):
+                for cam_name, cam in list(duo_robot.cameras.items()):
+                    try:
+                        source = camera_source_from_obj(cam)
+                    except Exception:
+                        source = None
 
-        if not duo_robot.is_connected or not teleop_device.is_connected:
-            raise ValueError("Robot or teleop is not connected!")
+                    if is_url_camera_source(source):
+                        bridge_url_cameras_for_manual_read[cam_name] = cam
+
+                for cam_name in bridge_url_cameras_for_manual_read:
+                    duo_robot.cameras.pop(cam_name, None)
+
+                if bridge_url_cameras_for_manual_read:
+                    log_message(
+                        logger,
+                        "Windows Camera Bridge URL cameras will be opened by TeLeRobot's low-latency URL reader after arm connection."
+                    )
+
+            duo_robot.connect()
+        finally:
+            # Keep Windows Camera Bridge URL cameras out of duo_robot.cameras in real-arm mode.
+            # LeRobot's SOFollower.is_connected includes camera connection state, and URL cameras
+            # are intentionally handled by TeLeRobot's low-latency URL reader instead of LeRobot.
+            robot_connected = bool(getattr(duo_robot, "is_connected", False))
+            teleop_connected = bool(getattr(teleop_device, "is_connected", False))
+
+            builtins.input = original_input
+
+            if not robot_connected or not teleop_connected:
+                raise ValueError("Robot or teleop is not connected!")
 
     if cfg.use_rerun:
         init_rerun(session_name="vr_lerobot_teleop")
 
     try:
+        # Capture the initial ARM pose used by soft_reset/reset.
+        # In Windows Camera Bridge mode, bridge URL cameras are kept out of
+        # duo_robot.cameras, so robot.get_observation() should read arm state
+        # without trying to connect/read the HTTP camera through LeRobot.
         controller.capture_initial_observations()
+        if bridge_url_cameras_for_manual_read and debug_logs:
+            log_message(logger, "Windows Camera Bridge: captured initial arm pose; bridge cameras are handled by TeLeRobot URL reader.")
     except Exception as e:
         if args.dummy:
-            log_message(logger, "Dummy Mode: Skipped capturing initial hardware observations.")
+            if debug_logs:
+                log_message(logger, "Dummy Mode: Skipped capturing initial hardware observations.")
         else:
             raise e
 
@@ -244,14 +453,52 @@ def main():
     finalized_dataset = False
     push_to_hub = cfg.dataset.push_to_hub if cfg.dataset else False
 
+    url_camera_readers = {}
+
+    # Real-arm bridge mode: URL cameras were removed from duo_robot.cameras so LeRobot
+    # keeps the arm connected. Open them here with TeLeRobot's low-latency URL reader.
+    if bridge_url_cameras_for_manual_read and not mock_cameras:
+        for cam_name, cam in bridge_url_cameras_for_manual_read.items():
+            try:
+                source = camera_source_from_obj(cam)
+
+                if is_url_camera_source(source):
+                    if debug_logs:
+                        log_message(logger, f"Windows Camera Bridge: opening low-latency URL camera reader for '{cam_name}'...")
+                    reader = LatestUrlCameraReader(source)
+                    if reader.running:
+                        url_camera_readers[cam_name] = reader
+                        if debug_logs:
+                            log_message(logger, f"Windows Camera Bridge: URL camera reader for '{cam_name}' opened.")
+                    else:
+                        log_message(logger, f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}'.")
+            except Exception as e:
+                log_message(logger, f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}': {type(e).__name__}: {e}")
+
     # Dummy mode: connect cameras manually because robot.connect() is skipped.
+    # URL cameras from Windows Camera Bridge are handled directly with cv2.VideoCapture.
     if getattr(args, "dummy", False) and not mock_cameras and getattr(duo_robot, "cameras", None):
         for cam_name, cam in duo_robot.cameras.items():
             try:
+                source = camera_source_from_obj(cam)
+
+                if is_url_camera_source(source):
+                    if debug_logs:
+                        log_message(logger, f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...")
+                    reader = LatestUrlCameraReader(source)
+                    if reader.running:
+                        url_camera_readers[cam_name] = reader
+                        if debug_logs:
+                            log_message(logger, f"Dummy Mode: URL camera reader for '{cam_name}' opened.")
+                    else:
+                        log_message(logger, f"Dummy Mode: failed to open URL camera reader for '{cam_name}'.")
+                    continue
+
                 if hasattr(cam, "is_connected") and not cam.is_connected:
                     log_message(logger, f"Dummy Mode: connecting camera '{cam_name}'...")
                     cam.connect(warmup=True)
                     log_message(logger, f"Dummy Mode: camera '{cam_name}' connected.")
+
             except Exception as e:
                 log_message(logger, f"Dummy Mode: failed to connect camera '{cam_name}': {type(e).__name__}: {e}")
 
@@ -289,15 +536,20 @@ def main():
                         "gripper_trigger_mode",
                         getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Close"),
                     )
+                    motion_smoothing = runtime_settings.get(
+                        "motion_smoothing",
+                        getattr(cfg.teleop, "motion_smoothing", "Off"),
+                    )
 
                     if controller.update_runtime_settings(
                         position_scale=position_scale,
                         rotation_scale=rotation_scale,
                         gripper_trigger_mode=gripper_trigger_mode,
+                        motion_smoothing=motion_smoothing,
                     ):
                         log_message(
                             logger,
-                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}",
+                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}",
                         )
 
             # Apply runtime settings sent from the VR/web UI.
@@ -306,6 +558,7 @@ def main():
                 vr_runtime_tuple = (
                     vr_runtime_settings.get("workspace_scale"),
                     vr_runtime_settings.get("gripper_trigger_mode"),
+                    vr_runtime_settings.get("motion_smoothing"),
                 )
 
                 if vr_runtime_tuple != last_vr_runtime_settings:
@@ -314,6 +567,10 @@ def main():
                         "gripper_trigger_mode",
                         getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Close"),
                     )
+                    motion_smoothing = vr_runtime_settings.get(
+                        "motion_smoothing",
+                        getattr(cfg.teleop, "motion_smoothing", "Off"),
+                    )
 
                     position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
 
@@ -321,10 +578,11 @@ def main():
                         position_scale=position_scale,
                         rotation_scale=rotation_scale,
                         gripper_trigger_mode=gripper_trigger_mode,
+                        motion_smoothing=motion_smoothing,
                     ):
                         log_message(
                             logger,
-                            f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}",
+                            f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}",
                         )
 
                     # Keep runtime_settings.yaml in sync so launcher/server state agrees.
@@ -334,6 +592,7 @@ def main():
                                 "# Runtime teleop settings generated by VR/web UI\n"
                                 f"workspace_scale: \"{workspace_scale}\"\n"
                                 f"gripper_trigger_mode: \"{gripper_trigger_mode}\"\n"
+                                f"motion_smoothing: \"{motion_smoothing}\"\n"
                             ),
                             encoding="utf-8",
                         )
@@ -364,7 +623,6 @@ def main():
                     # and never more often than once every 8 seconds.
                     reset_allowed = (
                         not reset_action_active
-                        and not controller.has_initial_position
                         and (now_reset - last_reset_time) > 8.0
                     )
 
@@ -372,6 +630,8 @@ def main():
 
                     if reset_allowed:
                         last_reset_time = now_reset
+                        if os.getenv("TELEROBOT_DEBUG", "0") == "1":
+                            log_message(logger, "🔄 Reset action accepted.")
                         if not args.dummy:
                             if hasattr(controller, "soft_reset"):
                                 controller.soft_reset()
@@ -425,14 +685,37 @@ def main():
                     update_camera_fps_estimate(camera_fps_stats, cam_name, frame)
                     camera_server.update_camera_frame(cam_name, frame)
             else:
-                for cam_name, cam in duo_robot.cameras.items():
+                stream_cameras = {}
+                if getattr(duo_robot, "cameras", None):
+                    stream_cameras.update(duo_robot.cameras)
+                if bridge_url_cameras_for_manual_read:
+                    stream_cameras.update(bridge_url_cameras_for_manual_read)
+
+                for cam_name, cam in stream_cameras.items():
                     try:
+                        if cam_name in url_camera_readers:
+                            reader = url_camera_readers[cam_name]
+                            frame = reader.read_latest()
+                            if frame is not None:
+                                update_camera_fps_estimate(camera_fps_stats, cam_name, frame)
+                                camera_fps_stats.setdefault(cam_name, {})["reader_fps"] = reader.get_reader_fps()
+                                camera_server.update_camera_frame(cam_name, frame)
+                            continue
+
+                        source = camera_source_from_obj(cam)
+                        if is_url_camera_source(source):
+                            reader = LatestUrlCameraReader(source)
+                            if reader.running:
+                                url_camera_readers[cam_name] = reader
+                            continue
+
                         if hasattr(cam, "is_connected") and not cam.is_connected:
                             continue
 
                         frame = camera_frames.get(cam_name) if camera_frames else cam.async_read(timeout_ms=15000)
                         update_camera_fps_estimate(camera_fps_stats, cam_name, frame)
                         camera_server.update_camera_frame(cam_name, frame)
+
                     except Exception as e:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(logger, f"Camera read failed for {cam_name}: {type(e).__name__}: {e}")
@@ -447,6 +730,11 @@ def main():
     except KeyboardInterrupt:
         log_message(logger, "\nStopping teleop...")
     finally:
+        for reader in url_camera_readers.values():
+            try:
+                reader.release()
+            except Exception:
+                pass
         finalize_dataset(dataset, push_to_hub, logger)
 
 

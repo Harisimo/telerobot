@@ -341,17 +341,21 @@ AFRAME.registerComponent('video-panel', {
       stream.textEl.parentNode.removeChild(stream.textEl);
     }
 
-    // Create A-Frame asset for the video
+    // Use the original WebRTC video element directly as the A-Frame texture.
+    // Avoid creating a second video element with the same srcObject, which can add
+    // browser-side buffering/copying.
     const assets = document.querySelector('a-assets') || this.createAssets();
 
-    const assetVideo = document.createElement('video');
-    assetVideo.id = `asset-video-stream-${stream.index}`;
-    assetVideo.srcObject = stream.videoEl.srcObject;
-    assetVideo.setAttribute('playsinline', '');
-    assetVideo.setAttribute('autoplay', '');
-    assetVideo.muted = true;
-    assets.appendChild(assetVideo);
-    assetVideo.play().catch(e => console.log('Asset video play error:', e));
+    stream.videoEl.id = `asset-video-stream-${stream.index}`;
+    stream.videoEl.setAttribute('playsinline', '');
+    stream.videoEl.setAttribute('autoplay', '');
+    stream.videoEl.muted = true;
+
+    if (!stream.videoEl.parentNode) {
+      assets.appendChild(stream.videoEl);
+    }
+
+    stream.videoEl.play().catch(e => console.log('Video play error:', e));
 
     // Create video plane
     const planeEl = document.createElement('a-plane');

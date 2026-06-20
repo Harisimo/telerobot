@@ -31,6 +31,7 @@ except ImportError:
         InverseKinematicsEEToJoints,
     )
 from lerobot.utils.rotation import Rotation
+from telerobot.controller.smoothing.motion_smoother import MotionSmoother
 
 
 @ProcessorStepRegistry.register("map_vr_action_to_robot_action")
@@ -55,7 +56,9 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
 
     position_scale: float = 1.0
     rotation_scale: float = 1.0
-    gripper_trigger_mode: str = "Press Trigger to Close"
+    gripper_trigger_mode: str = "Press Trigger to Open"
+    motion_smoothing: str = "Balanced"
+    _motion_smoother: MotionSmoother = field(default_factory=MotionSmoother, init=False, repr=False)
 
     # Thumbstick-controlled wrist roll.
     # This accumulates while grip/sculpting is enabled, making the thumbstick
@@ -72,6 +75,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         position_scale: float | None = None,
         rotation_scale: float | None = None,
         gripper_trigger_mode: str | None = None,
+        motion_smoothing: str | None = None,
     ) -> bool:
         """Update live teleop settings without rebuilding the processor pipeline.
 
@@ -97,10 +101,17 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
 
         if gripper_trigger_mode is not None:
             if gripper_trigger_mode not in ("Press Trigger to Close", "Press Trigger to Open"):
-                gripper_trigger_mode = "Press Trigger to Close"
+                gripper_trigger_mode = "Press Trigger to Open"
 
             if self.gripper_trigger_mode != gripper_trigger_mode:
                 self.gripper_trigger_mode = gripper_trigger_mode
+                changed = True
+
+        if motion_smoothing is not None:
+            new_value = str(motion_smoothing or "Off")
+            if self.motion_smoothing != new_value:
+                self.motion_smoothing = new_value
+                self._motion_smoother.set_preset(new_value)
                 changed = True
 
         if scale_changed:
@@ -109,6 +120,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             self._wrist_roll_offset = 0.0
             self._last_roll_time = None
             self._enabled_prev = False
+            self._motion_smoother.reset()
 
         return changed
 
@@ -167,6 +179,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self._rotvec_reference = mapped_rotvec
                 self._wrist_roll_offset = 0.0
                 self._last_roll_time = now
+                self._motion_smoother.reset()
 
             target_x = (mapped_pos[0] - self._pos_reference[0]) * self.position_scale
             target_y = (mapped_pos[1] - self._pos_reference[1]) * self.position_scale
@@ -202,6 +215,13 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             target_wz = 0.0
 
         self._enabled_prev = control_enabled
+
+        target_x, target_y, target_z, target_wx, target_wy, target_wz = self._motion_smoother.smooth_targets(
+            control_enabled,
+            (target_x, target_y, target_z, target_wx, target_wy, target_wz),
+            now=now,
+            preset=self.motion_smoothing,
+        )
 
         # Trigger controls gripper open/close.
         #
@@ -266,7 +286,8 @@ def build_vr_to_arm_processor(
     gripper_speed_factor: float,
     position_scale: float = 1.0,
     rotation_scale: float = 1.0,
-    gripper_trigger_mode: str = "Press Trigger to Close",
+    gripper_trigger_mode: str = "Press Trigger to Open",
+    motion_smoothing: str = "Balanced",
     **_ignored,
 ) -> RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]:
     """Build pipeline to convert VR action to ee pose action to joint action."""
@@ -276,6 +297,7 @@ def build_vr_to_arm_processor(
                 position_scale=position_scale,
                 rotation_scale=rotation_scale,
                 gripper_trigger_mode=gripper_trigger_mode,
+                motion_smoothing=motion_smoothing,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,

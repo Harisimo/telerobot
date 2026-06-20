@@ -7,15 +7,15 @@ def prompt_camera_assignment_window(parent, camera_candidates):
 
     Returns:
         list[dict]: Each item has:
-            - role: "disabled", "wrist", "workspace", "side", or "overhead"
+            - role: "disabled", "right_wrist", "left_wrist", "workspace", "side", or "overhead"
             - busid: Windows usbipd BUSID or mock BUSID
             - usb_name: friendly camera name
     """
     if not camera_candidates:
         return []
 
-    role_values = ["disabled", "wrist", "workspace", "side", "overhead"]
-    default_roles = ["wrist", "workspace", "side", "overhead"]
+    role_values = ["disabled", "right_wrist", "left_wrist", "workspace", "side", "overhead"]
+    default_roles = ["right_wrist", "workspace", "side", "overhead", "left_wrist"]
     candidates = copy.deepcopy(camera_candidates)
 
     win = ctk.CTkToplevel(parent)

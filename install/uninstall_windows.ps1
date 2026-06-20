@@ -6,7 +6,7 @@
 # - From the project/program folder, this script deletes ONLY:
 #     ssl_cert/server.key
 #     ssl_cert/server.crt
-# - It does NOT delete runtime_settings.yaml, Run_UI.bat, _runtime, folders, or other project files.
+# - It can remove generated runtime files such as _runtime and config.yaml.
 # - Ubuntu WSL deletion is optional and requires explicit user confirmation.
 
 $ErrorActionPreference = "Stop"
@@ -170,6 +170,35 @@ function Remove-FileIfExists($Path, $Description) {
     }
 }
 
+function Stop-WindowsCameraBridge {
+    Write-Step "Stopping Windows Camera Bridge processes"
+
+    try {
+        $bridgeProcesses = @(
+            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -and $_.CommandLine -match "camera_bridge_windows.py"
+            }
+        )
+
+        if ($bridgeProcesses.Count -eq 0) {
+            Write-Skip "No Windows Camera Bridge processes found"
+            return
+        }
+
+        foreach ($proc in $bridgeProcesses) {
+            try {
+                Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                Write-Ok "Stopped Windows Camera Bridge process PID $($proc.ProcessId)"
+            } catch {
+                Write-Warn "Could not stop Windows Camera Bridge process PID $($proc.ProcessId): $_"
+            }
+        }
+    } catch {
+        Write-Warn "Windows Camera Bridge cleanup failed: $_"
+    }
+}
+
 Write-Host "TeLeRobot Windows + WSL uninstall / cleanup" -ForegroundColor Cyan
 
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -178,6 +207,8 @@ $ProjectRootWsl = Convert-ToWslPath $ProjectRootWin
 
 Write-Host "Project root: $ProjectRootWin"
 Write-Host "WSL path:     $ProjectRootWsl"
+
+Stop-WindowsCameraBridge
 
 Write-Step "Detecting Ubuntu WSL distro"
 
@@ -230,17 +261,13 @@ if (Test-Path -LiteralPath $configPath) {
     Write-Skip "config.yaml not found"
 }
 
-Write-Step "Optional generated runtime cleanup"
+Write-Step "Removing generated runtime cleanup folder"
 
 $runtimeDir = Join-Path $ProjectRootWin "_runtime"
 
 if (Test-Path -LiteralPath $runtimeDir) {
-    if (Ask-YesNo "Remove generated _runtime folder?") {
-        Remove-Item -LiteralPath $runtimeDir -Recurse -Force
-        Write-Ok "Removed _runtime folder"
-    } else {
-        Write-Skip "Kept _runtime folder"
-    }
+    Remove-Item -LiteralPath $runtimeDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Ok "Removed _runtime folder"
 } else {
     Write-Skip "_runtime folder not found"
 }
@@ -269,6 +296,22 @@ if ($PythonCmd) {
     }
 } else {
     Write-Skip "Windows Python not found"
+}
+
+if ($PythonCmd) {
+    Write-Step "Optional Windows Camera Bridge dependency cleanup"
+
+    if (Ask-YesNo "Uninstall Windows Camera Bridge dependency opencv-python? Only do this if you installed it only for TeLeRobot.") {
+        cmd /c "$PythonCmd -m pip uninstall opencv-python -y"
+
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn "opencv-python uninstall returned a non-zero exit code. It may already be absent."
+        } else {
+            Write-Ok "Uninstalled opencv-python"
+        }
+    } else {
+        Write-Skip "Kept opencv-python"
+    }
 }
 
 Write-Step "Removing Python cache files from project folder"

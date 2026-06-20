@@ -188,9 +188,9 @@ def read_bridge_snapshot(source):
 class LatestUrlCameraReader:
     """Continuously read a URL camera and keep only the newest frame.
 
-    For Windows Camera Bridge URLs, snapshot polling is used by default because
-    /snapshot.jpg always returns the newest bridge frame and avoids MJPEG stream
-    buffering inside OpenCV.
+    MJPEG streaming is the default. Snapshot polling was tested but produced much
+    lower FPS due to per-frame HTTP overhead, so it is disabled by default. Set
+    ``mode = "snapshot"`` to re-enable it.
     """
 
     def __init__(self, source):
@@ -471,12 +471,12 @@ def main():
                         if debug_logs:
                             log_message(logger, f"Windows Camera Bridge: URL camera reader for '{cam_name}' opened.")
                     else:
-                        log_message(logger, f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}'.")
+                        log_message(logger, f"Windows Camera Bridge: failed to open or timed out URL camera reader for '{cam_name}'.")
             except Exception as e:
                 log_message(logger, f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}': {type(e).__name__}: {e}")
 
     # Dummy mode: connect cameras manually because robot.connect() is skipped.
-    # URL cameras from Windows Camera Bridge are handled directly with cv2.VideoCapture.
+    # Bridge URL cameras are opened through LatestUrlCameraReader (MJPEG via cv2.VideoCapture internally).
     if getattr(args, "dummy", False) and not mock_cameras and getattr(duo_robot, "cameras", None):
         for cam_name, cam in duo_robot.cameras.items():
             try:

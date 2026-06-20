@@ -1290,6 +1290,8 @@ class TelerobotLauncher(ctk.CTk):
                         "❌ No enabled camera role was selected for Windows Camera Bridge. Server launch aborted."
                     )
                     return False
+                # Windows Camera Bridge serves exactly one MJPEG stream.
+                # Only the first enabled camera role is used; extra roles are ignored.
                 role = pending[0].get("role", "workspace")
             else:
                 role = "workspace"

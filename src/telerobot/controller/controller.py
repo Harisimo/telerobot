@@ -169,6 +169,11 @@ class Controller(ABC):
         """
         return joint_action
 
+        # --- Everything below is intentionally unreachable. ---
+        # The original A/B base rotation implementation is kept here as a
+        # reference for a future safe redesign. Do not re-enable without
+        # thorough testing of snap-back behavior and IK interactions.
+        #
         # When no base button is pressed, keep the persistent target synced
         # to the latest observed/action value and do not override IK.
         if button_a == button_b:

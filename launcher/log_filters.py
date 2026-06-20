@@ -1,6 +1,13 @@
-"""Log filtering rules for the launcher terminal."""
+"""Log filtering rules for the launcher terminal.
 
+Keyword lists are coarse substring matches. A line is hidden if it contains
+any keyword from the applicable list. This may also hide unrelated lines that
+happen to contain the same substrings.
+"""
 
+# Always hidden regardless of Debug Logs toggle.
+# These are high-volume HTTP/access-log lines that are never useful in the
+# launcher terminal.
 ALWAYS_HIDDEN_KEYWORDS = [
     "Incoming request",
     "Response: 200",

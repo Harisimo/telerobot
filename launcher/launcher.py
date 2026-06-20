@@ -176,32 +176,42 @@ class TelerobotLauncher(ctk.CTk):
         )
         url = f"http://127.0.0.1:8766/set?{params}"
 
-        try:
-            with urllib.request.urlopen(url, timeout=3.0) as response:
-                body = response.read().decode("utf-8", "replace")
-            info = json.loads(body)
+        for attempt in range(1, 3):
+            try:
+                with urllib.request.urlopen(url, timeout=3.0) as response:
+                    body = response.read().decode("utf-8", "replace")
+                info = json.loads(body)
 
-            if not info.get("ok"):
-                self.log_to_terminal(f"❌ Bridge settings update failed: {info}\n")
+                if not info.get("ok"):
+                    self.log_to_terminal(f"❌ Bridge settings update failed: {info}\n")
+                    return
+
+                self.camera_bridge_last_width = bridge_width
+                self.camera_bridge_last_height = bridge_height
+                self.camera_bridge_last_fps = bridge_fps
+                self.camera_bridge_last_quality = bridge_quality
+
+                for cam in getattr(self, "detected_cameras", []) or []:
+                    if cam.get("usb_name") == "Windows Camera Bridge":
+                        cam["width"] = bridge_width
+                        cam["height"] = bridge_height
+                        cam["fps"] = bridge_fps
+
+                self.save_config()
+                self.log_to_terminal(
+                    f"✨ Bridge settings applied live: {bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}.\n"
+                )
                 return
-
-            self.camera_bridge_last_width = bridge_width
-            self.camera_bridge_last_height = bridge_height
-            self.camera_bridge_last_fps = bridge_fps
-            self.camera_bridge_last_quality = bridge_quality
-
-            for cam in getattr(self, "detected_cameras", []) or []:
-                if cam.get("usb_name") == "Windows Camera Bridge":
-                    cam["width"] = bridge_width
-                    cam["height"] = bridge_height
-                    cam["fps"] = bridge_fps
-
-            self.save_config()
-            self.log_to_terminal(
-                f"✨ Bridge settings applied live: {bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}.\n"
-            )
-        except Exception as e:
-            self.log_to_terminal(f"❌ Bridge settings update failed: {type(e).__name__}: {e}\n")
+            except Exception as e:
+                if attempt < 2:
+                    self.log_to_terminal(
+                        f"⏳ Bridge settings apply retrying (attempt {attempt} failed: {type(e).__name__})...\n"
+                    )
+                    time.sleep(0.5)
+                else:
+                    self.log_to_terminal(
+                        f"❌ Bridge settings update failed after 2 attempts: {type(e).__name__}: {e}\n"
+                    )
 
     def update_bridge_controls_visibility(self):
         """Show bridge tuning controls only when Windows Camera Bridge is enabled."""

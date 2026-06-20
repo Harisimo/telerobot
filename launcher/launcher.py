@@ -818,6 +818,13 @@ class TelerobotLauncher(ctk.CTk):
             index = int(parts[2])
             usb_name = parts[3].strip() if len(parts) >= 4 else ""
 
+            cam_fps = 30
+            if len(parts) >= 5:
+                try:
+                    cam_fps = int(round(float(parts[4])))
+                except (ValueError, TypeError):
+                    cam_fps = 30
+
             if len(cameras) >= len(camera_names):
                 break
 
@@ -832,7 +839,7 @@ class TelerobotLauncher(ctk.CTk):
                     "usb_name": usb_name,
                     "width": 640,
                     "height": 480,
-                    "fps": 30,
+                    "fps": cam_fps,
                     "fourcc": "MJPG",
                     "warmup_s": 15,
                     "backend": "V4L2",
@@ -843,9 +850,10 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal("✨ OpenCV-validated camera devices detected:\n")
             for cam in cameras:
                 friendly = cam.get("usb_name") or f"index {cam['index']}"
+                cam_fps = cam.get("fps", 30)
                 self.log_to_terminal(
                     f"   - {cam['name']}: {friendly} | {cam['device']} → index {cam['index']} "
-                    f"(MJPG 640x480@30)\n"
+                    f"(MJPG 640x480@{cam_fps})\n"
                 )
         else:
             self.log_to_terminal("❌ No OpenCV-usable MJPG cameras found in WSL.\n")
@@ -1921,6 +1929,4 @@ class TelerobotLauncher(ctk.CTk):
 if __name__ == "__main__":
     app = TelerobotLauncher()
     app.mainloop()
-
-
 

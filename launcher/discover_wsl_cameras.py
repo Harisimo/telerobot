@@ -44,10 +44,11 @@ def opencv_can_open(index):
             ok, frame = cap.read()
             actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
             actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
             cap.release()
 
             if ok and frame is not None and actual_w == 640 and actual_h == 480:
-                return True
+                return True, actual_fps
 
         try:
             cap.release()
@@ -56,7 +57,7 @@ def opencv_can_open(index):
 
         time.sleep(0.7)
 
-    return False
+    return False, None
 
 
 valid = []
@@ -87,13 +88,14 @@ for dev in devices:
 
     index = int(match.group(1))
 
-    if not opencv_can_open(index):
+    ok, actual_fps = opencv_can_open(index)
+    if not ok:
         print(f"SKIP\t{dev}\t{index}\tOpenCV could not open/read MJPG 640x480@30")
         continue
 
     friendly = friendly_name_for(dev)
-    valid.append((dev, index, friendly))
+    valid.append((dev, index, friendly, actual_fps))
 
 
-for dev, index, friendly in valid:
-    print(f"CAMERA\t{dev}\t{index}\t{friendly}")
+for dev, index, friendly, actual_fps in valid:
+    print(f"CAMERA\t{dev}\t{index}\t{friendly}\t{actual_fps}")

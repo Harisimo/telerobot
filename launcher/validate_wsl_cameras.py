@@ -29,20 +29,20 @@ def can_open_camera(spec):
                     ok, frame = cap.read()
                     if ok and frame is not None:
                         cap.release()
-                        return True
+                        return True, 0.0
                     time.sleep(0.1)
 
             cap.release()
             time.sleep(0.3)
 
-        return False
+        return False, 0.0
 
     index = int(raw_index)
     cap_backend = cv2.CAP_V4L2 if backend == "V4L2" else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, cap_backend)
 
     if not cap.isOpened():
-        return False
+        return False, 0.0
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
@@ -52,9 +52,17 @@ def can_open_camera(spec):
     ok, frame = cap.read()
     actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     cap.release()
 
-    return bool(ok and frame is not None and actual_w == width and actual_h == height)
+    ok_flags = bool(
+        ok and frame is not None
+        and actual_w == width
+        and actual_h == height
+        and abs(actual_fps - fps) <= 1.0
+    )
+
+    return ok_flags, actual_fps
 
 
 def main():
@@ -71,10 +79,11 @@ def main():
         name = spec.get("name", "camera")
         index = spec.get("index", "?")
 
-        if can_open_camera(spec):
+        ok, actual_fps = can_open_camera(spec)
+        if ok:
             print(f"OK\t{name}\t{index}")
         else:
-            print(f"FAIL\t{name}\t{index}")
+            print(f"FAIL\t{name}\t{index}\t(actual_fps={actual_fps:.1f})")
             all_ok = False
 
     return 0 if all_ok else 2

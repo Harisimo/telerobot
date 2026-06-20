@@ -713,6 +713,17 @@ def main():
                             continue
 
                         frame = camera_frames.get(cam_name) if camera_frames else cam.async_read(timeout_ms=15000)
+
+                        # LeRobot OpenCV camera frames are RGB, while WebXRServer.update_frame()
+                        # normalizes OpenCV-style BGR input to RGB for WebRTC.
+                        # Convert physical/LeRobot camera frames back to BGR here so the
+                        # existing WebXR normalization does not swap red/blue channels.
+                        try:
+                            if frame is not None:
+                                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                        except Exception:
+                            pass
+
                         update_camera_fps_estimate(camera_fps_stats, cam_name, frame)
                         camera_server.update_camera_frame(cam_name, frame)
 

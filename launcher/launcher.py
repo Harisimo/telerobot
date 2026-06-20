@@ -1884,7 +1884,7 @@ class TelerobotLauncher(ctk.CTk):
             self.server_process.kill()
             self.server_process = None
             
-        subprocess.Popen("wsl -- bash -c \"pkill -9 -f telerobot || pkill -9 python3\"", shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        subprocess.Popen("wsl -- bash -c \"pkill -9 -f telerobot || true\"", shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
         
         self.btn_estop.configure(state="disabled")
         self.btn_launch.configure(state="disabled", text="SHUTTING DOWN WSL...")

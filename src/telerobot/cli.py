@@ -24,6 +24,8 @@ from telerobot.server import setup_webxr_server, setup_websocket_server
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
 RUNTIME_SETTINGS_PATH = PROJECT_ROOT / "runtime_settings.yaml"
+SSL_CERT_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.crt")
+SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
 
 
 def make_mock_camera_frame(camera_name: str, loop_count: int, width: int = 640, height: int = 480):
@@ -375,8 +377,16 @@ def main():
                 pass
         return
 
-    camera_server = setup_webxr_server(duo_robot, logger, dataset_configured=cfg.dataset is not None)
-    teleop_device = setup_websocket_server()
+    camera_server = setup_webxr_server(
+        duo_robot, logger,
+        dataset_configured=cfg.dataset is not None,
+        cert_file=SSL_CERT_FILE,
+        key_file=SSL_KEY_FILE,
+    )
+    teleop_device = setup_websocket_server(
+        cert_file=SSL_CERT_FILE,
+        key_file=SSL_KEY_FILE,
+    )
 
     controller = build_controller(duo_robot, cfg)
     dataset = setup_dataset(duo_robot, cfg, logger)

@@ -283,10 +283,10 @@ def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=
     
     return server
 
-def setup_webxr_server(robot, logger, dataset_configured: bool = False):
+def setup_webxr_server(robot, logger, dataset_configured: bool = False,
+                      cert_file: str = "ssl_cert/server.crt",
+                      key_file: str = "ssl_cert/server.key"):
     use_https = True
-    cert_file = "ssl_cert/server.crt"
-    key_file = "ssl_cert/server.key"
 
     camera_server = create_webxr_server(
         robot.cameras.keys(),

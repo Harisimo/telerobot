@@ -128,7 +128,7 @@ class WebSocketServer:
             self._loop.call_soon_threadsafe(_shutdown)
         self.connected = False
 
-def setup_websocket_server() -> WebSocketServer:
-    teleop_device = WebSocketServer()
+def setup_websocket_server(cert_file: str = None, key_file: str = None) -> WebSocketServer:
+    teleop_device = WebSocketServer(cert_file=cert_file, key_file=key_file)
     teleop_device.connect()
     return teleop_device

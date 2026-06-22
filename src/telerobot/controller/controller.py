@@ -59,6 +59,7 @@ class Controller(ABC):
             "Press Trigger to Open",
         )
         self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
+        self._runtime_gripper_speed_scale = 1.0
 
     def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
@@ -78,6 +79,7 @@ class Controller(ABC):
             rotation_scale=self._runtime_rotation_scale,
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
             motion_smoothing=self._runtime_motion_smoothing,
+            gripper_speed_scale=self._runtime_gripper_speed_scale,
         )
 
     def _iter_vr_processors(self):
@@ -95,6 +97,7 @@ class Controller(ABC):
         rotation_scale: float | None = None,
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
+        gripper_speed_scale: float | None = None,
     ) -> bool:
         """Apply and remember live teleop settings.
 
@@ -115,6 +118,9 @@ class Controller(ABC):
         if motion_smoothing is not None:
             self._runtime_motion_smoothing = str(motion_smoothing or "Balanced")
 
+        if gripper_speed_scale is not None:
+            self._runtime_gripper_speed_scale = float(gripper_speed_scale)
+
         any_changed = False
 
         for processor in self._iter_vr_processors():
@@ -125,6 +131,7 @@ class Controller(ABC):
                         rotation_scale=self._runtime_rotation_scale,
                         gripper_trigger_mode=self._runtime_gripper_trigger_mode,
                         motion_smoothing=self._runtime_motion_smoothing,
+                        gripper_speed_scale=self._runtime_gripper_speed_scale,
                     )
                     any_changed = any_changed or changed
 

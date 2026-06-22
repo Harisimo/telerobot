@@ -81,6 +81,7 @@ class TelerobotLauncher(ctk.CTk):
             "workspace_scale": self.precision_var.get(),
             "gripper_trigger_mode": self.gripper_trigger_mode_var.get(),
             "motion_smoothing": self.motion_smoothing_var.get(),
+            "gripper_speed_mode": self.gripper_speed_mode_var.get(),
         }
 
     def write_runtime_settings(self, quiet=False):
@@ -92,12 +93,13 @@ class TelerobotLauncher(ctk.CTk):
                 f"workspace_scale: \"{settings['workspace_scale']}\"\n"
                 f"gripper_trigger_mode: \"{settings['gripper_trigger_mode']}\"\n"
                 f"motion_smoothing: \"{settings['motion_smoothing']}\"\n"
+                f"gripper_speed_mode: \"{settings['gripper_speed_mode']}\"\n"
             )
             RUNTIME_SETTINGS_PATH.write_text(content, encoding="utf-8")
 
             if not quiet and self.server_process is not None:
                 self.log_to_terminal(
-                    f"⚙️ Runtime settings sent: {settings['workspace_scale']}, {settings['gripper_trigger_mode']}\n"
+                    f"⚙️\u200f Runtime settings sent: {settings['workspace_scale']}, {settings['gripper_trigger_mode']}, gripper_speed={settings['gripper_speed_mode']}\n"
                 )
         except Exception as e:
             self.log_to_terminal(f"⚠️ Failed to write runtime settings: {e}\n")
@@ -379,6 +381,19 @@ class TelerobotLauncher(ctk.CTk):
             row_smoothing,
             variable=self.motion_smoothing_var,
             values=["Off", "Light", "Balanced", "Smooth", "Very Smooth"],
+            command=self.on_runtime_setting_changed,
+        ).pack(side="left", padx=10)
+
+        row_gripper_speed = ctk.CTkFrame(self.frame_motion, fg_color="transparent")
+        row_gripper_speed.pack(fill="x", padx=10, pady=(0, 10))
+
+        ctk.CTkLabel(row_gripper_speed, text="Gripper Speed:").pack(side="left")
+
+        self.gripper_speed_mode_var = ctk.StringVar(value="Normal")
+        ctk.CTkOptionMenu(
+            row_gripper_speed,
+            variable=self.gripper_speed_mode_var,
+            values=["Normal", "Slow"],
             command=self.on_runtime_setting_changed,
         ).pack(side="left", padx=10)
 

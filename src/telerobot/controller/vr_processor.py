@@ -58,6 +58,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     rotation_scale: float = 1.0
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
+    gripper_speed_scale: float = 1.0
     _motion_smoother: MotionSmoother = field(default_factory=MotionSmoother, init=False, repr=False)
 
     # Thumbstick-controlled wrist roll.
@@ -76,6 +77,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         rotation_scale: float | None = None,
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
+        gripper_speed_scale: float | None = None,
     ) -> bool:
         """Update live teleop settings without rebuilding the processor pipeline.
 
@@ -112,6 +114,12 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             if self.motion_smoothing != new_value:
                 self.motion_smoothing = new_value
                 self._motion_smoother.set_preset(new_value)
+                changed = True
+
+        if gripper_speed_scale is not None:
+            new_value = float(gripper_speed_scale)
+            if self.gripper_speed_scale != new_value:
+                self.gripper_speed_scale = new_value
                 changed = True
 
         if scale_changed:
@@ -236,6 +244,8 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         else:
             gripper_vel = 1.0 - (trigger * 2.0)
 
+        gripper_vel = gripper_vel * self.gripper_speed_scale
+
         action["enabled"] = control_enabled
         action["target_x"] = target_x
         action["target_y"] = target_y
@@ -288,6 +298,7 @@ def build_vr_to_arm_processor(
     rotation_scale: float = 1.0,
     gripper_trigger_mode: str = "Press Trigger to Open",
     motion_smoothing: str = "Balanced",
+    gripper_speed_scale: float = 1.0,
     **_ignored,
 ) -> RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]:
     """Build pipeline to convert VR action to ee pose action to joint action."""
@@ -298,6 +309,7 @@ def build_vr_to_arm_processor(
                 rotation_scale=rotation_scale,
                 gripper_trigger_mode=gripper_trigger_mode,
                 motion_smoothing=motion_smoothing,
+                gripper_speed_scale=gripper_speed_scale,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,

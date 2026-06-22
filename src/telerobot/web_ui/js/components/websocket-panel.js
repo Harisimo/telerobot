@@ -26,12 +26,14 @@ AFRAME.registerComponent('websocket-panel', {
     this.gripperTriggerMode = 'Press Trigger to Open';
     this.motionSmoothing = 'Balanced';
     this.motionSmoothingPresets = ['Off', 'Light', 'Balanced', 'Smooth', 'Very Smooth'];
+    this.gripperSpeedMode = 'Normal';
     
     // Bind methods
     this.onConnectButtonAction = this.onConnectButtonAction.bind(this);
     this.onScaleButtonAction = this.onScaleButtonAction.bind(this);
     this.onTriggerModeButtonAction = this.onTriggerModeButtonAction.bind(this);
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
+    this.onGripSpeedButtonAction = this.onGripSpeedButtonAction.bind(this);
     this.onResetButtonAction = this.onResetButtonAction.bind(this);
     this.onPassthroughButtonAction = this.onPassthroughButtonAction.bind(this);
     this.onLockButtonAction = this.onLockButtonAction.bind(this);
@@ -106,7 +108,7 @@ AFRAME.registerComponent('websocket-panel', {
       text: 'Connect',
       textWidth: width * 1.5
     });
-    this.connectButton.setAttribute('position', `0 ${height * 0.15} 0.015`);
+    this.connectButton.setAttribute('position', `0 ${height * 0.20} 0.015`);
     
     // Listen for button action event
     this.connectButton.addEventListener('button-action', this.onConnectButtonAction);
@@ -124,7 +126,7 @@ AFRAME.registerComponent('websocket-panel', {
       text: 'Scale: 1:1',
       textWidth: width * 1.5
     });
-    this.scaleButton.setAttribute('position', `0 ${height * 0.03} 0.015`);
+    this.scaleButton.setAttribute('position', `0 ${height * 0.09} 0.015`);
     this.scaleButton.addEventListener('button-action', this.onScaleButtonAction);
     this.panel.appendChild(this.scaleButton);
 
@@ -139,7 +141,7 @@ AFRAME.registerComponent('websocket-panel', {
       text: 'Trigger: Open',
       textWidth: width * 1.5
     });
-    this.triggerModeButton.setAttribute('position', `0 ${-height * 0.09} 0.015`);
+    this.triggerModeButton.setAttribute('position', `0 ${-height * 0.02} 0.015`);
     this.triggerModeButton.addEventListener('button-action', this.onTriggerModeButtonAction);
     this.panel.appendChild(this.triggerModeButton);
 
@@ -154,7 +156,7 @@ AFRAME.registerComponent('websocket-panel', {
       text: 'Smooth: Balanced',
       textWidth: width * 1.5
     });
-    this.smoothingButton.setAttribute('position', `0 ${-height * 0.21} 0.015`);
+    this.smoothingButton.setAttribute('position', `0 ${-height * 0.13} 0.015`);
     this.smoothingButton.addEventListener('button-action', this.onSmoothingButtonAction);
     this.panel.appendChild(this.smoothingButton);
     
@@ -170,9 +172,24 @@ AFRAME.registerComponent('websocket-panel', {
       textWidth: width * 1.5,
       disabled: true
     });
-    this.resetButton.setAttribute('position', `0 ${-height * 0.33} 0.015`);
+    this.resetButton.setAttribute('position', `0 ${-height * 0.35} 0.015`);
     
     // Listen for reset button action event
+    // Gripper speed mode toggle button
+    this.gripSpeedButton = document.createElement('a-entity');
+    this.gripSpeedButton.setAttribute('vr-button', {
+      width: width * 0.7,
+      height: height * 0.09,
+      color: '#009688',
+      hoverColor: '#26A69A',
+      pressedColor: '#00695C',
+      text: 'Grip Speed: Normal',
+      textWidth: width * 1.5
+    });
+    this.gripSpeedButton.setAttribute('position', `0 ${-height * 0.24} 0.015`);
+    this.gripSpeedButton.addEventListener('button-action', this.onGripSpeedButtonAction);
+    this.panel.appendChild(this.gripSpeedButton);
+
     this.resetButton.addEventListener('button-action', this.onResetButtonAction);
     
     this.panel.appendChild(this.resetButton);
@@ -188,7 +205,7 @@ AFRAME.registerComponent('websocket-panel', {
       text: 'Passthrough: OFF',
       textWidth: width * 1.5
     });
-    this.passthroughButton.setAttribute('position', `0 ${-height * 0.45} 0.015`);
+    this.passthroughButton.setAttribute('position', `0 ${-height * 0.46} 0.015`);
     
     // Listen for passthrough button action event
     this.passthroughButton.addEventListener('button-action', this.onPassthroughButtonAction);
@@ -241,7 +258,8 @@ AFRAME.registerComponent('websocket-panel', {
     window.webSocketManager.sendRuntimeSettings(
       this.workspaceScale,
       this.gripperTriggerMode,
-      this.motionSmoothing
+      this.motionSmoothing,
+      this.gripperSpeedMode
     );
   },
 
@@ -291,6 +309,19 @@ AFRAME.registerComponent('websocket-panel', {
         'Very Smooth': '#E91E63'
       };
       buttonComponent.setColor(colors[this.motionSmoothing] || '#00BCD4');
+    }
+
+    this.sendCurrentRuntimeSettings();
+  },
+
+  onGripSpeedButtonAction: function(event) {
+    this.gripperSpeedMode = this.gripperSpeedMode === 'Normal' ? 'Slow' : 'Normal';
+
+    const buttonComponent = this.gripSpeedButton.components['vr-button'];
+    if (buttonComponent) {
+      const isSlow = this.gripperSpeedMode === 'Slow';
+      buttonComponent.setText(isSlow ? 'Grip Speed: Slow' : 'Grip Speed: Normal');
+      buttonComponent.setColor(isSlow ? '#FF5722' : '#009688');
     }
 
     this.sendCurrentRuntimeSettings();
@@ -427,6 +458,9 @@ AFRAME.registerComponent('websocket-panel', {
     }
     if (this.smoothingButton) {
       this.smoothingButton.removeEventListener('button-action', this.onSmoothingButtonAction);
+    }
+    if (this.gripSpeedButton) {
+      this.gripSpeedButton.removeEventListener('button-action', this.onGripSpeedButtonAction);
     }
     // Reset virtual button has no action listener; reset uses thumbstick hold.
     this.passthroughButton.removeEventListener('button-action', this.onPassthroughButtonAction);

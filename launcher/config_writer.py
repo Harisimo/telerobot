@@ -35,6 +35,7 @@ def save_launcher_config(app, config_path):
     precision = app.precision_var.get()
     gripper_trigger_mode = app.gripper_trigger_mode_var.get()
     motion_smoothing = getattr(app, "motion_smoothing_var", None).get() if getattr(app, "motion_smoothing_var", None) else "Off"
+    gripper_speed_mode = getattr(app, "gripper_speed_mode_var", None).get() if getattr(app, "gripper_speed_mode_var", None) else "Normal"
 
     if app.no_cameras_var.get():
         cameras_block = "cameras: {}\n"
@@ -101,6 +102,7 @@ teleop:
   precision_mode: "{precision}"
   gripper_trigger_mode: "{gripper_trigger_mode}"
   motion_smoothing: "{motion_smoothing}"
+  gripper_speed_mode: "{gripper_speed_mode}"
 """
 
     if app.enable_dataset_var.get():

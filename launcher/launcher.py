@@ -36,8 +36,9 @@ class TelerobotLauncher(ctk.CTk):
         self.runtime_dir = RUNTIME_DIR
         self.last_camera_buses = []
         self.wsl_keepalive_process = None
-        self.camera_bridge_process = None
-        self.camera_bridge_token = None
+        self.camera_bridge_processes = {}
+        self.camera_bridge_tokens = {}
+        self.camera_bridge_ports = {}
         self.health_rows = {}
         self.show_health = False
 
@@ -154,64 +155,74 @@ class TelerobotLauncher(ctk.CTk):
         import urllib.parse
         import urllib.request
 
-        proc = getattr(self, "camera_bridge_process", None)
-        token = getattr(self, "camera_bridge_token", None)
+        processes = getattr(self, "camera_bridge_processes", {})
+        tokens = getattr(self, "camera_bridge_tokens", {})
+        ports = getattr(self, "camera_bridge_ports", {})
 
-        if proc is None or proc.poll() is not None or not token:
+        if not processes:
             self.log_to_terminal("Bridge settings will apply on next launch. Bridge is not currently running.\n")
             return
 
         bridge_width, bridge_height, bridge_fps, bridge_quality, latency_overlay = self.get_bridge_ui_settings()
 
-        params = urllib.parse.urlencode(
-            {
-                "token": token,
-                "width": bridge_width,
-                "height": bridge_height,
-                "fps": bridge_fps,
-                "jpeg_quality": bridge_quality,
-                "backend": "msmf",
-                "latency_overlay": "1" if latency_overlay else "0",
-            }
-        )
-        url = f"http://127.0.0.1:8766/set?{params}"
+        any_applied = False
+        for role, proc in list(processes.items()):
+            if proc is None or proc.poll() is not None:
+                continue
+            token = tokens.get(role)
+            port = ports.get(role)
+            if not token or not port:
+                continue
 
-        for attempt in range(1, 3):
-            try:
-                with urllib.request.urlopen(url, timeout=3.0) as response:
-                    body = response.read().decode("utf-8", "replace")
-                info = json.loads(body)
+            params = urllib.parse.urlencode(
+                {
+                    "token": token,
+                    "width": bridge_width,
+                    "height": bridge_height,
+                    "fps": bridge_fps,
+                    "jpeg_quality": bridge_quality,
+                    "backend": "msmf",
+                    "latency_overlay": "1" if latency_overlay else "0",
+                }
+            )
+            url = f"http://127.0.0.1:{port}/set?{params}"
 
-                if not info.get("ok"):
-                    self.log_to_terminal(f"❌ Bridge settings update failed: {info}\n")
-                    return
+            for attempt in range(1, 3):
+                try:
+                    with urllib.request.urlopen(url, timeout=3.0) as response:
+                        body = response.read().decode("utf-8", "replace")
+                    info = json.loads(body)
 
-                self.camera_bridge_last_width = bridge_width
-                self.camera_bridge_last_height = bridge_height
-                self.camera_bridge_last_fps = bridge_fps
-                self.camera_bridge_last_quality = bridge_quality
+                    if not info.get("ok"):
+                        self.log_to_terminal(f"  Bridge settings update failed for '{role}': {info}\n")
+                        break
 
-                for cam in getattr(self, "detected_cameras", []) or []:
-                    if cam.get("usb_name") == "Windows Camera Bridge":
-                        cam["width"] = bridge_width
-                        cam["height"] = bridge_height
-                        cam["fps"] = bridge_fps
+                    any_applied = True
+                    break
+                except Exception as e:
+                    if attempt < 2:
+                        time.sleep(0.5)
+                    else:
+                        self.log_to_terminal(
+                            f"  Bridge settings update failed for '{role}' after 2 attempts: {type(e).__name__}: {e}\n"
+                        )
 
-                self.save_config()
-                self.log_to_terminal(
-                    f"✨ Bridge settings applied live: {bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}.\n"
-                )
-                return
-            except Exception as e:
-                if attempt < 2:
-                    self.log_to_terminal(
-                        f"⏳ Bridge settings apply retrying (attempt {attempt} failed: {type(e).__name__})...\n"
-                    )
-                    time.sleep(0.5)
-                else:
-                    self.log_to_terminal(
-                        f"❌ Bridge settings update failed after 2 attempts: {type(e).__name__}: {e}\n"
-                    )
+        if any_applied:
+            self.camera_bridge_last_width = bridge_width
+            self.camera_bridge_last_height = bridge_height
+            self.camera_bridge_last_fps = bridge_fps
+            self.camera_bridge_last_quality = bridge_quality
+
+            for cam in getattr(self, "detected_cameras", []) or []:
+                if cam.get("usb_name") == "Windows Camera Bridge":
+                    cam["width"] = bridge_width
+                    cam["height"] = bridge_height
+                    cam["fps"] = bridge_fps
+
+            self.save_config()
+            self.log_to_terminal(
+                f"✨ Bridge settings applied live: {bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}.\n"
+            )
 
     def update_bridge_controls_visibility(self):
         """Show bridge tuning controls only when Windows Camera Bridge is enabled."""
@@ -1150,16 +1161,17 @@ class TelerobotLauncher(ctk.CTk):
         return arm_ready
 
     def stop_camera_bridge(self):
-        proc = getattr(self, "camera_bridge_process", None)
+        processes = getattr(self, "camera_bridge_processes", {})
         stopped_any = False
 
-        if proc is not None:
+        for role, proc in list(processes.items()):
+            if proc is None:
+                continue
             stopped_any = True
             try:
                 proc.terminate()
             except Exception:
                 pass
-
             try:
                 proc.wait(timeout=2)
             except Exception:
@@ -1168,7 +1180,9 @@ class TelerobotLauncher(ctk.CTk):
                 except Exception:
                     pass
 
-            self.camera_bridge_process = None
+        self.camera_bridge_processes.clear()
+        self.camera_bridge_tokens.clear()
+        self.camera_bridge_ports.clear()
 
         # Kill orphaned bridge child processes too. py.exe can leave python.exe children behind.
         try:
@@ -1190,25 +1204,24 @@ class TelerobotLauncher(ctk.CTk):
         if stopped_any:
             self.log_to_terminal(">> Windows Camera Bridge stopped.\n")
 
-    def start_camera_bridge(self):
+    def start_camera_bridges(self, role_indices):
+        """Start one Windows Camera Bridge process per selected camera role.
+
+        Args:
+            role_indices: List of (role_name, camera_index) tuples.
+
+        Returns:
+            dict[str, str]: role -> video_url for successfully started bridges.
+        """
         import json
         import secrets
         import sys
         import time
         import urllib.request
 
-        # Always clear stale/orphaned bridge processes before binding port 8766.
         self.stop_camera_bridge()
 
-        self.camera_bridge_token = secrets.token_urlsafe(24)
         bridge_script = LAUNCHER_DIR / "camera_bridge_windows.py"
-
-        index_text = self.camera_bridge_index_var.get() if hasattr(self, "camera_bridge_index_var") else "0"
-        try:
-            camera_index = int(index_text)
-        except Exception:
-            camera_index = 0
-
         bridge_width, bridge_height, bridge_fps, bridge_quality, latency_overlay = self.get_bridge_ui_settings()
 
         self.camera_bridge_last_width = bridge_width
@@ -1216,67 +1229,103 @@ class TelerobotLauncher(ctk.CTk):
         self.camera_bridge_last_fps = bridge_fps
         self.camera_bridge_last_quality = bridge_quality
 
-        cmd = [
-            sys.executable,
-            str(bridge_script),
-            "--host", "127.0.0.1",
-            "--port", "8766",
-            "--token", self.camera_bridge_token,
-            "--index", str(camera_index),
-            "--width", str(bridge_width),
-            "--height", str(bridge_height),
-            "--fps", str(bridge_fps),
-            "--jpeg-quality", str(bridge_quality),
-            "--backend", "msmf",
-        ]
+        base_port = 8766
+        successful = {}
 
-        if latency_overlay:
-            cmd.append("--latency-overlay")
+        for i, (role, camera_index) in enumerate(role_indices):
+            port = base_port + i
+            token = secrets.token_urlsafe(24)
 
-        try:
-            self.camera_bridge_process = subprocess.Popen(
-                cmd,
-                cwd=str(ROOT_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+            self.log_to_terminal(
+                f"Starting bridge for '{role}' -> Windows camera index {camera_index} on port {port}...\n"
             )
-        except Exception as e:
-            self.camera_bridge_process = None
-            self.abort_launch(f"❌ Failed to start Windows Camera Bridge: {e}")
-            return None
 
-        health_url = f"http://127.0.0.1:8766/health?token={self.camera_bridge_token}"
-        video_url = f"http://127.0.0.1:8766/video.mjpg?token={self.camera_bridge_token}"
-
-        deadline = time.time() + 6.0
-        last_status = "not ready yet"
-
-        while time.time() < deadline:
-            if self.camera_bridge_process.poll() is not None:
-                last_status = "bridge process exited early"
-                break
+            cmd = [
+                sys.executable,
+                str(bridge_script),
+                "--host", "127.0.0.1",
+                "--port", str(port),
+                "--token", token,
+                "--index", str(camera_index),
+                "--width", str(bridge_width),
+                "--height", str(bridge_height),
+                "--fps", str(bridge_fps),
+                "--jpeg-quality", str(bridge_quality),
+                "--backend", "msmf",
+            ]
+            if latency_overlay:
+                cmd.append("--latency-overlay")
 
             try:
-                with urllib.request.urlopen(health_url, timeout=0.5) as response:
-                    body = response.read().decode("utf-8", "replace")
-                info = json.loads(body)
-
-                frames = int(info.get("frames", 0) or 0)
-                if info.get("ok") or frames > 0:
-                    self.log_to_terminal(">> Windows Camera Bridge started on localhost.\n")
-                    return video_url
-
-                last_status = info.get("error") or "bridge warming up"
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(ROOT_DIR),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
             except Exception as e:
-                last_status = f"{type(e).__name__}: {e}"
+                self.log_to_terminal(
+                    f"  FAILED to start bridge process for '{role}' (index {camera_index}, port {port}): {e}\n"
+                )
+                continue
 
-            time.sleep(0.2)
+            health_url = f"http://127.0.0.1:{port}/health?token={token}"
+            video_url = f"http://127.0.0.1:{port}/video.mjpg?token={token}"
 
-        self.stop_camera_bridge()
-        self.abort_launch(f"❌ Windows Camera Bridge did not become ready. Last status: {last_status}")
-        return None
+            deadline = time.time() + 6.0
+            last_status = "not ready yet"
+            started = False
+
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    last_status = "bridge process exited early"
+                    break
+
+                try:
+                    with urllib.request.urlopen(health_url, timeout=0.5) as response:
+                        body = response.read().decode("utf-8", "replace")
+                    info = json.loads(body)
+                    frames = int(info.get("frames", 0) or 0)
+                    if info.get("ok") or frames > 0:
+                        started = True
+                        break
+                    last_status = info.get("error") or "bridge warming up"
+                except Exception as e:
+                    last_status = f"{type(e).__name__}: {e}"
+
+                time.sleep(0.2)
+
+            if started:
+                self.camera_bridge_processes[role] = proc
+                self.camera_bridge_tokens[role] = token
+                self.camera_bridge_ports[role] = port
+                successful[role] = video_url
+                self.log_to_terminal(f"  Bridge ready for '{role}' on port {port}.\n")
+            else:
+                self.log_to_terminal(
+                    f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): {last_status}\n"
+                )
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        if len(role_indices) >= 2:
+            self.log_to_terminal(
+                "  Multiple USB cameras can exceed USB controller bandwidth/resources. "
+                "If a camera fails, lower resolution/FPS or use different USB ports/controllers.\n"
+            )
+
+        return successful
 
     def setup_physical_cameras(self, usbipd_out):
         """Attach selected cameras to WSL and discover OpenCV-usable devices."""
@@ -1288,48 +1337,55 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "camera_bridge_var") and self.camera_bridge_var.get():
             self.log_to_terminal(">> Windows Camera Bridge Mode Active: bypassing WSL USB camera passthrough.\n")
 
-            url = self.start_camera_bridge()
-            if not url:
-                return False
-
             bridge_width = int(getattr(self, "camera_bridge_last_width", 640))
             bridge_height = int(getattr(self, "camera_bridge_last_height", 480))
             bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
             bridge_quality = int(getattr(self, "camera_bridge_last_quality", 50))
 
-            pending = [
-                item for item in list(getattr(self, "pending_camera_roles", []) or [])
-                if item.get("role") != "disabled"
-            ]
-
             if getattr(self, "camera_roles_prompted_before_attach", False):
-                if not pending:
+                pending_roles = getattr(self, "pending_camera_roles", []) or []
+                enabled_with_indices = [
+                    (i, item) for i, item in enumerate(pending_roles)
+                    if item.get("role") != "disabled"
+                ]
+                if not enabled_with_indices:
                     self.abort_launch(
                         "❌ No enabled camera role was selected for Windows Camera Bridge. Server launch aborted."
                     )
                     return False
-                # Windows Camera Bridge serves exactly one MJPEG stream.
-                # Only the first enabled camera role is used; extra roles are ignored.
-                role = pending[0].get("role", "workspace")
+                role_indices = [
+                    (item.get("role", "workspace"), idx)
+                    for idx, item in enabled_with_indices
+                ]
             else:
-                role = "workspace"
+                role_indices = [("workspace", 0)]
 
-            self.detected_cameras = [
-                {
-                    "name": role,
-                    "index": url,
-                    "width": bridge_width,
-                    "height": bridge_height,
-                    "fps": bridge_fps,
-                    "fourcc": "MJPG",
-                    "warmup_s": 2,
-                    "backend": "ANY",
-                    "usb_name": "Windows Camera Bridge",
-                }
-            ]
+            urls = self.start_camera_bridges(role_indices)
+            if not urls:
+                self.abort_launch(
+                    "❌ No Windows Camera Bridge processes became ready. Server launch aborted."
+                )
+                return False
 
+            self.detected_cameras = []
+            for role, url in urls.items():
+                self.detected_cameras.append(
+                    {
+                        "name": role,
+                        "index": url,
+                        "width": bridge_width,
+                        "height": bridge_height,
+                        "fps": bridge_fps,
+                        "fourcc": "MJPG",
+                        "warmup_s": 2,
+                        "backend": "ANY",
+                        "usb_name": "Windows Camera Bridge",
+                    }
+                )
+
+            role_list = ", ".join(urls.keys())
             self.log_to_terminal(
-                f"✨ Camera configured via Windows Camera Bridge as '{role}' "
+                f"✨ Cameras configured via Windows Camera Bridge: {role_list} "
                 f"({bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}).\n"
             )
             return True

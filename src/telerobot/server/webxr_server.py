@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import ssl
 import threading
 import time
@@ -143,8 +144,11 @@ class WebXRServer:
                 f'<script>window.telerobotConfig = '
                 f'{{ "datasetConfigured": {str(self.dataset_configured).lower()} }};</script>\n'
             )
-            html_content = html_content.replace('<script src="js/websocket-manager.js"></script>',
-                config_script + '    <script src="js/websocket-manager.js"></script>')
+            html_content = re.sub(
+                r'<script src="js/websocket-manager\.js(\?[^"]*)?"></script>',
+                config_script + r'    <script src="js/websocket-manager.js\1"></script>',
+                html_content,
+            )
             return web.Response(text=html_content, content_type='text/html')
         except FileNotFoundError:
             return web.Response(

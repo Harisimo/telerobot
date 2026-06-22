@@ -12,6 +12,15 @@ AFRAME.registerComponent('websocket-panel', {
   init: function() {
     this.isResetting = false; // Prevent multiple reset triggers
 
+    // Panels start locked so users cannot accidentally move them
+    // while operating the gripper.
+    if (window.panelsLocked === undefined) {
+      window.panelsLocked = true;
+    }
+    if (!window._panelElements) {
+      window._panelElements = [];
+    }
+
     // Runtime control settings shown in VR.
     this.workspaceScale = '1:1 (Normal)';
     this.gripperTriggerMode = 'Press Trigger to Open';
@@ -25,10 +34,16 @@ AFRAME.registerComponent('websocket-panel', {
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
     this.onResetButtonAction = this.onResetButtonAction.bind(this);
     this.onPassthroughButtonAction = this.onPassthroughButtonAction.bind(this);
+    this.onLockButtonAction = this.onLockButtonAction.bind(this);
     this.onConnectionChange = this.onConnectionChange.bind(this);
     
     this.createPanel();
     
+    // Register panel and retroactively apply the lock in case other
+    // panels were created before this init (race condition).
+    window._panelElements.push(this.panel);
+    setTimeout(() => this._setAllPanelsLocked(window.panelsLocked), 0);
+
     // Subscribe to connection state changes
     if (window.webSocketManager) {
       window.webSocketManager.addConnectionChangeListener(this.onConnectionChange);
@@ -47,7 +62,11 @@ AFRAME.registerComponent('websocket-panel', {
     this.panel.setAttribute('depth', '0.02');
     this.panel.setAttribute('color', '#1a1a2e');
     this.panel.setAttribute('opacity', '0.9');
-    this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    if (window.panelsLocked) {
+      this.panel.setAttribute('grabbable', 'startButtons: none; endButtons: none');
+    } else {
+      this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    }
     this.panel.setAttribute('draggable', '');
     this.panel.setAttribute('look-at-headset', 'smoothing: 0.05');
     
@@ -175,6 +194,22 @@ AFRAME.registerComponent('websocket-panel', {
     this.passthroughButton.addEventListener('button-action', this.onPassthroughButtonAction);
     
     this.panel.appendChild(this.passthroughButton);
+
+    // Panel lock toggle button
+    this.lockButton = document.createElement('a-entity');
+    this.lockButton.setAttribute('vr-button', {
+      width: width * 0.7,
+      height: height * 0.09,
+      color: '#795548',
+      hoverColor: '#8D6E63',
+      pressedColor: '#4E342E',
+      text: 'Panels: Locked',
+      textWidth: width * 1.5
+    });
+    this.lockButton.setAttribute('position', `0 ${-height * 0.57} 0.015`);
+    this.lockButton.addEventListener('button-action', this.onLockButtonAction);
+    this.panel.appendChild(this.lockButton);
+
     this.el.appendChild(this.panel);
   },
 
@@ -317,6 +352,29 @@ AFRAME.registerComponent('websocket-panel', {
     }
   },
 
+  _setAllPanelsLocked: function(locked) {
+    window.panelsLocked = locked;
+    var panels = window._panelElements || [];
+    for (var i = 0; i < panels.length; i++) {
+      if (!panels[i]) continue;
+      if (locked) {
+        panels[i].setAttribute('grabbable', 'startButtons: none; endButtons: none');
+      } else {
+        panels[i].setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+      }
+    }
+  },
+
+  onLockButtonAction: function(event) {
+    var locked = !window.panelsLocked;
+    this._setAllPanelsLocked(locked);
+    var btn = this.lockButton.components['vr-button'];
+    if (btn) {
+      btn.setText(locked ? 'Panels: Locked' : 'Panels: Moveable');
+      btn.setColor(locked ? '#795548' : '#FF5722');
+    }
+  },
+
   onConnectionChange: function(status) {
     const isConnected = status === 'connected';
     const isConnecting = status === 'connecting';
@@ -372,6 +430,9 @@ AFRAME.registerComponent('websocket-panel', {
     }
     // Reset virtual button has no action listener; reset uses thumbstick hold.
     this.passthroughButton.removeEventListener('button-action', this.onPassthroughButtonAction);
+    if (this.lockButton) {
+      this.lockButton.removeEventListener('button-action', this.onLockButtonAction);
+    }
     
     if (this.panel && this.panel.parentNode) {
       this.panel.parentNode.removeChild(this.panel);

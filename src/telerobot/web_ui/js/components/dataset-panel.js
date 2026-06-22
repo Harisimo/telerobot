@@ -42,7 +42,11 @@ AFRAME.registerComponent('dataset-panel', {
     this.panel.setAttribute('depth', '0.02');
     this.panel.setAttribute('color', '#1a1a2e');
     this.panel.setAttribute('opacity', '0.9');
-    this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    if (window.panelsLocked) {
+      this.panel.setAttribute('grabbable', 'startButtons: none; endButtons: none');
+    } else {
+      this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    }
     this.panel.setAttribute('draggable', '');
     this.panel.setAttribute('look-at-headset', 'smoothing: 0.05');
 
@@ -100,6 +104,8 @@ AFRAME.registerComponent('dataset-panel', {
 
     this.panel.appendChild(this.saveDatasetButton);
     this.el.appendChild(this.panel);
+    if (!window._panelElements) window._panelElements = [];
+    window._panelElements.push(this.panel);
   },
 
   onRecordButtonAction: async function() {

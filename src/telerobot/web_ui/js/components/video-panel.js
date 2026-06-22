@@ -90,7 +90,11 @@ AFRAME.registerComponent('video-panel', {
     panel.setAttribute('height', maxHeight / 2);
     panel.setAttribute('depth', '0.05');
     panel.setAttribute('color', '#333');
-    panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    if (window.panelsLocked) {
+      panel.setAttribute('grabbable', 'startButtons: none; endButtons: none');
+    } else {
+      panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    }
     panel.setAttribute('draggable', '');
     panel.setAttribute('shadow', '');
     panel.setAttribute('look-at-headset', `smoothing: ${smoothing}`);
@@ -104,6 +108,7 @@ AFRAME.registerComponent('video-panel', {
     panel.appendChild(text);
 
     this.el.appendChild(panel);
+    this._registerPanel(panel);
   },
 
   createPanelContainer: function() {
@@ -118,11 +123,23 @@ AFRAME.registerComponent('video-panel', {
     this.panel.setAttribute('depth', '0.05');
     this.panel.setAttribute('color', '#222');
     this.panel.setAttribute('shadow', '');
-    this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    if (window.panelsLocked) {
+      this.panel.setAttribute('grabbable', 'startButtons: none; endButtons: none');
+    } else {
+      this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
+    }
     this.panel.setAttribute('draggable', '');
     this.panel.setAttribute('look-at-headset', `smoothing: ${smoothing}`);
-
+    
     this.el.appendChild(this.panel);
+    this._registerPanel(this.panel);
+  },
+
+  _registerPanel: function(el) {
+    if (!window._panelElements) window._panelElements = [];
+    if (window._panelElements.indexOf(el) === -1) {
+      window._panelElements.push(el);
+    }
   },
 
   /**

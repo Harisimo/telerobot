@@ -698,7 +698,15 @@ def main():
                                             w = cam_cfg.width if cam_cfg else 640
                                             frame = np.zeros((h, w, 3), dtype=np.uint8)
                                         obs_for_record[bridge_cam_name] = frame
-                                record_step(dataset, cfg, obs_for_record, action)
+                                try:
+                                    record_step(dataset, cfg, obs_for_record, action)
+                                except Exception as e:
+                                    log_message(logger, f"Dataset record error: {type(e).__name__}: {e}")
+                                    recording = False
+                                    try:
+                                        end_active_episode(dataset, logger)
+                                    except Exception:
+                                        pass
 
             # Camera streaming
             if mock_cameras:

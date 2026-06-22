@@ -126,5 +126,34 @@ Risky tasks:
 
 When in doubt, produce a plan/report instead of editing.
 
+## Current Project State
+
+Stable features:
+- Windows Camera Bridge works with real arm and dummy mode.
+- Multi-camera Windows Camera Bridge works externally with two selected roles.
+- Each bridge camera runs as its own process on a unique localhost port/token.
+- Bridge cameras stay separate from LeRobot cameras in real-arm mode.
+- TeLeRobot opens bridge URL cameras through LatestUrlCameraReader.
+- Reset works by capturing the initial arm pose.
+- Calibration auto-accept is intentional in non-interactive launcher mode.
+
+Known issues:
+- Direct WSL multi-camera path is unreliable.
+- Direct WSL cameras can fail during LeRobot get_observation() / read_latest().
+- Bridge camera streams work, but dataset recording may not yet include bridge frames.
+- PC desktop browser may show black video due to local WebRTC ICE issues; external devices are the real display test.
+- USB camera behavior depends on hardware/USB topology.
+
+Near-term goals:
+1. Make direct WSL camera path more robust if possible.
+2. Run a fresh audit of current code state.
+3. Prepare dataset recording so bridge camera frames are saved for AI training.
+
+Coding policy:
+- OpenCode may edit code only on a Git branch with a clean checkpoint.
+- For risky areas, produce a plan first.
+- After each implementation, run syntax checks and summarize changed files.
+- Do not edit LeRobot site-packages.
+
 
 

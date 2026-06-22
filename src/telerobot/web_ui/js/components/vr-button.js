@@ -69,19 +69,65 @@ AFRAME.registerComponent('vr-button', {
     
   },
 
+  _findControllerEntity: function(raycasterEl) {
+    var current = raycasterEl;
+    while (current) {
+      if (current.hasAttribute && current.hasAttribute('meta-touch-controls')) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return raycasterEl;  // fallback
+  },
+
+  _disarmAfterAction: function() {
+    // Fully disarm the button after it fires a button-action.
+    // A-Frame can fire spurious raycaster-intersected/cleared events
+    // when the button material changes (e.g. setDisabled/setColor).
+    // The timestamp guard below ignores those events for 1000 ms
+    // so the button cannot accidentally re-arm during visual updates.
+    if (this.hoveringController) {
+      this.hoveringController.removeEventListener('triggerchanged', this.onTriggerChanged);
+      this.hoveringController = null;
+    }
+    this.isHovered = false;
+    this.isPressed = false;
+    this.mustRehoverBeforeNextPress = true;
+    this._disarmedAt = performance.now();
+    this.el.setAttribute('material', 'color', this.baseColor);
+    this.el.setAttribute('scale', '1 1 1');
+  },
+
   onMouseEnter: function(event) {
     if (this.data.disabled) return;
 
-    console.log('Hover start on button:', this.data.text);
-    
-    this.isHovered = true;
-    this.hoveringRaycaster = event.detail.el;
-    
-    // Listen for trigger value changes on the controller
-    if (this.hoveringRaycaster) {
-      this.hoveringRaycaster.addEventListener('triggerchanged', this.onTriggerChanged);
+    // If the button was recently disarmed, ignore spurious raycaster
+    // re-entries triggered by material updates.  The user must wait
+    // for the cooldown and genuinely move the ray away and back.
+    if (this._disarmedAt && (performance.now() - this._disarmedAt) < 300) {
+      return;
     }
-    
+    this._disarmedAt = undefined;
+
+    this.mustRehoverBeforeNextPress = false;
+    this.isHovered = true;
+
+    // Assume the trigger is already held when the ray enters the button.
+    // The flag is cleared when the first triggerchanged event with a
+    // value below 0.1 arrives. This prevents accidental button clicks
+    // when the user sweeps the laser over a button while already
+    // holding the trigger for gripper control.
+    this._triggerWasPressedOnEntry = true;
+
+    // Walk from the raycaster entity up to the hand controller entity
+    // that actually receives triggerchanged events.
+    var raycasterEl = (event.detail && event.detail.el) || null;
+    this.hoveringController = raycasterEl ? this._findControllerEntity(raycasterEl) : null;
+
+    if (this.hoveringController) {
+      this.hoveringController.addEventListener('triggerchanged', this.onTriggerChanged);
+    }
+
     if (!this.isPressed) {
       this.el.setAttribute('material', 'color', this.data.hoverColor);
       this.el.setAttribute('scale', '1.05 1.05 1.05');
@@ -90,53 +136,64 @@ AFRAME.registerComponent('vr-button', {
 
   onMouseLeave: function(event) {
     this.el.setAttribute('scale', '1 1 1');
-    
-    if (this.data.disabled) return;
-    this.isHovered = false;
-    this.mustRehoverBeforeNextPress = false;  // Ray left; allow next click after re-hover.
-    
-    // Remove trigger listener from the controller
-    if (this.hoveringRaycaster) {
-      this.hoveringRaycaster.removeEventListener('triggerchanged', this.onTriggerChanged);
-      this.hoveringRaycaster = null;
+
+    // Always remove the triggerchanged listener, regardless of disabled state.
+    if (this.hoveringController) {
+      this.hoveringController.removeEventListener('triggerchanged', this.onTriggerChanged);
+      this.hoveringController = null;
     }
-    
-    // Reset if we leave while pressed (cancel the action)
+
+    this.isHovered = false;
+
+    // Reset pressed state if we leave while pressed (cancel the action).
     if (this.isPressed) {
       this.isPressed = false;
     }
-    
+
+    // Do NOT clear mustRehoverBeforeNextPress here — leave and re-enter
+    // is handled by onMouseEnter, and this avoids spurious clears from
+    // material-update-triggered raycaster events.
+    if (this.data.disabled) return;
+
     this.el.setAttribute('material', 'color', this.baseColor);
   },
 
   onTriggerChanged: function(event) {
     if (this.data.disabled || !this.isHovered) return;
-    
-    const triggerValue = event.detail.value;
-    
-    // Trigger pressed past 50% - button is pressed
-    if (triggerValue > 0.5 && !this.isPressed) {
+
+    if (this.mustRehoverBeforeNextPress) return;
+
+    var triggerValue = (event.detail && typeof event.detail.value === 'number') ? event.detail.value : 0;
+
+    // Clear the "held on entry" guard as soon as the trigger is released
+    // (or was already released).  Without this, hovering with the trigger
+    // idle causes the first press to be blocked because no low-value event
+    // arrives before the press.
+    if (triggerValue < 0.2) {
+      this._triggerWasPressedOnEntry = false;
+    }
+
+    // Trigger pressed past 50% - button is pressed.
+    // Block the press if the trigger was already held when the ray entered.
+    if (triggerValue > 0.5 && !this.isPressed && !this._triggerWasPressedOnEntry) {
       this.isPressed = true;
-      
-      // Visual feedback - darken the button
+
+      // Visual feedback - darken the button.
       this.el.setAttribute('material', 'color', this.data.pressedColor);
       this.el.setAttribute('scale', '0.95 0.95 0.95');
     }
-    // Trigger fully released (0%) while button was pressed - fire action
+    // Trigger fully released (0%) while button was pressed - fire action.
     else if (triggerValue === 0 && this.isPressed) {
-      this.isPressed = false;
-      
-      // Fire the action event
+      // Fire the action event.
       this.el.emit('button-action', { button: this.el }, false);
-      
-      // Return to hover state
-      this.el.setAttribute('material', 'color', this.data.hoverColor);
-      this.el.setAttribute('scale', '1.05 1.05 1.05');
+
+      // Fully disarm: remove listener, reset hover/pressed state,
+      // return to normal visual, require ray to leave and re-enter.
+      this._disarmAfterAction();
     }
   },
 
   update: function(oldData) {
-    console.log('Updating button:', this.data);
     this.baseColor = this.data.color;
 
     if (this.buttonText) {
@@ -166,14 +223,13 @@ AFRAME.registerComponent('vr-button', {
   },
 
   remove: function() {
-    // Clean up event listeners
     this.el.removeEventListener('raycaster-intersected', this.onMouseEnter);
     this.el.removeEventListener('raycaster-intersected-cleared', this.onMouseLeave);
-    
-    if (this.hoveringRaycaster) {
-      this.hoveringRaycaster.removeEventListener('triggerchanged', this.onTriggerChanged);
+
+    if (this.hoveringController) {
+      this.hoveringController.removeEventListener('triggerchanged', this.onTriggerChanged);
     }
-    
+
     if (this.buttonText && this.buttonText.parentNode) {
       this.buttonText.parentNode.removeChild(this.buttonText);
     }

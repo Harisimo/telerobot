@@ -105,6 +105,15 @@ AFRAME.registerComponent('dataset-panel', {
   onRecordButtonAction: async function() {
     if (this.isCountingDown) return;
 
+    // Cooldown: ignore repeated calls within 2 seconds.
+    // This prevents accidental double-fires from the VR trigger when the
+    // laser sweeps over the button during normal gripper operation.
+    var now = performance.now();
+    if (this._lastRecordActionTime && (now - this._lastRecordActionTime) < 2000) {
+      return;
+    }
+    this._lastRecordActionTime = now;
+
     if (this.isRecording) {
       // Stop episode
       this.isRecording = false;
@@ -182,11 +191,29 @@ AFRAME.registerComponent('dataset-panel', {
 
   onConnectionChange: function(status) {
     const isConnected = status === 'connected';
+
+    if (!isConnected) {
+      // Disconnected: cancel any in-progress recording state so buttons
+      // are not left visually/behaviorally stuck.
+      if (this.countdownTimer) {
+        clearInterval(this.countdownTimer);
+        this.countdownTimer = null;
+      }
+      this.isCountingDown = false;
+      this.isRecording = false;
+    }
+
     const canUseDataset = isConnected && this.datasetConfigured;
 
     const recordBtnComp = this.recordButton.components['vr-button'];
-    if (recordBtnComp && !this.isCountingDown) {
-      recordBtnComp.setDisabled(!canUseDataset);
+    if (recordBtnComp) {
+      if (!this.isCountingDown) {
+        recordBtnComp.setDisabled(!canUseDataset);
+      }
+      if (!isConnected || !this.datasetConfigured) {
+        recordBtnComp.setColor('#4CAF50');
+        recordBtnComp.setText('Record Episode');
+      }
     }
 
     const saveBtnComp = this.saveDatasetButton.components['vr-button'];
@@ -200,6 +227,13 @@ AFRAME.registerComponent('dataset-panel', {
       console.warn('⚠️ WebSocket not connected');
       return;
     }
+
+    // Cooldown: ignore repeated calls within 2 seconds.
+    var now = performance.now();
+    if (this._lastSaveActionTime && (now - this._lastSaveActionTime) < 2000) {
+      return;
+    }
+    this._lastSaveActionTime = now;
 
     const buttonComponent = this.saveDatasetButton.components['vr-button'];
     if (buttonComponent) {

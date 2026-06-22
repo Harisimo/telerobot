@@ -686,7 +686,19 @@ def main():
                             t_rerun = time.perf_counter()
 
                             if recording:
-                                record_step(dataset, cfg, obs, action)
+                                obs_for_record = dict(obs)
+                                for bridge_cam_name in bridge_url_cameras_for_manual_read:
+                                    if bridge_cam_name in url_camera_readers:
+                                        frame = url_camera_readers[bridge_cam_name].read_latest()
+                                        if frame is not None:
+                                            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                        else:
+                                            cam_cfg = cfg.cameras.get(bridge_cam_name)
+                                            h = cam_cfg.height if cam_cfg else 480
+                                            w = cam_cfg.width if cam_cfg else 640
+                                            frame = np.zeros((h, w, 3), dtype=np.uint8)
+                                        obs_for_record[bridge_cam_name] = frame
+                                record_step(dataset, cfg, obs_for_record, action)
 
             # Camera streaming
             if mock_cameras:

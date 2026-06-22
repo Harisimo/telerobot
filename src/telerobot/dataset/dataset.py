@@ -2,6 +2,8 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
+
 from lerobot.datasets.image_writer import safe_stop_image_writer
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -19,9 +21,10 @@ from lerobot.datasets.pipeline_features import (
     aggregate_pipeline_dataset_features,
     create_initial_features,
 )
-# --- POLYFILL FOR REMOVED V0.4.4 DATASET UTILS ---
 ACTION = "action"
 OBS_STR = "observation."
+OBS_IMAGES_DIR = "observation.images."
+
 
 def combine_feature_dicts(*dicts):
     """Combine multiple feature dictionaries."""
@@ -30,23 +33,37 @@ def combine_feature_dicts(*dicts):
         combined.update(d)
     return combined
 
+
 def build_dataset_frame(features: dict, data, prefix: str = "") -> dict:
-    """Format data into a frame dictionary matching the dataset features."""
+    """Build a dataset frame dict that matches LeRobot 0.5.x feature keys.
+
+    Replaced the v0.4.4 polyfill that did naive prefix+key concatenation.
+    LeRobot 0.5.x uses compact vector features (e.g. ``"observation.state"``
+    with a ``names`` list) and ``"observation.images.<camera>"`` for cameras.
+    """
     frame = {}
-    # If data is a single tensor (e.g., single action array)
-    if not isinstance(data, dict):
-        key = prefix.rstrip(".")
-        if key in features:
-            frame[key] = data
-        return frame
-        
-    # If data is a dictionary of observations/actions
-    for key, value in data.items():
-        frame_key = f"{prefix}{key}"
-        if frame_key in features:
-            frame[frame_key] = value
+
+    for feature_key, ft in features.items():
+        if not feature_key.startswith(prefix):
+            continue
+
+        dtype = ft.get("dtype", "")
+        shape = ft.get("shape")
+        names = ft.get("names")
+
+        if dtype == "float32" and isinstance(shape, tuple) and len(shape) == 1 and names:
+            frame[feature_key] = np.array(
+                [data[name] for name in names], dtype=np.float32
+            )
+
+        elif dtype in ("image", "video"):
+            camera_name = feature_key[len(OBS_IMAGES_DIR):]
+            if camera_name in data:
+                frame[feature_key] = data[camera_name]
+
     return frame
-# -------------------------------------------------
+
+
 from lerobot.processor import make_default_processors
 
 from telerobot.logger import log_message

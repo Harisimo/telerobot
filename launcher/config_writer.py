@@ -99,7 +99,7 @@ arms:
 teleop:
   speed: {speed}
   smoothing: {smoothing}
-  precision_mode: "{precision}"
+  workspace_scale: "{precision}"
   gripper_trigger_mode: "{gripper_trigger_mode}"
   motion_smoothing: "{motion_smoothing}"
   gripper_speed_mode: "{gripper_speed_mode}"

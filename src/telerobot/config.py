@@ -76,11 +76,12 @@ class TeleopConfig:
     """Configuration for VR teleoperation behavior."""
     speed: float = 100.0
     smoothing: float = 5.0
-    precision_mode: str = "1:1 (Normal)"
+    workspace_scale: str = "1:1 (Normal)"
     position_scale: float = 1.0
     rotation_scale: float = 1.0
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
+    gripper_speed_mode: str = "Normal"
 
 
 @dataclass
@@ -170,17 +171,18 @@ def load_config(path: str | Path) -> RobotConfig:
 
     # Parse teleop config
     teleop_section = raw.get("teleop", {}) or {}
-    precision_mode = teleop_section.get("precision_mode", "1:1 (Normal)")
-    default_position_scale, default_rotation_scale = precision_mode_to_scales(precision_mode)
+    workspace_scale = teleop_section.get("workspace_scale", teleop_section.get("precision_mode", "1:1 (Normal)"))
+    default_position_scale, default_rotation_scale = precision_mode_to_scales(workspace_scale)
 
     teleop_cfg = TeleopConfig(
         speed=teleop_section.get("speed", 100.0),
         smoothing=teleop_section.get("smoothing", 5.0),
-        precision_mode=precision_mode,
+        workspace_scale=workspace_scale,
         position_scale=teleop_section.get("position_scale", default_position_scale),
         rotation_scale=teleop_section.get("rotation_scale", default_rotation_scale),
         gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Open"),
         motion_smoothing=teleop_section.get("motion_smoothing", "Balanced"),
+        gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
     )
 
     robot_section = raw.get("robot", {})

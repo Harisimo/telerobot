@@ -551,17 +551,17 @@ def main():
                     runtime_settings_mtime = current_mtime
                     runtime_settings = load_runtime_settings(RUNTIME_SETTINGS_PATH)
 
-                    workspace_scale = runtime_settings.get("workspace_scale", getattr(cfg.teleop, "precision_mode", "1:1 (Normal)"))
+                    workspace_scale = runtime_settings.get("workspace_scale", getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"))
                     position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
                     gripper_trigger_mode = runtime_settings.get(
                         "gripper_trigger_mode",
-                        getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Close"),
+                        getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"),
                     )
                     motion_smoothing = runtime_settings.get(
                         "motion_smoothing",
-                        getattr(cfg.teleop, "motion_smoothing", "Off"),
+                        getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = runtime_settings.get("gripper_speed_mode", "Normal")
+                    gripper_speed_mode = runtime_settings.get("gripper_speed_mode", getattr(cfg.teleop, "gripper_speed_mode", "Normal"))
                     gripper_speed_scale = 0.25 if gripper_speed_mode == "Slow" else 1.0
 
                     if controller.update_runtime_settings(
@@ -587,16 +587,16 @@ def main():
                 )
 
                 if vr_runtime_tuple != last_vr_runtime_settings:
-                    workspace_scale = vr_runtime_settings.get("workspace_scale", getattr(cfg.teleop, "precision_mode", "1:1 (Normal)"))
+                    workspace_scale = vr_runtime_settings.get("workspace_scale", getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"))
                     gripper_trigger_mode = vr_runtime_settings.get(
                         "gripper_trigger_mode",
-                        getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Close"),
+                        getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"),
                     )
                     motion_smoothing = vr_runtime_settings.get(
                         "motion_smoothing",
-                        getattr(cfg.teleop, "motion_smoothing", "Off"),
+                        getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = vr_runtime_settings.get("gripper_speed_mode")
+                    gripper_speed_mode = vr_runtime_settings.get("gripper_speed_mode", getattr(cfg.teleop, "gripper_speed_mode", "Normal"))
 
                     position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
 

@@ -361,8 +361,19 @@ def main():
             "lerobot",
             "lerobot.cameras.opencv.camera_opencv",
             "lerobot.robots.so_follower.so_follower",
+            "av",
+            "av.logging",
+            "lerobot.common.video",
+            "lerobot.datasets.image_writer",
         ]:
-            logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+            logging.getLogger(noisy_logger).setLevel(logging.ERROR)
+
+        try:
+            import av
+
+            av.logging.set_level(av.logging.FATAL)
+        except ImportError:
+            pass
 
     duo_robot, cfg = load_robot(args.config)
 

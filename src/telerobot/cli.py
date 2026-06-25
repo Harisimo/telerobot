@@ -305,14 +305,7 @@ class LatestUrlCameraReader:
 
 
 def auto_accept_existing_calibration(prompt=""):
-    """Auto-press ENTER for LeRobot calibration prompts in non-interactive launcher mode."""
-    try:
-        if prompt:
-            print(prompt, end="", flush=True)
-    except Exception:
-        pass
-
-    print("\nAuto-accepting existing calibration file in non-interactive launcher mode.", flush=True)
+    """Auto-accept LeRobot calibration prompts in non-interactive launcher mode."""
     return ""
 
 

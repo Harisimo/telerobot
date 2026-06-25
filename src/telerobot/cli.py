@@ -455,11 +455,19 @@ def main():
     if cfg.use_rerun:
         init_rerun(session_name="vr_lerobot_teleop")
 
+    # Temporarily remove all cameras from duo_robot.cameras so
+    # robot.get_observation() reads only arm joint state. Direct
+    # WSL cameras can fail during camera reads; this ensures startup
+    # succeeds even with unstable cameras. Cameras are restored
+    # immediately after the observation is captured.
+    saved_cameras = {}
+    if getattr(duo_robot, "cameras", None):
+        for cam_name, cam in list(duo_robot.cameras.items()):
+            if cam_name in bridge_url_cameras_for_manual_read:
+                continue
+            saved_cameras[cam_name] = duo_robot.cameras.pop(cam_name)
+
     try:
-        # Capture the initial ARM pose used by soft_reset/reset.
-        # In Windows Camera Bridge mode, bridge URL cameras are kept out of
-        # duo_robot.cameras, so robot.get_observation() should read arm state
-        # without trying to connect/read the HTTP camera through LeRobot.
         controller.capture_initial_observations()
         if bridge_url_cameras_for_manual_read and debug_logs:
             log_message(logger, "Windows Camera Bridge: captured initial arm pose; bridge cameras are handled by TeLeRobot URL reader.")
@@ -469,6 +477,9 @@ def main():
                 log_message(logger, "Dummy Mode: Skipped capturing initial hardware observations.")
         else:
             raise e
+    finally:
+        for cam_name, cam in saved_cameras.items():
+            duo_robot.cameras[cam_name] = cam
 
     recording = False
     finalized_dataset = False

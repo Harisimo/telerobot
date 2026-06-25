@@ -195,8 +195,12 @@ class LatestUrlCameraReader:
     ``mode = "snapshot"`` to re-enable it.
     """
 
-    def __init__(self, source):
+    def __init__(self, source, width=None, height=None, fps=None, fourcc=None):
         self.source = source
+        self._cam_width = width
+        self._cam_height = height
+        self._cam_fps = fps
+        self._cam_fourcc = fourcc
         self.cap = None
         self.lock = threading.Lock()
         self.latest_frame = None
@@ -230,6 +234,14 @@ class LatestUrlCameraReader:
 
             while time.time() < open_deadline:
                 cap = cv2.VideoCapture(source)
+                if self._cam_width is not None:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._cam_width)
+                if self._cam_height is not None:
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._cam_height)
+                if self._cam_fps is not None:
+                    cap.set(cv2.CAP_PROP_FPS, self._cam_fps)
+                if self._cam_fourcc is not None:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._cam_fourcc))
 
                 if cap.isOpened():
                     self.cap = cap
@@ -402,6 +414,21 @@ def main():
     # --- DUMMY MODE HARDWARE BYPASS ---
     original_input = builtins.input
     bridge_url_cameras_for_manual_read = {}
+    wsl_cameras_for_manual_read = {}
+
+    # Remove direct WSL cameras from duo_robot.cameras so they are never
+    # opened by LeRobot in either dummy or real-arm mode. They are handled
+    # by TeLeRobot's non-blocking LatestUrlCameraReader background readers.
+    if getattr(duo_robot, "cameras", None):
+        for cam_name, cam in list(duo_robot.cameras.items()):
+            try:
+                source = camera_source_from_obj(cam)
+            except Exception:
+                source = None
+            if source is not None and not is_url_camera_source(source):
+                wsl_cameras_for_manual_read[cam_name] = cam
+        for cam_name in wsl_cameras_for_manual_read:
+            duo_robot.cameras.pop(cam_name, None)
 
     if args.dummy:
         builtins.input = original_input
@@ -462,6 +489,8 @@ def main():
         for cam_name, cam in list(duo_robot.cameras.items()):
             if cam_name in bridge_url_cameras_for_manual_read:
                 continue
+            if cam_name in wsl_cameras_for_manual_read:
+                continue
             saved_cameras[cam_name] = duo_robot.cameras.pop(cam_name)
 
     try:
@@ -504,13 +533,41 @@ def main():
             except Exception as e:
                 log_message(logger, f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}': {type(e).__name__}: {e}")
 
+    # Open direct WSL cameras via LatestUrlCameraReader so camera reads
+    # never block the teleop loop (same non-blocking pattern as bridge cameras).
+    if wsl_cameras_for_manual_read and not mock_cameras:
+        for cam_name, cam in list(wsl_cameras_for_manual_read.items()):
+            try:
+                source = camera_source_from_obj(cam)
+                cam_cfg = cfg.cameras.get(cam_name)
+                reader = LatestUrlCameraReader(
+                    source,
+                    width=cam_cfg.width if cam_cfg else None,
+                    height=cam_cfg.height if cam_cfg else None,
+                    fps=cam_cfg.fps if cam_cfg else None,
+                    fourcc=cam_cfg.fourcc if cam_cfg else None,
+                )
+                if reader.running:
+                    url_camera_readers[cam_name] = reader
+                    if debug_logs:
+                        log_message(logger, f"Direct WSL camera reader for '{cam_name}' opened.")
+                else:
+                    log_message(logger, f"Direct WSL camera reader for '{cam_name}' failed to open.")
+                    wsl_cameras_for_manual_read.pop(cam_name, None)
+            except Exception as e:
+                log_message(logger, f"Direct WSL camera reader for '{cam_name}' failed: {type(e).__name__}: {e}")
+                wsl_cameras_for_manual_read.pop(cam_name, None)
+
     # Dummy mode: connect cameras manually because robot.connect() is skipped.
     # Bridge URL cameras are opened through LatestUrlCameraReader (MJPEG via cv2.VideoCapture internally).
+    # WSL cameras are handled above -- skip them here.
     if getattr(args, "dummy", False) and not mock_cameras and getattr(duo_robot, "cameras", None):
         for cam_name, cam in duo_robot.cameras.items():
             try:
                 source = camera_source_from_obj(cam)
 
+                if cam_name in wsl_cameras_for_manual_read:
+                    continue
                 if is_url_camera_source(source):
                     if debug_logs:
                         log_message(logger, f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...")
@@ -717,17 +774,17 @@ def main():
 
                             if recording:
                                 obs_for_record = dict(obs)
-                                for bridge_cam_name in bridge_url_cameras_for_manual_read:
-                                    if bridge_cam_name in url_camera_readers:
-                                        frame = url_camera_readers[bridge_cam_name].read_latest()
+                                for cam_name in list(bridge_url_cameras_for_manual_read) + list(wsl_cameras_for_manual_read):
+                                    if cam_name in url_camera_readers:
+                                        frame = url_camera_readers[cam_name].read_latest()
                                         if frame is not None:
                                             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                                         else:
-                                            cam_cfg = cfg.cameras.get(bridge_cam_name)
+                                            cam_cfg = cfg.cameras.get(cam_name)
                                             h = cam_cfg.height if cam_cfg else 480
                                             w = cam_cfg.width if cam_cfg else 640
                                             frame = np.zeros((h, w, 3), dtype=np.uint8)
-                                        obs_for_record[bridge_cam_name] = frame
+                                        obs_for_record[cam_name] = frame
                                 try:
                                     record_step(dataset, cfg, obs_for_record, action)
                                 except Exception as e:
@@ -750,6 +807,8 @@ def main():
                     stream_cameras.update(duo_robot.cameras)
                 if bridge_url_cameras_for_manual_read:
                     stream_cameras.update(bridge_url_cameras_for_manual_read)
+                if wsl_cameras_for_manual_read:
+                    stream_cameras.update(wsl_cameras_for_manual_read)
 
                 for cam_name, cam in stream_cameras.items():
                     try:
@@ -811,3 +870,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -29,7 +29,7 @@ SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
 
 
 def make_mock_camera_frame(camera_name: str, loop_count: int, width: int = 640, height: int = 480):
-    """Generate a temporary synthetic RGB frame for multi-camera testing."""
+    """Generate a synthetic RGB frame for multi-camera testing."""
     palette = {
         "wrist": (40, 80, 220),
         "overhead": (40, 180, 80),

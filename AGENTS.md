@@ -140,14 +140,14 @@ Stable features:
 Known issues:
 - Direct WSL multi-camera path is unreliable.
 - Direct WSL cameras can fail during LeRobot get_observation() / read_latest().
-- Bridge camera streams work, but dataset recording may not yet include bridge frames.
+- Dataset recording now includes bridge camera frames.
 - PC desktop browser may show black video due to local WebRTC ICE issues; external devices are the real display test.
 - USB camera behavior depends on hardware/USB topology.
 
 Near-term goals:
 1. Make direct WSL camera path more robust if possible.
-2. Run a fresh audit of current code state.
-3. Prepare dataset recording so bridge camera frames are saved for AI training.
+2. Continue code audit and cleanup.
+3. ✅ Dataset recording now saves bridge camera frames for AI training.
 
 Coding policy:
 - OpenCode may edit code only on a Git branch with a clean checkpoint.

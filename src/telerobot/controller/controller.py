@@ -166,13 +166,13 @@ class Controller(ABC):
         obs: RobotObservation,
         controller_obs: dict,
     ) -> RobotAction:
-        """Temporarily disabled A/B base rotation for safety.
+        """Permanently disabled A/B base rotation per project policy (AGENTS.md).
 
-        The experimental base-rotation version could fight the IK/sculpting
-        pipeline and cause unsafe snap-back behavior after releasing A/B.
+        Re-enabling would fight the IK/sculpting pipeline and cause unsafe
+        snap-back behavior after releasing A/B.
 
-        Keep this as a no-op until base rotation is redesigned as a proper
-        latched joint-space mode.
+        Keep this as a no-op. The reference implementation below is preserved
+        for a potential future redesign as a latched joint-space mode.
         """
         return joint_action
 

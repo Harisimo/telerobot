@@ -36,7 +36,7 @@ def precision_mode_to_scales(mode: str) -> tuple[float, float]:
 
 @dataclass
 class CameraConfig:
-    """Configuration for a single camera."""
+    """Configuration for a camera."""
     index: int | str
     width: int = 640
     height: int = 480

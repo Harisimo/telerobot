@@ -20,6 +20,9 @@ python = "^3.11"
 pyyaml = "^6.0.3"
 
 [tool.poetry.group.dev.dependencies]
+# NOTE: lerobot version in this file (0.4.4) differs from the pinned lock file
+# (requirements-wsl-lock.txt, ~0.5.x). The lock file is the source of truth for
+# the WSL runtime environment. This file is informational only.
 lerobot = "0.4.4"
 feetech-servo-sdk = "^1.0.0"
 hebi-py = "^2.8.0"

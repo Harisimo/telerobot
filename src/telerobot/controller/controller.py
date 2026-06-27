@@ -171,8 +171,14 @@ class Controller(ABC):
         Re-enabling would fight the IK/sculpting pipeline and cause unsafe
         snap-back behavior after releasing A/B.
 
-        Keep this as a no-op. The reference implementation below is preserved
-        for a potential future redesign as a latched joint-space mode.
+        Keep this as a no-op.
+
+        === PRESERVED REFERENCE CODE BELOW (DO NOT DELETE) ===
+        The code after this early return (lines ~183-231) is a disabled
+        experimental base-rotation implementation. It is intentionally
+        unreachable and must not be re-enabled without a full redesign
+        as a latched joint-space mode.
+        === END PRESERVED REFERENCE CODE MARKER ===
         """
         return joint_action
 

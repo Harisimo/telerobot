@@ -488,10 +488,9 @@ def main():
         for cam_name, cam in list(duo_robot.cameras.items()):
             if cam_name in bridge_url_cameras_for_manual_read:
                 continue
-            # WSL cameras were already removed from duo_robot.cameras above;
-            # they are handled by LatestUrlCameraReader. This guard is defensive
-            # against future refactors that might restore cameras before this block.
+            # Re-remove WSL cameras in case duo_robot.connect() re-added them.
             if cam_name in wsl_cameras_for_manual_read:
+                duo_robot.cameras.pop(cam_name, None)
                 continue
             saved_cameras[cam_name] = duo_robot.cameras.pop(cam_name)
 

@@ -194,8 +194,9 @@ MJPEG streaming is the default and only mode used at runtime. Snapshot
 polling code is retained in the class but is not active by default.
 """
 
-    def __init__(self, source, width=None, height=None, fps=None, fourcc=None):
+    def __init__(self, source, width=None, height=None, fps=None, fourcc=None, name=None):
         self.source = source
+        self.name = name or str(source)
         self._cam_width = width
         self._cam_height = height
         self._cam_fps = fps
@@ -208,6 +209,8 @@ polling code is retained in the class but is not active by default.
         self.reader_fps = 0.0
         self._fps_window_start = time.perf_counter()
         self._fps_window_count = 0
+        self._consecutive_read_failures = 0
+        self.healthy = True
         # Use continuous MJPEG reader by default.
         # Snapshot polling was tested and caused much lower FPS due to per-frame HTTP overhead.
         self.mode = "mjpeg"
@@ -293,11 +296,13 @@ polling code is retained in the class but is not active by default.
             try:
                 ok, frame = self.cap.read()
             except Exception as e:
-                self._consecutive_read_failures = getattr(self, '_consecutive_read_failures', 0) + 1
+                self._consecutive_read_failures += 1
+                if self._consecutive_read_failures >= 200:
+                    self.healthy = False
                 if self._consecutive_read_failures % 200 == 1:
                     import logging
                     logging.getLogger("telerobot.cli").warning(
-                        f"Camera reader '{self.source}': read exception ({type(e).__name__}: {e})"
+                        f"Camera '{self.name}': read exception ({type(e).__name__}: {e})"
                     )
                 time.sleep(0.01)
                 continue
@@ -305,12 +310,15 @@ polling code is retained in the class but is not active by default.
             if ok and frame is not None:
                 self._record_frame(frame)
                 self._consecutive_read_failures = 0
+                self.healthy = True
             else:
-                self._consecutive_read_failures = getattr(self, '_consecutive_read_failures', 0) + 1
+                self._consecutive_read_failures += 1
+                if self._consecutive_read_failures >= 200:
+                    self.healthy = False
                 if self._consecutive_read_failures % 200 == 1:
                     import logging
                     logging.getLogger("telerobot.cli").warning(
-                        f"Camera reader '{self.source}': no frame ({self._consecutive_read_failures} consecutive failures)"
+                        f"Camera '{self.name}': no frame ({self._consecutive_read_failures} consecutive failures)"
                     )
                 time.sleep(0.005)
 
@@ -543,7 +551,7 @@ def main():
                 if is_url_camera_source(source):
                     if debug_logs:
                         log_message(logger, f"Windows Camera Bridge: opening low-latency URL camera reader for '{cam_name}'...")
-                    reader = LatestUrlCameraReader(source)
+                    reader = LatestUrlCameraReader(source, name=cam_name)
                     if reader.running:
                         url_camera_readers[cam_name] = reader
                         if debug_logs:
@@ -566,6 +574,7 @@ def main():
                     height=cam_cfg.height if cam_cfg else None,
                     fps=cam_cfg.fps if cam_cfg else None,
                     fourcc=cam_cfg.fourcc if cam_cfg else None,
+                    name=cam_name,
                 )
                 if reader.running:
                     url_camera_readers[cam_name] = reader
@@ -595,7 +604,7 @@ def main():
                 if is_url_camera_source(source):
                     if debug_logs:
                         log_message(logger, f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...")
-                    reader = LatestUrlCameraReader(source)
+                    reader = LatestUrlCameraReader(source, name=cam_name)
                     if reader.running:
                         url_camera_readers[cam_name] = reader
                         if debug_logs:
@@ -851,7 +860,7 @@ def main():
 
                         source = camera_source_from_obj(cam)
                         if is_url_camera_source(source):
-                            reader = LatestUrlCameraReader(source)
+                            reader = LatestUrlCameraReader(source, name=cam_name)
                             if reader.running:
                                 url_camera_readers[cam_name] = reader
                             continue

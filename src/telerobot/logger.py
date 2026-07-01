@@ -28,6 +28,7 @@ def maybe_log_loop_timing(
     t_rerun: float | None,
     t_camera: float,
     camera_stats: dict | None = None,
+    manual_camera_names: set | None = None,
 ) -> None:
     if loop_count % TIMING_INTERVAL != 0:
         return
@@ -57,7 +58,7 @@ def maybe_log_loop_timing(
                 if reader_fps and reader_fps > 0:
                     bits.append(f"reader {reader_fps:.1f}fps")
 
-                if interval and interval > 0:
+                if interval and interval > 0 and name not in (manual_camera_names or set()):
                     fps = 1.0 / interval
                     ms = interval * 1000.0
                     bits.append(f"content {fps:.1f}fps/{ms:.0f}ms")
@@ -67,7 +68,7 @@ def maybe_log_loop_timing(
             else:
                 if reader_fps and reader_fps > 0:
                     summaries.append(f"{name} reader {reader_fps:.1f}fps")
-                elif interval and interval > 0:
+                elif interval and interval > 0 and name not in (manual_camera_names or set()):
                     summaries.append(f"{name} content {1.0 / interval:.1f}fps")
 
         if summaries:

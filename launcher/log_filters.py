@@ -28,6 +28,8 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "Unlocking Camera Permissions",
     "OpenCV-validated camera devices detected",
     "(MJPG 640x480@30)",
+    "(MJPG 640x480@60)",
+    "Integrated Camera:",
     "Camera configured: OpenCV-validated MJPG",
 
     # Runtime settings updates.

@@ -1,4 +1,4 @@
-﻿import customtkinter as ctk
+import customtkinter as ctk
 import subprocess
 import os
 import threading
@@ -328,7 +328,7 @@ class TelerobotLauncher(ctk.CTk):
         self.debug_logs_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             toggles_frame,
-            text="Debug Logs (Show detailed server/network output)",
+            text="Debug Logs",
             variable=self.debug_logs_var
         ).pack(anchor="w", padx=10, pady=(5, 10))
 

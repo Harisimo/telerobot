@@ -16,7 +16,12 @@ from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 from telerobot.config import load_robot
 from telerobot.controller import build_controller
-from telerobot.dataset import setup_dataset, end_active_episode, record_step, finalize_dataset
+from telerobot.dataset import (
+    setup_dataset,
+    end_active_episode,
+    record_step,
+    finalize_dataset,
+)
 from telerobot.logger import get_logger, log_message, maybe_log_loop_timing
 from telerobot.server import setup_webxr_server, setup_websocket_server
 
@@ -28,7 +33,9 @@ SSL_CERT_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.crt")
 SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
 
 
-def make_mock_camera_frame(camera_name: str, loop_count: int, width: int = 640, height: int = 480):
+def make_mock_camera_frame(
+    camera_name: str, loop_count: int, width: int = 640, height: int = 480
+):
     """Generate a synthetic RGB frame for multi-camera testing."""
     palette = {
         "wrist": (40, 80, 220),
@@ -51,8 +58,26 @@ def make_mock_camera_frame(camera_name: str, loop_count: int, width: int = 640, 
     label = f"MOCK CAMERA: {camera_name}"
     counter = f"Loop: {loop_count}"
 
-    cv2.putText(frame, label, (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
-    cv2.putText(frame, counter, (30, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(
+        frame,
+        label,
+        (30, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        counter,
+        (30, 105),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
 
     return frame
 
@@ -115,7 +140,6 @@ def update_camera_fps_estimate(camera_stats: dict, camera_name: str, frame):
     stat["changes"] += 1
 
 
-
 def precision_mode_to_runtime_scales(mode: str) -> tuple[float, float]:
     """Convert launcher workspace scale label into live position/rotation scales."""
     mode = (mode or "").lower()
@@ -140,6 +164,7 @@ def load_runtime_settings(path: Path) -> dict:
     except Exception:
         return {}
 
+
 def camera_source_from_obj(cam):
     """Best-effort extraction of OpenCV camera index/path from LeRobot camera objects."""
     for attr in ("index_or_path", "camera_index", "index", "source", "path"):
@@ -156,11 +181,13 @@ def camera_source_from_obj(cam):
 
     if hasattr(cam, "__dict__"):
         for key, value in cam.__dict__.items():
-            if key in ("index_or_path", "camera_index", "index", "source", "path") and value is not None:
+            if (
+                key in ("index_or_path", "camera_index", "index", "source", "path")
+                and value is not None
+            ):
                 return value
 
     return None
-
 
 
 def _decode_fourcc(code):
@@ -171,6 +198,7 @@ def _decode_fourcc(code):
         return "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4))
     except Exception:
         return hex(code)
+
 
 def is_url_camera_source(source):
     return isinstance(source, str) and source.startswith(("http://", "https://"))
@@ -196,15 +224,16 @@ def read_bridge_snapshot(source):
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-
 class LatestUrlCameraReader:
     """Continuously reads latest frame from a URL / MJPEG camera stream in a background thread.
 
-MJPEG streaming is the default and only mode used at runtime. Snapshot
-polling code is retained in the class but is not active by default.
-"""
+    MJPEG streaming is the default and only mode used at runtime. Snapshot
+    polling code is retained in the class but is not active by default.
+    """
 
-    def __init__(self, source, width=None, height=None, fps=None, fourcc=None, name=None):
+    def __init__(
+        self, source, width=None, height=None, fps=None, fourcc=None, name=None
+    ):
         self.source = source
         self.name = name or str(source)
         self._cam_width = width
@@ -222,7 +251,7 @@ polling code is retained in the class but is not active by default.
         self._consecutive_read_failures = 0
         self.healthy = True
         self._reopen_attempts = 0
-        self._max_reopen_attempts = 3
+        self._max_reopen_attempts = 5
         self._next_reopen_time = 0.0
         self._low_fps_since = None
         self._last_frame_time = time.perf_counter()
@@ -322,6 +351,7 @@ polling code is retained in the class but is not active by default.
                 self._check_health_and_recover()
                 if not self.disabled:
                     import logging
+
                     logging.getLogger("telerobot.cli").warning(
                         f"Camera '{self.name}': read exception ({type(e).__name__}: {e})"
                     )
@@ -337,17 +367,18 @@ polling code is retained in the class but is not active by default.
                 self._check_health_and_recover()
                 if not self.disabled:
                     import logging
+
                     logging.getLogger("telerobot.cli").warning(
                         f"Camera '{self.name}': no frame"
                     )
                 time.sleep(0.005)
 
-
     def _attempt_reopen(self):
         self._reopen_attempts += 1
-        backoff = 2 ** self._reopen_attempts  # 2, 4, 8 seconds
+        backoff = 2**self._reopen_attempts  # 2, 4, 8, 16, 32 seconds
         self._next_reopen_time = time.perf_counter() + backoff
         import logging
+
         logger = logging.getLogger("telerobot.cli")
         logger.warning(
             f"Camera '{self.name}': attempting reopen {self._reopen_attempts}/{self._max_reopen_attempts} (backoff {backoff}s)..."
@@ -394,11 +425,17 @@ polling code is retained in the class but is not active by default.
         # No-frame detection: 5 seconds without a successful frame read.
         if now - self._last_frame_time >= 5.0:
             self.healthy = False
-            if self._reopen_attempts < self._max_reopen_attempts and now >= self._next_reopen_time:
+            if (
+                self._reopen_attempts < self._max_reopen_attempts
+                and now >= self._next_reopen_time
+            ):
                 self._attempt_reopen()
-            elif self._reopen_attempts >= self._max_reopen_attempts and not self.disabled:
+            elif (
+                self._reopen_attempts >= self._max_reopen_attempts and not self.disabled
+            ):
                 self.disabled = True
                 import logging
+
                 logging.getLogger("telerobot.cli").warning(
                     f"Camera '{self.name}' is not producing usable frames. Restart the server, replug/reselect cameras, lower resolution/FPS, or switch camera mode."
                 )
@@ -409,11 +446,18 @@ polling code is retained in the class but is not active by default.
                 self._low_fps_since = now
             elif now - self._low_fps_since >= 5.0:
                 self.healthy = False
-                if self._reopen_attempts < self._max_reopen_attempts and now >= self._next_reopen_time:
+                if (
+                    self._reopen_attempts < self._max_reopen_attempts
+                    and now >= self._next_reopen_time
+                ):
                     self._attempt_reopen()
-                elif self._reopen_attempts >= self._max_reopen_attempts and not self.disabled:
+                elif (
+                    self._reopen_attempts >= self._max_reopen_attempts
+                    and not self.disabled
+                ):
                     self.disabled = True
                     import logging
+
                     logging.getLogger("telerobot.cli").warning(
                         f"Camera '{self.name}' is not producing usable frames. Restart the server, replug/reselect cameras, lower resolution/FPS, or switch camera mode."
                     )
@@ -423,11 +467,13 @@ polling code is retained in the class but is not active by default.
     def _diagnose_opening(self, label="open"):
         """One-shot diagnostic probe after camera open/reopen (TELEROBOT_DEBUG=1 only)."""
         import os
+
         if os.getenv("TELEROBOT_DEBUG", "0") != "1":
             return
         if self.cap is None or not self.cap.isOpened():
             return
         import logging
+
         logger = logging.getLogger("telerobot.cli")
         tag = "[WSL-CAMERA-DIAG]"
         logger.warning(
@@ -454,12 +500,17 @@ polling code is retained in the class but is not active by default.
         if src.startswith("/dev/video"):
             try:
                 import subprocess
+
                 result = subprocess.run(
                     ["v4l2-ctl", "--device", src, "--list-formats-ext"],
-                    capture_output=True, text=True, timeout=5
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
                 )
                 if result.returncode == 0 and result.stdout.strip():
-                    logger.warning(f"{tag} role={self.name} v4l2-formats:\n{result.stdout.strip()}")
+                    logger.warning(
+                        f"{tag} role={self.name} v4l2-formats:\n{result.stdout.strip()}"
+                    )
             except Exception:
                 pass
 
@@ -490,16 +541,22 @@ def auto_accept_existing_calibration(prompt=""):
     if os.getenv("TELEROBOT_DEBUG", "0") == "1":
         if prompt:
             print(prompt, end="", flush=True)
-        print("\nAuto-accepting existing calibration file in non-interactive launcher mode.", flush=True)
+        print(
+            "\nAuto-accepting existing calibration file in non-interactive launcher mode.",
+            flush=True,
+        )
     return ""
 
 
 def main():
     logger = get_logger()
 
-    parser = argparse.ArgumentParser(description="Telerobot — VR teleoperation for SO-ARM101")
+    parser = argparse.ArgumentParser(
+        description="Telerobot — VR teleoperation for SO-ARM101"
+    )
     parser.add_argument(
-        "-c", "--config",
+        "-c",
+        "--config",
         default=DEFAULT_CONFIG_PATH,
         help=f"Path to YAML config file (default: {DEFAULT_CONFIG_PATH})",
     )
@@ -558,7 +615,9 @@ def main():
     if getattr(args, "calibrate_only", False):
         try:
             duo_robot.connect()
-            print("Calibration-only mode complete. Exiting before server/teleop starts.")
+            print(
+                "Calibration-only mode complete. Exiting before server/teleop starts."
+            )
         finally:
             try:
                 duo_robot.disconnect()
@@ -567,7 +626,8 @@ def main():
         return
 
     camera_server = setup_webxr_server(
-        duo_robot, logger,
+        duo_robot,
+        logger,
         dataset_configured=cfg.dataset is not None,
         cert_file=SSL_CERT_FILE,
         key_file=SSL_KEY_FILE,
@@ -630,7 +690,7 @@ def main():
                 if bridge_url_cameras_for_manual_read:
                     log_message(
                         logger,
-                        "Windows Camera Bridge URL cameras will be opened by TeLeRobot's low-latency URL reader after arm connection."
+                        "Windows Camera Bridge URL cameras will be opened by TeLeRobot's low-latency URL reader after arm connection.",
                     )
 
             duo_robot.connect()
@@ -668,11 +728,17 @@ def main():
     try:
         controller.capture_initial_observations()
         if bridge_url_cameras_for_manual_read and debug_logs:
-            log_message(logger, "Windows Camera Bridge: captured initial arm pose; bridge cameras are handled by TeLeRobot URL reader.")
+            log_message(
+                logger,
+                "Windows Camera Bridge: captured initial arm pose; bridge cameras are handled by TeLeRobot URL reader.",
+            )
     except Exception as e:
         if args.dummy:
             if debug_logs:
-                log_message(logger, "Dummy Mode: Skipped capturing initial hardware observations.")
+                log_message(
+                    logger,
+                    "Dummy Mode: Skipped capturing initial hardware observations.",
+                )
         else:
             raise e
     finally:
@@ -694,16 +760,28 @@ def main():
 
                 if is_url_camera_source(source):
                     if debug_logs:
-                        log_message(logger, f"Windows Camera Bridge: opening low-latency URL camera reader for '{cam_name}'...")
+                        log_message(
+                            logger,
+                            f"Windows Camera Bridge: opening low-latency URL camera reader for '{cam_name}'...",
+                        )
                     reader = LatestUrlCameraReader(source, name=cam_name)
                     if reader.running:
                         url_camera_readers[cam_name] = reader
                         if debug_logs:
-                            log_message(logger, f"Windows Camera Bridge: URL camera reader for '{cam_name}' opened.")
+                            log_message(
+                                logger,
+                                f"Windows Camera Bridge: URL camera reader for '{cam_name}' opened.",
+                            )
                     else:
-                        log_message(logger, f"Windows Camera Bridge: failed to open or timed out URL camera reader for '{cam_name}'.")
+                        log_message(
+                            logger,
+                            f"Windows Camera Bridge: failed to open or timed out URL camera reader for '{cam_name}'.",
+                        )
             except Exception as e:
-                log_message(logger, f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}': {type(e).__name__}: {e}")
+                log_message(
+                    logger,
+                    f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}': {type(e).__name__}: {e}",
+                )
 
     # Open direct WSL cameras via LatestUrlCameraReader so camera reads
     # never block the teleop loop (same non-blocking pattern as bridge cameras).
@@ -723,14 +801,22 @@ def main():
                 if reader.running:
                     url_camera_readers[cam_name] = reader
                     if debug_logs:
-                        log_message(logger, f"Direct WSL camera reader for '{cam_name}' opened.")
+                        log_message(
+                            logger, f"Direct WSL camera reader for '{cam_name}' opened."
+                        )
                 else:
-                    log_message(logger, f"Direct WSL camera reader for '{cam_name}' failed to open.")
+                    log_message(
+                        logger,
+                        f"Direct WSL camera reader for '{cam_name}' failed to open.",
+                    )
                     wsl_cameras_for_manual_read.pop(cam_name, None)
                     failed_wsl_readers.add(cam_name)
                     duo_robot.cameras.pop(cam_name, None)
             except Exception as e:
-                log_message(logger, f"Direct WSL camera reader for '{cam_name}' failed: {type(e).__name__}: {e}")
+                log_message(
+                    logger,
+                    f"Direct WSL camera reader for '{cam_name}' failed: {type(e).__name__}: {e}",
+                )
                 wsl_cameras_for_manual_read.pop(cam_name, None)
                 failed_wsl_readers.add(cam_name)
                 duo_robot.cameras.pop(cam_name, None)
@@ -738,7 +824,11 @@ def main():
     # Dummy mode: connect cameras manually because robot.connect() is skipped.
     # Bridge URL cameras are opened through LatestUrlCameraReader (MJPEG via cv2.VideoCapture internally).
     # WSL cameras are handled above -- skip them here.
-    if getattr(args, "dummy", False) and not mock_cameras and getattr(duo_robot, "cameras", None):
+    if (
+        getattr(args, "dummy", False)
+        and not mock_cameras
+        and getattr(duo_robot, "cameras", None)
+    ):
         for cam_name, cam in duo_robot.cameras.items():
             try:
                 source = camera_source_from_obj(cam)
@@ -747,25 +837,42 @@ def main():
                     continue
                 if is_url_camera_source(source):
                     if debug_logs:
-                        log_message(logger, f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...")
+                        log_message(
+                            logger,
+                            f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...",
+                        )
                     reader = LatestUrlCameraReader(source, name=cam_name)
                     if reader.running:
                         url_camera_readers[cam_name] = reader
                         if debug_logs:
-                            log_message(logger, f"Dummy Mode: URL camera reader for '{cam_name}' opened.")
+                            log_message(
+                                logger,
+                                f"Dummy Mode: URL camera reader for '{cam_name}' opened.",
+                            )
                     else:
-                        log_message(logger, f"Dummy Mode: failed to open URL camera reader for '{cam_name}'.")
+                        log_message(
+                            logger,
+                            f"Dummy Mode: failed to open URL camera reader for '{cam_name}'.",
+                        )
                     continue
 
                 if hasattr(cam, "is_connected") and not cam.is_connected:
-                    log_message(logger, f"Dummy Mode: connecting camera '{cam_name}'...")
+                    log_message(
+                        logger, f"Dummy Mode: connecting camera '{cam_name}'..."
+                    )
                     cam.connect(warmup=True)
                     log_message(logger, f"Dummy Mode: camera '{cam_name}' connected.")
 
             except Exception as e:
-                log_message(logger, f"Dummy Mode: failed to connect camera '{cam_name}': {type(e).__name__}: {e}")
+                log_message(
+                    logger,
+                    f"Dummy Mode: failed to connect camera '{cam_name}': {type(e).__name__}: {e}",
+                )
 
-    log_message(logger, "Starting teleop loop. Connect your VR headset to teleoperate the robot...")
+    log_message(
+        logger,
+        "Starting teleop loop. Connect your VR headset to teleoperate the robot...",
+    )
     loop_count = 0
     camera_fps_stats = {}
     last_reset_time = 0.0
@@ -785,25 +892,42 @@ def main():
                 last_runtime_settings_check = now_runtime_check
 
                 try:
-                    current_mtime = RUNTIME_SETTINGS_PATH.stat().st_mtime if RUNTIME_SETTINGS_PATH.exists() else None
+                    current_mtime = (
+                        RUNTIME_SETTINGS_PATH.stat().st_mtime
+                        if RUNTIME_SETTINGS_PATH.exists()
+                        else None
+                    )
                 except Exception:
                     current_mtime = None
 
-                if current_mtime is not None and current_mtime != runtime_settings_mtime:
+                if (
+                    current_mtime is not None
+                    and current_mtime != runtime_settings_mtime
+                ):
                     runtime_settings_mtime = current_mtime
                     runtime_settings = load_runtime_settings(RUNTIME_SETTINGS_PATH)
 
-                    workspace_scale = runtime_settings.get("workspace_scale", getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"))
-                    position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
+                    workspace_scale = runtime_settings.get(
+                        "workspace_scale",
+                        getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"),
+                    )
+                    position_scale, rotation_scale = precision_mode_to_runtime_scales(
+                        workspace_scale
+                    )
                     gripper_trigger_mode = runtime_settings.get(
                         "gripper_trigger_mode",
-                        getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"),
+                        getattr(
+                            cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"
+                        ),
                     )
                     motion_smoothing = runtime_settings.get(
                         "motion_smoothing",
                         getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = runtime_settings.get("gripper_speed_mode", getattr(cfg.teleop, "gripper_speed_mode", "Normal"))
+                    gripper_speed_mode = runtime_settings.get(
+                        "gripper_speed_mode",
+                        getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
+                    )
                     gripper_speed_scale = 0.25 if gripper_speed_mode == "Slow" else 1.0
 
                     if controller.update_runtime_settings(
@@ -829,18 +953,28 @@ def main():
                 )
 
                 if vr_runtime_tuple != last_vr_runtime_settings:
-                    workspace_scale = vr_runtime_settings.get("workspace_scale", getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"))
+                    workspace_scale = vr_runtime_settings.get(
+                        "workspace_scale",
+                        getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"),
+                    )
                     gripper_trigger_mode = vr_runtime_settings.get(
                         "gripper_trigger_mode",
-                        getattr(cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"),
+                        getattr(
+                            cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"
+                        ),
                     )
                     motion_smoothing = vr_runtime_settings.get(
                         "motion_smoothing",
                         getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = vr_runtime_settings.get("gripper_speed_mode", getattr(cfg.teleop, "gripper_speed_mode", "Normal"))
+                    gripper_speed_mode = vr_runtime_settings.get(
+                        "gripper_speed_mode",
+                        getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
+                    )
 
-                    position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
+                    position_scale, rotation_scale = precision_mode_to_runtime_scales(
+                        workspace_scale
+                    )
 
                     controller_kwargs = dict(
                         position_scale=position_scale,
@@ -850,7 +984,9 @@ def main():
                     )
                     gripper_speed_scale = None
                     if gripper_speed_mode is not None:
-                        gripper_speed_scale = 0.25 if gripper_speed_mode == "Slow" else 1.0
+                        gripper_speed_scale = (
+                            0.25 if gripper_speed_mode == "Slow" else 1.0
+                        )
                         controller_kwargs["gripper_speed_scale"] = gripper_speed_scale
 
                     if controller.update_runtime_settings(**controller_kwargs):
@@ -863,17 +999,20 @@ def main():
                     try:
                         lines = (
                             "# Runtime teleop settings generated by VR/web UI\n"
-                            f"workspace_scale: \"{workspace_scale}\"\n"
-                            f"gripper_trigger_mode: \"{gripper_trigger_mode}\"\n"
-                            f"motion_smoothing: \"{motion_smoothing}\"\n"
+                            f'workspace_scale: "{workspace_scale}"\n'
+                            f'gripper_trigger_mode: "{gripper_trigger_mode}"\n'
+                            f'motion_smoothing: "{motion_smoothing}"\n'
                         )
                         if gripper_speed_mode is not None:
-                            lines += f"gripper_speed_mode: \"{gripper_speed_mode}\"\n"
+                            lines += f'gripper_speed_mode: "{gripper_speed_mode}"\n'
                         RUNTIME_SETTINGS_PATH.write_text(lines, encoding="utf-8")
                         runtime_settings_mtime = RUNTIME_SETTINGS_PATH.stat().st_mtime
                     except Exception as e:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
-                            log_message(logger, f"Failed to sync VR runtime settings file: {type(e).__name__}: {e}")
+                            log_message(
+                                logger,
+                                f"Failed to sync VR runtime settings file: {type(e).__name__}: {e}",
+                            )
 
                     last_vr_runtime_settings = vr_runtime_tuple
 
@@ -881,23 +1020,19 @@ def main():
             vr_obs = teleop_device.last_observation
             camera_frames = {}
 
-
-
-
             if vr_obs is None:
                 pass
             else:
-                action_str = vr_obs.get('action', 'none')
+                action_str = vr_obs.get("action", "none")
 
-                if action_str == 'reset':
+                if action_str == "reset":
                     now_reset = time.perf_counter()
 
                     # Safety guard:
                     # Accept reset only on the rising edge of a reset action,
                     # and never more often than once every 8 seconds.
                     reset_allowed = (
-                        not reset_action_active
-                        and (now_reset - last_reset_time) > 8.0
+                        not reset_action_active and (now_reset - last_reset_time) > 8.0
                     )
 
                     reset_action_active = True
@@ -913,12 +1048,17 @@ def main():
                                 controller.reset()
                     else:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
-                            log_message(logger, "Ignored repeated/reset-cooldown reset action.")
-                elif action_str == 'start_episode' and not recording:
-                    log_message(logger, f"🔴 Recording episode {dataset.num_episodes if dataset else '?'}...")
+                            log_message(
+                                logger, "Ignored repeated/reset-cooldown reset action."
+                            )
+                elif action_str == "start_episode" and not recording:
+                    log_message(
+                        logger,
+                        f"🔴 Recording episode {dataset.num_episodes if dataset else '?'}...",
+                    )
                     recording = True
                     finalized_dataset = False
-                elif action_str == 'stop_episode' and recording:
+                elif action_str == "stop_episode" and recording:
                     if not args.dummy:
                         if hasattr(controller, "soft_reset"):
                             controller.soft_reset()
@@ -926,12 +1066,12 @@ def main():
                             controller.reset()
                     end_active_episode(dataset, logger)
                     recording = False
-                elif action_str == 'save_dataset' and not finalized_dataset:
+                elif action_str == "save_dataset" and not finalized_dataset:
                     finalize_dataset(dataset, push_to_hub, logger)
                     recording = False
                     finalized_dataset = True
                 else:
-                    if action_str != 'reset':
+                    if action_str != "reset":
                         reset_action_active = False
 
                     if not args.dummy:
@@ -951,14 +1091,23 @@ def main():
 
                             if recording:
                                 obs_for_record = dict(obs)
-                                for cam_name in list(bridge_url_cameras_for_manual_read) + list(wsl_cameras_for_manual_read):
+                                for cam_name in list(
+                                    bridge_url_cameras_for_manual_read
+                                ) + list(wsl_cameras_for_manual_read):
                                     if cam_name in url_camera_readers:
-                                        frame = url_camera_readers[cam_name].read_latest()
+                                        frame = url_camera_readers[
+                                            cam_name
+                                        ].read_latest()
                                         if frame is not None:
-                                            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                            frame = cv2.cvtColor(
+                                                frame, cv2.COLOR_BGR2RGB
+                                            )
                                         else:
                                             if debug_logs:
-                                                log_message(logger, f"Recording: camera '{cam_name}' reader returned no frame, using black placeholder")
+                                                log_message(
+                                                    logger,
+                                                    f"Recording: camera '{cam_name}' reader returned no frame, using black placeholder",
+                                                )
                                             cam_cfg = cfg.cameras.get(cam_name)
                                             h = cam_cfg.height if cam_cfg else 480
                                             w = cam_cfg.width if cam_cfg else 640
@@ -967,7 +1116,10 @@ def main():
                                 try:
                                     record_step(dataset, cfg, obs_for_record, action)
                                 except Exception as e:
-                                    log_message(logger, f"Dataset record error: {type(e).__name__}: {e}")
+                                    log_message(
+                                        logger,
+                                        f"Dataset record error: {type(e).__name__}: {e}",
+                                    )
                                     recording = False
                                     try:
                                         end_active_episode(dataset, logger)
@@ -997,8 +1149,12 @@ def main():
                             reader = url_camera_readers[cam_name]
                             frame = reader.read_latest()
                             if frame is not None:
-                                update_camera_fps_estimate(camera_fps_stats, cam_name, frame)
-                                camera_fps_stats.setdefault(cam_name, {})["reader_fps"] = reader.get_reader_fps()
+                                update_camera_fps_estimate(
+                                    camera_fps_stats, cam_name, frame
+                                )
+                                camera_fps_stats.setdefault(cam_name, {})[
+                                    "reader_fps"
+                                ] = reader.get_reader_fps()
                                 camera_server.update_camera_frame(cam_name, frame)
                             continue
 
@@ -1010,13 +1166,20 @@ def main():
                             continue
 
                         # Defensive: never route WSL cameras through the content path
-                        if cam_name in wsl_cameras_for_manual_read or cam_name in failed_wsl_readers:
+                        if (
+                            cam_name in wsl_cameras_for_manual_read
+                            or cam_name in failed_wsl_readers
+                        ):
                             continue
 
                         if hasattr(cam, "is_connected") and not cam.is_connected:
                             continue
 
-                        frame = camera_frames.get(cam_name) if camera_frames else cam.async_read(timeout_ms=15000)
+                        frame = (
+                            camera_frames.get(cam_name)
+                            if camera_frames
+                            else cam.async_read(timeout_ms=15000)
+                        )
 
                         # LeRobot OpenCV camera frames are RGB, while WebXRServer.update_frame()
                         # normalizes OpenCV-style BGR input to RGB for WebRTC.
@@ -1033,26 +1196,30 @@ def main():
 
                     except Exception as e:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
-                            log_message(logger, f"Camera read failed for {cam_name}: {type(e).__name__}: {e}")
+                            log_message(
+                                logger,
+                                f"Camera read failed for {cam_name}: {type(e).__name__}: {e}",
+                            )
 
             t_camera = time.perf_counter()
 
             loop_count += 1
-            # Clear content-path FPS stats for manual cameras so debug
-            # output shows only "reader" and never "content" for them.
             manual_camera_names = (
                 set(bridge_url_cameras_for_manual_read.keys())
                 | set(wsl_cameras_for_manual_read.keys())
                 | set(failed_wsl_readers)
                 | set(url_camera_readers.keys())
             )
-            for cam_name in manual_camera_names:
-                if cam_name in camera_fps_stats and "reader_fps" in camera_fps_stats[cam_name]:
-                    camera_fps_stats[cam_name].pop("interval_ema", None)
-                    camera_fps_stats[cam_name].pop("last_checksum", None)
-                    camera_fps_stats[cam_name].pop("last_change_time", None)
-                    camera_fps_stats[cam_name].pop("changes", None)
-            maybe_log_loop_timing(logger, loop_count, t0, t_control, t_rerun, t_camera, camera_fps_stats)
+            maybe_log_loop_timing(
+                logger,
+                loop_count,
+                t0,
+                t_control,
+                t_rerun,
+                t_camera,
+                camera_fps_stats,
+                manual_camera_names=manual_camera_names,
+            )
 
             precise_sleep(max(1.0 / cfg.fps - (time.perf_counter() - t0), 0.0))
 
@@ -1069,4 +1236,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

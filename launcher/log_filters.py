@@ -30,6 +30,13 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "(MJPG 640x480@30)",
     "(MJPG 640x480@60)",
     "Integrated Camera:",
+    "→ index",
+
+    # Bridge camera per-device startup/ready details.
+    "Starting bridge for",
+    "Bridge ready for",
+    "USB controller bandwidth",
+    "URL cameras will be opened by TeLeRobot",
     "Camera configured: OpenCV-validated MJPG",
 
     # Runtime settings updates.

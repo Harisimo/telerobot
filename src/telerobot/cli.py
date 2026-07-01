@@ -188,12 +188,11 @@ def read_bridge_snapshot(source):
 
 
 class LatestUrlCameraReader:
-    """Continuously read a URL camera and keep only the newest frame.
+    """Continuously reads latest frame from a URL / MJPEG camera stream in a background thread.
 
-    MJPEG streaming is the default. Snapshot polling was tested but produced much
-    lower FPS due to per-frame HTTP overhead, so it is disabled by default. Set
-    ``mode = "snapshot"`` to re-enable it.
-    """
+MJPEG streaming is the default and only mode used at runtime. Snapshot
+polling code is retained in the class but is not active by default.
+"""
 
     def __init__(self, source, width=None, height=None, fps=None, fourcc=None):
         self.source = source
@@ -334,7 +333,7 @@ def main():
         default=DEFAULT_CONFIG_PATH,
         help=f"Path to YAML config file (default: {DEFAULT_CONFIG_PATH})",
     )
-    # --- NEW: DUMMY FLAG ---
+    # --- DUMMY FLAG ---
     parser.add_argument(
         "--dummy",
         action="store_true",

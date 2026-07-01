@@ -2,6 +2,7 @@
 
 import copy
 import time
+import os
 from abc import ABC, abstractmethod
 
 from lerobot.processor import RobotAction, RobotObservation
@@ -45,9 +46,6 @@ class Controller(ABC):
         self.robot = robot
         self.cfg = cfg
         self.has_initial_position = True
-        self._base_control_debug_printed = False
-        self._base_button_targets = {}
-        self._base_button_last_print = 0.0
 
         # Latest live runtime settings. Processor rebuilds after reset must use
         # these values, not the original config.yaml values.
@@ -137,28 +135,6 @@ class Controller(ABC):
 
         return any_changed
 
-    def _find_base_joint_key(self, joint_action: RobotAction, obs: RobotObservation) -> str | None:
-        """Find the most likely base/shoulder pan joint key."""
-        candidate_keys = list(joint_action.keys())
-
-        # Prefer common names first.
-        preferred_fragments = [
-            "shoulder_pan",
-            "base",
-            "waist",
-            "pan",
-        ]
-
-        for fragment in preferred_fragments:
-            for key in candidate_keys:
-                key_lower = str(key).lower()
-                if fragment in key_lower and "gripper" not in key_lower:
-                    return key
-
-        # If no obvious key is found, return None.
-        # We do NOT blindly use the first joint because that could move
-        # the wrong motor.
-        return None
 
     def _apply_base_button_control(
         self,
@@ -166,118 +142,7 @@ class Controller(ABC):
         obs: RobotObservation,
         controller_obs: dict,
     ) -> RobotAction:
-        """Permanently disabled A/B base rotation per project policy (AGENTS.md).
-
-        Re-enabling would fight the IK/sculpting pipeline and cause unsafe
-        snap-back behavior after releasing A/B.
-
-        Keep this as a no-op.
-
-        === PRESERVED REFERENCE CODE BELOW (DO NOT DELETE) ===
-        The code after this early return (lines ~183-231) is a disabled
-        experimental base-rotation implementation. It is intentionally
-        unreachable and must not be re-enabled without a full redesign
-        as a latched joint-space mode.
-        === END PRESERVED REFERENCE CODE MARKER ===
-        """
-        return joint_action
-
-        # --- Everything below is intentionally unreachable. ---
-        # The original A/B base rotation implementation is kept here as a
-        # reference for a future safe redesign. Do not re-enable without
-        # thorough testing of snap-back behavior and IK interactions.
-        #
-        # When no base button is pressed, keep the persistent target synced
-        # to the latest observed/action value and do not override IK.
-        if button_a == button_b:
-            try:
-                self._base_button_targets[base_key] = float(obs.get(base_key, joint_action.get(base_key, 0.0)))
-            except Exception:
-                pass
-            return joint_action
-
-        # Determine whether robot action units are likely degrees or radians.
-        use_degrees = True
-        try:
-            use_degrees = any(arm.use_degrees for arm in self.cfg.arms.values())
-        except Exception:
-            use_degrees = True
-
-        # Conservative per-loop step.
-        # At robot.fps=10, 1.0 degree/loop is about 10 deg/s.
-        # If this feels too fast, reduce to 0.5.
-        step = 1.0 if use_degrees else 0.01745
-
-        direction = 0.0
-        if button_a:
-            direction += 1.0
-        if button_b:
-            direction -= 1.0
-
-        # Initialize persistent target from current observation/action.
-        if base_key not in self._base_button_targets:
-            try:
-                self._base_button_targets[base_key] = float(obs.get(base_key, joint_action.get(base_key, 0.0)))
-            except Exception:
-                self._base_button_targets[base_key] = float(joint_action.get(base_key, 0.0))
-
-        self._base_button_targets[base_key] += direction * step
-        joint_action[base_key] = self._base_button_targets[base_key]
-
-        # Compact debug print, rate-limited.
-        now = time.time()
-        if now - getattr(self, "_base_button_last_print", 0.0) > 0.5:
-            print(
-                f"BASE_CONTROL_APPLY: key={base_key}, "
-                f"A={button_a}, B={button_b}, "
-                f"target={joint_action[base_key]:.3f}, step={step}"
-            )
-            self._base_button_last_print = now
-
-        return joint_action
-
-        base_key = self._find_base_joint_key(joint_action, obs)
-
-        if not self._base_control_debug_printed:
-            print("BASE_CONTROL_DEBUG:")
-            print(f"  buttonA={button_a}, buttonB={button_b}")
-            print(f"  chosen_base_key={base_key}")
-            print(f"  joint_action_keys={list(joint_action.keys())}")
-            print(f"  observation_keys={list(obs.keys())}")
-            try:
-                print(f"  robot_motor_names={list(self.robot.motor_names)}")
-            except Exception:
-                pass
-            self._base_control_debug_printed = True
-
-        if base_key is None:
-            print("BASE_CONTROL_DEBUG: No base joint key found. Base rotation skipped.")
-            return joint_action
-
-        # Determine whether robot action units are likely degrees or radians.
-        use_degrees = True
-        try:
-            use_degrees = any(arm.use_degrees for arm in self.cfg.arms.values())
-        except Exception:
-            use_degrees = True
-
-        # Conservative per-loop step.
-        # At robot.fps=10, 0.5 degrees/loop is about 5 deg/s.
-        step = 0.5 if use_degrees else 0.0087
-
-        direction = 0.0
-        if button_a:
-            direction += 1.0
-        if button_b:
-            direction -= 1.0
-
-        current_value = obs.get(base_key, joint_action.get(base_key, 0.0))
-
-        try:
-            joint_action[base_key] = float(current_value) + direction * step
-        except Exception as e:
-            print(f"BASE_CONTROL_DEBUG: Failed to apply base rotation on {base_key}: {e}")
-
+        """A/B base rotation intentionally disabled per project policy. Do not re-enable without a full redesign. Enabling this would fight the IK/sculpting pipeline and cause unsafe snap-back behavior. If redesigning, do NOT blindly use the first joint key — that could move the wrong motor."""
         return joint_action
 
     @abstractmethod
@@ -573,9 +438,11 @@ class BiController(Controller):
 
             if controller_obs["enabled"]:
                 self.has_initial_position = False
-                print(f"{side.capitalize()} Arm VR Position: {controller_obs['pos']}")
+                if os.getenv("TELEROBOT_DEBUG", "0") == "1":
+                    print(f"{side.capitalize()} Arm VR Position: {controller_obs['pos']}")
             else:
-                print(f"{side.capitalize()} controller not enabled.")
+                if os.getenv("TELEROBOT_DEBUG", "0") == "1":
+                    print(f"{side.capitalize()} controller not enabled.")
 
             if is_unified:
                 obs = full_obs

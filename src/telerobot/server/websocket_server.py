@@ -6,7 +6,6 @@ import socket
 from pathlib import Path
 import websockets
 
-from telerobot import PACKAGE_DIR
 
 def get_local_ip():
     try:

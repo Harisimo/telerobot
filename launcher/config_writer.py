@@ -49,7 +49,6 @@ def save_launcher_config(app, config_path):
                 "height": 480,
                 "fps": 30,
                 "fourcc": "MJPG",
-                "warmup_s": 15,
                 "backend": "V4L2",
             }
         ]
@@ -64,7 +63,6 @@ def save_launcher_config(app, config_path):
                     f"    height: {cam.get('height', 480)}",
                     f"    fps: {cam.get('fps', 30)}",
                     f"    fourcc: {cam.get('fourcc', 'MJPG')}",
-                    f"    warmup_s: {cam.get('warmup_s', 15)}",
                     f"    backend: {cam.get('backend', 'V4L2')}",
                 ]
             )

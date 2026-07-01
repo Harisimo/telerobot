@@ -42,7 +42,7 @@ class CameraConfig:
     height: int = 480
     fps: int = 30
     fourcc: str | None = "MJPG"
-    warmup_s: int = 15
+    warmup_s: int = 15  # Kept for backward config compatibility; passed through to camera config but not used by TeLeRobot's current manual camera paths.
     backend: str = "V4L2"
 
 

@@ -162,6 +162,16 @@ def camera_source_from_obj(cam):
     return None
 
 
+
+def _decode_fourcc(code):
+    """Decode OpenCV FourCC int to readable string (e.g. 1196442377 -> MJPG)."""
+    if code is None or code == 0:
+        return "N/A"
+    try:
+        return "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4))
+    except Exception:
+        return hex(code)
+
 def is_url_camera_source(source):
     return isinstance(source, str) and source.startswith(("http://", "https://"))
 
@@ -211,6 +221,13 @@ polling code is retained in the class but is not active by default.
         self._fps_window_count = 0
         self._consecutive_read_failures = 0
         self.healthy = True
+        self._reopen_attempts = 0
+        self._max_reopen_attempts = 3
+        self._next_reopen_time = 0.0
+        self._low_fps_since = None
+        self._last_frame_time = time.perf_counter()
+        self._post_reopen = False
+        self.disabled = False
         # Use continuous MJPEG reader by default.
         # Snapshot polling was tested and caused much lower FPS due to per-frame HTTP overhead.
         self.mode = "mjpeg"
@@ -236,14 +253,7 @@ polling code is retained in the class but is not active by default.
 
             while time.time() < open_deadline:
                 cap = cv2.VideoCapture(source)
-                if self._cam_width is not None:
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._cam_width)
-                if self._cam_height is not None:
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._cam_height)
-                if self._cam_fps is not None:
-                    cap.set(cv2.CAP_PROP_FPS, self._cam_fps)
-                if self._cam_fourcc is not None:
-                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._cam_fourcc))
+                self._configure_capture(cap)
 
                 if cap.isOpened():
                     self.cap = cap
@@ -257,6 +267,8 @@ polling code is retained in the class but is not active by default.
 
                 time.sleep(0.25)
 
+        if self.running and self.cap is not None:
+            self._diagnose_opening(label="open")
         self.thread = threading.Thread(target=self._loop, daemon=True)
 
         if self.running:
@@ -279,9 +291,20 @@ polling code is retained in the class but is not active by default.
 
                 self._fps_window_start = now
                 self._fps_window_count = 0
+            self._last_frame_time = now
+
+    def _configure_capture(self, cap):
+        if self._cam_width is not None:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._cam_width)
+        if self._cam_height is not None:
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._cam_height)
+        if self._cam_fps is not None:
+            cap.set(cv2.CAP_PROP_FPS, self._cam_fps)
+        if self._cam_fourcc is not None:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._cam_fourcc))
 
     def _loop(self):
-        while self.running:
+        while self.running and not self.disabled:
             if self.mode == "snapshot":
                 try:
                     frame = read_bridge_snapshot(self.source)
@@ -296,10 +319,8 @@ polling code is retained in the class but is not active by default.
             try:
                 ok, frame = self.cap.read()
             except Exception as e:
-                self._consecutive_read_failures += 1
-                if self._consecutive_read_failures >= 200:
-                    self.healthy = False
-                if self._consecutive_read_failures % 200 == 1:
+                self._check_health_and_recover()
+                if not self.disabled:
                     import logging
                     logging.getLogger("telerobot.cli").warning(
                         f"Camera '{self.name}': read exception ({type(e).__name__}: {e})"
@@ -309,20 +330,142 @@ polling code is retained in the class but is not active by default.
 
             if ok and frame is not None:
                 self._record_frame(frame)
-                self._consecutive_read_failures = 0
                 self.healthy = True
+                self._post_reopen = False
+                self._check_health_and_recover()
             else:
-                self._consecutive_read_failures += 1
-                if self._consecutive_read_failures >= 200:
-                    self.healthy = False
-                if self._consecutive_read_failures % 200 == 1:
+                self._check_health_and_recover()
+                if not self.disabled:
                     import logging
                     logging.getLogger("telerobot.cli").warning(
-                        f"Camera '{self.name}': no frame ({self._consecutive_read_failures} consecutive failures)"
+                        f"Camera '{self.name}': no frame"
                     )
                 time.sleep(0.005)
 
+
+    def _attempt_reopen(self):
+        self._reopen_attempts += 1
+        backoff = 2 ** self._reopen_attempts  # 2, 4, 8 seconds
+        self._next_reopen_time = time.perf_counter() + backoff
+        import logging
+        logger = logging.getLogger("telerobot.cli")
+        logger.warning(
+            f"Camera '{self.name}': attempting reopen {self._reopen_attempts}/{self._max_reopen_attempts} (backoff {backoff}s)..."
+        )
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+        cap = cv2.VideoCapture(self.source)
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
+            logger.warning(
+                f"Camera '{self.name}': reopen failed to open device, attempt {self._reopen_attempts}/{self._max_reopen_attempts}."
+            )
+            return
+        self._configure_capture(cap)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            logger.warning(
+                f"Camera '{self.name}': reopen opened device but test frame failed, attempt {self._reopen_attempts}/{self._max_reopen_attempts}."
+            )
+            return
+        self.cap = cap
+        self._record_frame(frame)
+        self._consecutive_read_failures = 0
+        self.healthy = True
+        self._post_reopen = True
+        self._diagnose_opening(label="reopen")
+        logger.warning(
+            f"Camera '{self.name}': reopen confirmed, first frame received (shape={frame.shape})."
+        )
+
+    def _check_health_and_recover(self):
+        now = time.perf_counter()
+
+        # No-frame detection: 5 seconds without a successful frame read.
+        if now - self._last_frame_time >= 5.0:
+            self.healthy = False
+            if self._reopen_attempts < self._max_reopen_attempts and now >= self._next_reopen_time:
+                self._attempt_reopen()
+            elif self._reopen_attempts >= self._max_reopen_attempts and not self.disabled:
+                self.disabled = True
+                import logging
+                logging.getLogger("telerobot.cli").warning(
+                    f"Camera '{self.name}' is not producing usable frames. Restart the server, replug/reselect cameras, lower resolution/FPS, or switch camera mode."
+                )
+
+        # Low-FPS degradation: reader_fps below 3.0 for 5 consecutive seconds.
+        if self.reader_fps > 0 and self.reader_fps < 3.0:
+            if self._low_fps_since is None:
+                self._low_fps_since = now
+            elif now - self._low_fps_since >= 5.0:
+                self.healthy = False
+                if self._reopen_attempts < self._max_reopen_attempts and now >= self._next_reopen_time:
+                    self._attempt_reopen()
+                elif self._reopen_attempts >= self._max_reopen_attempts and not self.disabled:
+                    self.disabled = True
+                    import logging
+                    logging.getLogger("telerobot.cli").warning(
+                        f"Camera '{self.name}' is not producing usable frames. Restart the server, replug/reselect cameras, lower resolution/FPS, or switch camera mode."
+                    )
+        else:
+            self._low_fps_since = None
+
+    def _diagnose_opening(self, label="open"):
+        """One-shot diagnostic probe after camera open/reopen (TELEROBOT_DEBUG=1 only)."""
+        import os
+        if os.getenv("TELEROBOT_DEBUG", "0") != "1":
+            return
+        if self.cap is None or not self.cap.isOpened():
+            return
+        import logging
+        logger = logging.getLogger("telerobot.cli")
+        tag = "[WSL-CAMERA-DIAG]"
+        logger.warning(
+            f"{tag} role={self.name} source={self.source} label={label} "
+            f"width={self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)} "
+            f"height={self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)} "
+            f"fps={self.cap.get(cv2.CAP_PROP_FPS)} "
+            f"fourcc={_decode_fourcc(int(self.cap.get(cv2.CAP_PROP_FOURCC)))} "
+            f"backend={self.cap.get(cv2.CAP_PROP_BACKEND)}"
+        )
+        for attempt in range(1, 6):
+            t0 = time.perf_counter()
+            ok, frame = self.cap.read()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            shape_info = frame.shape if (ok and frame is not None) else "None"
+            delay_note = " (blocking)" if elapsed_ms >= 500 else ""
+            logger.warning(
+                f"{tag} role={self.name} probe={attempt}/5 ret={ok} "
+                f"shape={shape_info} elapsed_ms={elapsed_ms:.0f}{delay_note}"
+            )
+            if not ok or frame is None:
+                break
+        src = str(self.source)
+        if src.startswith("/dev/video"):
+            try:
+                import subprocess
+                result = subprocess.run(
+                    ["v4l2-ctl", "--device", src, "--list-formats-ext"],
+                    capture_output=True, text=True, timeout=5
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    logger.warning(f"{tag} role={self.name} v4l2-formats:\n{result.stdout.strip()}")
+            except Exception:
+                pass
+
     def read_latest(self):
+        if self.disabled:
+            return None
         with self.lock:
             if self.latest_frame is None:
                 return None
@@ -334,6 +477,7 @@ polling code is retained in the class but is not active by default.
 
     def release(self):
         self.running = False
+        self.disabled = True
         try:
             if self.cap is not None:
                 self.cap.release()
@@ -894,6 +1038,20 @@ def main():
             t_camera = time.perf_counter()
 
             loop_count += 1
+            # Clear content-path FPS stats for manual cameras so debug
+            # output shows only "reader" and never "content" for them.
+            manual_camera_names = (
+                set(bridge_url_cameras_for_manual_read.keys())
+                | set(wsl_cameras_for_manual_read.keys())
+                | set(failed_wsl_readers)
+                | set(url_camera_readers.keys())
+            )
+            for cam_name in manual_camera_names:
+                if cam_name in camera_fps_stats and "reader_fps" in camera_fps_stats[cam_name]:
+                    camera_fps_stats[cam_name].pop("interval_ema", None)
+                    camera_fps_stats[cam_name].pop("last_checksum", None)
+                    camera_fps_stats[cam_name].pop("last_change_time", None)
+                    camera_fps_stats[cam_name].pop("changes", None)
             maybe_log_loop_timing(logger, loop_count, t0, t_control, t_rerun, t_camera, camera_fps_stats)
 
             precise_sleep(max(1.0 / cfg.fps - (time.perf_counter() - t0), 0.0))

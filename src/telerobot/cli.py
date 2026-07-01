@@ -290,10 +290,28 @@ polling code is retained in the class but is not active by default.
                     time.sleep(0.01)
                 continue
 
-            ok, frame = self.cap.read()
+            try:
+                ok, frame = self.cap.read()
+            except Exception as e:
+                self._consecutive_read_failures = getattr(self, '_consecutive_read_failures', 0) + 1
+                if self._consecutive_read_failures % 200 == 1:
+                    import logging
+                    logging.getLogger("telerobot.cli").warning(
+                        f"Camera reader '{self.source}': read exception ({type(e).__name__}: {e})"
+                    )
+                time.sleep(0.01)
+                continue
+
             if ok and frame is not None:
                 self._record_frame(frame)
+                self._consecutive_read_failures = 0
             else:
+                self._consecutive_read_failures = getattr(self, '_consecutive_read_failures', 0) + 1
+                if self._consecutive_read_failures % 200 == 1:
+                    import logging
+                    logging.getLogger("telerobot.cli").warning(
+                        f"Camera reader '{self.source}': no frame ({self._consecutive_read_failures} consecutive failures)"
+                    )
                 time.sleep(0.005)
 
     def read_latest(self):
@@ -414,6 +432,7 @@ def main():
     original_input = builtins.input
     bridge_url_cameras_for_manual_read = {}
     wsl_cameras_for_manual_read = {}
+    failed_wsl_readers = set()
 
     # Remove direct WSL cameras from duo_robot.cameras so they are never
     # opened by LeRobot in either dummy or real-arm mode. They are handled
@@ -555,9 +574,13 @@ def main():
                 else:
                     log_message(logger, f"Direct WSL camera reader for '{cam_name}' failed to open.")
                     wsl_cameras_for_manual_read.pop(cam_name, None)
+                    failed_wsl_readers.add(cam_name)
+                    duo_robot.cameras.pop(cam_name, None)
             except Exception as e:
                 log_message(logger, f"Direct WSL camera reader for '{cam_name}' failed: {type(e).__name__}: {e}")
                 wsl_cameras_for_manual_read.pop(cam_name, None)
+                failed_wsl_readers.add(cam_name)
+                duo_robot.cameras.pop(cam_name, None)
 
     # Dummy mode: connect cameras manually because robot.connect() is skipped.
     # Bridge URL cameras are opened through LatestUrlCameraReader (MJPEG via cv2.VideoCapture internally).
@@ -781,6 +804,8 @@ def main():
                                         if frame is not None:
                                             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                                         else:
+                                            if debug_logs:
+                                                log_message(logger, f"Recording: camera '{cam_name}' reader returned no frame, using black placeholder")
                                             cam_cfg = cfg.cameras.get(cam_name)
                                             h = cam_cfg.height if cam_cfg else 480
                                             w = cam_cfg.width if cam_cfg else 640
@@ -812,6 +837,8 @@ def main():
                     stream_cameras.update(wsl_cameras_for_manual_read)
 
                 for cam_name, cam in stream_cameras.items():
+                    if cam_name in failed_wsl_readers:
+                        continue
                     try:
                         if cam_name in url_camera_readers:
                             reader = url_camera_readers[cam_name]
@@ -827,6 +854,10 @@ def main():
                             reader = LatestUrlCameraReader(source)
                             if reader.running:
                                 url_camera_readers[cam_name] = reader
+                            continue
+
+                        # Defensive: never route WSL cameras through the content path
+                        if cam_name in wsl_cameras_for_manual_read or cam_name in failed_wsl_readers:
                             continue
 
                         if hasattr(cam, "is_connected") and not cam.is_connected:

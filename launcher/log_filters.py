@@ -76,6 +76,11 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "ICE gathering state",
     "aioice.ice",
     "Check CandidatePair",
+
+    # Encoder noise from video streams.
+    "[libvpx @",
+    "Auto-inserting h264_mp4toannexb bitstream filter",
+    "Starting second pass: moving the moov atom",
 ]
 
 

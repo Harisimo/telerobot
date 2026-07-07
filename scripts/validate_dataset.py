@@ -107,6 +107,7 @@ class ValidationReport:
         self.episodes_failed: int = 0
         self.episodes_skipped: int = 0
         self.dataset_info: Dict[str, Any] = {}
+        self.video_cameras_warned: set = set()
 
     def add(self, issue: Issue) -> None:
         self.issues.append(issue)
@@ -565,10 +566,39 @@ def validate_episode(
         ft = _features.get(ck)
         camera_feature_map[ck] = ft if isinstance(ft, dict) else {}
     missing_counts: Dict[str, int] = {ck: 0 for ck in camera_keys}
-    video_cameras_warned: set = set()
+
+    # Resolve dataset path for on-disk video file checks
+    dataset_path = getattr(dataset, "_path", None) or getattr(dataset, "root", None)
+    if dataset_path:
+        dataset_path = Path(dataset_path)
 
     nan_inf_count = 0
     range_violation_count = 0
+
+    # Check video file existence once per episode (not per frame)
+    for ck in camera_keys:
+        cam_feature = camera_feature_map.get(ck, {})
+        if str(cam_feature.get("dtype", "")).lower() != "video":
+            continue
+        if dataset_path is None:
+            continue
+        video_dir = dataset_path / "videos" / ck
+        if not video_dir.exists():
+            report.error(
+                "camera_track",
+                f"camera '{ck}' is video-encoded but video directory {video_dir} does not exist",
+                episode=episode_idx,
+            )
+        else:
+            video_files = list(video_dir.rglob("*.mp4")) + list(
+                video_dir.rglob("*.avi")
+            )
+            if not video_files:
+                report.error(
+                    "camera_track",
+                    f"camera '{ck}' is video-encoded but no video files found under {video_dir}",
+                    episode=episode_idx,
+                )
 
     for i in range(frame_count):
         global_idx = from_idx + i
@@ -640,13 +670,13 @@ def validate_episode(
             cam_feature = camera_feature_map.get(ck, {})
             is_video = str(cam_feature.get("dtype", "")).lower() == "video"
             if is_video:
-                if ck not in video_cameras_warned:
+                if ck not in report.video_cameras_warned:
+                    report.video_cameras_warned.add(ck)
                     report.warning(
                         "camera_track",
                         f"camera '{ck}' is video-encoded; per-frame image checks skipped in raw mode",
-                        episode=episode_idx,
-                    )
-                    video_cameras_warned.add(ck)
+                        episode=None,
+                    )  # episode=None = dataset-wide
                 # Mark camera as present so expected-camera check doesn't false-negative
                 if ck not in camera_shapes:
                     camera_shapes[ck] = None  # type: ignore[arg-type]
@@ -827,7 +857,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     report.dataset_info["num_frames"] = num_frames
 
     if num_episodes == 0:
-        report.warning("loadability", "dataset has 0 episodes (empty dataset)")
+        report.error("loadability", "dataset has 0 episodes (empty dataset)")
         # Still run structure/features checks for completeness.
         validate_structure(dataset, report)
         validate_features(dataset, report)

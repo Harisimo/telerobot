@@ -1058,6 +1058,11 @@ def main():
                     )
                     recording = True
                     finalized_dataset = False
+                    # Clear per-session diagnostics for the new episode
+                    if hasattr(dataset, "_record_error_reported"):
+                        dataset._record_error_reported = False
+                    if hasattr(dataset, "_shape_warned"):
+                        dataset._shape_warned.clear()
                 elif action_str == "stop_episode" and recording:
                     if not args.dummy:
                         if hasattr(controller, "soft_reset"):
@@ -1102,6 +1107,43 @@ def main():
                                             frame = cv2.cvtColor(
                                                 frame, cv2.COLOR_BGR2RGB
                                             )
+                                            # Resize if actual frame shape doesn't match expected dataset feature
+                                            feat_key = f"observation.images.{cam_name}"
+                                            if (
+                                                dataset is not None
+                                                and feat_key in dataset.features
+                                            ):
+                                                feat_shape = dataset.features[
+                                                    feat_key
+                                                ].get("shape")
+                                                if feat_shape and len(feat_shape) == 3:
+                                                    expected_h, expected_w = (
+                                                        feat_shape[0],
+                                                        feat_shape[1],
+                                                    )
+                                                    actual_h, actual_w = frame.shape[:2]
+                                                    if (actual_h, actual_w) != (
+                                                        expected_h,
+                                                        expected_w,
+                                                    ):
+                                                        if not getattr(
+                                                            dataset, "_shape_warned", {}
+                                                        ).get(cam_name):
+                                                            log_message(
+                                                                logger,
+                                                                f"Resizing camera '{cam_name}' frames from ({actual_h},{actual_w}) to ({expected_h},{expected_w}) to match dataset schema. Consider using a supported camera resolution.",
+                                                            )
+                                                            if not hasattr(
+                                                                dataset, "_shape_warned"
+                                                            ):
+                                                                dataset._shape_warned = {}
+                                                            dataset._shape_warned[
+                                                                cam_name
+                                                            ] = True
+                                                        frame = cv2.resize(
+                                                            frame,
+                                                            (expected_w, expected_h),
+                                                        )
                                         else:
                                             if debug_logs:
                                                 log_message(
@@ -1116,10 +1158,14 @@ def main():
                                 try:
                                     record_step(dataset, cfg, obs_for_record, action)
                                 except Exception as e:
-                                    log_message(
-                                        logger,
-                                        f"Dataset record error: {type(e).__name__}: {e}",
-                                    )
+                                    if not getattr(
+                                        dataset, "_record_error_reported", False
+                                    ):
+                                        log_message(
+                                            logger,
+                                            f"Dataset record error: {type(e).__name__}: {e}",
+                                        )
+                                        dataset._record_error_reported = True
                                     recording = False
                                     try:
                                         end_active_episode(dataset, logger)

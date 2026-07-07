@@ -130,6 +130,8 @@ class ValidationReport:
         self.action_values: List[float] = []
         self.state_values: List[float] = []
         self.total_frames: int = 0
+        self.episode_frame_counts: dict = {}
+        self.features: dict = {}
         # Configurable thresholds (set by run_validation from CLI args).
         self.max_black_ratio: float = DEFAULT_MAX_BLACK_RATIO
 
@@ -667,6 +669,39 @@ def _print_vector_summary(report: ValidationReport) -> None:
         )
 
 
+def _print_joint_stats(report: ValidationReport, features: dict) -> None:
+    """Print per-joint min/max/mean/std for action and state vectors."""
+    action_names = features.get("action", {}).get("names")
+    state_names = features.get("observation.state", {}).get("names")
+    if not action_names and not state_names:
+        return
+
+    print()
+    print("Per-joint statistics (all episodes):")
+
+    vec_dim = len(action_names) if action_names else 6
+    if report.action_values and action_names:
+        arr = np.array(report.action_values).reshape(-1, vec_dim)
+        print(f"  {'Joint':<20} {'min':>8} {'max':>8} {'mean':>8} {'std':>8}")
+        print(f"  {'-' * 20} {'-' * 8} {'-' * 8} {'-' * 8} {'-' * 8}")
+        for j, name in enumerate(action_names):
+            col = arr[:, j]
+            print(
+                f"  {name:<20} {col.min():>8.2f} {col.max():>8.2f} {col.mean():>8.2f} {col.std():>8.2f}"
+            )
+
+    if report.state_values and state_names:
+        arr = np.array(report.state_values).reshape(-1, len(state_names))
+        print()
+        print(f"  {'Joint':<20} {'min':>8} {'max':>8} {'mean':>8} {'std':>8}")
+        print(f"  {'-' * 20} {'-' * 8} {'-' * 8} {'-' * 8} {'-' * 8}")
+        for j, name in enumerate(state_names):
+            col = arr[:, j]
+            print(
+                f"  {name:<20} {col.min():>8.2f} {col.max():>8.2f} {col.mean():>8.2f} {col.std():>8.2f}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Validation steps
 # ---------------------------------------------------------------------------
@@ -799,6 +834,7 @@ def validate_episode(
         return False
 
     frame_count = to_idx - from_idx
+    report.episode_frame_counts[episode_idx] = frame_count
 
     if frame_count == 0:
         report.error("episode", "episode has 0 frames", episode=episode_idx)
@@ -1255,6 +1291,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
 
     # Determine camera keys from features.
     features = getattr(dataset, "features", {}) or {}
+    report.features = features
     camera_keys = _iter_camera_keys(features)
     expected_cameras = parse_expected_cameras(args.expected_cameras)
 
@@ -1344,6 +1381,27 @@ def render_human(
         status = "FAIL" if has_error else "PASS"
         # Frame count is best-effort; we don't store it per-episode here.
         lines.append(f"Episode {ep}: {status}")
+    # Episode summary table.
+    lines.append("")
+    lines.append("Episode summary:")
+    lines.append(f"  {'Episode':>7} | {'Frames':>6} | {'Status':>6} | Issues")
+    lines.append(f"  {'-' * 7}-+-{'-' * 6}-+-{'-' * 6}-+-{'-' * 6}")
+
+    validated_eps = sorted(report.episode_frame_counts.keys())
+    max_show = 20
+    n_eps = len(validated_eps)
+    for ep_idx, ep in enumerate(validated_eps):
+        if ep_idx >= max_show and ep_idx < n_eps - 1:
+            if ep_idx == max_show:
+                lines.append("  ...")
+            continue
+        ep_issues = ep_results.get(ep, [])
+        error_count = sum(1 for i in ep_issues if i.severity == "error")
+        w_count = sum(1 for i in ep_issues if i.severity == "warning")
+        status = "FAIL" if error_count > 0 else "PASS"
+        issue_str = f"{error_count}E/{w_count}W" if (error_count + w_count) > 0 else "0"
+        frame_count = report.episode_frame_counts.get(ep, "?")
+        lines.append(f"  {ep:>7} | {str(frame_count):>6} | {status:>6} | {issue_str}")
     lines.append("")
 
     # Category summaries.
@@ -1391,6 +1449,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(render_human(report, args.dataset, single_ep=args.episode))
         _print_vector_summary(report)
+        _print_joint_stats(report, report.features)
 
     return 1 if report.has_errors else 0
 

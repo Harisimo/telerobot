@@ -79,6 +79,20 @@ class CameraState:
                         chr((fourcc_int >> 8 * i) & 0xFF) for i in range(4)
                     )
 
+                    # Log requested vs actual resolution
+                    if self.actual_width != self.width or self.actual_height != self.height:
+                        print(
+                            f"[camera-bridge] Camera {self.index}: requested "
+                            f"{self.width}x{self.height}@{self.fps}, actual "
+                            f"{self.actual_width}x{self.actual_height}@{self.actual_fps:.1f}. "
+                            f"Frames will be resized to requested resolution."
+                        )
+                    else:
+                        print(
+                            f"[camera-bridge] Camera {self.index}: "
+                            f"{self.width}x{self.height}@{self.fps} OK"
+                        )
+
                     return cap
 
             time.sleep(0.05)
@@ -164,6 +178,9 @@ class CameraState:
                     if latency_overlay:
                         frame = self._draw_latency_overlay(frame)
 
+                    # Resize to requested resolution if camera delivered a different size
+                    if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                        frame = cv2.resize(frame, (self.width, self.height))
                     ok_jpg, buf = cv2.imencode(
                         ".jpg",
                         frame,

@@ -225,6 +225,9 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal(
                 f"✨ Bridge settings applied live: {bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}.\n"
             )
+            self.log_to_terminal(
+                "   If dataset recording is active, these changes may cause frame shape mismatches. Restart recording if needed.\n"
+            )
 
     def update_bridge_controls_visibility(self):
         """Show bridge tuning controls only when Windows Camera Bridge is enabled."""
@@ -1352,11 +1355,6 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "camera_bridge_var") and self.camera_bridge_var.get():
             self.log_to_terminal(">> Windows Camera Bridge Mode Active: bypassing WSL USB camera passthrough.\n")
 
-            bridge_width = int(getattr(self, "camera_bridge_last_width", 640))
-            bridge_height = int(getattr(self, "camera_bridge_last_height", 480))
-            bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
-            bridge_quality = int(getattr(self, "camera_bridge_last_quality", 50))
-
             if getattr(self, "camera_roles_prompted_before_attach", False):
                 pending_roles = getattr(self, "pending_camera_roles", []) or []
                 enabled_with_indices = [
@@ -1376,6 +1374,11 @@ class TelerobotLauncher(ctk.CTk):
                 role_indices = [("workspace", 0)]
 
             urls = self.start_camera_bridges(role_indices)
+            # Re-read bridge settings AFTER start for fresh values
+            bridge_width = int(getattr(self, "camera_bridge_last_width", 640))
+            bridge_height = int(getattr(self, "camera_bridge_last_height", 480))
+            bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
+            bridge_quality = int(getattr(self, "camera_bridge_last_quality", 50))
             if not urls:
                 self.abort_launch(
                     "❌ No Windows Camera Bridge processes became ready. Server launch aborted."

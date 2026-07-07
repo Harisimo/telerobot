@@ -57,6 +57,21 @@ try:
 except ImportError:  # pragma: no cover - optional but expected with LeRobot
     pq = None  # type: ignore[assignment]
 
+# Optional video-decoding backends for sampled frame validation.
+try:
+    import cv2  # noqa: F401
+
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
+try:
+    import av  # noqa: F401
+
+    HAS_AV = True
+except ImportError:
+    HAS_AV = False
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -67,6 +82,9 @@ STATE_KEY = "observation.state"
 CAMERA_PREFIX = "observation.images."
 MIN_EPISODE_FRAMES_WARN = 10
 ACTION_RANGE_LIMIT = 100.0
+DEFAULT_VIDEO_SAMPLES = 20
+DEFAULT_MIN_EPISODE_FRAMES = 10
+DEFAULT_MAX_BLACK_RATIO = 0.3
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +126,12 @@ class ValidationReport:
         self.episodes_skipped: int = 0
         self.dataset_info: Dict[str, Any] = {}
         self.video_cameras_warned: set = set()
+        # Collected across all episodes for end-of-run vector statistics.
+        self.action_values: List[float] = []
+        self.state_values: List[float] = []
+        self.total_frames: int = 0
+        # Configurable thresholds (set by run_validation from CLI args).
+        self.max_black_ratio: float = DEFAULT_MAX_BLACK_RATIO
 
     def add(self, issue: Issue) -> None:
         self.issues.append(issue)
@@ -409,6 +433,240 @@ def _array_from_frame(
         return None
 
 
+def _has_cv2() -> bool:
+    return HAS_CV2
+
+
+def _has_av() -> bool:
+    return HAS_AV
+
+
+def _sample_video_frames_cv2(
+    report: ValidationReport,
+    dataset_path: Path,
+    ck: str,
+    episode_idx: int,
+    video_files: Sequence[Path],
+    sample_count: int,
+    black_threshold: float,
+    stale_window: int,
+) -> None:
+    """Open video files with OpenCV and sample evenly-spaced frames for checks."""
+    import cv2
+
+    total_frames = 0
+    sampled: List[np.ndarray] = []
+    for vf in video_files:
+        cap = cv2.VideoCapture(str(vf))
+        if not cap.isOpened():
+            report.error(
+                "camera_track",
+                f"camera '{ck}' cannot open video: {vf.name}",
+                episode=episode_idx,
+            )
+            cap.release()
+            continue
+        fc = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        total_frames += fc
+        if fc > 0:
+            step = max(1, fc // sample_count)
+            for idx in range(0, fc, step):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    sampled.append(frame)
+        cap.release()
+
+    if total_frames == 0:
+        report.error(
+            "camera_track",
+            f"camera '{ck}' video files have 0 decodable frames",
+            episode=episode_idx,
+        )
+        return
+
+    _analyze_sampled_frames(
+        report,
+        ck,
+        episode_idx,
+        sampled,
+        total_frames,
+        black_threshold,
+        stale_window,
+    )
+
+
+def _sample_video_frames_av(
+    report: ValidationReport,
+    dataset_path: Path,
+    ck: str,
+    episode_idx: int,
+    video_files: Sequence[Path],
+    sample_count: int,
+    black_threshold: float,
+    stale_window: int,
+) -> None:
+    """Open video files with PyAV and sample evenly-spaced frames for checks."""
+    import av
+
+    total_frames = 0
+    sampled: List[np.ndarray] = []
+    for vf in video_files:
+        try:
+            container = av.open(str(vf))
+        except Exception as exc:  # noqa: BLE001
+            report.error(
+                "camera_track",
+                f"camera '{ck}' cannot open video: {vf.name} ({exc})",
+                episode=episode_idx,
+            )
+            continue
+        try:
+            stream = next((s for s in container.streams if s.type == "video"), None)
+            if stream is None:
+                report.error(
+                    "camera_track",
+                    f"camera '{ck}' video has no video stream: {vf.name}",
+                    episode=episode_idx,
+                )
+                continue
+            frames = []
+            for frame in container.decode(stream):
+                arr = frame.to_ndarray(format="bgr24")
+                frames.append(arr)
+            fc = max(0, len(frames))
+            total_frames += fc
+            if fc > 0:
+                step = max(1, fc // sample_count)
+                for idx in range(0, fc, step):
+                    sampled.append(frames[idx])
+        except Exception as exc:  # noqa: BLE001
+            report.error(
+                "camera_track",
+                f"camera '{ck}' failed decoding video {vf.name}: {exc}",
+                episode=episode_idx,
+            )
+        finally:
+            container.close()
+
+    if total_frames == 0:
+        report.error(
+            "camera_track",
+            f"camera '{ck}' video files have 0 decodable frames",
+            episode=episode_idx,
+        )
+        return
+
+    _analyze_sampled_frames(
+        report,
+        ck,
+        episode_idx,
+        sampled,
+        total_frames,
+        black_threshold,
+        stale_window,
+    )
+
+
+def _analyze_sampled_frames(
+    report: ValidationReport,
+    ck: str,
+    episode_idx: int,
+    sampled: List[np.ndarray],
+    total_frames: int,
+    black_threshold: float,
+    stale_window: int,
+) -> None:
+    """Run black/frozen/shape/pixel-stat checks on sampled video frames."""
+    if not sampled:
+        return
+
+    checksums: List[str] = []
+    black_count = 0
+    shapes: set = set()
+    for frame in sampled:
+        if frame is None:
+            continue
+        shapes.add(tuple(frame.shape))
+        mean_val = float(np.mean(frame))
+        if mean_val < black_threshold:
+            black_count += 1
+        checksums.append(_frame_checksum(frame))
+
+    # Black frame ratio
+    black_ratio = black_count / len(sampled)
+    if black_ratio > report.max_black_ratio:
+        report.warning(
+            "black_frame",
+            f"camera '{ck}' {black_count}/{len(sampled)} sampled frames are near-black "
+            f"({black_ratio:.0%})",
+            episode=episode_idx,
+        )
+
+    # Frozen check on sampled frames
+    if len(checksums) >= stale_window:
+        for i in range(len(checksums) - stale_window + 1):
+            window = checksums[i : i + stale_window]
+            if len(set(window)) == 1 and window[0] != "":
+                report.warning(
+                    "frozen_frame",
+                    f"camera '{ck}' sampled frames appear frozen "
+                    f"({stale_window} consecutive identical frames)",
+                    episode=episode_idx,
+                )
+                break
+
+    # Shape consistency
+    if len(shapes) > 1:
+        report.warning(
+            "camera_track",
+            f"camera '{ck}' sampled frames have inconsistent shapes: {shapes}",
+            episode=episode_idx,
+        )
+
+    # Pixel stats (warning-level, since report has no info channel)
+    try:
+        all_vals = np.concatenate([f.ravel().astype(np.float64) for f in sampled[:50]])
+        shape_str = list(sampled[0].shape) if sampled else "?"
+        report.warning(
+            "camera_track",
+            f"camera '{ck}' sampled frames ({len(sampled)}/{total_frames}): "
+            f"shape={shape_str} min={all_vals.min():.0f} max={all_vals.max():.0f} "
+            f"mean={all_vals.mean():.1f} std={all_vals.std():.1f}",
+            episode=episode_idx,
+        )
+    except Exception as exc:  # noqa: BLE001
+        report.warning(
+            "camera_track",
+            f"camera '{ck}' pixel stats computation failed: {exc}",
+            episode=episode_idx,
+        )
+
+
+def _print_vector_summary(report: ValidationReport) -> None:
+    """Print per-vector statistics collected across all episodes."""
+    if not report.action_values and not report.state_values:
+        return
+    print()
+    print("Vector statistics (all episodes):")
+    if report.action_values:
+        arr = np.array(report.action_values)
+        per_frame_dim = len(arr) // max(1, report.total_frames)
+        print(
+            f"  action: shape=(per-frame, {per_frame_dim}) "
+            f"min={arr.min():.4f} max={arr.max():.4f} "
+            f"mean={arr.mean():.4f} std={arr.std():.4f}"
+        )
+    if report.state_values:
+        arr = np.array(report.state_values)
+        per_frame_dim = len(arr) // max(1, report.total_frames)
+        print(
+            f"  observation.state: shape=(per-frame, {per_frame_dim}) "
+            f"min={arr.min():.4f} max={arr.max():.4f} "
+            f"mean={arr.mean():.4f} std={arr.std():.4f}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Validation steps
 # ---------------------------------------------------------------------------
@@ -523,6 +781,8 @@ def validate_episode(
     black_threshold: float,
     stale_window: int,
     report: ValidationReport,
+    video_samples: int = DEFAULT_VIDEO_SAMPLES,
+    min_episode_frames: int = DEFAULT_MIN_EPISODE_FRAMES,
 ) -> bool:
     """Validate a single episode. Returns True if passed, False if failed."""
     # Get frame range for this episode
@@ -545,12 +805,20 @@ def validate_episode(
         report.episodes_failed += 1
         return False
 
-    if frame_count < MIN_EPISODE_FRAMES_WARN:
+    if frame_count < min_episode_frames:
+        report.error(
+            "episode",
+            f"episode has only {frame_count} frames (minimum is {min_episode_frames})",
+            episode=episode_idx,
+        )
+    elif frame_count < MIN_EPISODE_FRAMES_WARN:
         report.warning(
             "episode",
             f"episode has only {frame_count} frames (< {MIN_EPISODE_FRAMES_WARN})",
             episode=episode_idx,
         )
+
+    report.total_frames += frame_count
 
     action_shape: Optional[Tuple[int, ...]] = None
     state_shape: Optional[Tuple[int, ...]] = None
@@ -574,31 +842,79 @@ def validate_episode(
 
     nan_inf_count = 0
     range_violation_count = 0
+    action_frozen_count = 0
+    state_frozen_count = 0
+    action_frozen_reported = False
+    state_frozen_reported = False
+    prev_action: Optional[np.ndarray] = None
+    prev_state: Optional[np.ndarray] = None
 
-    # Check video file existence once per episode (not per frame)
+    # --- Video camera integrity checks (once per camera per episode) ---
     for ck in camera_keys:
         cam_feature = camera_feature_map.get(ck, {})
         if str(cam_feature.get("dtype", "")).lower() != "video":
             continue
         if dataset_path is None:
             continue
+
         video_dir = dataset_path / "videos" / ck
         if not video_dir.exists():
             report.error(
                 "camera_track",
-                f"camera '{ck}' is video-encoded but video directory {video_dir} does not exist",
+                f"camera '{ck}' is video-encoded but video directory missing: {video_dir}",
                 episode=episode_idx,
             )
-        else:
-            video_files = list(video_dir.rglob("*.mp4")) + list(
-                video_dir.rglob("*.avi")
+            continue
+
+        video_files = sorted(video_dir.rglob("*.mp4")) + sorted(
+            video_dir.rglob("*.avi")
+        )
+        if not video_files:
+            report.error(
+                "camera_track",
+                f"camera '{ck}' is video-encoded but no video files found in {video_dir}",
+                episode=episode_idx,
             )
-            if not video_files:
-                report.error(
-                    "camera_track",
-                    f"camera '{ck}' is video-encoded but no video files found under {video_dir}",
-                    episode=episode_idx,
-                )
+            continue
+
+        # Check each video file exists and is non-empty
+        empty_files = [vf for vf in video_files if vf.stat().st_size == 0]
+        if empty_files:
+            report.error(
+                "camera_track",
+                f"camera '{ck}' has {len(empty_files)} empty video file(s)",
+                episode=episode_idx,
+            )
+
+        # Try to open and sample frames from video files (cv2 or av)
+        if _has_cv2():
+            _sample_video_frames_cv2(
+                report,
+                dataset_path,
+                ck,
+                episode_idx,
+                video_files,
+                video_samples,
+                black_threshold,
+                stale_window,
+            )
+        elif _has_av():
+            _sample_video_frames_av(
+                report,
+                dataset_path,
+                ck,
+                episode_idx,
+                video_files,
+                video_samples,
+                black_threshold,
+                stale_window,
+            )
+        else:
+            report.warning(
+                "camera_track",
+                f"camera '{ck}' video files present but cv2/av not available for frame sampling",
+                episode=episode_idx,
+            )
 
     for i in range(frame_count):
         global_idx = from_idx + i
@@ -646,6 +962,32 @@ def validate_episode(
             if np.abs(action).max() > ACTION_RANGE_LIMIT:
                 range_violation_count += 1
 
+            # Collect for end-of-run vector statistics
+            try:
+                report.action_values.extend(
+                    np.asarray(action).ravel().astype(float).tolist()
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+            # Frozen action detection
+            if prev_action is not None:
+                if np.array_equal(prev_action, action):
+                    action_frozen_count += 1
+                    if (
+                        action_frozen_count >= stale_window
+                        and not action_frozen_reported
+                    ):
+                        report.warning(
+                            "frozen_vector",
+                            f"action vector unchanged for {action_frozen_count} consecutive frames",
+                            episode=episode_idx,
+                        )
+                        action_frozen_reported = True
+                else:
+                    action_frozen_count = 0
+            prev_action = action
+
         # state
         state = _array_from_frame(frame, STATE_KEY, report, episode_idx)
         if state is None:
@@ -663,6 +1005,29 @@ def validate_episode(
                 )
             if np.isnan(state).any() or np.isinf(state).any():
                 nan_inf_count += 1
+
+            # Collect for end-of-run vector statistics
+            try:
+                report.state_values.extend(
+                    np.asarray(state).ravel().astype(float).tolist()
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+            # Frozen state detection
+            if prev_state is not None:
+                if np.array_equal(prev_state, state):
+                    state_frozen_count += 1
+                    if state_frozen_count >= stale_window and not state_frozen_reported:
+                        report.warning(
+                            "frozen_vector",
+                            f"state vector unchanged for {state_frozen_count} consecutive frames",
+                            episode=episode_idx,
+                        )
+                        state_frozen_reported = True
+                else:
+                    state_frozen_count = 0
+            prev_state = state
 
         # cameras
         for ck in camera_keys:
@@ -830,6 +1195,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated list of expected camera image keys (e.g. 'right_wrist,overhead').",
     )
     parser.add_argument(
+        "--video-samples",
+        type=int,
+        default=DEFAULT_VIDEO_SAMPLES,
+        help="Number of video frames to sample per camera per episode (default: 20).",
+    )
+    parser.add_argument(
+        "--min-episode-frames",
+        type=int,
+        default=DEFAULT_MIN_EPISODE_FRAMES,
+        help="Minimum frames per episode (default: 10).",
+    )
+    parser.add_argument(
+        "--max-black-frame-ratio",
+        type=float,
+        default=DEFAULT_MAX_BLACK_RATIO,
+        help="Max ratio of black frames before warning (default: 0.3).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Output results as JSON instead of human-readable text.",
@@ -839,6 +1222,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def run_validation(args: argparse.Namespace) -> ValidationReport:
     report = ValidationReport()
+    report.max_black_ratio = getattr(
+        args, "max_black_frame_ratio", DEFAULT_MAX_BLACK_RATIO
+    )
 
     if LeRobotDataset is None:
         report.error("dependency", "lerobot is not installed; cannot load dataset.")
@@ -894,6 +1280,10 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             black_threshold=args.black_threshold,
             stale_window=args.stale_window,
             report=report,
+            video_samples=getattr(args, "video_samples", DEFAULT_VIDEO_SAMPLES),
+            min_episode_frames=getattr(
+                args, "min_episode_frames", DEFAULT_MIN_EPISODE_FRAMES
+            ),
         )
 
     # Camera track completeness across all episodes (only if expected cameras given).
@@ -971,6 +1361,7 @@ def render_human(
     _summary("nan_inf", "NaN/Inf check")
     _summary("black_frame", "Black frame check")
     _summary("frozen_frame", "Frozen frame check")
+    _summary("frozen_vector", "Frozen vector check")
     _summary("camera_track", "Camera track check")
     lines.append("")
 
@@ -999,6 +1390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(report.to_dict(), indent=2, default=str))
     else:
         print(render_human(report, args.dataset, single_ep=args.episode))
+        _print_vector_summary(report)
 
     return 1 if report.has_errors else 0
 

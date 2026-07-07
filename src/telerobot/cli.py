@@ -224,6 +224,81 @@ def read_bridge_snapshot(source):
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+class _NativeMjpegReader:
+    """Non-blocking MJPEG reader using urllib + cv2.imdecode. No FFmpeg, no 30s timeouts."""
+
+    def __init__(self, url, name="unknown", timeout=5.0, expected_fps=60):
+        self.url = url
+        self.name = name
+        self.timeout = timeout
+        self.running = True
+        self.disabled = False
+        self.latest_frame = None
+        self.lock = threading.Lock()
+        self._min_frame_interval = 1.0 / max(1, expected_fps) if expected_fps else 0.0
+        self._last_accept_time = 0.0
+        self.frame_id = 0
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while self.running:
+            try:
+                resp = urllib.request.urlopen(self.url, timeout=self.timeout)
+                buffer = b""
+                while self.running:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                    # Prevent unbounded buffer on bogus streams
+                    if len(buffer) > 2 * 1024 * 1024:
+                        break
+                    while True:
+                        soi = buffer.find(b"\xff\xd8")
+                        if soi < 0:
+                            break
+                        eoi = buffer.find(b"\xff\xd9", soi + 2)
+                        if eoi < 0:
+                            buffer = buffer[soi:]
+                            break
+                        jpeg_data = buffer[soi : eoi + 2]
+                        buffer = buffer[eoi + 2 :]
+                        if len(jpeg_data) > 100:
+                            frame = cv2.imdecode(
+                                np.frombuffer(jpeg_data, np.uint8), cv2.IMREAD_COLOR
+                            )
+                            if frame is not None:
+                                now = time.time()
+                                if (
+                                    now - self._last_accept_time
+                                    < self._min_frame_interval
+                                ):
+                                    continue
+                                self._last_accept_time = now
+                                with self.lock:
+                                    self.latest_frame = frame
+                                    self.frame_id += 1
+                resp.close()
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+    def read_latest(self):
+        with self.lock:
+            if self.latest_frame is None:
+                return None
+            return self.latest_frame.copy()
+
+    def get_frame_id(self):
+        with self.lock:
+            return self.frame_id
+
+    def release(self):
+        self.running = False
+        self.disabled = True
+
+
 class LatestUrlCameraReader:
     """Continuously reads latest frame from a URL / MJPEG camera stream in a background thread.
 
@@ -256,7 +331,9 @@ class LatestUrlCameraReader:
         self._low_fps_since = None
         self._last_frame_time = time.perf_counter()
         self._post_reopen = False
+        self._last_native_frame_id = -1
         self.disabled = False
+        self._reader = None
         # Use continuous MJPEG reader by default.
         # Snapshot polling was tested and caused much lower FPS due to per-frame HTTP overhead.
         self.mode = "mjpeg"
@@ -277,24 +354,32 @@ class LatestUrlCameraReader:
 
                 time.sleep(0.1)
         else:
-            # Generic URL camera fallback: OpenCV MJPEG reader.
-            open_deadline = time.time() + 10.0
+            # URL cameras: use native MJPEG reader; non-URL use cv2.VideoCapture.
+            if is_url_camera_source(source):
+                self._reader = _NativeMjpegReader(
+                    source, name=self.name, timeout=5.0, expected_fps=fps
+                )
+                self.running = True
+                self.cap = None
+            else:
+                # Generic URL camera fallback: OpenCV MJPEG reader.
+                open_deadline = time.time() + 10.0
 
-            while time.time() < open_deadline:
-                cap = cv2.VideoCapture(source)
-                self._configure_capture(cap)
+                while time.time() < open_deadline:
+                    cap = cv2.VideoCapture(source)
+                    self._configure_capture(cap)
 
-                if cap.isOpened():
-                    self.cap = cap
-                    self.running = True
-                    break
+                    if cap.isOpened():
+                        self.cap = cap
+                        self.running = True
+                        break
 
-                try:
-                    cap.release()
-                except Exception:
-                    pass
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
 
-                time.sleep(0.25)
+                    time.sleep(0.25)
 
         if self.running and self.cap is not None:
             self._diagnose_opening(label="open")
@@ -334,6 +419,18 @@ class LatestUrlCameraReader:
 
     def _loop(self):
         while self.running and not self.disabled:
+            if getattr(self, "_reader", None) is not None:
+                frame = self._reader.read_latest()
+                if frame is not None:
+                    current_id = self._reader.get_frame_id()
+                    if current_id != self._last_native_frame_id:
+                        self._last_native_frame_id = current_id
+                        self._record_frame(frame)
+                        self.healthy = True
+                if time.perf_counter() - self._last_frame_time >= 5.0:
+                    self._check_health_and_recover()
+                time.sleep(0.005)
+                continue
             if self.mode == "snapshot":
                 try:
                     frame = read_bridge_snapshot(self.source)
@@ -374,6 +471,12 @@ class LatestUrlCameraReader:
                 time.sleep(0.005)
 
     def _attempt_reopen(self):
+        if getattr(self, "_reader", None) is not None:
+            self._reader.release()
+            self._reader = _NativeMjpegReader(
+                self.source, name=self.name, timeout=5.0, expected_fps=60
+            )
+            return
         self._reopen_attempts += 1
         backoff = 2**self._reopen_attempts  # 2, 4, 8, 16, 32 seconds
         self._next_reopen_time = time.perf_counter() + backoff
@@ -517,6 +620,8 @@ class LatestUrlCameraReader:
     def read_latest(self):
         if self.disabled:
             return None
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.read_latest()
         with self.lock:
             if self.latest_frame is None:
                 return None
@@ -529,6 +634,8 @@ class LatestUrlCameraReader:
     def release(self):
         self.running = False
         self.disabled = True
+        if getattr(self, "_reader", None) is not None:
+            self._reader.release()
         try:
             if self.cap is not None:
                 self.cap.release()
@@ -1054,7 +1161,7 @@ def main():
                 elif action_str == "start_episode" and not recording:
                     log_message(
                         logger,
-                        f"🔴 Recording episode {dataset.num_episodes if dataset else '?'}...",
+                        f"🔴 Recording episode...",
                     )
                     recording = True
                     finalized_dataset = False

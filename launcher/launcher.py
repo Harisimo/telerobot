@@ -285,11 +285,11 @@ class TelerobotLauncher(ctk.CTk):
         self.bridge_options_frame = ctk.CTkFrame(bridge_row_frame, fg_color="transparent")
 
         ctk.CTkLabel(self.bridge_options_frame, text="Res:").pack(side="left")
-        self.camera_bridge_resolution_var = ctk.StringVar(value="640x480")
+        self.camera_bridge_resolution_var = ctk.StringVar(value="960x540")
         ctk.CTkOptionMenu(
             self.bridge_options_frame,
             variable=self.camera_bridge_resolution_var,
-            values=["640x480", "640x360", "960x540", "1280x720", "1920x1080"],
+            values=["640x360", "960x540", "1280x720", "1920x1080"],
             width=120,
         ).pack(side="left", padx=5)
 

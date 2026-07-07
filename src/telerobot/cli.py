@@ -5,6 +5,7 @@ import logging
 import os
 import time
 import threading
+import urllib.request
 import yaml
 
 import cv2
@@ -476,6 +477,7 @@ class LatestUrlCameraReader:
             self._reader = _NativeMjpegReader(
                 self.source, name=self.name, timeout=5.0, expected_fps=60
             )
+            self._next_reopen_time = time.perf_counter() + 10.0
             return
         self._reopen_attempts += 1
         backoff = 2**self._reopen_attempts  # 2, 4, 8, 16, 32 seconds

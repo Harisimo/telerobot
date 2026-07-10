@@ -24,7 +24,7 @@ def camera_config_value(cam):
     if isinstance(value, int):
         return str(value)
 
-    escaped = str(value).replace('"', '\"')
+    escaped = str(value).replace('"', '"')
     return f'"{escaped}"'
 
 
@@ -34,8 +34,16 @@ def save_launcher_config(app, config_path):
     smoothing = 5
     precision = app.precision_var.get()
     gripper_trigger_mode = app.gripper_trigger_mode_var.get()
-    motion_smoothing = getattr(app, "motion_smoothing_var", None).get() if getattr(app, "motion_smoothing_var", None) else "Off"
-    gripper_speed_mode = getattr(app, "gripper_speed_mode_var", None).get() if getattr(app, "gripper_speed_mode_var", None) else "Normal"
+    motion_smoothing = (
+        getattr(app, "motion_smoothing_var", None).get()
+        if getattr(app, "motion_smoothing_var", None)
+        else "Off"
+    )
+    gripper_speed_mode = (
+        getattr(app, "gripper_speed_mode_var", None).get()
+        if getattr(app, "gripper_speed_mode_var", None)
+        else "Normal"
+    )
 
     if app.no_cameras_var.get():
         cameras_block = "cameras: {}\n"
@@ -104,11 +112,11 @@ teleop:
 """
 
     if app.enable_dataset_var.get():
-        yaml_content += f"""
-dataset:
+        yaml_content += f"""dataset:
   repo_id: "{app.repo_var.get()}"
   single_task: "{getattr(app, "task_var", None).get() if getattr(app, "task_var", None) else "Teleoperated robot demonstration"}"
   push_to_hub: {str(app.push_hub_var.get()).lower()}
+  root: "/mnt/c/Users/pavlo/Desktop/telerobot-fork/datasets/recorded"
 """
 
     config_path.write_text(yaml_content, encoding="utf-8")

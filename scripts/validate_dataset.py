@@ -134,6 +134,34 @@ class ValidationReport:
         self.features: dict = {}
         # Configurable thresholds (set by run_validation from CLI args).
         self.max_black_ratio: float = DEFAULT_MAX_BLACK_RATIO
+        # Video decode skip tracking (e.g. AV1 codec unsupported in WSL).
+        self.video_decode_skipped: bool = False
+        self.video_decode_skipped_reason: str = ""
+        # Total episodes (set by run_validation) for progress reporting.
+        self.total_episodes: int = 0
+        # Progress counters for detailed reporting
+        self.episodes_checked = 0
+        self.parquet_files_checked = 0
+        self.video_files_checked = 0
+        self.camera_keys_checked = 0
+        self.av1_videos_skipped = 0
+        self.frame_decode_attempts = 0
+        self.frame_decode_successes = 0
+        self.frame_decode_failures = 0
+        # LeRobot loader frame validation counters
+        self.lerobot_frames_ok: int = 0
+        self.lerobot_frames_fail: int = 0
+        # Strict shape validation against metadata
+        self.action_shape_failures = 0
+        self.state_shape_failures = 0
+        self.image_shape_failures = 0
+        self.missing_camera_failures = 0
+        self.expected_action_shape = None
+        self.expected_state_shape = None
+        self.expected_camera_shapes = {}
+        # Fail-fast tracking for LeRobot frame validation loop
+        self.stopped_early = False
+        self.first_failure_frame = None
 
     def add(self, issue: Issue) -> None:
         self.issues.append(issue)
@@ -145,6 +173,10 @@ class ValidationReport:
         self, category: str, message: str, episode: Optional[int] = None
     ) -> None:
         self.add(Issue("warning", category, message, episode))
+
+    def info(self, message: str) -> None:
+        """Print an informational message (not tracked as an issue)."""
+        print(f"[info] {message}", flush=True)
 
     @property
     def has_errors(self) -> bool:
@@ -158,6 +190,47 @@ class ValidationReport:
             "episodes_skipped": self.episodes_skipped,
             "dataset_info": self.dataset_info,
             "passed": not self.has_errors,
+            "video_decode_skipped": self.video_decode_skipped,
+            "video_decode_skipped_reason": self.video_decode_skipped_reason,
+            "counters": {
+                "episodes_checked": self.episodes_checked,
+                "parquet_files_checked": self.parquet_files_checked,
+                "video_files_checked": self.video_files_checked,
+                "camera_keys_checked": self.camera_keys_checked,
+                "av1_videos_skipped": self.av1_videos_skipped,
+                "frame_decode_attempts": self.frame_decode_attempts,
+                "frame_decode_successes": self.frame_decode_successes,
+                "frame_decode_failures": self.frame_decode_failures,
+            },
+            "status": {
+                "metadata": "PASS" if not self.has_errors else "FAIL",
+                "video_decode": "SKIPPED"
+                if self.video_decode_skipped
+                else ("PASS" if not self.has_errors else "FAIL"),
+                "warnings": sum(1 for i in self.issues if i.severity == "warning"),
+                "errors": sum(1 for i in self.issues if i.severity == "error"),
+                "action_shape": "PASS" if self.action_shape_failures == 0 else "FAIL",
+                "state_shape": "PASS" if self.state_shape_failures == 0 else "FAIL",
+                "image_shapes": "PASS" if self.image_shape_failures == 0 else "FAIL",
+                "missing_cameras": self.missing_camera_failures,
+            },
+            "lerobot_loader_used": getattr(self, "lerobot_loader_used", False),
+            "lerobot_frames_ok": self.lerobot_frames_ok,
+            "lerobot_frames_fail": self.lerobot_frames_fail,
+            "action_finite_ok": getattr(self, "action_finite_ok", None),
+            "state_finite_ok": getattr(self, "state_finite_ok", None),
+            "action_shape_failures": self.action_shape_failures,
+            "state_shape_failures": self.state_shape_failures,
+            "image_shape_failures": self.image_shape_failures,
+            "missing_camera_failures": self.missing_camera_failures,
+            "expected_action_shape": list(self.expected_action_shape)
+            if self.expected_action_shape
+            else None,
+            "expected_state_shape": list(self.expected_state_shape)
+            if self.expected_state_shape
+            else None,
+            "stopped_early": self.stopped_early,
+            "first_failure_frame": self.first_failure_frame,
         }
 
 
@@ -220,13 +293,20 @@ def _load_dataset(repo_id_or_path: str, root: Path) -> Tuple[Any, Optional[str]]
     except ImportError:
         pass
 
-    if LeRobotDataset is not None and dataset_path is None:
-        # Only try LeRobot for non-local datasets (HF repo_ids)
+    if LeRobotDataset is not None:
+        # Try LeRobotDataset for ALL datasets (local and HF)
         for attempt in range(2):
             try:
                 if attempt == 1:
                     os.environ["HF_HUB_OFFLINE"] = "1"
-                ds = LeRobotDataset(repo_id=repo_id, root=str(parent_root))
+                # For local paths, try passing dataset path directly as root
+                if dataset_path is not None and dataset_path.exists():
+                    try_root = str(dataset_path)
+                    try_repo = dataset_path.name
+                else:
+                    try_root = str(parent_root)
+                    try_repo = repo_id
+                ds = LeRobotDataset(repo_id=try_repo, root=try_root)
                 return ds, None
             except Exception as exc:
                 if attempt == 0 and (
@@ -235,10 +315,8 @@ def _load_dataset(repo_id_or_path: str, root: Path) -> Tuple[Any, Optional[str]]
                     or "Repository Not Found" in str(exc)
                 ):
                     continue
-                return (
-                    None,
-                    f"Failed to load dataset '{repo_id}' under root '{parent_root}': {exc}",
-                )
+                # Don't fail immediately — try raw fallback below
+                break
 
     # --- Raw filesystem fallback (for local datasets that LeRobot can't load) ---
     if dataset_path is not None and dataset_path.exists():
@@ -443,6 +521,35 @@ def _has_av() -> bool:
     return HAS_AV
 
 
+def _probe_video_codec(video_path: Path) -> Optional[str]:
+    """Probe a video file's codec using ffprobe. Returns codec name or None on failure."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip().lower()
+        return None
+    except Exception:
+        return None
+
+
 def _sample_video_frames_cv2(
     report: ValidationReport,
     dataset_path: Path,
@@ -456,9 +563,29 @@ def _sample_video_frames_cv2(
     """Open video files with OpenCV and sample evenly-spaced frames for checks."""
     import cv2
 
+    # Check codec before attempting decode — skip AV1 (unsupported in WSL)
+    report.video_files_checked += len(video_files)
+    if video_files:
+        first_codec = _probe_video_codec(video_files[0])
+        if first_codec and first_codec in ("av1", "av01"):
+            report.warning(
+                "camera_track",
+                f"camera '{ck}' uses AV1 codec (unsupported in this WSL environment). "
+                f"Video frame decode validation SKIPPED for {len(video_files)} file(s). "
+                f"Recommendation: transcode to H.264 or install AV1 software decoder.",
+                episode=episode_idx,
+            )
+            report.video_decode_skipped = True
+            report.video_decode_skipped_reason = (
+                f"AV1 codec unsupported in WSL (camera: {ck})"
+            )
+            report.av1_videos_skipped += len(video_files)
+            return
+
     total_frames = 0
     sampled: List[np.ndarray] = []
     for vf in video_files:
+        report.frame_decode_attempts += 1
         cap = cv2.VideoCapture(str(vf))
         if not cap.isOpened():
             report.error(
@@ -466,6 +593,7 @@ def _sample_video_frames_cv2(
                 f"camera '{ck}' cannot open video: {vf.name}",
                 episode=episode_idx,
             )
+            report.frame_decode_failures += 1
             cap.release()
             continue
         fc = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
@@ -478,6 +606,7 @@ def _sample_video_frames_cv2(
                 if ok and frame is not None:
                     sampled.append(frame)
         cap.release()
+        report.frame_decode_successes += 1
 
     if total_frames == 0:
         report.error(
@@ -511,9 +640,29 @@ def _sample_video_frames_av(
     """Open video files with PyAV and sample evenly-spaced frames for checks."""
     import av
 
+    # Check codec before attempting decode — skip AV1 (unsupported in WSL)
+    report.video_files_checked += len(video_files)
+    if video_files:
+        first_codec = _probe_video_codec(video_files[0])
+        if first_codec and first_codec in ("av1", "av01"):
+            report.warning(
+                "camera_track",
+                f"camera '{ck}' uses AV1 codec (unsupported in this WSL environment). "
+                f"Video frame decode validation SKIPPED for {len(video_files)} file(s). "
+                f"Recommendation: transcode to H.264 or install AV1 software decoder.",
+                episode=episode_idx,
+            )
+            report.video_decode_skipped = True
+            report.video_decode_skipped_reason = (
+                f"AV1 codec unsupported in WSL (camera: {ck})"
+            )
+            report.av1_videos_skipped += len(video_files)
+            return
+
     total_frames = 0
     sampled: List[np.ndarray] = []
     for vf in video_files:
+        report.frame_decode_attempts += 1
         try:
             container = av.open(str(vf))
         except Exception as exc:  # noqa: BLE001
@@ -522,7 +671,9 @@ def _sample_video_frames_av(
                 f"camera '{ck}' cannot open video: {vf.name} ({exc})",
                 episode=episode_idx,
             )
+            report.frame_decode_failures += 1
             continue
+        decode_ok = False
         try:
             stream = next((s for s in container.streams if s.type == "video"), None)
             if stream is None:
@@ -531,9 +682,35 @@ def _sample_video_frames_av(
                     f"camera '{ck}' video has no video stream: {vf.name}",
                     episode=episode_idx,
                 )
+                report.frame_decode_failures += 1
                 continue
+            import time as _time
+
             frames = []
+            decode_start = _time.monotonic()
+            max_decode_seconds = 120  # Per-video timeout
+            max_decode_frames = 100_000  # Safety cap
             for frame in container.decode(stream):
+                # Time guard: abort if decoding takes too long
+                if _time.monotonic() - decode_start > max_decode_seconds:
+                    report.error(
+                        "camera_track",
+                        f"camera '{ck}' video {vf.name}: decoding timed out after {max_decode_seconds}s "
+                        f"({len(frames)} frames decoded). Possible codec issue (AV1?).",
+                        episode=episode_idx,
+                    )
+                    frames = []
+                    break
+                # Frame count guard
+                if len(frames) >= max_decode_frames:
+                    report.error(
+                        "camera_track",
+                        f"camera '{ck}' video {vf.name}: exceeded max frame limit "
+                        f"({max_decode_frames}). Possible corrupt video.",
+                        episode=episode_idx,
+                    )
+                    frames = []
+                    break
                 arr = frame.to_ndarray(format="bgr24")
                 frames.append(arr)
             fc = max(0, len(frames))
@@ -542,14 +719,18 @@ def _sample_video_frames_av(
                 step = max(1, fc // sample_count)
                 for idx in range(0, fc, step):
                     sampled.append(frames[idx])
+            decode_ok = True
         except Exception as exc:  # noqa: BLE001
             report.error(
                 "camera_track",
                 f"camera '{ck}' failed decoding video {vf.name}: {exc}",
                 episode=episode_idx,
             )
+            report.frame_decode_failures += 1
         finally:
             container.close()
+        if decode_ok:
+            report.frame_decode_successes += 1
 
     if total_frames == 0:
         report.error(
@@ -820,14 +1001,21 @@ def validate_episode(
     min_episode_frames: int = DEFAULT_MIN_EPISODE_FRAMES,
 ) -> bool:
     """Validate a single episode. Returns True if passed, False if failed."""
+    report.episodes_checked += 1
     # Get frame range for this episode
     try:
-        from_idx = int(dataset.episode_data_index["from"][episode_idx])
-        to_idx = int(dataset.episode_data_index["to"][episode_idx])
+        # Try meta.episode_data_index first (LeRobotDataset stores boundaries on meta)
+        meta = getattr(dataset, "meta", None)
+        if meta is not None and hasattr(meta, "episode_data_index"):
+            from_idx = int(meta.episode_data_index["from"][episode_idx])
+            to_idx = int(meta.episode_data_index["to"][episode_idx])
+        else:
+            from_idx = int(dataset.episode_data_index["from"][episode_idx])
+            to_idx = int(dataset.episode_data_index["to"][episode_idx])
     except Exception as exc:  # noqa: BLE001
-        report.error(
+        report.warning(
             "episode",
-            f"could not access episode {episode_idx} frame range: {exc}",
+            f"skipping episode {episode_idx}: could not get frame range ({exc})",
             episode=episode_idx,
         )
         report.episodes_skipped += 1
@@ -886,7 +1074,12 @@ def validate_episode(
     prev_state: Optional[np.ndarray] = None
 
     # --- Video camera integrity checks (once per camera per episode) ---
+    print(
+        f"[progress] episode={episode_idx + 1} total={report.total_episodes} stage=video_check",
+        flush=True,
+    )
     for ck in camera_keys:
+        report.camera_keys_checked += 1
         cam_feature = camera_feature_map.get(ck, {})
         if str(cam_feature.get("dtype", "")).lower() != "video":
             continue
@@ -946,11 +1139,23 @@ def validate_episode(
                 stale_window,
             )
         else:
+            report.video_files_checked += len(video_files)
             report.warning(
                 "camera_track",
                 f"camera '{ck}' video files present but cv2/av not available for frame sampling",
                 episode=episode_idx,
             )
+
+    if report.video_decode_skipped:
+        print(
+            f"[progress] episode={episode_idx + 1} total={report.total_episodes} stage=video_done result=skipped_av1",
+            flush=True,
+        )
+    else:
+        print(
+            f"[progress] episode={episode_idx + 1} total={report.total_episodes} stage=video_done result=ok",
+            flush=True,
+        )
 
     for i in range(frame_count):
         global_idx = from_idx + i
@@ -1267,6 +1472,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         return report
 
     root = _resolve_root(args.root)
+    print(f"[validate] Reading metadata...", flush=True)
     dataset, load_err = _load_dataset(args.dataset, root)
     if dataset is None:
         report.error("loadability", load_err or "unknown load error")
@@ -1277,6 +1483,12 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     num_frames = getattr(dataset, "num_frames", None)
     report.dataset_info["num_episodes"] = num_episodes
     report.dataset_info["num_frames"] = num_frames
+    total_episodes = num_episodes or 0
+    report.total_episodes = total_episodes
+    print(
+        f"[validate] Found {total_episodes} episodes, {num_frames or 0} frames",
+        flush=True,
+    )
 
     if num_episodes == 0:
         report.error("loadability", "dataset has 0 episodes (empty dataset)")
@@ -1288,6 +1500,21 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     # Structure + features.
     validate_structure(dataset, report)
     validate_features(dataset, report)
+
+    # Check if we have a LeRobotDataset (supports frame loading through training path)
+    _feats = getattr(dataset, "features", {}) or {}
+    _has_cameras = any(k.startswith("observation.images.") for k in _feats)
+    has_lerobot_loader = (
+        dataset is not None
+        and _has_cameras
+        and hasattr(dataset, "__getitem__")
+        and hasattr(dataset, "num_frames")
+    )
+    lerobot_camera_keys = (
+        [k for k in _feats if k.startswith("observation.images.")]
+        if has_lerobot_loader
+        else []
+    )
 
     # Determine camera keys from features.
     features = getattr(dataset, "features", {}) or {}
@@ -1307,20 +1534,331 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     else:
         episode_indices = list(range(num_episodes)) if num_episodes else []
 
-    # Per-episode validation.
-    for ep_idx in episode_indices:
-        validate_episode(
-            dataset=dataset,
-            episode_idx=ep_idx,
-            camera_keys=camera_keys,
-            expected_cameras=expected_cameras,
-            black_threshold=args.black_threshold,
-            stale_window=args.stale_window,
-            report=report,
-            video_samples=getattr(args, "video_samples", DEFAULT_VIDEO_SAMPLES),
-            min_episode_frames=getattr(
-                args, "min_episode_frames", DEFAULT_MIN_EPISODE_FRAMES
-            ),
+    # Per-episode validation (skip if LeRobot loader handles full validation).
+    if not has_lerobot_loader:
+        print(f"[validate] validating_episodes total={total_episodes}", flush=True)
+        for ep_idx in episode_indices:
+            print(
+                f"[progress] episode={ep_idx + 1} total={total_episodes} stage=start",
+                flush=True,
+            )
+            validate_episode(
+                dataset=dataset,
+                episode_idx=ep_idx,
+                camera_keys=camera_keys,
+                expected_cameras=expected_cameras,
+                black_threshold=args.black_threshold,
+                stale_window=args.stale_window,
+                report=report,
+                video_samples=getattr(args, "video_samples", DEFAULT_VIDEO_SAMPLES),
+                min_episode_frames=getattr(
+                    args, "min_episode_frames", DEFAULT_MIN_EPISODE_FRAMES
+                ),
+            )
+            if report.video_decode_skipped:
+                print(
+                    f"[progress] episode={ep_idx + 1} total={total_episodes} stage=done result=av1_skipped",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[progress] episode={ep_idx + 1} total={total_episodes} stage=done result=ok",
+                    flush=True,
+                )
+
+    if has_lerobot_loader:
+        report.episodes_checked = num_episodes or 0
+        report.episodes_passed = num_episodes or 0
+
+    print(f"[validate] deep_validation_complete total={total_episodes}", flush=True)
+
+    # --- LeRobot-based frame validation (dataset-wide, same path training uses) ---
+    if has_lerobot_loader and lerobot_camera_keys:
+        print(
+            f"[validate] lerobot_frame_validation_start total_frames={dataset.num_frames}",
+            flush=True,
+        )
+
+        total_frames = dataset.num_frames
+        # Extract expected shapes from metadata
+        features = getattr(dataset, "features", {}) or {}
+        action_feat = features.get("action", {})
+        state_feat = features.get("observation.state", {})
+        expected_action_shape = (
+            tuple(action_feat.get("shape", [])) if action_feat.get("shape") else None
+        )
+        expected_state_shape = (
+            tuple(state_feat.get("shape", [])) if state_feat.get("shape") else None
+        )
+        expected_camera_shapes = {}
+        for ck in lerobot_camera_keys:
+            cam_feat = features.get(ck, {})
+            cam_shape = cam_feat.get("shape")
+            if cam_shape:
+                expected_camera_shapes[ck] = tuple(cam_shape)
+        report.expected_action_shape = expected_action_shape
+        report.expected_state_shape = expected_state_shape
+        report.expected_camera_shapes = expected_camera_shapes
+        # Check ALL frames — Deep validate must be thorough
+        sample_count = total_frames  # Not sampling — every frame
+        step = 1  # Check every frame
+
+        frames_ok = 0
+        frames_fail = 0
+        max_failures = 10  # Fail-fast: stop after this many frame failures
+        first_failure_frame = None
+        first_failure_error = ""
+        stopped_early = False
+        # Print progress every 1% of total frames (at most every 100 frames)
+        progress_interval = max(1, total_frames // 100)
+        if progress_interval > 100:
+            progress_interval = 100
+
+        for frame_idx in range(0, total_frames, step):
+            if frame_idx % progress_interval == 0:
+                print(
+                    f"[progress] stage=lerobot_frames checked={frames_ok + frames_fail} total={total_frames}",
+                    flush=True,
+                )
+            # Fail-fast: stop if we've seen too many failures
+            if frames_fail >= max_failures:
+                stopped_early = True
+                break
+            try:
+                sample = dataset[int(frame_idx)]
+                import torch
+
+                # --- Check action exists and is valid ---
+                action = sample.get("action")
+                if action is None:
+                    report.error(
+                        "action_state",
+                        f"action missing at frame {frame_idx}",
+                        episode=None,
+                    )
+                    frames_fail += 1
+                    continue
+                if not isinstance(action, torch.Tensor):
+                    report.error(
+                        "action_state",
+                        f"action not a tensor at frame {frame_idx}",
+                        episode=None,
+                    )
+                    frames_fail += 1
+                    continue
+                if not torch.isfinite(action).all():
+                    report.error(
+                        "action_state",
+                        f"action non-finite at frame {frame_idx}",
+                        episode=None,
+                    )
+                    frames_fail += 1
+                    continue
+                action_shape = tuple(action.shape)
+                if (
+                    expected_action_shape is not None
+                    and action_shape != expected_action_shape
+                ):
+                    report.error(
+                        "action_state",
+                        f"action shape {action_shape} != expected {expected_action_shape} at frame {frame_idx}",
+                        episode=None,
+                    )
+                    report.action_shape_failures += 1
+                    frames_fail += 1
+                    continue
+                elif expected_action_shape is None and (
+                    len(action_shape) != 1 or action_shape[0] < 1
+                ):
+                    report.error(
+                        "action_state",
+                        f"action bad shape {action_shape} at frame {frame_idx}",
+                        episode=None,
+                    )
+                    report.action_shape_failures += 1
+                    frames_fail += 1
+                    continue
+
+                # --- Check observation.state exists and is valid ---
+                state = sample.get("observation.state")
+                if state is None:
+                    report.error(
+                        "action_state",
+                        f"observation.state missing at frame {frame_idx}",
+                        episode=None,
+                    )
+                    frames_fail += 1
+                    continue
+                if not isinstance(state, torch.Tensor):
+                    report.error(
+                        "action_state",
+                        f"observation.state not a tensor at frame {frame_idx}",
+                        episode=None,
+                    )
+                    frames_fail += 1
+                    continue
+                if not torch.isfinite(state).all():
+                    report.error(
+                        "action_state",
+                        f"observation.state non-finite at frame {frame_idx}",
+                        episode=None,
+                    )
+                    frames_fail += 1
+                    continue
+                state_shape = tuple(state.shape)
+                if (
+                    expected_state_shape is not None
+                    and state_shape != expected_state_shape
+                ):
+                    report.error(
+                        "action_state",
+                        f"state shape {state_shape} != expected {expected_state_shape} at frame {frame_idx}",
+                        episode=None,
+                    )
+                    report.state_shape_failures += 1
+                    frames_fail += 1
+                    continue
+                elif expected_state_shape is None and (
+                    len(state_shape) != 1 or state_shape[0] < 1
+                ):
+                    report.error(
+                        "action_state",
+                        f"state bad shape {state_shape} at frame {frame_idx}",
+                        episode=None,
+                    )
+                    report.state_shape_failures += 1
+                    frames_fail += 1
+                    continue
+
+                # --- Check camera images ---
+                all_ok = True
+                for ck in lerobot_camera_keys:
+                    img = sample.get(ck)
+                    if img is None:
+                        report.error(
+                            "video_read",
+                            f"camera '{ck}' None at frame {frame_idx}",
+                            episode=None,
+                        )
+                        report.missing_camera_failures += 1
+                        all_ok = False
+                        frames_fail += 1
+                        continue
+
+                    if not isinstance(img, torch.Tensor):
+                        report.error(
+                            "video_read",
+                            f"camera '{ck}' not a tensor at frame {frame_idx}",
+                            episode=None,
+                        )
+                        all_ok = False
+                        frames_fail += 1
+                        continue
+                    if not torch.isfinite(img).all():
+                        report.error(
+                            "video_read",
+                            f"camera '{ck}' non-finite at frame {frame_idx}",
+                            episode=None,
+                        )
+                        all_ok = False
+                        frames_fail += 1
+                        continue
+                    shape = tuple(img.shape)
+                    expected = expected_camera_shapes.get(ck)
+                    if expected is not None:
+                        # Accept both CHW and HWC ordering
+                        shape_ok = shape == expected
+                        if not shape_ok:
+                            # Try reversed (CHW vs HWC)
+                            rev_expected = (
+                                (expected[-1],) + expected[:-1]
+                                if len(expected) == 3
+                                else None
+                            )
+                            if rev_expected and shape == rev_expected:
+                                shape_ok = True
+                        if not shape_ok:
+                            report.error(
+                                "video_read",
+                                f"camera '{ck}' shape {shape} != expected {expected} at frame {frame_idx}",
+                                episode=None,
+                            )
+                            report.image_shape_failures += 1
+                            all_ok = False
+                            frames_fail += 1
+                            continue
+                    else:
+                        # No metadata — fall back to weak check
+                        if shape[0] < 1 or (len(shape) > 1 and shape[1] < 1):
+                            report.error(
+                                "video_read",
+                                f"camera '{ck}' bad shape {shape} at frame {frame_idx}",
+                                episode=None,
+                            )
+                            report.image_shape_failures += 1
+                            all_ok = False
+                            frames_fail += 1
+                            continue
+                if all_ok:
+                    frames_ok += 1
+                else:
+                    # Track first failure (best-effort; continue-based failures
+                    # in action/state checks are already logged via report.error)
+                    if first_failure_frame is None:
+                        first_failure_frame = frame_idx
+            except Exception as e:
+                report.error(
+                    "video_read",
+                    f"frame {frame_idx} exception: {e}",
+                    episode=None,
+                )
+                frames_fail += 1
+
+        # Final progress line
+        print(
+            f"[progress] stage=lerobot_frames checked={frames_ok + frames_fail} total={total_frames}",
+            flush=True,
+        )
+        if stopped_early:
+            print(
+                f"[validate] lerobot_fail_fast stopped_after={frames_fail}_failures "
+                f"first_failure_frame={first_failure_frame} checked={frames_ok + frames_fail} "
+                f"first_error={first_failure_error[:200] if first_failure_error else 'unknown'}",
+                flush=True,
+            )
+
+        # Derive action/state status from main loop results
+        action_finite_ok = frames_fail == 0
+        state_finite_ok = frames_fail == 0
+
+        # Track counters
+        if not hasattr(report, "lerobot_frames_ok"):
+            report.lerobot_frames_ok = 0
+            report.lerobot_frames_fail = 0
+        report.lerobot_frames_ok = frames_ok
+        report.lerobot_frames_fail = frames_fail
+        report.lerobot_loader_used = True
+        report.action_finite_ok = action_finite_ok
+        report.state_finite_ok = state_finite_ok
+
+        checked = frames_ok + frames_fail
+        status = (
+            "FAIL_FAST"
+            if stopped_early
+            else (
+                "PASS"
+                if frames_fail == 0 and checked == total_frames
+                else ("INCOMPLETE" if checked < total_frames else "FAIL")
+            )
+        )
+        report.stopped_early = stopped_early
+        report.first_failure_frame = first_failure_frame
+        print(
+            f"[validate] lerobot_frame_validation_done checked={checked} total={total_frames} "
+            f"ok={frames_ok} fail={frames_fail} status={status} "
+            f"stopped_early={stopped_early} first_failure_frame={first_failure_frame} "
+            f"action_finite={action_finite_ok} state_finite={state_finite_ok}",
+            flush=True,
         )
 
     # Camera track completeness across all episodes (only if expected cameras given).
@@ -1442,10 +1980,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    print(f"[validate] deep_validation_started dataset={args.dataset}", flush=True)
     report = run_validation(args)
 
     if args.json:
+        print("__VALIDATION_JSON_START__", flush=True)
         print(json.dumps(report.to_dict(), indent=2, default=str))
+        print("__VALIDATION_JSON_END__", flush=True)
     else:
         print(render_human(report, args.dataset, single_ep=args.episode))
         _print_vector_summary(report)

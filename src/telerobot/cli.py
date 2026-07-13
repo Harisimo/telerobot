@@ -734,6 +734,12 @@ def main():
                 pass
         return
 
+    # Initialize url_camera_readers before the WebSocket server is created so
+    # the server holds a reference to the same dict. Readers are added later
+    # (after arm/camera setup) and will be visible to the server via the shared
+    # reference, since get_observation reads camera_readers lazily at request time.
+    url_camera_readers = {}
+
     camera_server = setup_webxr_server(
         duo_robot,
         logger,
@@ -744,6 +750,8 @@ def main():
     teleop_device = setup_websocket_server(
         cert_file=SSL_CERT_FILE,
         key_file=SSL_KEY_FILE,
+        robot=duo_robot,
+        camera_readers=url_camera_readers,
     )
 
     controller = build_controller(duo_robot, cfg)
@@ -857,8 +865,6 @@ def main():
     recording = False
     finalized_dataset = False
     push_to_hub = cfg.dataset.push_to_hub if cfg.dataset else False
-
-    url_camera_readers = {}
 
     # Real-arm bridge mode: URL cameras were removed from duo_robot.cameras so LeRobot
     # keeps the arm connected. Open them here with TeLeRobot's low-latency URL reader.

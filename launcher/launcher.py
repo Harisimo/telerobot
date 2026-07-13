@@ -1,3 +1,4 @@
+# TRAINING_LOG_FIX_V2: training progress uses the regular AI System Log textbox
 import customtkinter as ctk
 import subprocess
 import json
@@ -63,13 +64,17 @@ class TelerobotLauncher(ctk.CTk):
         self._last_heartbeat_log = 0
         self._raw_log_path = None
         self._buffering_json = False
+        self._dataset_validation_state = "not_validated"
         self.datasets_root = None
-        self.btn_show_logs = None
+        self._ckpt_valid = False
+        self._live_print_passed = False
+        self.btn_inspect_ckpt = None
+        self.btn_test_offline = None
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         # --- TABS ---
-        self.tabs = ctk.CTkTabview(self, command=self._on_tab_changed)
+        self.tabs = ctk.CTkTabview(self)
         self.tabs.pack(fill="both", expand=True, padx=20, pady=(20, 10))
 
         self.tab_control = self.tabs.add("Control Center")
@@ -77,10 +82,16 @@ class TelerobotLauncher(ctk.CTk):
 
         self.build_control_center()
         self.build_training_center()
+
+        # Reset training progress display to idle
+        self._train_step = 0
+        self._train_total = 0
+        self._train_loss = None
+        self._train_sps = None
+        if hasattr(self, "train_progress_label") and self.train_progress_label:
+            self.train_progress_label.configure(text="Training idle", text_color="gray")
+
         self._ensure_datasets_folders()
-        self.build_terminal()
-        # Set initial terminal visibility based on default tab
-        self.after(100, self._on_tab_changed)
 
     def is_usbipd_busid(self, value):
         """Return True only for real usbipd BUSIDs like '1-4' or '2-2'.
@@ -552,7 +563,7 @@ class TelerobotLauncher(ctk.CTk):
         ).pack(side="left", padx=8, pady=4)
 
         action_frame = ctk.CTkFrame(self.tab_control, fg_color="transparent")
-        action_frame.pack(side="bottom", fill="x", pady=10)
+        action_frame.pack(fill="x", pady=10)
 
         self.btn_launch = ctk.CTkButton(
             action_frame,
@@ -574,6 +585,14 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
         )
         self.btn_estop.pack(side="right", fill="x", expand=True, padx=5)
+
+        # System Log (pinned at bottom of Control Center)
+        log_frame = ctk.CTkFrame(self.tab_control, fg_color="transparent")
+        log_frame.pack(side="bottom", fill="x", padx=20, pady=(0, 10))
+        ctk.CTkLabel(log_frame, text="System Log").pack(anchor="w")
+        self.terminal = ctk.CTkTextbox(log_frame, height=270, font=("Consolas", 12))
+        self.terminal.pack(fill="x")
+        self.log_to_terminal("System Ready.\n")
 
     def toggle_motion(self):
         self.show_motion = not self.show_motion
@@ -858,14 +877,6 @@ class TelerobotLauncher(ctk.CTk):
         scroll = ctk.CTkScrollableFrame(self.tab_training)
         scroll.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Status bar
-        sf = ctk.CTkFrame(scroll, fg_color="transparent")
-        sf.pack(fill="x", pady=(0, 10))
-        self.btn_show_logs = ctk.CTkButton(
-            sf, text="Show Logs", width=90, command=self._toggle_terminal_for_ai
-        )
-        self.btn_show_logs.pack(side="right", padx=5)
-
         # Two-column layout
         cf = ctk.CTkFrame(scroll, fg_color="transparent")
         cf.pack(fill="both", expand=True)
@@ -1016,7 +1027,7 @@ class TelerobotLauncher(ctk.CTk):
             text="Live Print-Only Test",
             fg_color="#2a6e6e",
             state="disabled",
-            command=lambda: self.log("Live print-only: TODO"),
+            command=self.live_print_test,
         )
         self.btn_live_print.pack(side="left", padx=2)
         self.btn_gripper_only = ctk.CTkButton(
@@ -1024,7 +1035,7 @@ class TelerobotLauncher(ctk.CTk):
             text="Gripper-Only Test",
             fg_color="#8a5000",
             state="disabled",
-            command=lambda: self.log("Gripper-only: TODO"),
+            command=self.gripper_only_test,
         )
         self.btn_gripper_only.pack(side="left", padx=2)
 
@@ -1064,21 +1075,25 @@ class TelerobotLauncher(ctk.CTk):
         ctk.CTkEntry(
             self._adv_frame, textvariable=self.gripper_delta_var, width=80
         ).pack(anchor="w", pady=2)
-        ctk.CTkButton(
+        self.btn_open_logs = ctk.CTkButton(
             self._adv_frame,
             text="Open Logs",
-            command=lambda: self.log("Open logs: TODO"),
-        ).pack(anchor="w", pady=2)
-        ctk.CTkButton(
+            command=self.open_training_logs,
+        )
+        self.btn_open_logs.pack(anchor="w", pady=2)
+        self.btn_inspect_ckpt = ctk.CTkButton(
             self._adv_frame,
             text="Inspect Checkpoint",
-            command=lambda: self.log("Inspect: TODO"),
-        ).pack(anchor="w", pady=2)
-        ctk.CTkButton(
+            command=self.inspect_checkpoint,
+        )
+        self.btn_inspect_ckpt.pack(anchor="w", pady=2)
+
+        self.btn_test_offline = ctk.CTkButton(
             self._adv_frame,
-            text="Test Offline (500 samples)",
-            command=lambda: self.log("Test offline: TODO"),
-        ).pack(anchor="w", pady=2)
+            text="Test Offline (200 samples)",
+            command=self.test_offline,
+        )
+        self.btn_test_offline.pack(anchor="w", pady=2)
         # HuggingFace Hub settings (moved from main UI)
         if not hasattr(self, "task_var"):
             self.task_var = ctk.StringVar(value="Teleoperated robot demonstration")
@@ -1117,42 +1132,136 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.deep_progress_label.pack(anchor="w", pady=(5, 2))
 
+        # --- Dedicated AI log (local to Training tab) ---
+        self.ai_log_container = ctk.CTkFrame(scroll, fg_color="transparent")
+        self.ai_log_container.pack(fill="x", pady=(10, 0))
+
+        # Header with toggle (always visible)
+        ai_log_header = ctk.CTkFrame(self.ai_log_container, fg_color="transparent")
+        ai_log_header.pack(fill="x")
+        ctk.CTkLabel(ai_log_header, text="System Log", font=("", 11)).pack(side="left")
+        self.btn_ai_log_toggle = ctk.CTkButton(
+            ai_log_header,
+            text="Hide System Log",
+            width=90,
+            command=self._toggle_ai_log,
+        )
+        self.btn_ai_log_toggle.pack(side="right")
+
+        # Body frame — single black terminal area
+        self.ai_log_body = ctk.CTkFrame(
+            self.ai_log_container,
+            fg_color=("gray86", "gray17"),
+            corner_radius=0,
+            border_width=0,
+        )
+        self.ai_log_body.pack(fill="x", padx=0, pady=0)
+
+        # Training progress is one mutable line in the regular System Log.
+        self._ai_training_progress_active = False
+        self._ai_training_progress_text = ""
+
+        # Log textbox
+        self.ai_log_textbox = ctk.CTkTextbox(
+            self.ai_log_body,
+            height=260,
+            font=("Consolas", 11),
+            state="disabled",
+            corner_radius=0,
+        )
+        self.ai_log_textbox.pack(fill="x", padx=0, pady=0)
+        self._ai_log_visible = True
+
+        self.log_ai("System Log ready.\n")
+
         # Set initial button states
         self.update_ai_button_states()
 
-        # Hide terminal/log by default on Training tab
-        if hasattr(self, "terminal_frame"):
-            self.terminal_frame.pack_forget()
-
-    def build_terminal(self):
-        self.terminal_container = ctk.CTkFrame(self, fg_color="transparent")
-        ctk.CTkLabel(self.terminal_container, text="System Log").pack(
-            anchor="w", padx=20
-        )
-        self.terminal = ctk.CTkTextbox(
-            self.terminal_container, height=270, font=("Consolas", 12)
-        )
-        self.terminal.pack(fill="x", expand=False, padx=20, pady=(0, 14))
-        self.log_to_terminal("System Ready.\n")
-
-    def _on_tab_changed(self):
-        tab = self.tabs.get()
-        if tab == "Training & AI":
-            self.terminal_container.pack_forget()
-        elif hasattr(self, "terminal_container"):
-            self.terminal_container.pack(fill="x", padx=20, pady=(0, 14))
-
-    def _toggle_terminal_for_ai(self):
-        """Toggle the system log visibility on the Training tab."""
-        if not hasattr(self, "terminal_frame") or not hasattr(self, "btn_show_logs"):
+    def _toggle_ai_log(self):
+        """Toggle AI log visibility — hides/shows body frame."""
+        if not getattr(self, "ai_log_body", None):
             return
-        info = self.terminal_frame.pack_info()
-        if info:
-            self.terminal_frame.pack_forget()
-            self.btn_show_logs.configure(text="Show Logs")
+        if self._ai_log_visible:
+            self.ai_log_body.pack_forget()
+            self.btn_ai_log_toggle.configure(text="Show System Log")
+            self._ai_log_visible = False
         else:
-            self.terminal_frame.pack(fill="both", expand=True, padx=10, pady=(5, 10))
-            self.btn_show_logs.configure(text="Hide Logs")
+            self.ai_log_body.pack(fill="x")
+            self.btn_ai_log_toggle.configure(text="Hide System Log")
+            self._ai_log_visible = True
+        self.ai_log_container.update_idletasks()
+
+    def _remove_ai_progress_line(self):
+        """Remove the current mutable training line from the regular log."""
+        if not getattr(self, "_ai_training_progress_active", False):
+            return
+        self.ai_log_textbox.delete("end-2c linestart", "end-1c")
+        self._ai_training_progress_active = False
+
+    def _append_ai_progress_line(self):
+        """Append the current training line as the final regular log line."""
+        text = getattr(self, "_ai_training_progress_text", "")
+        if text:
+            self.ai_log_textbox.insert("end", text + "\n")
+            self._ai_training_progress_active = True
+
+    def log_ai(self, message):
+        """Thread-safe append to the Training & AI System Log."""
+        if not getattr(self, "ai_log_textbox", None):
+            return
+
+        def _append():
+            self.ai_log_textbox.configure(state="normal")
+            self._remove_ai_progress_line()
+            self.ai_log_textbox.insert("end", message)
+            self._append_ai_progress_line()
+            self.ai_log_textbox.see("end")
+            self.ai_log_textbox.configure(state="disabled")
+
+        self.after(0, _append)
+
+    def _update_training_progress_display(self, text):
+        """Update the status label and one replaceable line in the regular log."""
+        if not text or getattr(self, "_training_finalized", False):
+            return
+
+        def _do():
+            # Progress callbacks can already be queued when a run finishes/stops.
+            if getattr(self, "_training_finalized", False):
+                return
+            if hasattr(self, "train_progress_label") and self.train_progress_label:
+                self.train_progress_label.configure(text=text, text_color="white")
+            if getattr(self, "ai_log_textbox", None):
+                self.ai_log_textbox.configure(state="normal")
+                self._remove_ai_progress_line()
+                self._ai_training_progress_text = text
+                self._append_ai_progress_line()
+                self.ai_log_textbox.see("end")
+                self.ai_log_textbox.configure(state="disabled")
+
+        self.after(0, _do)
+
+    def _finalize_training_progress(self, final_text, output_path=None):
+        """Finalize a run once and block delayed progress from reappearing."""
+        if getattr(self, "_training_finalized", False):
+            return
+        self._training_finalized = True
+
+        def _do():
+            if getattr(self, "ai_log_textbox", None):
+                self.ai_log_textbox.configure(state="normal")
+                self._remove_ai_progress_line()
+                self._ai_training_progress_text = ""
+                self._ai_training_progress_active = False
+                self.ai_log_textbox.insert("end", final_text + "\n")
+                if output_path:
+                    self.ai_log_textbox.insert("end", f"Output folder: {output_path}\n")
+                self.ai_log_textbox.see("end")
+                self.ai_log_textbox.configure(state="disabled")
+            if hasattr(self, "train_progress_label") and self.train_progress_label:
+                self.train_progress_label.configure(text=final_text, text_color="white")
+
+        self.after(0, _do)
 
     def _toggle_advanced(self):
         self._adv_visible = not self._adv_visible
@@ -1179,6 +1288,7 @@ class TelerobotLauncher(ctk.CTk):
             self.ds_status_label.configure(
                 text="Dataset Status: Selected, not validated", text_color="gray"
             )
+            self._dataset_validation_state = "not_validated"
             self.update_ai_button_states()
 
     def import_dataset(self):
@@ -1218,6 +1328,7 @@ class TelerobotLauncher(ctk.CTk):
             self.ds_status_label.configure(
                 text="Dataset Status: Imported, not validated", text_color="gray"
             )
+            self._dataset_validation_state = "not_validated"
             self.log_to_terminal(f"📥 Imported dataset to: {dest}\n")
             self.update_ai_button_states()
         except Exception as e:
@@ -1233,6 +1344,7 @@ class TelerobotLauncher(ctk.CTk):
         """
         ds_path = self.dataset_path_var.get()
         self.log_to_terminal(f"🔍 Validate: UI dataset path = '{ds_path}'\n")
+        self.log_ai(f"🔍 Validate: UI dataset path = '{ds_path}'\n")
 
         if not ds_path:
             self.ds_status_label.configure(
@@ -1253,6 +1365,7 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal("⚠️ Validation already running, please wait.\n")
             return
 
+        self._dataset_validation_state = "validating"
         self.ds_status_label.configure(
             text="Dataset Status: Validating...", text_color="gray"
         )
@@ -1280,6 +1393,11 @@ class TelerobotLauncher(ctk.CTk):
                     f"🔍 Quick Validate: WSL  = {ds_path_wsl}\n"
                     f"🔍 Quick Validate: info = {info_path_wsl}\n"
                 ),
+            )
+            self.log_ai(
+                f"🔍 Quick Validate: path = {ds_path}\n"
+                f"🔍 Quick Validate: WSL  = {ds_path_wsl}\n"
+                f"🔍 Quick Validate: info = {info_path_wsl}\n"
             )
 
             # Step 1: Read meta/info.json
@@ -1444,6 +1562,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_validate_dataset.configure(state="normal")
 
         self.log_to_terminal(f"🔍 Validator exit code: {returncode}\n")
+        self.log_ai(f"🔍 Validator exit code: {returncode}\n")
         if stdout_text:
             self.log_to_terminal(
                 f"📤 stdout ({len(stdout_text)} chars):\n{stdout_text[:2000]}\n"
@@ -1460,15 +1579,18 @@ class TelerobotLauncher(ctk.CTk):
                 self.ds_status_label.configure(
                     text="Dataset Status: Valid", text_color="#3a8e8e"
                 )
+                self._dataset_validation_state = "valid"
             except json.JSONDecodeError as je:
                 self.log_to_terminal(f"❌ Validate: JSON parse error: {je}\n")
                 self.ds_status_label.configure(
                     text="Dataset Status: Invalid JSON output", text_color="red"
                 )
+                self._dataset_validation_state = "invalid"
         else:
             self.ds_status_label.configure(
                 text=f"Dataset Status: Failed (exit {returncode})", text_color="red"
             )
+            self._dataset_validation_state = "invalid"
         self.update_ai_button_states()
 
     def _on_quick_validate_complete(self, summary, info, ds_path_wsl):
@@ -1494,8 +1616,21 @@ class TelerobotLauncher(ctk.CTk):
             f"   Data dir: {'OK' if summary['data_folder'] else 'MISSING'}\n"
             f"   Videos:   {'OK' if summary['videos_folder'] else 'missing'}\n"
         )
+        self.log_ai(
+            f"🔍 Quick Validate: {'PASS' if passed else 'FAIL'}\n"
+            f"   Episodes: {summary['episodes_total']}\n"
+            f"   Frames:   {summary['total_frames']}\n"
+            f"   FPS:      {summary['fps']}\n"
+            f"   Action dim: {summary['action_dim']}\n"
+            f"   State dim:  {summary['state_dim']}\n"
+            f"   Cameras:  {cam_str}\n"
+            f"   Actions:  {summary['action_names']}\n"
+            f"   Data dir: {'OK' if summary['data_folder'] else 'MISSING'}\n"
+            f"   Videos:   {'OK' if summary['videos_folder'] else 'missing'}\n"
+        )
         if issues:
             self.log_to_terminal(f"   Issues: {', '.join(issues)}\n")
+            self.log_ai(f"   Issues: {', '.join(issues)}\n")
 
         # Update summary display
         self._display_quick_summary(summary)
@@ -1504,11 +1639,13 @@ class TelerobotLauncher(ctk.CTk):
             self.ds_status_label.configure(
                 text="Dataset Status: Valid", text_color="#3a8e8e"
             )
+            self._dataset_validation_state = "valid"
         else:
             self.ds_status_label.configure(
                 text=f"Dataset Status: Problem - {issues[0] if issues else 'unknown'}",
                 text_color="red",
             )
+            self._dataset_validation_state = "invalid"
         self.update_ai_button_states()
 
     def _on_validation_timeout(self):
@@ -1523,9 +1660,11 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "btn_deep_validate"):
             self.btn_deep_validate.configure(state="normal")
         self.log_to_terminal("❌ Validate: timed out\n")
+        self.log_ai("❌ Validate: timed out\n")
         self.ds_status_label.configure(
             text="Dataset Status: Validation timed out", text_color="red"
         )
+        self._dataset_validation_state = "invalid"
         self.update_ai_button_states()
 
     def _on_validation_error(self, error_msg):
@@ -1540,9 +1679,11 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "btn_deep_validate"):
             self.btn_deep_validate.configure(state="normal")
         self.log_to_terminal(f"❌ Validate: exception: {error_msg}\n")
+        self.log_ai(f"❌ Validate: exception: {error_msg}\n")
         self.ds_status_label.configure(
             text=f"Dataset Status: Error - {error_msg[:40]}", text_color="red"
         )
+        self._dataset_validation_state = "invalid"
         self.update_ai_button_states()
 
     def _log_thread_msg(self, msg):
@@ -1657,6 +1798,7 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         self.log_to_terminal(f"🔬 Deep Validate: starting on {ds_path}\n")
+        self.log_ai(f"🔬 Deep Validate: starting...\n")
         self.ds_status_label.configure(
             text="Dataset Status: Deep validating...", text_color="gray"
         )
@@ -2013,6 +2155,7 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_cancel = True
         self.btn_deep_cancel.configure(state="disabled")
         self.log_to_terminal("🔬 Deep Validate: cancelling...\n")
+        self.log_ai("🔬 Deep Validate: cancelling...\n")
 
     def _on_deep_validate_complete(
         self, returncode, stdout_text, stderr_text, ds_path_wsl
@@ -2026,6 +2169,7 @@ class TelerobotLauncher(ctk.CTk):
             self.deep_progress_label.configure(text="")
 
         self.log_to_terminal(f"🔬 Deep Validate exit code: {returncode}\n")
+        self.log_ai(f"🔬 Deep Validate exit code: {returncode}\n")
 
         if returncode != 0:
             # FAILURE path: show relevant diagnostics
@@ -2044,6 +2188,7 @@ class TelerobotLauncher(ctk.CTk):
                 text=f"Dataset Status: Deep failed (exit {returncode})",
                 text_color="red",
             )
+            self._dataset_validation_state = "invalid"
             self.update_ai_button_states()
             return
 
@@ -2054,6 +2199,7 @@ class TelerobotLauncher(ctk.CTk):
                 text="Dataset Status: Deep validation produced no output",
                 text_color="red",
             )
+            self._dataset_validation_state = "invalid"
             self.update_ai_button_states()
             return
 
@@ -2080,6 +2226,7 @@ class TelerobotLauncher(ctk.CTk):
             self.ds_status_label.configure(
                 text="Dataset Status: Deep validation report missing", text_color="red"
             )
+            self._dataset_validation_state = "invalid"
             self.update_ai_button_states()
             return
 
@@ -2094,6 +2241,7 @@ class TelerobotLauncher(ctk.CTk):
                 text="Dataset Status: Deep validation report unparseable",
                 text_color="red",
             )
+            self._dataset_validation_state = "invalid"
             self.update_ai_button_states()
             return
 
@@ -2170,14 +2318,17 @@ class TelerobotLauncher(ctk.CTk):
                     self.deep_progress_label.configure(
                         text=f"Deep Validate: PASS — {checked} / {total_frames} frames checked"
                     )
+                self._dataset_validation_state = "valid"
             else:
                 self.ds_status_label.configure(
                     text="Dataset Status: Valid (deep)", text_color="#3a8e8e"
                 )
+                self._dataset_validation_state = "valid"
         else:
             self.ds_status_label.configure(
                 text="Dataset Status: Deep validation found issues", text_color="red"
             )
+            self._dataset_validation_state = "invalid"
 
         # Also show the old dataset summary if available
         self._display_dataset_summary(data)
@@ -2185,7 +2336,43 @@ class TelerobotLauncher(ctk.CTk):
         self.update_ai_button_states()
 
     def browse_checkpoint_path(self):
-        folder = filedialog.askdirectory(title="Select Checkpoint Folder")
+        # Resolve starting directory
+        start_dir = None
+        try:
+            # Prefer the latest actual output dir's checkpoints
+            if hasattr(self, "_actual_output_dir") and self._actual_output_dir:
+                wsl_ckpt = f"{self._actual_output_dir}/checkpoints"
+                result = subprocess.run(
+                    ["wsl.exe", "wslpath", "-w", wsl_ckpt],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    win_path = result.stdout.strip()
+                    if Path(win_path).exists():
+                        start_dir = win_path
+            # Fallback to training output root
+            if not start_dir:
+                result = subprocess.run(
+                    ["wsl.exe", "wslpath", "-w", "/home/pavlo/telerobot_outputs/train"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    win_path = result.stdout.strip()
+                    if Path(win_path).exists():
+                        start_dir = win_path
+        except Exception:
+            pass
+
+        folder = filedialog.askdirectory(
+            title="Select Checkpoint Folder",
+            initialdir=start_dir if start_dir else ".",
+        )
         if folder:
             wsl_folder = self._to_wsl_path(folder)
             self.ckpt_path_var.set(wsl_folder)
@@ -2195,13 +2382,46 @@ class TelerobotLauncher(ctk.CTk):
         ckpt = self.ckpt_path_var.get()
         if not ckpt:
             return
-        ckpt_path = Path(ckpt) / "pretrained_model"
-        config_ok = (ckpt_path / "config.json").exists()
-        model_ok = (ckpt_path / "model.safetensors").exists()
-        if config_ok and model_ok:
+        # Normalize to WSL path
+        wsl_ckpt = self._to_wsl_path(ckpt)
+        # Resolve pretrained_model subfolder
+        if wsl_ckpt.endswith("/pretrained_model") or wsl_ckpt.endswith(
+            "\\pretrained_model"
+        ):
+            wsl_ckpt = "/".join(wsl_ckpt.replace("\\", "/").rstrip("/").split("/")[:-1])
+            self.ckpt_path_var.set(wsl_ckpt)
+
+        # Validate using WSL test
+        config_path = f"{wsl_ckpt}/pretrained_model/config.json"
+        model_path = f"{wsl_ckpt}/pretrained_model/model.safetensors"
+
+        try:
+            config_ok = (
+                subprocess.run(
+                    ["wsl.exe", "test", "-f", config_path],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ).returncode
+                == 0
+            )
+            model_ok = (
+                subprocess.run(
+                    ["wsl.exe", "test", "-f", model_path],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ).returncode
+                == 0
+            )
+        except Exception:
+            config_ok = False
+            model_ok = False
+
+        self._ckpt_valid = config_ok and model_ok
+        if self._ckpt_valid:
             self.ckpt_status_label.configure(
-                text="Checkpoint Status: Selected (config.json + model found)",
-                text_color="#3a8e8e",
+                text="Checkpoint Status: Valid", text_color="#3a8e8e"
             )
         elif config_ok and not model_ok:
             self.ckpt_status_label.configure(
@@ -2213,14 +2433,774 @@ class TelerobotLauncher(ctk.CTk):
             )
         self.update_ai_button_states()
 
+    def inspect_checkpoint(self):
+        """Read checkpoint files and display structured summary."""
+        ckpt = self.ckpt_path_var.get()
+        if not ckpt:
+            self.log_ai("No checkpoint selected.\n")
+            return
+
+        ckpt_win = self._to_windows_path(ckpt) if ckpt.startswith("/") else ckpt
+        ckpt_path = Path(ckpt_win)
+        if ckpt_path.name == "pretrained_model":
+            ckpt_path = ckpt_path.parent
+        pm = ckpt_path / "pretrained_model"
+        ts = ckpt_path / "training_state"
+
+        # Determine checkpoint name for display
+        ckpt_name = ckpt_path.name
+
+        # Parse step: training_state/training_step.json → directory name
+        step = None
+        step_path = ts / "training_step.json"
+        if step_path.exists():
+            try:
+                import json as _json
+
+                with open(str(step_path)) as f:
+                    step_data = _json.load(f)
+                step = step_data.get("step")
+            except Exception:
+                pass
+        if step is None:
+            try:
+                if ckpt_name != "last" and ckpt_name.isdigit():
+                    step = int(ckpt_name)
+            except Exception:
+                pass
+        if step is None:
+            self.log_ai(
+                f"Checkpoint inspect: step not found (checked {step_path}, dir name '{ckpt_name}')\n"
+            )
+            step = "?"
+
+        # Parse policy config from config.json
+        config_path = pm / "config.json"
+        if not config_path.exists():
+            self.log_ai(f"⚠️ config.json not found: {config_path}\n")
+            return
+
+        try:
+            import json as _json
+
+            with open(str(config_path)) as f:
+                config = _json.load(f)
+        except Exception as e:
+            self.log_ai(f"⚠️ Failed to read config.json: {e}\n")
+            return
+
+        # Policy type
+        policy_type = config.get("type")
+        if not policy_type:
+            policy_type = config.get("policy", {}).get("type")
+        if not policy_type:
+            train_cfg_path = pm / "train_config.json"
+            if train_cfg_path.exists():
+                try:
+                    with open(str(train_cfg_path)) as f:
+                        train_cfg = _json.load(f)
+                    policy_type = train_cfg.get("policy", {}).get("type")
+                except Exception:
+                    pass
+        if not policy_type:
+            policy_type = "?"
+
+        # Action dim from output_features
+        action_dim = None
+        output_feats = config.get("output_features", {})
+        action_feat = output_feats.get("action", {})
+        action_shape = action_feat.get("shape", [])
+        if action_shape:
+            action_dim = action_shape[0] if len(action_shape) > 0 else action_shape
+
+        # State dim from input_features
+        state_dim = None
+        input_feats = config.get("input_features", {})
+        state_feat = input_feats.get("observation.state", {})
+        state_shape = state_feat.get("shape", [])
+        if state_shape:
+            state_dim = state_shape[0] if len(state_shape) > 0 else state_shape
+
+        # Camera keys from input_features
+        cameras = [
+            k.replace("observation.images.", "")
+            for k in input_feats
+            if k.startswith("observation.images.")
+        ]
+
+        if action_dim is None:
+            self.log_ai(
+                "Checkpoint inspect: action dim not found (checked output_features.action.shape)\n"
+            )
+            action_dim = "?"
+        if state_dim is None:
+            state_dim = "?"
+
+        self.log_ai(
+            f"Checkpoint: {ckpt_name}\n"
+            f"Policy: {policy_type}\n"
+            f"Step: {step}\n"
+            f"Action dim: {action_dim}\n"
+            f"State dim: {state_dim}\n"
+            f"Cameras: {', '.join(cameras) if cameras else '?'}\n"
+            f"Status: Valid\n"
+        )
+
+    def live_print_test(self):
+        ckpt = self.ckpt_path_var.get()
+        if not ckpt or not getattr(self, "_ckpt_valid", False):
+            return
+        compatible, reason, cam_map = self._check_offline_compatibility()
+        if not compatible:
+            self.log_ai(f"Live Print-Only: incompatible — {reason}\n")
+            return
+        self._update_training_progress_display("Live Print-Only: capturing state...")
+        self.btn_live_print.configure(state="disabled")
+        import threading as _thr
+
+        thr = _thr.Thread(
+            target=self._run_live_print, args=(ckpt, cam_map), daemon=True
+        )
+        thr.start()
+
+    def _run_live_print(self, ckpt_path, cam_map):
+        try:
+            self._live_test_finalized = False
+            project_root = Path(__file__).resolve().parent.parent
+            wsl_script = self._to_wsl_path(
+                str(project_root / "scripts" / "run_live_inference.py")
+            )
+            wsl_ckpt = self._to_wsl_path(ckpt_path)
+            ds_path = self.dataset_path_var.get()
+            wsl_ds = self._to_wsl_path(ds_path) if ds_path else ""
+            venv = "/home/pavlo/telerobot-venv/bin/python"
+
+            # Detect camera mode
+            bridge_mode = getattr(self, "camera_bridge_var", None)
+            is_bridge = bridge_mode.get() if bridge_mode else False
+            camera_mode = "windows_bridge" if is_bridge else "direct_wsl"
+
+            if is_bridge:
+                # Bridge mode: collect MJPEG URLs
+                camera_config = {}
+                ports = getattr(self, "camera_bridge_ports", {})
+                tokens = getattr(self, "camera_bridge_tokens", {})
+                for role, port in ports.items():
+                    token = tokens.get(role, "")
+                    if token:
+                        camera_config[role] = (
+                            f"http://127.0.0.1:{port}/video.mjpg?token={token}"
+                        )
+                camera_config_json = json.dumps(camera_config)
+                extra_args = [
+                    "--camera-mode",
+                    camera_mode,
+                    "--bridge-cams",
+                    camera_config_json,
+                ]
+            else:
+                # Direct WSL: pass camera indices/roles from runtime settings
+                import yaml
+
+                camera_config = {}
+                try:
+                    settings_path = project_root / "runtime_settings.yaml"
+                    if settings_path.exists():
+                        with open(str(settings_path)) as f:
+                            rt = yaml.safe_load(f)
+                        cameras = rt.get("cameras", {})
+                        for role, cfg in cameras.items():
+                            if isinstance(cfg, dict) and "index" in cfg:
+                                camera_config[role] = cfg["index"]
+                except Exception:
+                    pass
+                # Fallback: try to read from camera role assignment
+                if not camera_config:
+                    # Use known role indices from camera setup
+                    for role in ["right_wrist", "overhead"]:
+                        idx = getattr(self, f"camera_{role}_index", None)
+                        if idx is not None:
+                            camera_config[role] = idx
+                # If still empty, try detecting from bridge setup (which stores roles)
+                if not camera_config:
+                    roles = getattr(self, "camera_bridge_roles", {})
+                    for role, info in roles.items():
+                        camera_config[role] = info.get("index", 0)
+                camera_config_json = json.dumps(camera_config)
+                extra_args = [
+                    "--camera-mode",
+                    camera_mode,
+                    "--wsl-cameras",
+                    camera_config_json,
+                ]
+
+            argv = [
+                "wsl.exe",
+                venv,
+                wsl_script,
+                wsl_ckpt,
+                wsl_ds,
+                "--cam-map",
+                json.dumps(cam_map or {}),
+                *extra_args,
+            ]
+
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+
+            # Read stderr in parallel
+            stderr_lines = []
+            import threading as _thr
+
+            def _read_stderr():
+                for line in iter(proc.stderr.readline, ""):
+                    if line:
+                        stderr_lines.append(line)
+
+            stderr_thread = _thr.Thread(target=_read_stderr, daemon=True)
+            stderr_thread.start()
+
+            # Read stdout (progress only, don't parse JSON until process exits)
+            stdout_lines = []
+            for line in iter(proc.stdout.readline, ""):
+                if not line:
+                    break
+                stdout_lines.append(line)
+                stripped = line.strip()
+                if stripped.startswith("[progress]"):
+                    msg = stripped.replace("[progress] ", "")
+                    if not getattr(self, "_live_test_finalized", False):
+                        self.after(
+                            0, lambda m=msg: self._update_training_progress_display(m)
+                        )
+
+            proc.wait(timeout=120)
+            stderr_thread.join(timeout=5)
+            full_stdout = "".join(stdout_lines)
+            full_stderr = "".join(stderr_lines)
+
+            if proc.returncode != 0:
+                err = full_stderr.strip() or full_stdout.strip()[-300:]
+                self.after(
+                    0,
+                    lambda: self.log_ai(
+                        f"Live Print-Only: FAIL (exit {proc.returncode})\n"
+                        f"Command: {' '.join(argv)}\n"
+                        f"Error: {err[:500]}\n"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self._update_training_progress_display(
+                        "Live Print-Only: FAIL"
+                    ),
+                )
+                self.after(0, lambda: self.btn_live_print.configure(state="normal"))
+                return
+
+            # Parse JSON from markers
+            start = full_stdout.find("__LIVE_JSON_START__")
+            end = full_stdout.find("__LIVE_JSON_END__")
+            if start == -1 or end == -1:
+                last = "\n".join(full_stdout.splitlines()[-20:])
+                self.after(
+                    0,
+                    lambda: self.log_ai(
+                        f"Live Print-Only: no JSON result. Last 20 lines:\n{last[:1000]}\n"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self._update_training_progress_display(
+                        "Live Print-Only: no result"
+                    ),
+                )
+                self.after(0, lambda: self.btn_live_print.configure(state="normal"))
+                return
+
+            data = json.loads(full_stdout[start + len("__LIVE_JSON_START__") : end])
+            self._live_test_finalized = True
+            self.after(0, lambda d=data: self._show_live_print_result(d))
+
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.after(0, lambda: self.log_ai("Live Print-Only: timed out\n"))
+            self.after(0, lambda: self.btn_live_print.configure(state="normal"))
+        except Exception as e:
+            self.after(0, lambda: self.log_ai(f"Live Print-Only error: {str(e)}\n"))
+            self.after(0, lambda: self.btn_live_print.configure(state="normal"))
+
+    def _show_live_print_result(self, data):
+        passed = data.get("passed", False)
+        action = data.get("action_raw", [])
+        joints = data.get("joint_names", [])
+        error = data.get("error", "")
+        tb = data.get("traceback", "")
+        etype = data.get("exception_type", "")
+
+        lines = [f"Live Print-Only: {'PASS' if passed else 'FAIL'}"]
+        if joints and action:
+            for name, val in zip(joints, action):
+                lines.append(f"  {name}: {val:.4f}")
+        lines.append(f"  All finite: {data.get('all_finite', False)}")
+        if data.get("camera_shapes"):
+            lines.append(f"  Cameras: {data['camera_shapes']}")
+
+        if error:
+            lines.append(f"  Exception: {etype}: {error}")
+            if tb:
+                # Show last 20 lines of traceback
+                tb_lines = tb.strip().split("\n")[-20:]
+                lines.append(f"  Traceback (last 20 lines):")
+                for tl in tb_lines:
+                    lines.append(f"    {tl}")
+
+        self.log_ai("\n".join(lines) + "\n")
+
+        if passed:
+            self._live_print_passed = True
+        self.btn_live_print.configure(state="normal")
+        self.update_ai_button_states()
+
+    def gripper_only_test(self):
+        if not getattr(self, "_live_print_passed", False):
+            self.log_ai("Gripper-Only: Live Print-Only must pass first.\n")
+            return
+        from tkinter import messagebox
+
+        ok = messagebox.askyesno(
+            "Gripper-Only Test",
+            "Send ONE clamped gripper command.\nArm joints held at current positions.\n\nProceed?",
+        )
+        if not ok:
+            return
+        self._update_training_progress_display("Gripper-Only: sending...")
+        self.btn_gripper_only.configure(state="disabled")
+        import threading as _thr
+
+        thr = _thr.Thread(target=self._run_gripper_test, daemon=True)
+        thr.start()
+
+    def _run_gripper_test(self):
+        try:
+            project_root = Path(__file__).resolve().parent.parent
+            wsl_script = self._to_wsl_path(
+                str(project_root / "scripts" / "run_gripper_test.py")
+            )
+            venv = "/home/pavlo/telerobot-venv/bin/python"
+            ckpt = self.ckpt_path_var.get()
+            wsl_ckpt = self._to_wsl_path(ckpt)
+            ds_path = self.dataset_path_var.get()
+            wsl_ds = self._to_wsl_path(ds_path) if ds_path else ""
+            max_delta = getattr(self, "gripper_delta_var", None)
+            max_delta_val = max_delta.get() if max_delta else "10"
+
+            # Camera mode detection
+            bridge_mode = getattr(self, "camera_bridge_var", None)
+            is_bridge = bridge_mode.get() if bridge_mode else False
+            camera_mode = "windows_bridge" if is_bridge else "direct_wsl"
+            extra_args = ["--camera-mode", camera_mode, "--max-delta", max_delta_val]
+
+            proc = subprocess.Popen(
+                ["wsl.exe", venv, wsl_script, wsl_ckpt, wsl_ds, *extra_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            out = proc.stdout.read()
+            proc.wait()
+            full = out.strip()
+
+            # Parse result
+            start = full.find("__GRIPPER_JSON_START__")
+            end = full.find("__GRIPPER_JSON_END__")
+            if start != -1 and end != -1:
+                data = json.loads(full[start + len("__GRIPPER_JSON_START__") : end])
+                passed = data.get("passed", False)
+                lines = [f"Gripper-Only: {'PASS' if passed else 'FAIL'}"]
+                lines.append(f"  Before: {data.get('gripper_before', '?')}")
+                lines.append(f"  Target: {data.get('gripper_target', '?')}")
+                lines.append(f"  After:  {data.get('gripper_after', '?')}")
+                lines.append(f"  Delta:  {data.get('gripper_delta', '?')}")
+                lines.append(f"  Arm drift: {data.get('max_arm_drift', '?')}")
+                lines.append(f"  Commands: {data.get('motor_commands_sent', 0)}")
+                self.after(0, lambda: self.log_ai("\n".join(lines) + "\n"))
+            else:
+                self.after(
+                    0,
+                    lambda: self.log_ai(
+                        f"Gripper-Only: no result. Output: {full[:300]}\n"
+                    ),
+                )
+
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+            self.after(0, self.update_ai_button_states)
+        except Exception as e:
+            self.after(0, lambda: self.log_ai(f"Gripper-Only error: {str(e)}\n"))
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+
+    def _check_offline_compatibility(self):
+        """Compare checkpoint requirements against dataset metadata.
+        Returns (compatible: bool, reason: str, camera_map: dict or None)."""
+        ckpt = self.ckpt_path_var.get()
+        if not ckpt or not getattr(self, "_ckpt_valid", False):
+            return False, "Checkpoint not valid", None
+
+        ckpt_win = self._to_windows_path(ckpt) if ckpt.startswith("/") else ckpt
+        ckpt_path = Path(ckpt_win)
+        if ckpt_path.name == "pretrained_model":
+            ckpt_path = ckpt_path.parent
+        config_path = ckpt_path / "pretrained_model" / "config.json"
+        if not config_path.exists():
+            return False, "Checkpoint config.json missing", None
+
+        try:
+            import json as _json
+
+            with open(str(config_path)) as f:
+                config = _json.load(f)
+        except Exception:
+            return False, "Failed to read checkpoint config", None
+
+        # Checkpoint requirements
+        ckpt_cameras = set(
+            k.replace("observation.images.", "")
+            for k in config.get("input_features", {})
+            if k.startswith("observation.images.")
+        )
+        output_feats = config.get("output_features", {})
+        action_shape = output_feats.get("action", {}).get("shape", [])
+        ckpt_action_dim = action_shape[0] if action_shape else None
+
+        # Dataset metadata (from quick validation or info.json)
+        ds_path = self.dataset_path_var.get()
+        if not ds_path or getattr(self, "_dataset_validation_state", "") != "valid":
+            return False, "Dataset not validated", None
+
+        # Read dataset info.json
+        ds_wsl = self._to_wsl_path(ds_path)
+        info_path = ds_wsl.rstrip("/") + "/meta/info.json"
+        try:
+            result = subprocess.run(
+                ["wsl.exe", "cat", info_path],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if result.returncode != 0:
+                return False, "Failed to read dataset info.json", None
+            ds_info = _json.loads(result.stdout)
+        except Exception:
+            return False, "Failed to parse dataset info.json", None
+
+        ds_features = ds_info.get("features", {})
+        ds_cameras = set(
+            k.replace("observation.images.", "")
+            for k in ds_features
+            if k.startswith("observation.images.")
+        )
+        ds_action_shape = ds_features.get("action", {}).get("shape", [])
+        ds_state_shape = ds_features.get("observation.state", {}).get("shape", [])
+
+        # Check action dim
+        ds_action_dim = ds_action_shape[0] if ds_action_shape else None
+        if (
+            ckpt_action_dim is not None
+            and ds_action_dim is not None
+            and ckpt_action_dim != ds_action_dim
+        ):
+            return (
+                False,
+                f"Action dim mismatch: checkpoint {ckpt_action_dim} vs dataset {ds_action_dim}",
+                None,
+            )
+
+        # Check cameras
+        if ckpt_cameras == ds_cameras:
+            return True, "Compatible", None
+
+        # Try known mapping: right_wrist -> wrist
+        known_map = {"right_wrist": "wrist"}
+        mapped_ckpt = set(known_map.get(c, c) for c in ckpt_cameras)
+        if mapped_ckpt == ds_cameras:
+            return (
+                True,
+                f"Compatible with camera mapping: right_wrist -> wrist",
+                known_map,
+            )
+
+        # Mismatch
+        missing = ckpt_cameras - ds_cameras
+        extra = ds_cameras - ckpt_cameras
+        parts = []
+        if missing:
+            parts.append(f"checkpoint needs {missing}")
+        if extra:
+            parts.append(f"dataset has extra {extra}")
+        return False, "Camera mismatch: " + ", ".join(parts), None
+
+    def test_offline(self):
+        ckpt = self.ckpt_path_var.get()
+        ds_path = self.dataset_path_var.get()
+        if not ckpt or not ds_path:
+            self.log_ai("⚠️ Select checkpoint and dataset first.\n")
+            return
+        if not getattr(self, "_ckpt_valid", False):
+            self.log_ai("⚠️ Checkpoint not valid.\n")
+            return
+        compatible, reason, camera_map = self._check_offline_compatibility()
+        if not compatible:
+            self.log_ai(f"⚠️ Checkpoint/Dataset Status: Incompatible — {reason}\n")
+            return
+        if camera_map:
+            self.log_ai(f"Compatible with camera mapping: {camera_map}\n")
+        # Show preparing immediately (synchronous, before thread)
+        self._update_training_progress_display("Offline test: preparing...")
+        # Disable button
+        if hasattr(self, "btn_test_offline") and self.btn_test_offline:
+            self.btn_test_offline.configure(state="disabled")
+        import threading as _thr
+
+        thr = _thr.Thread(
+            target=self._run_offline_test, args=(ckpt, ds_path), daemon=True
+        )
+        thr.start()
+
+    def _run_offline_test(self, ckpt_path, ds_path):
+        try:
+            project_root = Path(__file__).resolve().parent.parent
+            script = str(project_root / "scripts" / "run_offline_inference.py")
+            wsl_script = self._to_wsl_path(script)
+            wsl_ckpt = self._to_wsl_path(ckpt_path)
+            wsl_ds = self._to_wsl_path(ds_path)
+            venv = "/home/pavlo/telerobot-venv/bin/python"
+
+            argv = ["wsl.exe", venv, wsl_script, wsl_ckpt, wsl_ds, "--samples", "200"]
+
+            # Preflight: verify checkpoint exists in WSL
+            for check_path, label in [
+                (wsl_ckpt, "checkpoint dir"),
+                (f"{wsl_ckpt}/pretrained_model/config.json", "config.json"),
+                (f"{wsl_ckpt}/pretrained_model/model.safetensors", "model.safetensors"),
+            ]:
+                chk = subprocess.run(
+                    [
+                        "wsl.exe",
+                        "test",
+                        "-f"
+                        if label.endswith(".json") or label.endswith(".safetensors")
+                        else "-d",
+                        check_path,
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if chk.returncode != 0:
+                    self.after(
+                        0,
+                        lambda l=label, p=check_path: self.log_ai(
+                            f"Offline test: {l} not found in WSL: {p}\n"
+                        ),
+                    )
+                    self.after(
+                        0,
+                        lambda: self._update_training_progress_display(
+                            "Offline test: FAIL — checkpoint not found in WSL"
+                        ),
+                    )
+                    self.after(
+                        0,
+                        lambda: (
+                            self.btn_test_offline.configure(state="normal")
+                            if hasattr(self, "btn_test_offline")
+                            and self.btn_test_offline
+                            else None
+                        ),
+                    )
+                    return
+
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            # Read stdout and stderr fully
+            stdout_lines = []
+            stderr_lines = []
+            import threading as _thr
+
+            def _read_stderr():
+                for line in iter(proc.stderr.readline, ""):
+                    if line:
+                        stderr_lines.append(line)
+
+            stderr_thread = _thr.Thread(target=_read_stderr, daemon=True)
+            stderr_thread.start()
+
+            for line in iter(proc.stdout.readline, ""):
+                if not line:
+                    break
+                stdout_lines.append(line)
+                stripped = line.strip()
+                if stripped.startswith("[progress]"):
+                    msg = stripped.replace("[progress] stage=", "Offline test: ")
+                    self.after(
+                        0, lambda m=msg: self._update_training_progress_display(m)
+                    )
+
+            proc.wait(timeout=300)
+            stderr_thread.join(timeout=5)
+            returncode = proc.returncode
+
+            full_stdout = "".join(stdout_lines)
+            full_stderr = "".join(stderr_lines)
+
+            if returncode != 0:
+                err_msg = (
+                    full_stderr.strip() or full_stdout.strip()[-200:]
+                    if full_stdout.strip()
+                    else "(no output)"
+                )
+                self.after(
+                    0,
+                    lambda: self.log_ai(
+                        f"Offline test: FAIL (exit {returncode})\n"
+                        f"Command: {' '.join(argv)}\n"
+                        f"Stderr: {err_msg[:500]}\n"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self._update_training_progress_display(
+                        "Offline test: FAIL"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: (
+                        self.btn_test_offline.configure(state="normal")
+                        if hasattr(self, "btn_test_offline") and self.btn_test_offline
+                        else None
+                    ),
+                )
+                return
+
+            # Parse JSON from markers
+            start = full_stdout.find("__VALIDATION_JSON_START__")
+            end = full_stdout.find("__VALIDATION_JSON_END__")
+            if start == -1 or end == -1:
+                last_lines = "\n".join(full_stdout.splitlines()[-20:])
+                self.after(
+                    0,
+                    lambda: self.log_ai(
+                        f"Offline test: report parsing failed\n"
+                        f"Last 20 stdout lines:\n{last_lines[:1000]}\n"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self._update_training_progress_display(
+                        "Offline test: report parsing failed"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: (
+                        self.btn_test_offline.configure(state="normal")
+                        if hasattr(self, "btn_test_offline") and self.btn_test_offline
+                        else None
+                    ),
+                )
+                return
+
+            data = json.loads(
+                full_stdout[start + len("__VALIDATION_JSON_START__") : end]
+            )
+            passed = data.get("passed", False)
+            samples = data.get("samples_checked", "?")
+            avg_ms = round(data.get("avg_inference_time_s", 0) * 1000, 1)
+            shape = data.get("output_shape", [])
+
+            result_line = (
+                f"Offline test: {'PASS' if passed else 'FAIL'} — "
+                f"{samples} samples, "
+                f"{avg_ms} ms avg, "
+                f"output {shape}"
+            )
+            self.after(0, lambda: self.log_ai(f"{result_line}\n"))
+            self.after(
+                0, lambda r=result_line: self._update_training_progress_display(r)
+            )
+            self.after(
+                0,
+                lambda: (
+                    self.btn_test_offline.configure(state="normal")
+                    if hasattr(self, "btn_test_offline") and self.btn_test_offline
+                    else None
+                ),
+            )
+
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.after(0, lambda: self.log_ai("Offline test: timed out\n"))
+            self.after(
+                0,
+                lambda: self._update_training_progress_display(
+                    "Offline test: timed out"
+                ),
+            )
+            self.after(
+                0,
+                lambda: (
+                    self.btn_test_offline.configure(state="normal")
+                    if hasattr(self, "btn_test_offline") and self.btn_test_offline
+                    else None
+                ),
+            )
+        except Exception as e:
+            self.after(
+                0, lambda err=str(e): self.log_ai(f"Offline test error: {err}\n")
+            )
+            self.after(
+                0, lambda: self._update_training_progress_display("Offline test: error")
+            )
+            self.after(
+                0,
+                lambda: (
+                    self.btn_test_offline.configure(state="normal")
+                    if hasattr(self, "btn_test_offline") and self.btn_test_offline
+                    else None
+                ),
+            )
+
     def update_ai_button_states(self, training_active=False):
-        ds_text = self.ds_status_label.cget("text")
-        ds_valid = "Dataset Status: Valid" in ds_text
+        ds_valid = (
+            getattr(self, "_dataset_validation_state", "not_validated") == "valid"
+        )
         ckpt_text = self.ckpt_status_label.cget("text")
         ckpt_ok = "Selected" in ckpt_text
-        train_running = (
-            getattr(self, "_train_process", None) is not None
-            and self._train_process.poll() is None
+        train_running = getattr(self, "_train_process", None) is not None and (
+            self._train_process == "starting"
+            or (
+                hasattr(self._train_process, "poll")
+                and self._train_process.poll() is None
+            )
         )
 
         self.btn_train_policy.configure(
@@ -2231,9 +3211,23 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_stop_training.configure(
             state="normal" if train_running else "disabled"
         )
-        self.btn_live_print.configure(
-            state="disabled" if train_running else ("normal" if ckpt_ok else "disabled")
-        )
+        # Live Print-Only: valid checkpoint + compatible dataset
+        ckpt_valid = getattr(self, "_ckpt_valid", False)
+        live_ok = ckpt_valid and ds_valid
+        self.btn_live_print.configure(state="normal" if live_ok else "disabled")
+        # Gripper-Only: requires Live Print pass in current session
+        gripper_ok = getattr(self, "_live_print_passed", False)
+        self.btn_gripper_only.configure(state="normal" if gripper_ok else "disabled")
+
+        # Inspect + Test Offline buttons
+        if hasattr(self, "btn_inspect_ckpt"):
+            self.btn_inspect_ckpt.configure(
+                state="normal" if ckpt_valid else "disabled"
+            )
+        if hasattr(self, "btn_test_offline"):
+            self.btn_test_offline.configure(
+                state="normal" if ckpt_valid and ds_valid else "disabled"
+            )
         # Disable Validate during validation run
         validating = (
             self._validate_thread is not None and self._validate_thread.is_alive()
@@ -2242,11 +3236,29 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled" if validating else "normal"
         )
 
-        self.btn_gripper_only.configure(state="disabled")
+        # Open Output Folder: enabled if checkpoint dir exists (WSL check)
+        if hasattr(self, "btn_open_output"):
+            try:
+                if hasattr(self, "_actual_output_dir") and self._actual_output_dir:
+                    result = subprocess.run(
+                        ["wsl.exe", "test", "-d", self._actual_output_dir],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=subprocess.CREATE_NO_WINDOW
+                        if sys.platform == "win32"
+                        else 0,
+                    )
+                    if result.returncode == 0:
+                        self.btn_open_output.configure(state="normal")
+                    else:
+                        self.btn_open_output.configure(state="disabled")
+                else:
+                    self.btn_open_output.configure(state="disabled")
+            except Exception:
+                self.btn_open_output.configure(state="disabled")
 
     def start_training(self):
-        ds_text = self.ds_status_label.cget("text")
-        if "Dataset Status: Valid" not in ds_text:
+        if getattr(self, "_dataset_validation_state", "not_validated") != "valid":
             self.train_progress_label.configure(
                 text="Training: dataset not validated", text_color="red"
             )
@@ -2274,20 +3286,52 @@ class TelerobotLauncher(ctk.CTk):
             output_name = "telerobot_training_run"
         output_dir = f"/home/pavlo/telerobot_outputs/train/{output_name}"
         log_dir = "/home/pavlo/telerobot_outputs/train/logs"
+
+        # Check if output dir already exists — append timestamp if so
+        import datetime
+
+        check = subprocess.run(
+            ["wsl", "test", "-d", output_dir],
+            capture_output=True,
+            timeout=10,
+        )
+        if check.returncode == 0:
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_name = f"{output_name}_{ts}"
+            output_dir = f"/home/pavlo/telerobot_outputs/train/{output_name}"
+            self.log_to_terminal(
+                f"⚠️ Output folder already exists; using {output_dir}\n"
+            )
+            self.train_output_var.set(output_name)  # Update UI
+        self._actual_output_dir = output_dir  # Store for Open Output Folder
+
         log_path = f"{log_dir}/{output_name}.log"
 
         # Build dataset root path
         ds_raw = self.dataset_path_var.get()
         ds_path = self._to_wsl_path(ds_raw)
+        if not ds_path:
+            self.train_progress_label.configure(
+                text="Training: no dataset selected", text_color="red"
+            )
+            return
 
         self.train_progress_label.configure(
             text=f"Training: starting ({steps} steps)...", text_color="white"
         )
+        self._training_finalized = False
+        self._train_stop_requested = False
+        self._train_step = 0
+        self._train_total = steps
+        self._train_loss = None
+        self._train_sps = None
+        text = f"Preparing training — 0 / {steps} — Loss: waiting..."
+        self._update_training_progress_display(text)
+        # Mark as starting (sentinel) so Stop is enabled immediately
+        self._train_process = "starting"
         self.update_ai_button_states(training_active=True)
 
         import threading as _thr
-
-        self._train_process = None
 
         def _run():
             import subprocess as _sp
@@ -2298,7 +3342,7 @@ class TelerobotLauncher(ctk.CTk):
                 "-c",
                 f"source ~/telerobot-venv/bin/activate && "
                 f"cd /mnt/c/Users/pavlo/Desktop/telerobot-fork && "
-                f"mkdir -p {output_dir} {log_dir} && "
+                f"mkdir -p {log_dir} && "
                 f"python /home/pavlo/telerobot-venv/lib/python3.12/site-packages/lerobot/scripts/lerobot_train.py "
                 f"--policy.type=diffusion "
                 f"--policy.push_to_hub=false "
@@ -2319,38 +3363,137 @@ class TelerobotLauncher(ctk.CTk):
                     stdout=_sp.PIPE,
                     stderr=_sp.STDOUT,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
+                    creationflags=_sp.CREATE_NO_WINDOW,
                 )
                 self._train_process = proc
-                for line in iter(proc.stdout.readline, ""):
-                    if not line:
+                read_errors = 0
+                for raw_line in iter(proc.stdout.readline, ""):
+                    if not raw_line:
                         break
-                    self.terminal.after(0, self._parse_train_line, line)
-                    self.terminal.after(0, self.log_to_terminal, line)
+                    # Split on both \r and \n for tqdm progress lines
+                    for line in raw_line.replace("\r", "\n").split("\n"):
+                        if not line.strip():
+                            continue
+                        try:
+                            self.terminal.after(0, self._parse_train_line, line)
+                        except Exception:
+                            read_errors += 1
                 proc.wait()
-            except Exception:
-                pass
+            except Exception as e:
+                # Process launch/setup failure only
+                self.terminal.after(
+                    0,
+                    lambda err=str(e): self.train_progress_label.configure(
+                        text=f"Training: failed to start ({err[:60]})", text_color="red"
+                    ),
+                )
+                self.terminal.after(0, self.update_ai_button_states)
+                self._finalize_training_progress(
+                    f"Training failed — {str(e)[:60]}",
+                    output_path=None,
+                )
+                return
             self._train_process = None
-            self.terminal.after(
-                0,
-                lambda: self.train_progress_label.configure(
-                    text="Training: completed"
-                    if proc and proc.returncode == 0
-                    else "Training: stopped/error",
-                    text_color="#3a8e8e" if proc and proc.returncode == 0 else "red",
-                ),
+            stopped = bool(getattr(self, "_train_stop_requested", False))
+            loss_s = (
+                f" — Loss: {self._train_loss:.3f}"
+                if self._train_loss is not None
+                else ""
             )
-            self.terminal.after(0, self.update_ai_button_states)
-            # Enable Open Output Folder if checkpoint exists
-            ckpt_check = Path(output_dir) / "checkpoints" / "last"
-            if ckpt_check.exists():
-                self.btn_open_output.configure(state="normal")
+
+            # stop_training() already wrote the permanent stopped line.
+            if stopped:
+                self.after(0, self.update_ai_button_states)
+                return
+
+            success = (
+                proc.returncode == 0
+                and self._train_total > 0
+                and self._train_step >= self._train_total
+            )
+            if success:
+                final_text = (
+                    f"Training completed 🎉 {self._train_step} / "
+                    f"{self._train_total}{loss_s}"
+                )
+                self._finalize_training_progress(
+                    final_text, output_path=self._actual_output_dir
+                )
+                # Auto-select checkpoint after successful training
+                if hasattr(self, "_actual_output_dir") and self._actual_output_dir:
+                    from pathlib import Path as _P
+
+                    win_dir = (
+                        self._to_windows_path(self._actual_output_dir)
+                        if self._actual_output_dir.startswith("/")
+                        else self._actual_output_dir
+                    )
+                    checkpoints_dir = _P(win_dir) / "checkpoints"
+                    if checkpoints_dir.exists():
+                        last_ckpt = checkpoints_dir / "last"
+                        if (
+                            last_ckpt.exists()
+                            and (
+                                last_ckpt / "pretrained_model" / "config.json"
+                            ).exists()
+                        ):
+                            self.ckpt_path_var.set(str(last_ckpt.resolve()))
+                        else:
+                            import re as _re
+
+                            ckpt_dirs = sorted(
+                                [
+                                    d
+                                    for d in checkpoints_dir.iterdir()
+                                    if d.is_dir() and _re.match(r"\d+", d.name)
+                                ],
+                                key=lambda d: int(d.name),
+                                reverse=True,
+                            )
+                            if ckpt_dirs:
+                                self.ckpt_path_var.set(str(ckpt_dirs[0].resolve()))
+                        self.inspect_checkpoint_basic()
+            else:
+                final_text = (
+                    f"Training failed/incomplete — {self._train_step} / "
+                    f"{self._train_total}{loss_s}"
+                )
+                self._finalize_training_progress(final_text, output_path=None)
+
+            self.after(0, self.update_ai_button_states)
+            if success:
+                try:
+                    result = _sp.run(
+                        ["wsl.exe", "test", "-d", self._actual_output_dir],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=_sp.CREATE_NO_WINDOW,
+                    )
+                    if result.returncode == 0:
+                        self.after(
+                            0,
+                            lambda: self.btn_open_output.configure(state="normal"),
+                        )
+                except Exception:
+                    pass
 
         thr = _thr.Thread(target=_run, daemon=True)
         thr.start()
 
     def stop_training(self):
         proc = getattr(self, "_train_process", None)
+        self._train_stop_requested = True
+        if proc == "starting":
+            # Training hasn't launched yet, nothing to kill
+            self._train_process = None
+            self.train_progress_label.configure(
+                text="Training: stopped", text_color="gray"
+            )
+            self.update_ai_button_states()
+            return
         if proc is not None and proc.poll() is None:
             import subprocess as _sp
 
@@ -2361,6 +3504,15 @@ class TelerobotLauncher(ctk.CTk):
             self.train_progress_label.configure(
                 text="Training: stopped", text_color="gray"
             )
+            step = getattr(self, "_train_step", "?")
+            total = getattr(self, "_train_total", "?")
+            loss = getattr(self, "_train_loss", None)
+            loss_s = f" — Loss: {loss:.3f}" if loss is not None else ""
+            self._finalize_training_progress(
+                f"Training stopped — {step} / {total}{loss_s}",
+                output_path=None,
+            )
+            self.btn_open_output.configure(state="disabled")
         else:
             self.train_progress_label.configure(
                 text="Training: no active process", text_color="gray"
@@ -2369,52 +3521,107 @@ class TelerobotLauncher(ctk.CTk):
         self.update_ai_button_states()
 
     def _parse_train_line(self, line):
-        # Parse progress lines for step/loss
-        if "step:" in line and "loss:" in line:
-            try:
-                parts = line.split()
-                for i, p in enumerate(parts):
-                    if p.startswith("step:"):
-                        step_str = p.split(":")[1]
-                    if p.startswith("loss:"):
-                        loss_str = p.split(":")[1]
-                text = f"Training: step {step_str}/{steps_str if 'steps_str' in dir() else '?'} loss={loss_str}"
-                self.train_progress_label.configure(text=text, text_color="white")
-            except Exception:
-                pass
-        elif "Training:" in line and "%" in line and "step/s" in line:
-            # Progress bar line
-            try:
-                import re
+        """Parse training output. Update progress labels only. No textbox output."""
+        if getattr(self, "_training_finalized", False):
+            return
+        stripped = line.strip()
+        if not stripped:
+            return
+        import re
 
-                m = re.search(r"(\d+)/(\d+)", line)
-                if m:
-                    step_s, total_s = m.group(1), m.group(2)
-                    self.train_progress_label.configure(
-                        text=f"Training: {step_s}/{total_s}", text_color="white"
-                    )
-            except Exception:
-                pass
-        elif "Checkpoint" in line and "policy" in line.lower():
-            self.train_progress_label.configure(
-                text=self.train_progress_label.cget("text") + " [checkpoint saved]",
-                text_color="white",
+        if not hasattr(self, "_train_step"):
+            self._train_step = 0
+        if not hasattr(self, "_train_total"):
+            self._train_total = 0
+        if not hasattr(self, "_train_loss"):
+            self._train_loss = None
+        if not hasattr(self, "_train_sps"):
+            self._train_sps = None
+
+        # Check ALL patterns — don't return after first match
+        # Loss parsing: extract and store, update display if we have step
+        if "loss:" in stripped.lower():
+            m_step = re.search(r"step:\s*(\d+)", stripped, re.IGNORECASE)
+            m_loss = re.search(r"loss:\s*([\d.]+)", stripped, re.IGNORECASE)
+            if m_loss:
+                self._train_loss = float(m_loss.group(1))
+            if m_step:
+                self._train_step = int(m_step.group(1))
+            loss_str = (
+                f"Loss: {self._train_loss:.3f}"
+                if self._train_loss is not None
+                else "Loss: waiting..."
             )
+            text = f"Training: {self._train_step} / {self._train_total} — {loss_str}"
+            self._update_training_progress_display(text)
+
+        # Saving checkpoint
+        if "saving checkpoint" in stripped.lower():
+            m = re.search(r"checkpoint\s*(\d+)", stripped, re.IGNORECASE)
+            ckpt = m.group(1) if m else "?"
+            loss_str = (
+                f" — Loss: {self._train_loss:.3f}"
+                if self._train_loss is not None
+                else ""
+            )
+            text = f"Saving checkpoint {ckpt}{loss_str}"
+            self._update_training_progress_display(text)
+
+        # tqdm progress (always parse, don't return if loss was also found)
+        if "%" in stripped and "|" in stripped:
+            m_step = re.search(r"(\d+)/(\d+)", stripped)
+            m_pct = re.search(r"(\d+)%", stripped)
+            m_sps = re.search(r"([\d.]+)step/s", stripped)
+            if m_step:
+                self._train_step = int(m_step.group(1))
+                self._train_total = int(m_step.group(2))
+                pct = m_pct.group(1) if m_pct else "?"
+                if m_sps:
+                    self._train_sps = m_sps.group(1)
+                loss_str = (
+                    f"Loss: {self._train_loss:.3f}"
+                    if self._train_loss is not None
+                    else "Loss: waiting..."
+                )
+                sps_str = f" — {self._train_sps} steps/s" if self._train_sps else ""
+                text = f"Training: {self._train_step} / {self._train_total} — {pct}%{sps_str} — {loss_str}"
+                self._update_training_progress_display(text)
 
     def open_training_output_folder(self):
         """Open the training output folder in Windows Explorer via WSL."""
-        output_name = self.train_output_var.get().strip()
-        if not output_name:
-            return
-        wsl_path = f"/home/pavlo/telerobot_outputs/train/{output_name}"
+        # Prefer stored actual path (may have timestamp appended)
+        wsl_path = getattr(self, "_actual_output_dir", None)
+        if not wsl_path:
+            output_name = self.train_output_var.get().strip()
+            if not output_name:
+                return
+            wsl_path = f"/home/pavlo/telerobot_outputs/train/{output_name}"
         self.log_to_terminal(f"📂 Opening training output via WSL: {wsl_path}\n")
         try:
             subprocess.run(
-                ["wsl", "bash", "-lc", f'cd "{wsl_path}" && explorer.exe .'],
+                ["wsl.exe", "bash", "-lc", f'cd "{wsl_path}" && explorer.exe .'],
                 timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW
+                if sys.platform == "win32"
+                else 0,
             )
         except Exception as e:
             self.log_to_terminal(f"⚠️ Could not open training output: {e}\n")
+
+    def open_training_logs(self):
+        """Open the training logs folder via WSL explorer."""
+        wsl_path = "/home/pavlo/telerobot_outputs/train/logs"
+        self.log_to_terminal(f"📂 Opening training logs via WSL: {wsl_path}\n")
+        try:
+            subprocess.run(
+                ["wsl.exe", "bash", "-lc", f'cd "{wsl_path}" && explorer.exe .'],
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW
+                if sys.platform == "win32"
+                else 0,
+            )
+        except Exception as e:
+            self.log_to_terminal(f"⚠️ Could not open logs: {e}\n")
 
     def _to_windows_path(self, path):
         """Convert a WSL path like /home/pavlo/... to a Windows-accessible path.
@@ -2438,16 +3645,16 @@ class TelerobotLauncher(ctk.CTk):
 
     def _to_wsl_path(self, path):
         """Convert a Windows path to a WSL path.
-        Handles C:\\... -> /mnt/c/... and \\\\wsl.localhost\\... -> /home/..."""
+        Handles C:\\... -> /mnt/c/..., \\wsl.localhost\\... -> /home/..."""
         if not path:
             return path
-        if path.startswith("/"):
+        if path.startswith("/") and not path.startswith("//"):
             return path  # Already a WSL path
-        # Check for WSL network path
-        if "\\\\wsl.localhost" in path or "\\wsl.localhost" in path:
+        # Handle //wsl.localhost/ or //wsl$/ or \\wsl.localhost\
+        if "wsl.localhost" in path or "wsl$" in path:
             try:
                 result = subprocess.run(
-                    ["wsl", "wslpath", "-u", path.replace("\\", "\\\\")],
+                    ["wsl", "wslpath", "-u", path],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -2456,7 +3663,7 @@ class TelerobotLauncher(ctk.CTk):
                     return result.stdout.strip()
             except Exception:
                 pass
-        # Standard Windows path: C:\... -> /mnt/c/...
+        # Standard Windows path: C:\\... -> /mnt/c/...
         wsl = path.replace("\\", "/")
         if ":" in wsl:
             drive = wsl[0].lower()
@@ -2464,6 +3671,8 @@ class TelerobotLauncher(ctk.CTk):
         return path
 
     def log_to_terminal(self, text):
+        if not getattr(self, "terminal", None):
+            return
         clean_text = text.strip("\r\n")
         if not clean_text:
             return

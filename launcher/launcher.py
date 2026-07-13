@@ -68,6 +68,7 @@ class TelerobotLauncher(ctk.CTk):
         self.datasets_root = None
         self._ckpt_valid = False
         self._live_print_passed = False
+        self._gripper_prepared = None  # {"action": {...}, "data": {...}}
         self.btn_inspect_ckpt = None
         self.btn_test_offline = None
 
@@ -2773,22 +2774,16 @@ class TelerobotLauncher(ctk.CTk):
         if not getattr(self, "_live_print_passed", False):
             self.log_ai("Gripper-Only: Live Print-Only must pass first.\n")
             return
-        from tkinter import messagebox
-
-        ok = messagebox.askyesno(
-            "Gripper-Only Test",
-            "Send ONE clamped gripper command.\nArm joints held at current positions.\n\nProceed?",
-        )
-        if not ok:
-            return
-        self._update_training_progress_display("Gripper-Only: sending...")
+        # Launch preparation in background
+        self._update_training_progress_display("Gripper-Only: preparing...")
         self.btn_gripper_only.configure(state="disabled")
         import threading as _thr
 
-        thr = _thr.Thread(target=self._run_gripper_test, daemon=True)
+        thr = _thr.Thread(target=self._run_gripper_prepare, daemon=True)
         thr.start()
 
-    def _run_gripper_test(self):
+    def _run_gripper_prepare(self):
+        """Run preparation, then show confirmation dialog."""
         try:
             project_root = Path(__file__).resolve().parent.parent
             wsl_script = self._to_wsl_path(
@@ -2801,15 +2796,22 @@ class TelerobotLauncher(ctk.CTk):
             wsl_ds = self._to_wsl_path(ds_path) if ds_path else ""
             max_delta = getattr(self, "gripper_delta_var", None)
             max_delta_val = max_delta.get() if max_delta else "10"
-
-            # Camera mode detection
             bridge_mode = getattr(self, "camera_bridge_var", None)
             is_bridge = bridge_mode.get() if bridge_mode else False
             camera_mode = "windows_bridge" if is_bridge else "direct_wsl"
-            extra_args = ["--camera-mode", camera_mode, "--max-delta", max_delta_val]
 
             proc = subprocess.Popen(
-                ["wsl.exe", venv, wsl_script, wsl_ckpt, wsl_ds, *extra_args],
+                [
+                    "wsl.exe",
+                    venv,
+                    wsl_script,
+                    wsl_ckpt,
+                    wsl_ds,
+                    "--camera-mode",
+                    camera_mode,
+                    "--max-delta",
+                    max_delta_val,
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2817,37 +2819,246 @@ class TelerobotLauncher(ctk.CTk):
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            out = proc.stdout.read()
+            all_out = []
+            for line in iter(proc.stdout.readline, ""):
+                if not line:
+                    break
+                all_out.append(line)
+                stripped = line.strip()
+                if stripped.startswith("[progress]"):
+                    msg = stripped.replace("[progress] ", "")
+                    self.after(
+                        0, lambda m=msg: self._update_training_progress_display(m)
+                    )
             proc.wait()
-            full = out.strip()
+            full = "".join(all_out)
 
-            # Parse result
             start = full.find("__GRIPPER_JSON_START__")
             end = full.find("__GRIPPER_JSON_END__")
             if start != -1 and end != -1:
                 data = json.loads(full[start + len("__GRIPPER_JSON_START__") : end])
-                passed = data.get("passed", False)
-                lines = [f"Gripper-Only: {'PASS' if passed else 'FAIL'}"]
-                lines.append(f"  Before: {data.get('gripper_before', '?')}")
-                lines.append(f"  Target: {data.get('gripper_target', '?')}")
-                lines.append(f"  After:  {data.get('gripper_after', '?')}")
-                lines.append(f"  Delta:  {data.get('gripper_delta', '?')}")
-                lines.append(f"  Arm drift: {data.get('max_arm_drift', '?')}")
-                lines.append(f"  Commands: {data.get('motor_commands_sent', 0)}")
-                self.after(0, lambda: self.log_ai("\n".join(lines) + "\n"))
+                if data.get("stage") == "prepared" and data.get("passed"):
+                    # Store prepared command
+                    self._gripper_prepared = {
+                        "action": data["proposed_action"],
+                        "data": data,
+                    }
+                    self.after(0, self._show_gripper_dialog)
+                    return
+                else:
+                    error = data.get("error", "unknown")
+                    self.after(
+                        0, lambda: self.log_ai(f"Gripper-Only: FAIL \u2014 {error}\n")
+                    )
             else:
-                self.after(
-                    0,
-                    lambda: self.log_ai(
-                        f"Gripper-Only: no result. Output: {full[:300]}\n"
-                    ),
-                )
-
+                self.after(0, lambda: self.log_ai(f"Gripper-Only: no result\n"))
+            self.after(
+                0, lambda: self._update_training_progress_display("Gripper-Only: FAIL")
+            )
             self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
             self.after(0, self.update_ai_button_states)
         except Exception as e:
             self.after(0, lambda: self.log_ai(f"Gripper-Only error: {str(e)}\n"))
             self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+
+    def _show_gripper_dialog(self):
+        """Show detailed confirmation dialog before sending gripper command."""
+        if not self._gripper_prepared:
+            return
+        data = self._gripper_prepared["data"]
+        action = self._gripper_prepared["action"]
+
+        # Build dialog text
+        lines = [
+            "GRIPPER-ONLY COMMAND \u2014 CONFIRMATION REQUIRED",
+            "",
+            f"Checkpoint: {self.ckpt_path_var.get()}",
+            f"Max delta: {data.get('max_delta', '?')}",
+            "",
+            f"Normalized gripper:  {data.get('normalized_gripper', '?'):.4f}",
+            f"Postprocessed target:{data.get('postprocessed_gripper', '?'):.4f}",
+            f"Current position:    {data.get('current_gripper_pos', '?'):.4f}",
+            f"Unclamped delta:     {data.get('unclamped_delta', '?'):.4f}",
+            f"Clamped delta:       {data.get('clamped_delta', '?'):.4f}",
+            f"Final target:        {data.get('final_gripper_target', '?'):.4f}",
+            "",
+            "Proposed command (.pos keys):",
+        ]
+        for k, v in action.items():
+            lines.append(f"  {k}: {v:.4f}")
+        lines += [
+            "",
+            "All five arm joints will be held at current positions.",
+            "Exactly ONE motor command will be sent.",
+            "No autonomous rollout will run.",
+        ]
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Gripper-Only Confirmation")
+        dialog.geometry("520x500")
+        dialog.transient(self)
+        dialog.grab_set()
+
+        textbox = ctk.CTkTextbox(dialog, width=480, height=380, font=("Consolas", 11))
+        textbox.pack(padx=20, pady=(20, 10))
+        textbox.insert("1.0", "\n".join(lines))
+        textbox.configure(state="disabled")
+
+        btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        btn_frame.pack(fill="x", padx=20, pady=(0, 20))
+
+        def on_cancel():
+            self._gripper_prepared = None
+            dialog.destroy()
+            self.log_ai("Gripper-Only: cancelled \u2014 0 commands sent\n")
+            self._update_training_progress_display("Gripper-Only: cancelled")
+            self.btn_gripper_only.configure(state="normal")
+            self.update_ai_button_states()
+
+        def on_send():
+            dialog.destroy()
+            self._update_training_progress_display("Gripper-Only: sending...")
+            import threading as _thr
+
+            thr = _thr.Thread(target=self._execute_gripper_command, daemon=True)
+            thr.start()
+
+        cancel_btn = ctk.CTkButton(btn_frame, text="Cancel", command=on_cancel)
+        cancel_btn.pack(side="left", padx=(0, 10))
+        cancel_btn.focus_set()
+
+        send_btn = ctk.CTkButton(
+            btn_frame,
+            text="Send One Gripper Command",
+            fg_color="#8a5000",
+            hover_color="#6a3d00",
+            command=on_send,
+        )
+        send_btn.pack(side="left")
+
+        dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+
+    def _execute_gripper_command(self):
+        """Send one gripper command via WSL subprocess, then verify."""
+        if not self._gripper_prepared:
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+            return
+        action = self._gripper_prepared["action"]
+        data = self._gripper_prepared["data"]
+
+        try:
+            project_root = Path(__file__).resolve().parent.parent
+            wsl_script = self._to_wsl_path(
+                str(project_root / "scripts" / "_send_gripper_command.py")
+            )
+            venv = "/home/pavlo/telerobot-venv/bin/python"
+            action_json = json.dumps(action)
+
+            proc = subprocess.Popen(
+                ["wsl.exe", venv, "-u", wsl_script, action_json],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._gripper_exec_finalized = False
+            all_out = []
+            for line in iter(proc.stdout.readline, ""):
+                if not line:
+                    break
+                all_out.append(line)
+                stripped = line.strip()
+                if getattr(self, "_gripper_exec_finalized", False):
+                    continue
+                if stripped.startswith("[progress]"):
+                    msg = stripped.replace("[progress] ", "")
+                    if "Sending" in msg:
+                        self.after(
+                            0,
+                            lambda: self._update_training_progress_display(
+                                "Gripper-Only: sending one confirmed command..."
+                            ),
+                        )
+                    else:
+                        self.after(
+                            0, lambda m=msg: self._update_training_progress_display(m)
+                        )
+                elif stripped.startswith("__GRIPPER_EXEC_JSON_START__"):
+                    pass
+            proc.wait()
+            self._gripper_exec_finalized = True
+            full = "".join(all_out)
+
+            if proc.returncode != 0:
+                last = full.strip()[-300:] if full.strip() else "(no output)"
+                self.after(
+                    0,
+                    lambda: self.log_ai(
+                        f"Gripper-Only: FAIL during execution setup \u2014 0 commands sent\n"
+                        f"Error: {last}\n"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: self._update_training_progress_display(
+                        "Gripper-Only: FAIL \u2014 0 commands"
+                    ),
+                )
+                self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+                self._gripper_prepared = None
+                return
+
+            # Parse execution result
+            start = full.find("__GRIPPER_EXEC_JSON_START__")
+            end = full.find("__GRIPPER_EXEC_JSON_END__")
+            if start == -1 or end == -1:
+                self.after(
+                    0, lambda: self.log_ai("Gripper-Only: no execution result\n")
+                )
+                self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+                self._gripper_prepared = None
+                return
+
+            exec_data = json.loads(
+                full[start + len("__GRIPPER_EXEC_JSON_START__") : end]
+            )
+            after_state = exec_data.get("after_state", [0] * 6)
+            before_state = data.get("current_state", [0] * 6)
+            before_gripper = data.get("current_gripper_pos", 0)
+
+            arm_drift = [abs(after_state[i] - before_state[i]) for i in range(5)]
+            max_drift = max(arm_drift) if arm_drift else 0
+            passed = max_drift < 1.0
+
+            self.after(
+                0,
+                lambda: self.log_ai(
+                    f"Gripper-Only: {'PASS' if passed else 'WARN' if max_drift < 2.0 else 'FAIL'}\n"
+                    f"  Before: {before_gripper:.4f}\n"
+                    f"  Target: {data.get('final_gripper_target', '?'):.4f}\n"
+                    f"  After:  {after_state[5]:.4f}\n"
+                    f"  Max arm drift: {max_drift:.4f}\n"
+                    f"  Commands sent: 1\n"
+                ),
+            )
+            self.after(
+                0,
+                lambda: self._update_training_progress_display(
+                    f"Gripper-Only: {'PASS' if passed else 'FAIL'} \u2014 1 command"
+                ),
+            )
+            self._gripper_prepared = None
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+
+        except Exception as e:
+            self.after(
+                0,
+                lambda: self.log_ai(f"Gripper-Only: execution error \u2014 {str(e)}\n"),
+            )
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+            self._gripper_prepared = None
 
     def _check_offline_compatibility(self):
         """Compare checkpoint requirements against dataset metadata.

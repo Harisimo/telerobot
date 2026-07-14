@@ -7,20 +7,54 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-WebSocketServer = import_module("telerobot.server.websocket_server").WebSocketServer
+websocket_server = import_module("telerobot.server.websocket_server")
+WebSocketServer = websocket_server.WebSocketServer
+JOINT_ORDER = websocket_server.JOINT_ORDER
+create_gripper_signature = websocket_server.create_gripper_signature
+
+ACTION_SECRET = "a" * 64
+
+
+def signed_gripper_request(
+    request_id="1" * 32,
+    issued_at=1000.0,
+    gripper_target=5.0,
+    prepared_state=None,
+):
+    if prepared_state is None:
+        prepared_state = [0.0] * 6
+    request = {
+        "type": "send_gripper_action",
+        "request_id": request_id,
+        "issued_at": issued_at,
+        "gripper_target": gripper_target,
+        "prepared_state": prepared_state,
+    }
+    request["signature"] = create_gripper_signature(
+        ACTION_SECRET,
+        request_id,
+        issued_at,
+        gripper_target,
+        prepared_state,
+    )
+    return request
 
 
 class FakeRobot:
-    def __init__(self):
+    def __init__(self, observation=None, send_error=False):
         self.actions = []
         self.observation_reads = 0
+        self.observation = observation or {"gripper.pos": 1.25}
+        self.send_error = send_error
 
     def send_action(self, action):
         self.actions.append(action)
+        if self.send_error:
+            raise RuntimeError("simulated unknown motor result")
 
     def get_observation(self):
         self.observation_reads += 1
-        return {"gripper.pos": 1.25}
+        return self.observation
 
 
 class FakeWebSocket:
@@ -106,6 +140,172 @@ class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(websocket.responses[0]["type"], "observation")
         self.assertEqual(websocket.responses[0]["data"]["gripper.pos"], 1.25)
         self.assertEqual(websocket.responses[0]["data"]["cameras"], {})
+
+    async def test_signed_gripper_request_uses_fresh_arm_holds_once(self):
+        prepared_state = [10.0, 20.0, 30.0, 40.0, 50.0, 1.0]
+        fresh_state = [10.2, 19.8, 30.1, 40.0, 49.9, 1.1]
+        robot = FakeRobot(dict(zip(JOINT_ORDER, fresh_state)))
+        request = signed_gripper_request(
+            prepared_state=prepared_state,
+            gripper_target=6.0,
+        )
+        websocket = FakeWebSocket([json.dumps(request)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(robot.actions), 1)
+        self.assertEqual(set(robot.actions[0]), set(JOINT_ORDER))
+        for index, key in enumerate(JOINT_ORDER[:5]):
+            self.assertEqual(robot.actions[0][key], fresh_state[index])
+        self.assertEqual(robot.actions[0]["gripper.pos"], 6.0)
+        self.assertEqual(websocket.responses[0]["type"], "gripper_action_sent")
+        self.assertEqual(websocket.responses[0]["motor_commands_sent"], 1)
+
+    async def test_signed_gripper_request_cannot_be_replayed(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        request = signed_gripper_request(prepared_state=state)
+        websocket = FakeWebSocket([json.dumps(request), json.dumps(request)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(robot.actions), 1)
+        self.assertEqual(websocket.responses[1]["code"], "gripper_request_replayed")
+        self.assertEqual(websocket.responses[1]["motor_commands_sent"], 0)
+
+    async def test_gripper_protocol_is_disabled_without_secret(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        websocket = FakeWebSocket(
+            [json.dumps(signed_gripper_request(prepared_state=state))]
+        )
+        server = WebSocketServer(use_ssl=False, robot=robot)
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(
+            websocket.responses[0]["code"], "gripper_protocol_disabled"
+        )
+
+    async def test_short_action_secret_is_rejected_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "at least 32 bytes"):
+            WebSocketServer(use_ssl=False, action_secret="too-short")
+
+    async def test_invalid_signature_is_rejected(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        request = signed_gripper_request(prepared_state=state)
+        request["gripper_target"] = 9.0
+        websocket = FakeWebSocket([json.dumps(request)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(
+            websocket.responses[0]["code"], "gripper_authorization_failed"
+        )
+
+    async def test_stale_prepared_state_is_rejected(self):
+        prepared_state = [0.0] * 6
+        fresh_state = [1.01, 0.0, 0.0, 0.0, 0.0, 0.0]
+        robot = FakeRobot(dict(zip(JOINT_ORDER, fresh_state)))
+        websocket = FakeWebSocket(
+            [json.dumps(signed_gripper_request(prepared_state=prepared_state))]
+        )
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(websocket.responses[0]["code"], "prepared_state_stale")
+
+    async def test_backend_gripper_delta_limit_cannot_be_overridden(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        websocket = FakeWebSocket(
+            [
+                json.dumps(
+                    signed_gripper_request(
+                        prepared_state=state,
+                        gripper_target=10.01,
+                    )
+                )
+            ]
+        )
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(websocket.responses[0]["code"], "gripper_delta_exceeded")
+
+    async def test_expired_gripper_request_is_rejected(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        websocket = FakeWebSocket(
+            [json.dumps(signed_gripper_request(prepared_state=state))]
+        )
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1030.01
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(websocket.responses[0]["code"], "gripper_request_expired")
+
+    async def test_unexpected_gripper_request_fields_are_rejected(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        request = signed_gripper_request(prepared_state=state)
+        request["action"] = {"shoulder_pan.pos": 100.0}
+        websocket = FakeWebSocket([json.dumps(request)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(websocket.responses[0]["code"], "invalid_gripper_request")
+
+    async def test_unknown_motor_result_is_consumed_and_cannot_be_retried(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)), send_error=True)
+        request = signed_gripper_request(prepared_state=state)
+        websocket = FakeWebSocket([json.dumps(request), json.dumps(request)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(robot.actions), 1)
+        self.assertEqual(websocket.responses[0]["code"], "gripper_result_unknown")
+        self.assertEqual(websocket.responses[0]["motor_commands_sent"], "unknown")
+        self.assertEqual(websocket.responses[1]["code"], "gripper_request_replayed")
 
 
 if __name__ == "__main__":

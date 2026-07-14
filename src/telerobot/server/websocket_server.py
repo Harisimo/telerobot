@@ -1,13 +1,60 @@
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
+import math
+import re
 import ssl
 import threading
 import socket
+import time
 from pathlib import Path
 
 import cv2
 import websockets
+
+
+JOINT_ORDER = (
+    "shoulder_pan.pos",
+    "shoulder_lift.pos",
+    "elbow_flex.pos",
+    "wrist_flex.pos",
+    "wrist_roll.pos",
+    "gripper.pos",
+)
+GRIPPER_REQUEST_KEYS = {
+    "type",
+    "request_id",
+    "issued_at",
+    "gripper_target",
+    "prepared_state",
+    "signature",
+}
+GRIPPER_REQUEST_TTL_SECONDS = 30.0
+GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
+MAX_PREPARED_STATE_CHANGE = 1.0
+MAX_GRIPPER_DELTA = 10.0
+REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+
+
+def create_gripper_signature(
+    secret, request_id, issued_at, gripper_target, prepared_state
+):
+    """Bind one gripper request to its exact confirmed preparation values."""
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = json.dumps(
+        {
+            "gripper_target": gripper_target,
+            "issued_at": issued_at,
+            "prepared_state": prepared_state,
+            "request_id": request_id,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
 
 
 def get_local_ip():
@@ -38,12 +85,26 @@ class WebSocketServer:
         key_file: str = None,
         robot=None,
         camera_readers=None,
+        action_secret=None,
     ):
         self.connected = False
         self.last_observation = None
         self.last_runtime_settings = None
         self.robot = robot
         self.camera_readers = camera_readers if camera_readers is not None else {}
+        self._action_secret = (
+            action_secret.encode("utf-8")
+            if isinstance(action_secret, str)
+            else action_secret
+        )
+        if self._action_secret is not None and (
+            not isinstance(self._action_secret, bytes)
+            or len(self._action_secret) < 32
+        ):
+            raise ValueError("action_secret must contain at least 32 bytes")
+        self._used_gripper_requests = {}
+        self._gripper_action_lock = threading.Lock()
+        self._clock = time.time
         self._server = None
         self._loop = None
         self._thread = None
@@ -68,6 +129,191 @@ class WebSocketServer:
     @property
     def is_connected(self) -> bool:
         return self.connected
+
+    @staticmethod
+    def _finite_state(values):
+        if not isinstance(values, list) or len(values) != len(JOINT_ORDER):
+            return None
+        result = []
+        for value in values:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            value = float(value)
+            if not math.isfinite(value):
+                return None
+            result.append(value)
+        return result
+
+    @staticmethod
+    def _fresh_robot_state(raw_observation):
+        if not isinstance(raw_observation, dict):
+            return None
+        return WebSocketServer._finite_state(
+            [raw_observation.get(key) for key in JOINT_ORDER]
+        )
+
+    @staticmethod
+    def _gripper_error(code, message, request_id=None):
+        response = {
+            "type": "error",
+            "code": code,
+            "message": message,
+            "motor_commands_sent": 0,
+        }
+        if request_id is not None:
+            response["request_id"] = request_id
+        return response
+
+    def _execute_gripper_request(self, data):
+        if not self._action_secret:
+            return self._gripper_error(
+                "gripper_protocol_disabled",
+                "The one-shot gripper protocol is not enabled",
+            )
+        if set(data) != GRIPPER_REQUEST_KEYS:
+            return self._gripper_error(
+                "invalid_gripper_request",
+                "The gripper request has missing or unexpected fields",
+            )
+
+        request_id = data.get("request_id")
+        if not isinstance(request_id, str) or not REQUEST_ID_PATTERN.fullmatch(
+            request_id
+        ):
+            return self._gripper_error(
+                "invalid_gripper_request", "Invalid request ID"
+            )
+
+        issued_at = data.get("issued_at")
+        gripper_target = data.get("gripper_target")
+        if (
+            isinstance(issued_at, bool)
+            or not isinstance(issued_at, (int, float))
+            or not math.isfinite(float(issued_at))
+            or isinstance(gripper_target, bool)
+            or not isinstance(gripper_target, (int, float))
+            or not math.isfinite(float(gripper_target))
+        ):
+            return self._gripper_error(
+                "invalid_gripper_request",
+                "Request timestamp and gripper target must be finite numbers",
+                request_id,
+            )
+        issued_at = float(issued_at)
+        gripper_target = float(gripper_target)
+
+        prepared_state = self._finite_state(data.get("prepared_state"))
+        if prepared_state is None:
+            return self._gripper_error(
+                "invalid_gripper_request",
+                "Prepared state must contain exactly six finite values",
+                request_id,
+            )
+
+        try:
+            expected_signature = create_gripper_signature(
+                self._action_secret,
+                request_id,
+                issued_at,
+                gripper_target,
+                prepared_state,
+            )
+        except (TypeError, ValueError):
+            return self._gripper_error(
+                "invalid_gripper_request", "Request could not be signed", request_id
+            )
+        signature = data.get("signature")
+        if not isinstance(signature, str) or not hmac.compare_digest(
+            signature, expected_signature
+        ):
+            return self._gripper_error(
+                "gripper_authorization_failed",
+                "Gripper request authorization failed",
+                request_id,
+            )
+
+        now = self._clock()
+        age = now - issued_at
+        if (
+            age < -GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS
+            or age > GRIPPER_REQUEST_TTL_SECONDS
+        ):
+            return self._gripper_error(
+                "gripper_request_expired",
+                "The confirmed gripper request has expired",
+                request_id,
+            )
+
+        with self._gripper_action_lock:
+            oldest_allowed = now - GRIPPER_REQUEST_TTL_SECONDS
+            self._used_gripper_requests = {
+                key: timestamp
+                for key, timestamp in self._used_gripper_requests.items()
+                if timestamp >= oldest_allowed
+            }
+            if request_id in self._used_gripper_requests:
+                return self._gripper_error(
+                    "gripper_request_replayed",
+                    "This gripper request has already been consumed",
+                    request_id,
+                )
+            if self.robot is None:
+                return self._gripper_error(
+                    "robot_not_connected", "Robot not connected", request_id
+                )
+
+            try:
+                fresh_state = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                fresh_state = None
+            if fresh_state is None:
+                return self._gripper_error(
+                    "fresh_state_unavailable",
+                    "A complete fresh robot state could not be read",
+                    request_id,
+                )
+
+            max_state_change = max(
+                abs(fresh - prepared)
+                for fresh, prepared in zip(fresh_state, prepared_state)
+            )
+            if max_state_change > MAX_PREPARED_STATE_CHANGE:
+                return self._gripper_error(
+                    "prepared_state_stale",
+                    "Robot state changed after confirmation; prepare again",
+                    request_id,
+                )
+            if abs(gripper_target - fresh_state[5]) > MAX_GRIPPER_DELTA:
+                return self._gripper_error(
+                    "gripper_delta_exceeded",
+                    "Gripper target exceeds the backend safety delta",
+                    request_id,
+                )
+
+            action = {
+                key: gripper_target if index == 5 else fresh_state[index]
+                for index, key in enumerate(JOINT_ORDER)
+            }
+            # Consume before the motor write. If acknowledgement is lost or the
+            # write raises, replay remains forbidden because the result is unknown.
+            self._used_gripper_requests[request_id] = now
+            try:
+                self.robot.send_action(action)
+            except Exception:
+                return {
+                    "type": "error",
+                    "code": "gripper_result_unknown",
+                    "message": "The motor result is unknown; do not retry this request",
+                    "request_id": request_id,
+                    "motor_commands_sent": "unknown",
+                }
+
+        return {
+            "type": "gripper_action_sent",
+            "status": "ok",
+            "request_id": request_id,
+            "motor_commands_sent": 1,
+        }
 
     async def on_observation_received(self, websocket):
         try:
@@ -142,6 +388,15 @@ class WebSocketServer:
                                 ),
                             }
                         )
+                    )
+                    continue
+
+                if (
+                    isinstance(data, dict)
+                    and data.get("type") == "send_gripper_action"
+                ):
+                    await websocket.send(
+                        json.dumps(self._execute_gripper_request(data))
                     )
                     continue
 
@@ -237,12 +492,14 @@ def setup_websocket_server(
     key_file: str = None,
     robot=None,
     camera_readers=None,
+    action_secret=None,
 ) -> WebSocketServer:
     teleop_device = WebSocketServer(
         cert_file=cert_file,
         key_file=key_file,
         robot=robot,
         camera_readers=camera_readers,
+        action_secret=action_secret,
     )
     teleop_device.connect()
     return teleop_device

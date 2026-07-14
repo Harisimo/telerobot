@@ -123,6 +123,7 @@ def main():
         sys.exit(1)
 
     import torch
+    from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
     print("[progress] Loading checkpoint...", flush=True)
@@ -131,6 +132,11 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         policy.cuda()
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy.config,
+        pretrained_path=str(policy_path),
+        preprocessor_overrides={"device_processor": {"device": device}},
+    )
 
     print("[progress] Requesting observation from backend...", flush=True)
     obs_data = asyncio.run(get_observation_ws())
@@ -156,8 +162,8 @@ def main():
         print("__LIVE_JSON_END__")
         sys.exit(1)
 
-    state_tensor = torch.tensor(state_list, dtype=torch.float32, device=device)
-    policy_obs = {"observation.state": state_tensor.unsqueeze(0)}
+    state_tensor = torch.tensor(state_list, dtype=torch.float32)
+    policy_obs = {"observation.state": state_tensor}
 
     # Read expected camera keys from checkpoint config
     with open(policy_path / "config.json") as f:
@@ -246,7 +252,7 @@ def main():
                 torch_frame = torch.from_numpy(frame).float() / 255.0
                 if torch_frame.shape[-1] == 3:
                     torch_frame = torch_frame.permute(2, 0, 1)
-                policy_obs[mapped_key] = torch_frame.unsqueeze(0).to(device)
+                policy_obs[mapped_key] = torch_frame
                 camera_shapes[live_name] = list(torch_frame.shape)
                 print(
                     f"[progress] {live_name}: orig={cam_info.get('shape')} -> tensor={list(torch_frame.shape)}",
@@ -292,7 +298,9 @@ def main():
 
     try:
         with torch.no_grad():
-            action = policy.select_action(policy_obs)
+            processed_obs = preprocessor(policy_obs)
+            normalized_action = policy.select_action(processed_obs)
+            action = postprocessor(normalized_action)
     except Exception as e:
         tb = _tb.format_exc()
         print("__LIVE_JSON_START__")
@@ -314,10 +322,17 @@ def main():
         sys.exit(1)
 
     action = action.cpu().squeeze(0)
+    normalized_action = normalized_action.cpu().squeeze(0)
     all_finite = torch.isfinite(action).all().item()
+    normalized_all_finite = torch.isfinite(normalized_action).all().item()
 
     result = {
-        "passed": all_finite and action.shape[0] == 6,
+        "passed": (
+            all_finite
+            and normalized_all_finite
+            and action.shape[0] == 6
+            and normalized_action.shape[0] == 6
+        ),
         "observation_source": "websocket backend",
         "state_shape": list(state_tensor.shape),
         "camera_keys": list(camera_shapes.keys()),
@@ -327,6 +342,7 @@ def main():
         "expected_inputs": expected,
         "action_shape": list(action.shape),
         "action_raw": action.tolist(),
+        "action_normalized": normalized_action.tolist(),
         "joint_names": JOINT_NAMES,
         "all_finite": all_finite,
         "device": device,

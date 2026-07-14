@@ -102,6 +102,7 @@ def main():
         sys.exit(1)
 
     import torch
+    from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
     policy = DiffusionPolicy.from_pretrained(str(policy_path))
@@ -109,6 +110,11 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         policy.cuda()
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy.config,
+        pretrained_path=str(policy_path),
+        preprocessor_overrides={"device_processor": {"device": device}},
+    )
 
     # Read checkpoint config for camera expectations
     with open(policy_path / "config.json") as f:
@@ -143,9 +149,7 @@ def main():
 
     # Stage: building_policy_input
     print("[progress] Building policy input...", flush=True)
-    state_tensor = torch.tensor(
-        before_list, dtype=torch.float32, device=device
-    ).unsqueeze(0)
+    state_tensor = torch.tensor(before_list, dtype=torch.float32)
     policy_obs = {"observation.state": state_tensor}
 
     # Camera frames (same path as run_live_inference.py)
@@ -182,7 +186,7 @@ def main():
                 if torch_frame.shape[-1] == 3:
                     torch_frame = torch_frame.permute(2, 0, 1)
                 mapped = f"observation.images.{target}"
-                policy_obs[mapped] = torch_frame.unsqueeze(0).to(device)
+                policy_obs[mapped] = torch_frame
                 camera_shapes[live_name] = list(torch_frame.shape)
 
     print(f"[progress] policy_obs keys: {list(policy_obs.keys())}", flush=True)
@@ -191,46 +195,51 @@ def main():
     print("[progress] Running inference...", flush=True)
     try:
         with torch.no_grad():
-            action = policy.select_action(policy_obs)
-        action = action.cpu().squeeze(0)
-        if action.dim() == 0:
-            action = action.unsqueeze(0)
-        action_list = action.tolist()
-        if not isinstance(action_list, list):
-            action_list = [action_list]
+            processed_obs = preprocessor(policy_obs)
+            normalized_action_batch = policy.select_action(processed_obs)
     except Exception as e:
         emit_failure("running_inference", str(e), type(e).__name__, _tb.format_exc())
         sys.exit(1)
 
-    if len(action_list) != 6:
-        emit_failure("running_inference", f"Action shape {len(action_list)} != 6")
+    normalized_action = normalized_action_batch.cpu().squeeze(0)
+    if normalized_action.dim() == 0:
+        normalized_action = normalized_action.unsqueeze(0)
+    normalized_action_list = normalized_action.tolist()
+    if not isinstance(normalized_action_list, list):
+        normalized_action_list = [normalized_action_list]
+    if len(normalized_action_list) != 6:
+        emit_failure(
+            "running_inference", f"Action shape {len(normalized_action_list)} != 6"
+        )
         sys.exit(1)
-    if not all(abs(v) != float("inf") and v == v for v in action_list):
-        emit_failure("running_inference", f"Non-finite action values: {action_list}")
+    if not all(abs(v) != float("inf") and v == v for v in normalized_action_list):
+        emit_failure(
+            "running_inference",
+            f"Non-finite normalized action values: {normalized_action_list}",
+        )
         sys.exit(1)
 
     # Stage: postprocessing_gripper
-    print("[progress] Loading postprocessor stats...", flush=True)
-    import safetensors
-
-    unnorm_file = (
-        policy_path / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
-    )
-    stats = {}
-    with safetensors.safe_open(str(unnorm_file), framework="pt") as sf:
-        for key in sf.keys():
-            stats[key] = sf.get_tensor(key)
-
-    action_min = stats["action.min"]
-    action_max = stats["action.max"]
-    eps = 1e-8
-    half_range = (action_max - action_min) / 2.0
-    midpoint = (action_max + action_min) / 2.0
-
-    # Unnormalize: action_raw = normalized * half_range + midpoint
-    action_tensor = torch.tensor(action_list)
-    unnormalized = action_tensor * (half_range + eps) + midpoint
+    print("[progress] Applying saved checkpoint postprocessor...", flush=True)
+    try:
+        unnormalized = postprocessor(normalized_action_batch)
+    except Exception as e:
+        emit_failure(
+            "postprocessing_gripper", str(e), type(e).__name__, _tb.format_exc()
+        )
+        sys.exit(1)
+    unnormalized = unnormalized.cpu().squeeze(0)
+    if unnormalized.dim() == 0:
+        unnormalized = unnormalized.unsqueeze(0)
     unnormalized_list = unnormalized.tolist()
+    if len(unnormalized_list) != 6 or not all(
+        abs(v) != float("inf") and v == v for v in unnormalized_list
+    ):
+        emit_failure(
+            "postprocessing_gripper",
+            f"Invalid postprocessed action values: {unnormalized_list}",
+        )
+        sys.exit(1)
 
     raw_gripper = unnormalized_list[5]
     current_gripper = before_list[5]
@@ -238,7 +247,10 @@ def main():
     clamped_delta = max(-args.max_delta, min(args.max_delta, raw_delta))
     final_target = current_gripper + clamped_delta
 
-    print(f"[progress] Normalized gripper: {action_list[5]:.4f}", flush=True)
+    print(
+        f"[progress] Normalized gripper: {normalized_action_list[5]:.4f}",
+        flush=True,
+    )
     print(f"[progress] Postprocessed target: {raw_gripper:.4f}", flush=True)
     print(f"[progress] Current gripper: {current_gripper:.4f}", flush=True)
     print(f"[progress] Unclamped delta: {raw_delta:.4f}", flush=True)
@@ -274,7 +286,7 @@ def main():
                 "passed": True,
                 "stage": "prepared",
                 "current_state": before_list,
-                "normalized_gripper": action_list[5],
+                "normalized_gripper": normalized_action_list[5],
                 "postprocessed_gripper": raw_gripper,
                 "unnormalized_action": unnormalized_list,
                 "current_gripper_pos": current_gripper,

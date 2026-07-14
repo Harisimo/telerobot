@@ -31,6 +31,7 @@ def main():
     print(f"[progress] stage=loading_checkpoint", flush=True)
 
     import torch
+    from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
     policy = DiffusionPolicy.from_pretrained(str(ckpt_model))
@@ -38,6 +39,11 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         policy.cuda()
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy.config,
+        pretrained_path=str(ckpt_model),
+        preprocessor_overrides={"device_processor": {"device": device}},
+    )
 
     print(f"[progress] stage=loading_dataset", flush=True)
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -84,13 +90,16 @@ def main():
                 val = sample[key]
                 if isinstance(val, torch.Tensor):
                     if val.dim() >= 3 and "image" in key:
-                        obs[key] = val.unsqueeze(0).to(device)
+                        obs[key] = val
                     elif key == "observation.state":
-                        obs[key] = val.unsqueeze(0).to(device)
+                        obs[key] = val
 
             t0 = time.time()
+            policy.reset()
             with torch.no_grad():
-                action = policy.select_action(obs)
+                processed_obs = preprocessor(obs)
+                normalized_action = policy.select_action(processed_obs)
+                action = postprocessor(normalized_action)
             elapsed = time.time() - t0
             times_list.append(elapsed)
 

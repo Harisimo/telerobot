@@ -1,5 +1,0 @@
-# Local runtime teleop settings (copy to runtime_settings.yaml if needed)
-workspace_scale: "1:1 (Normal)"
-gripper_trigger_mode: "Press Trigger to Open"
-motion_smoothing: "Balanced"
-gripper_speed_mode: "Normal"

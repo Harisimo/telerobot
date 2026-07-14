@@ -28,22 +28,9 @@ mkdir -p ssl_cert && openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.
 
 ## Configuration
 
-Telerobot requires a `config.yaml` file at the project root. Ready-made templates are provided in `examples/config/` â€” pick the one that matches your hardware:
-
-| Setup | Template |
-|---|---|
-| Single arm | `examples/config/single-arm.yaml` |
-| Dual arms (left + right) | `examples/config/dual-arms.yaml` |
-
-Copy the appropriate template and adjust it to your setup:
-
-```bash
-# Single arm
-cp examples/config/single-arm.yaml config.yaml
-
-# Dual arms
-cp examples/config/dual-arms.yaml config.yaml
-```
+Telerobot requires a machine-local `config.yaml` at the project root. The
+Windows launcher generates this ignored file from the selected robot, camera,
+and dataset settings before starting the backend.
 
 ### Port and camera index settings(mandatory)
 At minimum, update the `port` field(s) under `arms` to match your robot's serial port, and the `index` field(s) under `cameras` to match your connected cameras.
@@ -186,9 +173,8 @@ These settings are written to:
 runtime_settings.yaml
 ```
 
-This machine-local generated file is ignored by Git. The repository includes
-`runtime_settings.example.yaml` as a reference; the launcher creates or updates
-the live file before starting the backend.
+This machine-local generated file is ignored by Git. The launcher creates or
+updates it before starting the backend.
 
 The running backend polls this file and applies changes without reconnecting the robot or cameras.
 

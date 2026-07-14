@@ -114,6 +114,40 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertEqual(progress, ["one", "two"])
         self.assertEqual(app._ai_helper_processes, {})
 
+    def test_bridge_tokens_are_scrubbed_from_config_and_memory(self):
+        app, _calls = self._launcher()
+        token = "camera-secret-value"
+        app.camera_bridge_tokens = {"wrist": token}
+        app.detected_cameras = [
+            {
+                "index": f"http://127.0.0.1:8766/video.mjpg?token={token}",
+            }
+        ]
+
+        class MemoryConfig:
+            def __init__(self, content):
+                self.content = content
+
+            def exists(self):
+                return True
+
+            def read_text(self, **_kwargs):
+                return self.content
+
+            def write_text(self, content, **_kwargs):
+                self.content = content
+
+        config_path = MemoryConfig(
+            f'index: "http://127.0.0.1:8766/video.mjpg?token={token}"\n'
+        )
+        with patch.object(launcher_module, "CONFIG_PATH", config_path):
+            app._scrub_camera_bridge_tokens()
+            persisted = config_path.content
+
+        self.assertNotIn(token, persisted)
+        self.assertNotIn(token, app.detected_cameras[0]["index"])
+        self.assertIn("token=REDACTED", persisted)
+
     def test_failure_in_each_immediate_stage_does_not_skip_later_cleanup(self):
         for failing_stage in ("invalidate", "secret", "keepalive", "kill", "bridge"):
             with self.subTest(failing_stage=failing_stage):

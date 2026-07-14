@@ -4627,6 +4627,7 @@ class TelerobotLauncher(ctk.CTk):
                 except Exception:
                     pass
 
+        self._scrub_camera_bridge_tokens()
         self.camera_bridge_processes.clear()
         self.camera_bridge_tokens.clear()
         self.camera_bridge_ports.clear()
@@ -4650,6 +4651,39 @@ class TelerobotLauncher(ctk.CTk):
 
         if stopped_any:
             self.log_to_terminal(">> Windows Camera Bridge stopped.\n")
+
+    def _redact_camera_tokens(self, text):
+        """Remove live Bridge credentials from persisted or displayed text."""
+        redacted = str(text)
+        for token in getattr(self, "camera_bridge_tokens", {}).values():
+            if token:
+                redacted = redacted.replace(str(token), "REDACTED")
+        return re.sub(
+            r"([?&]token=)[^&\s\"']+",
+            r"\1REDACTED",
+            redacted,
+            flags=re.IGNORECASE,
+        )
+
+    def _scrub_camera_bridge_tokens(self):
+        """Scrub stopped Bridge credentials from config and launcher camera state."""
+        for camera in getattr(self, "detected_cameras", []):
+            for key in ("index", "video_index"):
+                value = camera.get(key)
+                if isinstance(value, str) and "token=" in value.lower():
+                    camera[key] = self._redact_camera_tokens(value)
+
+        try:
+            if CONFIG_PATH.exists():
+                content = CONFIG_PATH.read_text(encoding="utf-8")
+                scrubbed = self._redact_camera_tokens(content)
+                if scrubbed != content:
+                    CONFIG_PATH.write_text(scrubbed, encoding="utf-8")
+        except OSError:
+            self.log_to_terminal(
+                ">> WARNING: could not scrub stopped Camera Bridge credentials "
+                "from config.yaml.\n"
+            )
 
     def start_camera_bridges(self, role_indices):
         """Start one Windows Camera Bridge process per selected camera role.
@@ -4782,7 +4816,8 @@ class TelerobotLauncher(ctk.CTk):
                 self.log_to_terminal(f"  Bridge ready for '{role}' on port {port}.\n")
             else:
                 self.log_to_terminal(
-                    f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): {last_status}\n"
+                    f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): "
+                    f"{self._redact_camera_tokens(last_status)}\n"
                 )
                 try:
                     proc.terminate()

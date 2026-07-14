@@ -89,6 +89,9 @@ class TelerobotLauncher(ctk.CTk):
         self._action_secret_path = None
         self._shutdown_in_progress = False
         self._close_after_shutdown = False
+        self._ai_process_lock = threading.RLock()
+        self._ai_helper_processes = {}
+        self._train_run_id = None
         self.btn_inspect_ckpt = None
         self.btn_test_offline = None
 
@@ -2690,6 +2693,94 @@ class TelerobotLauncher(ctk.CTk):
         )
         thr.start()
 
+    def _register_ai_process(self, label, process):
+        """Track a non-backend child so E-STOP/close can terminate it."""
+        with self._ai_process_lock:
+            self._ai_helper_processes[id(process)] = (label, process)
+
+    def _unregister_ai_process(self, process):
+        with self._ai_process_lock:
+            self._ai_helper_processes.pop(id(process), None)
+
+    def _terminate_process_tree(self, process):
+        """Best-effort bounded termination of a Windows child and descendants."""
+        if process is None or process.poll() is not None:
+            return
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except Exception:
+                pass
+
+    def _terminate_all_ai_processes(self):
+        with self._ai_process_lock:
+            processes = list(self._ai_helper_processes.values())
+        for _label, process in processes:
+            self._terminate_process_tree(process)
+
+    def _collect_ai_process_output(self, process, timeout, stdout_callback=None):
+        """Drain output concurrently while enforcing a real wall-clock deadline."""
+        stdout_lines = []
+        stderr_lines = []
+
+        def _read(stream, destination, callback=None):
+            if stream is None:
+                return
+            try:
+                for line in iter(stream.readline, ""):
+                    if not line:
+                        break
+                    destination.append(line)
+                    if callback is not None:
+                        callback(line)
+            except (OSError, ValueError):
+                pass
+
+        readers = []
+        if process.stdout is not None:
+            readers.append(
+                threading.Thread(
+                    target=_read,
+                    args=(process.stdout, stdout_lines, stdout_callback),
+                    daemon=True,
+                )
+            )
+        if process.stderr is not None and process.stderr is not process.stdout:
+            readers.append(
+                threading.Thread(
+                    target=_read,
+                    args=(process.stderr, stderr_lines),
+                    daemon=True,
+                )
+            )
+        for reader in readers:
+            reader.start()
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._terminate_process_tree(process)
+            raise
+        finally:
+            for reader in readers:
+                reader.join(timeout=5)
+            self._unregister_ai_process(process)
+        return "".join(stdout_lines), "".join(stderr_lines)
+
     def _run_live_print(self, ckpt_path, cam_map, live_context):
         try:
             self._live_test_finalized = False
@@ -2728,25 +2819,9 @@ class TelerobotLauncher(ctk.CTk):
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            self._register_ai_process("live print", proc)
 
-            # Read stderr in parallel
-            stderr_lines = []
-            import threading as _thr
-
-            def _read_stderr():
-                for line in iter(proc.stderr.readline, ""):
-                    if line:
-                        stderr_lines.append(line)
-
-            stderr_thread = _thr.Thread(target=_read_stderr, daemon=True)
-            stderr_thread.start()
-
-            # Read stdout (progress only, don't parse JSON until process exits)
-            stdout_lines = []
-            for line in iter(proc.stdout.readline, ""):
-                if not line:
-                    break
-                stdout_lines.append(line)
+            def _live_progress(line):
                 stripped = line.strip()
                 if stripped.startswith("[progress]"):
                     msg = stripped.replace("[progress] ", "")
@@ -2755,10 +2830,9 @@ class TelerobotLauncher(ctk.CTk):
                             0, lambda m=msg: self._update_training_progress_display(m)
                         )
 
-            proc.wait(timeout=120)
-            stderr_thread.join(timeout=5)
-            full_stdout = "".join(stdout_lines)
-            full_stderr = "".join(stderr_lines)
+            full_stdout, full_stderr = self._collect_ai_process_output(
+                proc, 120, _live_progress
+            )
 
             if proc.returncode != 0:
                 err = full_stderr.strip() or full_stdout.strip()[-300:]
@@ -2807,7 +2881,6 @@ class TelerobotLauncher(ctk.CTk):
             )
 
         except subprocess.TimeoutExpired:
-            proc.kill()
             self.after(0, lambda: self.log_ai("Live Print-Only: timed out\n"))
             self.after(0, lambda: self.btn_live_print.configure(state="normal"))
         except Exception as e:
@@ -2910,19 +2983,19 @@ class TelerobotLauncher(ctk.CTk):
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            all_out = []
-            for line in iter(proc.stdout.readline, ""):
-                if not line:
-                    break
-                all_out.append(line)
+            self._register_ai_process("gripper preparation", proc)
+
+            def _prepare_progress(line):
                 stripped = line.strip()
                 if stripped.startswith("[progress]"):
                     msg = stripped.replace("[progress] ", "")
                     self.after(
                         0, lambda m=msg: self._update_training_progress_display(m)
                     )
-            proc.wait()
-            full = "".join(all_out)
+
+            full, _stderr = self._collect_ai_process_output(
+                proc, 180, _prepare_progress
+            )
 
             start = full.find("__GRIPPER_JSON_START__")
             end = full.find("__GRIPPER_JSON_END__")
@@ -2952,6 +3025,9 @@ class TelerobotLauncher(ctk.CTk):
             )
             self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
             self.after(0, self.update_ai_button_states)
+        except subprocess.TimeoutExpired:
+            self.after(0, lambda: self.log_ai("Gripper-Only: preparation timed out\n"))
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
         except Exception as e:
             self.after(0, lambda: self.log_ai(f"Gripper-Only error: {str(e)}\n"))
             self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
@@ -3080,17 +3156,15 @@ class TelerobotLauncher(ctk.CTk):
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            self._register_ai_process("gripper execution", proc)
             proc.stdin.write(request_json)
             proc.stdin.close()
             self._gripper_exec_finalized = False
-            all_out = []
-            for line in iter(proc.stdout.readline, ""):
-                if not line:
-                    break
-                all_out.append(line)
+
+            def _execution_progress(line):
                 stripped = line.strip()
                 if getattr(self, "_gripper_exec_finalized", False):
-                    continue
+                    return
                 if stripped.startswith("[progress]"):
                     msg = stripped.replace("[progress] ", "")
                     if "Sending" in msg:
@@ -3106,9 +3180,11 @@ class TelerobotLauncher(ctk.CTk):
                         )
                 elif stripped.startswith("__GRIPPER_EXEC_JSON_START__"):
                     pass
-            proc.wait()
+
+            full, _stderr = self._collect_ai_process_output(
+                proc, 30, _execution_progress
+            )
             self._gripper_exec_finalized = True
-            full = "".join(all_out)
 
             if proc.returncode != 0 and "__GRIPPER_EXEC_JSON_START__" not in full:
                 last = full.strip()[-300:] if full.strip() else "(no output)"
@@ -3207,6 +3283,17 @@ class TelerobotLauncher(ctk.CTk):
             self._gripper_prepared = None
             self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
 
+        except subprocess.TimeoutExpired:
+            self._gripper_exec_finalized = True
+            self._gripper_prepared = None
+            self.after(
+                0,
+                lambda: self.log_ai(
+                    "Gripper-Only: execution timed out - command status unknown; "
+                    "do not retry\n"
+                ),
+            )
+            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
         except Exception as e:
             self.after(
                 0,
@@ -3406,23 +3493,9 @@ class TelerobotLauncher(ctk.CTk):
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            # Read stdout and stderr fully
-            stdout_lines = []
-            stderr_lines = []
-            import threading as _thr
+            self._register_ai_process("offline test", proc)
 
-            def _read_stderr():
-                for line in iter(proc.stderr.readline, ""):
-                    if line:
-                        stderr_lines.append(line)
-
-            stderr_thread = _thr.Thread(target=_read_stderr, daemon=True)
-            stderr_thread.start()
-
-            for line in iter(proc.stdout.readline, ""):
-                if not line:
-                    break
-                stdout_lines.append(line)
+            def _offline_progress(line):
                 stripped = line.strip()
                 if stripped.startswith("[progress]"):
                     msg = stripped.replace("[progress] stage=", "Offline test: ")
@@ -3430,12 +3503,10 @@ class TelerobotLauncher(ctk.CTk):
                         0, lambda m=msg: self._update_training_progress_display(m)
                     )
 
-            proc.wait(timeout=300)
-            stderr_thread.join(timeout=5)
+            full_stdout, full_stderr = self._collect_ai_process_output(
+                proc, 300, _offline_progress
+            )
             returncode = proc.returncode
-
-            full_stdout = "".join(stdout_lines)
-            full_stderr = "".join(stderr_lines)
 
             if returncode != 0:
                 err_msg = (
@@ -3523,7 +3594,6 @@ class TelerobotLauncher(ctk.CTk):
             )
 
         except subprocess.TimeoutExpired:
-            proc.kill()
             self.after(0, lambda: self.log_ai("Offline test: timed out\n"))
             self.after(
                 0,
@@ -3635,9 +3705,11 @@ class TelerobotLauncher(ctk.CTk):
                 text="Training: dataset not validated", text_color="red"
             )
             return
-        if (
-            getattr(self, "_train_process", None) is not None
-            and self._train_process.poll() is None
+        existing_train = getattr(self, "_train_process", None)
+        if existing_train == "starting" or (
+            existing_train is not None
+            and hasattr(existing_train, "poll")
+            and existing_train.poll() is None
         ):
             return
 
@@ -3701,6 +3773,8 @@ class TelerobotLauncher(ctk.CTk):
         self._update_training_progress_display(text)
         # Mark as starting (sentinel) so Stop is enabled immediately
         self._train_process = "starting"
+        train_run_id = uuid.uuid4().hex
+        self._train_run_id = train_run_id
         self.update_ai_button_states(training_active=True)
 
         import threading as _thr
@@ -3730,6 +3804,8 @@ class TelerobotLauncher(ctk.CTk):
                 f"2>&1 | tee {log_path}",
             ]
             try:
+                if self._train_run_id != train_run_id or self._train_stop_requested:
+                    return
                 proc = _sp.Popen(
                     cmd,
                     stdout=_sp.PIPE,
@@ -3740,20 +3816,30 @@ class TelerobotLauncher(ctk.CTk):
                     bufsize=1,
                     creationflags=_sp.CREATE_NO_WINDOW,
                 )
-                self._train_process = proc
-                read_errors = 0
-                for raw_line in iter(proc.stdout.readline, ""):
-                    if not raw_line:
-                        break
-                    # Split on both \r and \n for tqdm progress lines
-                    for line in raw_line.replace("\r", "\n").split("\n"):
-                        if not line.strip():
-                            continue
-                        try:
-                            self.terminal.after(0, self._parse_train_line, line)
-                        except Exception:
-                            read_errors += 1
-                proc.wait()
+                self._register_ai_process("training", proc)
+                try:
+                    if (
+                        self._train_run_id != train_run_id
+                        or self._train_stop_requested
+                    ):
+                        self._terminate_process_tree(proc)
+                        return
+                    self._train_process = proc
+                    read_errors = 0
+                    for raw_line in iter(proc.stdout.readline, ""):
+                        if not raw_line:
+                            break
+                        # Split on both \r and \n for tqdm progress lines
+                        for line in raw_line.replace("\r", "\n").split("\n"):
+                            if not line.strip():
+                                continue
+                            try:
+                                self.terminal.after(0, self._parse_train_line, line)
+                            except Exception:
+                                read_errors += 1
+                    proc.wait()
+                finally:
+                    self._unregister_ai_process(proc)
             except Exception as e:
                 # Process launch/setup failure only
                 self.terminal.after(
@@ -3768,7 +3854,10 @@ class TelerobotLauncher(ctk.CTk):
                     output_path=None,
                 )
                 return
-            self._train_process = None
+            if self._train_process is proc:
+                self._train_process = None
+            if self._train_run_id == train_run_id:
+                self._train_run_id = None
             stopped = bool(getattr(self, "_train_stop_requested", False))
             loss_s = (
                 f" — Loss: {self._train_loss:.3f}"
@@ -3858,6 +3947,7 @@ class TelerobotLauncher(ctk.CTk):
     def stop_training(self):
         proc = getattr(self, "_train_process", None)
         self._train_stop_requested = True
+        self._train_run_id = None
         if proc == "starting":
             # Training hasn't launched yet, nothing to kill
             self._train_process = None
@@ -3867,12 +3957,9 @@ class TelerobotLauncher(ctk.CTk):
             self.update_ai_button_states()
             return
         if proc is not None and proc.poll() is None:
-            import subprocess as _sp
-
             # Kill the entire process tree (WSL bash + python + tee)
-            _sp.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True
-            )
+            self._terminate_process_tree(proc)
+            self._unregister_ai_process(proc)
             self.train_progress_label.configure(
                 text="Training: stopped", text_color="gray"
             )
@@ -5488,6 +5575,11 @@ class TelerobotLauncher(ctk.CTk):
 
         self._safe_shutdown_stage(
             errors, "AI safety invalidation", self._invalidate_gripper_safety_context
+        )
+        self._train_stop_requested = True
+        self._train_run_id = None
+        self._safe_shutdown_stage(
+            errors, "AI helper process stop", self._terminate_all_ai_processes
         )
         self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
         self._backend_session_id = None

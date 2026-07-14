@@ -1,4 +1,7 @@
 import sys
+import io
+import subprocess
+import threading
 import types
 import unittest
 from importlib import import_module
@@ -39,6 +42,10 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._shutdown_in_progress = False
         app._close_after_shutdown = False
+        app._ai_process_lock = threading.RLock()
+        app._ai_helper_processes = {}
+        app._train_run_id = "training"
+        app._train_stop_requested = False
         app._backend_session_id = "session"
         app._action_secret = "secret"
         app._action_secret_path = None
@@ -69,6 +76,43 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app.stop_camera_bridge = stage("bridge")
         app.server_process.kill = stage("kill")
         return app, calls
+
+    def test_output_deadline_terminates_tree_and_unregisters_process(self):
+        app, _calls = self._launcher()
+        process = Mock(pid=9876)
+        process.stdout = io.StringIO("partial output\n")
+        process.stderr = io.StringIO("")
+        process.poll.return_value = None
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired("helper", 1),
+            None,
+        ]
+        app._register_ai_process("test", process)
+
+        with patch.object(launcher_module.subprocess, "run", return_value=Result()) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                app._collect_ai_process_output(process, 1)
+
+        self.assertEqual(app._ai_helper_processes, {})
+        self.assertIn("taskkill", run.call_args.args[0][0])
+
+    def test_output_collection_drains_both_streams(self):
+        app, _calls = self._launcher()
+        process = Mock(pid=9877)
+        process.stdout = io.StringIO("one\ntwo\n")
+        process.stderr = io.StringIO("warning\n")
+        process.wait.return_value = 0
+        app._register_ai_process("test", process)
+        progress = []
+
+        stdout, stderr = app._collect_ai_process_output(
+            process, 5, lambda line: progress.append(line.strip())
+        )
+
+        self.assertEqual(stdout, "one\ntwo\n")
+        self.assertEqual(stderr, "warning\n")
+        self.assertEqual(progress, ["one", "two"])
+        self.assertEqual(app._ai_helper_processes, {})
 
     def test_failure_in_each_immediate_stage_does_not_skip_later_cleanup(self):
         for failing_stage in ("invalidate", "secret", "keepalive", "kill", "bridge"):

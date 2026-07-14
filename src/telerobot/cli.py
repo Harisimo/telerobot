@@ -26,6 +26,27 @@ from telerobot.dataset import (
 from telerobot.logger import get_logger, log_message, maybe_log_loop_timing
 from telerobot.server import setup_webxr_server, setup_websocket_server
 
+
+def _load_action_secret():
+    """Read and immediately remove the launcher's one-shot action secret file."""
+    secret_path = os.environ.pop("TELEROBOT_ACTION_SECRET_FILE", None)
+    if not secret_path:
+        return None
+
+    path = Path(secret_path)
+    try:
+        secret = path.read_text(encoding="utf-8").strip()
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+    if len(secret.encode("utf-8")) < 32:
+        raise RuntimeError("Launcher action secret is invalid")
+    return secret
+
+
 # Resolve default config path relative to the project root
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
@@ -682,6 +703,7 @@ def main():
     )
 
     args = parser.parse_args()
+    action_secret = _load_action_secret()
 
     debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
     mock_cameras = os.getenv("TELEROBOT_MOCK_CAMERAS", "0") == "1"
@@ -752,6 +774,7 @@ def main():
         key_file=SSL_KEY_FILE,
         robot=duo_robot,
         camera_readers=url_camera_readers,
+        action_secret=action_secret,
     )
 
     controller = build_controller(duo_robot, cfg)

@@ -1,112 +1,175 @@
 #!/usr/bin/env python3
-"""Send one gripper command via WebSocket. Called from launcher execution phase."""
+"""Send one pre-authorized gripper request and verify its acknowledgement."""
 
-import json, sys, asyncio
+import asyncio
+import json
+import math
+import ssl
+import sys
+import time
 
 
-async def send_action_ws(action_dict):
-    import ssl
+JOINT_ORDER = (
+    "shoulder_pan.pos",
+    "shoulder_lift.pos",
+    "elbow_flex.pos",
+    "wrist_flex.pos",
+    "wrist_roll.pos",
+    "gripper.pos",
+)
+
+
+def _ssl_context():
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+async def _exchange(protocol, request):
     import websockets
 
-    for proto, use_ssl in [("wss", True), ("ws", False)]:
+    kwargs = {"ping_timeout": 5}
+    if protocol == "wss":
+        kwargs["ssl"] = _ssl_context()
+    async with websockets.connect(
+        f"{protocol}://127.0.0.1:8080", **kwargs
+    ) as websocket:
+        await websocket.send(json.dumps(request, allow_nan=False))
+        response = await asyncio.wait_for(websocket.recv(), timeout=10)
+        return json.loads(response)
+
+
+async def _select_protocol():
+    """Probe read-only before sending; never fall back after a motor request."""
+    errors = []
+    for protocol in ("wss", "ws"):
         try:
-            if use_ssl:
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                async with websockets.connect(
-                    f"{proto}://127.0.0.1:8080", ssl=ctx, ping_timeout=5
-                ) as ws:
-                    await ws.send(
-                        json.dumps({"type": "send_action", "action": action_dict})
-                    )
-                    return json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-            else:
-                async with websockets.connect(
-                    f"{proto}://127.0.0.1:8080", ping_timeout=5
-                ) as ws:
-                    await ws.send(
-                        json.dumps({"type": "send_action", "action": action_dict})
-                    )
-                    return json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-        except:
-            continue
-    return {"error": "Could not connect to backend"}
+            response = await _exchange(protocol, {"type": "get_observation"})
+            if isinstance(response, dict) and isinstance(response.get("data"), dict):
+                return protocol
+            errors.append(f"{protocol}: invalid observation response")
+        except Exception as exc:
+            errors.append(f"{protocol}: {type(exc).__name__}")
+    raise RuntimeError("Could not connect to backend (" + ", ".join(errors) + ")")
 
 
-async def read_state_ws():
-    import ssl
-    import websockets
+def _validate_ack(response, request_id):
+    expected = {
+        "type": "gripper_action_sent",
+        "status": "ok",
+        "request_id": request_id,
+        "motor_commands_sent": 1,
+    }
+    if response != expected:
+        raise RuntimeError("Backend did not return the exact one-command acknowledgement")
 
-    for proto, use_ssl in [("wss", True), ("ws", False)]:
-        try:
-            if use_ssl:
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                async with websockets.connect(
-                    f"{proto}://127.0.0.1:8080", ssl=ctx, ping_timeout=5
-                ) as ws:
-                    await ws.send(json.dumps({"type": "get_observation"}))
-                    return json.loads(
-                        await asyncio.wait_for(ws.recv(), timeout=10)
-                    ).get("data", {})
-            else:
-                async with websockets.connect(
-                    f"{proto}://127.0.0.1:8080", ping_timeout=5
-                ) as ws:
-                    await ws.send(json.dumps({"type": "get_observation"}))
-                    return json.loads(
-                        await asyncio.wait_for(ws.recv(), timeout=10)
-                    ).get("data", {})
-        except:
-            continue
-    return {}
+
+def _extract_state(response):
+    if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+        raise RuntimeError("Backend did not return an observation")
+    data = response["data"]
+    if any(key not in data for key in JOINT_ORDER):
+        raise RuntimeError("After-state is missing required .pos values")
+    state = []
+    for key in JOINT_ORDER:
+        value = data[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError("After-state contains a non-numeric .pos value")
+        value = float(value)
+        if not math.isfinite(value):
+            raise RuntimeError("After-state contains a non-finite .pos value")
+        state.append(value)
+    return state
+
+
+def _emit(report):
+    print("__GRIPPER_EXEC_JSON_START__")
+    print(json.dumps(report, allow_nan=False))
+    print("__GRIPPER_EXEC_JSON_END__")
+
+
+async def _run(request):
+    protocol = await _select_protocol()
+    print("[progress] Sending command...", flush=True)
+
+    # This exchange is attempted exactly once. Any exception after send starts is
+    # an unknown result and must never trigger a retry or protocol fallback.
+    try:
+        response = await _exchange(protocol, request)
+    except Exception as exc:
+        return {
+            "passed": False,
+            "error": f"Command result unknown: {type(exc).__name__}",
+            "motor_commands_sent": "unknown",
+        }
+
+    if not isinstance(response, dict):
+        return {
+            "passed": False,
+            "error": "Backend returned an invalid command response",
+            "motor_commands_sent": "unknown",
+        }
+    if response.get("motor_commands_sent") == "unknown":
+        return {
+            "passed": False,
+            "error": response.get("message", "Backend reported an unknown result"),
+            "backend_response": response,
+            "motor_commands_sent": "unknown",
+        }
+
+    try:
+        _validate_ack(response, request["request_id"])
+    except Exception as exc:
+        return {
+            "passed": False,
+            "error": str(exc),
+            "backend_response": response,
+            "motor_commands_sent": response.get("motor_commands_sent", "unknown"),
+        }
+
+    print("[progress] Command acknowledged, reading after state...", flush=True)
+    time.sleep(0.5)
+    try:
+        after_response = await _exchange(protocol, {"type": "get_observation"})
+        after_state = _extract_state(after_response)
+    except Exception as exc:
+        return {
+            "passed": False,
+            "error": f"Command acknowledged but after-state failed: {exc}",
+            "backend_response": response,
+            "motor_commands_sent": 1,
+        }
+
+    return {
+        "passed": True,
+        "after_state": after_state,
+        "backend_response": response,
+        "motor_commands_sent": 1,
+    }
 
 
 def main():
-    action_json = sys.argv[1]
-    action = json.loads(action_json)
+    try:
+        if len(sys.argv) != 1:
+            raise ValueError("Gripper request must be supplied on standard input")
+        request = json.loads(sys.stdin.read())
+        if not isinstance(request, dict):
+            raise ValueError("Gripper request must be a JSON object")
+        request_id = request.get("request_id")
+        if not isinstance(request_id, str):
+            raise ValueError("Gripper request ID is missing")
+        print("[progress] Import OK", flush=True)
+        report = asyncio.run(_run(request))
+    except Exception as exc:
+        report = {
+            "passed": False,
+            "error": str(exc),
+            "motor_commands_sent": 0,
+        }
 
-    print("[progress] Import OK", flush=True)
-    print("[progress] Sending command...", flush=True)
-
-    result = asyncio.run(send_action_ws(action))
-
-    if result.get("error"):
-        print(
-            json.dumps(
-                {"passed": False, "error": result["error"], "motor_commands_sent": 0}
-            )
-        )
-        sys.exit(1)
-
-    print("[progress] Command sent, reading after state...", flush=True)
-    import time
-
-    time.sleep(0.5)
-    after = asyncio.run(read_state_ws())
-
-    joint_order = [
-        "shoulder_pan.pos",
-        "shoulder_lift.pos",
-        "elbow_flex.pos",
-        "wrist_flex.pos",
-        "wrist_roll.pos",
-        "gripper.pos",
-    ]
-    after_state = [float(after.get(k, 0)) for k in joint_order]
-
-    report = {
-        "passed": True,
-        "after_state": after_state,
-        "backend_response": result,
-        "motor_commands_sent": 1,
-    }
-    print("__GRIPPER_EXEC_JSON_START__")
-    print(json.dumps(report))
-    print("__GRIPPER_EXEC_JSON_END__")
-    sys.exit(0)
+    _emit(report)
+    raise SystemExit(0 if report.get("passed") else 1)
 
 
 if __name__ == "__main__":

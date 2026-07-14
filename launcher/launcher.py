@@ -10,6 +10,11 @@ import time
 import re
 import queue
 import copy
+import hashlib
+import hmac
+import math
+import secrets
+import uuid
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -33,6 +38,14 @@ RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 RUNTIME_DIR = ROOT_DIR / "_runtime"
 RUNTIME_DIR.mkdir(exist_ok=True)
 WSL_VENV_PATH = os.environ.get("TELEROBOT_WSL_VENV", "~/telerobot-venv")
+GRIPPER_JOINT_ORDER = (
+    "shoulder_pan.pos",
+    "shoulder_lift.pos",
+    "elbow_flex.pos",
+    "wrist_flex.pos",
+    "wrist_roll.pos",
+    "gripper.pos",
+)
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -67,8 +80,13 @@ class TelerobotLauncher(ctk.CTk):
         self._dataset_validation_state = "not_validated"
         self.datasets_root = None
         self._ckpt_valid = False
+        self._gripper_context_generation = 0
         self._live_print_passed = False
+        self._live_print_context = None
         self._gripper_prepared = None  # {"action": {...}, "data": {...}}
+        self._backend_session_id = None
+        self._action_secret = None
+        self._action_secret_path = None
         self.btn_inspect_ckpt = None
         self.btn_test_offline = None
 
@@ -83,6 +101,11 @@ class TelerobotLauncher(ctk.CTk):
 
         self.build_control_center()
         self.build_training_center()
+        self.dataset_path_var.trace_add("write", self._invalidate_gripper_safety_context)
+        self.ckpt_path_var.trace_add("write", self._invalidate_gripper_safety_context)
+        self.camera_bridge_var.trace_add(
+            "write", self._invalidate_gripper_safety_context
+        )
 
         # Reset training progress display to idle
         self._train_step = 0
@@ -93,6 +116,93 @@ class TelerobotLauncher(ctk.CTk):
             self.train_progress_label.configure(text="Training idle", text_color="gray")
 
         self._ensure_datasets_folders()
+
+    def _current_gripper_safety_context(self):
+        """Return the launcher state to which a Live Print pass is bound."""
+        return (self._gripper_context_generation, self._backend_session_id)
+
+    def _invalidate_gripper_safety_context(self, *_args):
+        """Invalidate prepared motion whenever its policy/runtime context changes."""
+        self._gripper_context_generation += 1
+        self._live_print_passed = False
+        self._live_print_context = None
+        self._gripper_prepared = None
+        button = getattr(self, "btn_gripper_only", None)
+        if button is not None:
+            button.configure(state="disabled")
+
+    def _clear_action_secret(self):
+        """Forget the session secret and remove any unconsumed handoff file."""
+        path = self._action_secret_path
+        self._action_secret = None
+        self._action_secret_path = None
+        if path is not None:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    @staticmethod
+    def _validated_gripper_delta(raw_value):
+        value = float(raw_value)
+        if not math.isfinite(value) or value <= 0 or value > 10.0:
+            raise ValueError("Gripper Max Delta must be finite and greater than 0, up to 10")
+        return value
+
+    def _create_signed_gripper_request(self, prepared):
+        """Bind the backend request to the exact state and target the user confirmed."""
+        if not self._action_secret or not self._backend_session_id:
+            raise RuntimeError("Backend action authorization is not active")
+        data = prepared["data"]
+        prepared_state = [float(value) for value in data["current_state"]]
+        gripper_target = float(data["final_gripper_target"])
+        if (
+            len(prepared_state) != 6
+            or not all(math.isfinite(value) for value in prepared_state)
+            or not math.isfinite(gripper_target)
+        ):
+            raise ValueError("Prepared command contains invalid state values")
+        action = prepared.get("action")
+        if not isinstance(action, dict) or set(action) != set(GRIPPER_JOINT_ORDER):
+            raise ValueError("Confirmed command must contain exactly six .pos keys")
+        expected_action = {
+            key: gripper_target if index == 5 else prepared_state[index]
+            for index, key in enumerate(GRIPPER_JOINT_ORDER)
+        }
+        for key, expected in expected_action.items():
+            value = action[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) != expected
+            ):
+                raise ValueError("Confirmed command does not match its prepared state")
+
+        request_id = secrets.token_hex(16)
+        issued_at = time.time()
+        signed_payload = {
+            "gripper_target": gripper_target,
+            "issued_at": issued_at,
+            "prepared_state": prepared_state,
+            "request_id": request_id,
+        }
+        canonical = json.dumps(
+            signed_payload,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        signature = hmac.new(
+            self._action_secret.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+        return {
+            "type": "send_gripper_action",
+            **signed_payload,
+            "signature": signature,
+        }
 
     def is_usbipd_busid(self, value):
         """Return True only for real usbipd BUSIDs like '1-4' or '2-2'.
@@ -106,6 +216,9 @@ class TelerobotLauncher(ctk.CTk):
 
     def abort_launch(self, message):
         """Abort server launch cleanly and restore launcher buttons."""
+        self._invalidate_gripper_safety_context()
+        self._clear_action_secret()
+        self._backend_session_id = None
         self.stop_wsl_keepalive()
         self.log_to_terminal(message + "\n")
         self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
@@ -2548,6 +2661,14 @@ class TelerobotLauncher(ctk.CTk):
         )
 
     def live_print_test(self):
+        self._invalidate_gripper_safety_context()
+        if (
+            self._backend_session_id is None
+            or self.server_process is None
+            or self.server_process.poll() is not None
+        ):
+            self.log_ai("Live Print-Only: backend must be running first.\n")
+            return
         ckpt = self.ckpt_path_var.get()
         if not ckpt or not getattr(self, "_ckpt_valid", False):
             return
@@ -2559,12 +2680,15 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_live_print.configure(state="disabled")
         import threading as _thr
 
+        live_context = self._current_gripper_safety_context()
         thr = _thr.Thread(
-            target=self._run_live_print, args=(ckpt, cam_map), daemon=True
+            target=self._run_live_print,
+            args=(ckpt, cam_map, live_context),
+            daemon=True,
         )
         thr.start()
 
-    def _run_live_print(self, ckpt_path, cam_map):
+    def _run_live_print(self, ckpt_path, cam_map, live_context):
         try:
             self._live_test_finalized = False
             project_root = Path(__file__).resolve().parent.parent
@@ -2728,7 +2852,10 @@ class TelerobotLauncher(ctk.CTk):
 
             data = json.loads(full_stdout[start + len("__LIVE_JSON_START__") : end])
             self._live_test_finalized = True
-            self.after(0, lambda d=data: self._show_live_print_result(d))
+            self.after(
+                0,
+                lambda d=data, c=live_context: self._show_live_print_result(d, c),
+            )
 
         except subprocess.TimeoutExpired:
             proc.kill()
@@ -2738,7 +2865,7 @@ class TelerobotLauncher(ctk.CTk):
             self.after(0, lambda: self.log_ai(f"Live Print-Only error: {str(e)}\n"))
             self.after(0, lambda: self.btn_live_print.configure(state="normal"))
 
-    def _show_live_print_result(self, data):
+    def _show_live_print_result(self, data, live_context):
         passed = data.get("passed", False)
         action = data.get("action_raw", [])
         joints = data.get("joint_names", [])
@@ -2765,24 +2892,40 @@ class TelerobotLauncher(ctk.CTk):
 
         self.log_ai("\n".join(lines) + "\n")
 
-        if passed:
+        if passed and live_context == self._current_gripper_safety_context():
             self._live_print_passed = True
+            self._live_print_context = live_context
+        else:
+            self._invalidate_gripper_safety_context()
         self.btn_live_print.configure(state="normal")
         self.update_ai_button_states()
 
     def gripper_only_test(self):
-        if not getattr(self, "_live_print_passed", False):
+        current_context = self._current_gripper_safety_context()
+        if (
+            not getattr(self, "_live_print_passed", False)
+            or self._live_print_context != current_context
+        ):
             self.log_ai("Gripper-Only: Live Print-Only must pass first.\n")
+            return
+        try:
+            max_delta = self._validated_gripper_delta(self.gripper_delta_var.get())
+        except (TypeError, ValueError) as exc:
+            self.log_ai(f"Gripper-Only: invalid safety delta - {exc}\n")
             return
         # Launch preparation in background
         self._update_training_progress_display("Gripper-Only: preparing...")
         self.btn_gripper_only.configure(state="disabled")
         import threading as _thr
 
-        thr = _thr.Thread(target=self._run_gripper_prepare, daemon=True)
+        thr = _thr.Thread(
+            target=self._run_gripper_prepare,
+            args=(current_context, max_delta),
+            daemon=True,
+        )
         thr.start()
 
-    def _run_gripper_prepare(self):
+    def _run_gripper_prepare(self, prepared_context, max_delta):
         """Run preparation, then show confirmation dialog."""
         try:
             project_root = Path(__file__).resolve().parent.parent
@@ -2794,8 +2937,7 @@ class TelerobotLauncher(ctk.CTk):
             wsl_ckpt = self._to_wsl_path(ckpt)
             ds_path = self.dataset_path_var.get()
             wsl_ds = self._to_wsl_path(ds_path) if ds_path else ""
-            max_delta = getattr(self, "gripper_delta_var", None)
-            max_delta_val = max_delta.get() if max_delta else "10"
+            max_delta_val = str(max_delta)
             bridge_mode = getattr(self, "camera_bridge_var", None)
             is_bridge = bridge_mode.get() if bridge_mode else False
             camera_mode = "windows_bridge" if is_bridge else "direct_wsl"
@@ -2838,10 +2980,14 @@ class TelerobotLauncher(ctk.CTk):
             if start != -1 and end != -1:
                 data = json.loads(full[start + len("__GRIPPER_JSON_START__") : end])
                 if data.get("stage") == "prepared" and data.get("passed"):
+                    if prepared_context != self._current_gripper_safety_context():
+                        raise RuntimeError("Policy or backend context changed during preparation")
                     # Store prepared command
                     self._gripper_prepared = {
                         "action": data["proposed_action"],
                         "data": data,
+                        "context": prepared_context,
+                        "prepared_at": time.monotonic(),
                     }
                     self.after(0, self._show_gripper_dialog)
                     return
@@ -2916,11 +3062,31 @@ class TelerobotLauncher(ctk.CTk):
             self.update_ai_button_states()
 
         def on_send():
+            prepared = self._gripper_prepared
+            self._gripper_prepared = None
+            if prepared is None:
+                return
+            if time.monotonic() - prepared["prepared_at"] > 30.0:
+                dialog.destroy()
+                self.log_ai("Gripper-Only: confirmation expired - prepare again.\n")
+                self._update_training_progress_display("Gripper-Only: expired")
+                self.update_ai_button_states()
+                return
+            if prepared["context"] != self._current_gripper_safety_context():
+                dialog.destroy()
+                self.log_ai("Gripper-Only: context changed - prepare again.\n")
+                self._update_training_progress_display("Gripper-Only: invalidated")
+                self.update_ai_button_states()
+                return
             dialog.destroy()
             self._update_training_progress_display("Gripper-Only: sending...")
             import threading as _thr
 
-            thr = _thr.Thread(target=self._execute_gripper_command, daemon=True)
+            thr = _thr.Thread(
+                target=self._execute_gripper_command,
+                args=(prepared,),
+                daemon=True,
+            )
             thr.start()
 
         cancel_btn = ctk.CTkButton(btn_frame, text="Cancel", command=on_cancel)
@@ -2938,24 +3104,25 @@ class TelerobotLauncher(ctk.CTk):
 
         dialog.protocol("WM_DELETE_WINDOW", on_cancel)
 
-    def _execute_gripper_command(self):
+    def _execute_gripper_command(self, prepared):
         """Send one gripper command via WSL subprocess, then verify."""
-        if not self._gripper_prepared:
-            self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
-            return
-        action = self._gripper_prepared["action"]
-        data = self._gripper_prepared["data"]
+        data = prepared["data"]
 
         try:
+            if prepared["context"] != self._current_gripper_safety_context():
+                raise RuntimeError("Policy or backend context changed before execution")
             project_root = Path(__file__).resolve().parent.parent
             wsl_script = self._to_wsl_path(
                 str(project_root / "scripts" / "_send_gripper_command.py")
             )
             venv = "/home/pavlo/telerobot-venv/bin/python"
-            action_json = json.dumps(action)
+            request_json = json.dumps(
+                self._create_signed_gripper_request(prepared), allow_nan=False
+            )
 
             proc = subprocess.Popen(
-                ["wsl.exe", venv, "-u", wsl_script, action_json],
+                ["wsl.exe", venv, "-u", wsl_script],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2963,6 +3130,8 @@ class TelerobotLauncher(ctk.CTk):
                 errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            proc.stdin.write(request_json)
+            proc.stdin.close()
             self._gripper_exec_finalized = False
             all_out = []
             for line in iter(proc.stdout.readline, ""):
@@ -2991,19 +3160,19 @@ class TelerobotLauncher(ctk.CTk):
             self._gripper_exec_finalized = True
             full = "".join(all_out)
 
-            if proc.returncode != 0:
+            if proc.returncode != 0 and "__GRIPPER_EXEC_JSON_START__" not in full:
                 last = full.strip()[-300:] if full.strip() else "(no output)"
                 self.after(
                     0,
                     lambda: self.log_ai(
-                        f"Gripper-Only: FAIL during execution setup \u2014 0 commands sent\n"
+                        f"Gripper-Only: FAIL before acknowledgement - command result unknown\n"
                         f"Error: {last}\n"
                     ),
                 )
                 self.after(
                     0,
                     lambda: self._update_training_progress_display(
-                        "Gripper-Only: FAIL \u2014 0 commands"
+                        "Gripper-Only: FAIL - commands unknown"
                     ),
                 )
                 self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
@@ -3015,7 +3184,10 @@ class TelerobotLauncher(ctk.CTk):
             end = full.find("__GRIPPER_EXEC_JSON_END__")
             if start == -1 or end == -1:
                 self.after(
-                    0, lambda: self.log_ai("Gripper-Only: no execution result\n")
+                    0,
+                    lambda: self.log_ai(
+                        "Gripper-Only: no execution result - command status unknown\n"
+                    ),
                 )
                 self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
                 self._gripper_prepared = None
@@ -3024,8 +3196,41 @@ class TelerobotLauncher(ctk.CTk):
             exec_data = json.loads(
                 full[start + len("__GRIPPER_EXEC_JSON_START__") : end]
             )
-            after_state = exec_data.get("after_state", [0] * 6)
-            before_state = data.get("current_state", [0] * 6)
+            commands_sent = exec_data.get("motor_commands_sent", "unknown")
+            if not exec_data.get("passed"):
+                error = exec_data.get("error", "unknown execution failure")
+                self.after(
+                    0,
+                    lambda e=error, c=commands_sent: self.log_ai(
+                        f"Gripper-Only: FAIL - commands sent: {c}\nError: {e}\n"
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda c=commands_sent: self._update_training_progress_display(
+                        f"Gripper-Only: FAIL - commands: {c}"
+                    ),
+                )
+                self.after(0, lambda: self.btn_gripper_only.configure(state="normal"))
+                return
+            if proc.returncode != 0 or commands_sent != 1:
+                raise RuntimeError("Execution result and process status disagree")
+
+            after_state = exec_data.get("after_state")
+            before_state = data.get("current_state")
+            if (
+                not isinstance(after_state, list)
+                or len(after_state) != 6
+                or not all(
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(float(value))
+                    for value in after_state
+                )
+            ):
+                raise RuntimeError("Verified after-state is incomplete or invalid")
+            if not isinstance(before_state, list) or len(before_state) != 6:
+                raise RuntimeError("Prepared before-state is incomplete")
             before_gripper = data.get("current_gripper_pos", 0)
 
             arm_drift = [abs(after_state[i] - before_state[i]) for i in range(5)]
@@ -3427,7 +3632,13 @@ class TelerobotLauncher(ctk.CTk):
         live_ok = ckpt_valid and ds_valid
         self.btn_live_print.configure(state="normal" if live_ok else "disabled")
         # Gripper-Only: requires Live Print pass in current session
-        gripper_ok = getattr(self, "_live_print_passed", False)
+        gripper_ok = (
+            getattr(self, "_live_print_passed", False)
+            and self._live_print_context == self._current_gripper_safety_context()
+            and self._backend_session_id is not None
+            and self.server_process is not None
+            and self.server_process.poll() is None
+        )
         self.btn_gripper_only.configure(state="normal" if gripper_ok else "disabled")
 
         # Inspect + Test Offline buttons
@@ -3912,6 +4123,15 @@ class TelerobotLauncher(ctk.CTk):
             if line:
                 self.terminal.after(0, self.log_to_terminal, line)
         process.stdout.close()
+        self.after(0, lambda p=process: self._handle_backend_exit(p))
+
+    def _handle_backend_exit(self, process):
+        if self.server_process is not process:
+            return
+        self.server_process = None
+        self._invalidate_gripper_safety_context()
+        self._clear_action_secret()
+        self._backend_session_id = None
 
     def ensure_usbipd_buses_shared(self, buses, label):
         """Ensure one or more USB devices are shared with usbipd."""
@@ -5115,24 +5335,43 @@ class TelerobotLauncher(ctk.CTk):
         debug_flag = "1" if self.debug_logs_var.get() else "0"
         mock_camera_flag = "1" if self.no_cameras_var.get() else "0"
 
+        self._invalidate_gripper_safety_context()
+        self._backend_session_id = uuid.uuid4().hex
+        self._action_secret = secrets.token_urlsafe(32)
+        self._action_secret_path = self.runtime_dir / (
+            f"action_secret_{self._backend_session_id}.txt"
+        )
+        self._action_secret_path.write_text(self._action_secret, encoding="utf-8")
+        try:
+            self._action_secret_path.chmod(0o600)
+        except OSError:
+            pass
+        wsl_action_secret_path = self._to_wsl_path(str(self._action_secret_path))
+
         cmd = (
             f"wsl -- bash -c \"cd '{wsl_path}' && export PYTHONUNBUFFERED=1 && "
             f"export TELEROBOT_DEBUG={debug_flag} && export TELEROBOT_MOCK_CAMERAS={mock_camera_flag} && "
             f"source {WSL_VENV_PATH}/bin/activate && PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && "
             f"export TELEROBOT_PORT={self.detected_port} && "
+            f"export TELEROBOT_ACTION_SECRET_FILE='{wsl_action_secret_path}' && "
             f'telerobot {dummy_flag}"'
         )
 
-        self.server_process = subprocess.Popen(
-            cmd,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        try:
+            self.server_process = subprocess.Popen(
+                cmd,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            self._clear_action_secret()
+            self._backend_session_id = None
+            raise
 
         # The real server process now keeps WSL alive; stop the temporary USB attach keepalive.
         self.stop_wsl_keepalive()
@@ -5178,6 +5417,9 @@ class TelerobotLauncher(ctk.CTk):
 
     def stop_server(self):
         self.log_to_terminal("\n>> [E-STOP] INSTANTLY KILLING SERVER...\n")
+        self._invalidate_gripper_safety_context()
+        self._clear_action_secret()
+        self._backend_session_id = None
         self.stop_wsl_keepalive()
         if self.server_process:
             self.server_process.kill()
@@ -5215,6 +5457,9 @@ class TelerobotLauncher(ctk.CTk):
         threading.Thread(target=background_shutdown, daemon=True).start()
 
     def on_closing(self):
+        self._invalidate_gripper_safety_context()
+        self._clear_action_secret()
+        self._backend_session_id = None
         try:
             self.stop_wsl_keepalive()
         except Exception:

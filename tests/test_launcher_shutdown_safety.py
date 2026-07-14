@@ -87,14 +87,16 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             subprocess.TimeoutExpired("helper", 1),
             None,
         ]
-        app._register_ai_process("test", process)
+        app._register_ai_process("offline test", process)
 
         with patch.object(launcher_module.subprocess, "run", return_value=Result()) as run:
             with self.assertRaises(subprocess.TimeoutExpired):
                 app._collect_ai_process_output(process, 1)
 
         self.assertEqual(app._ai_helper_processes, {})
-        self.assertIn("taskkill", run.call_args.args[0][0])
+        commands = [call.args[0][0] for call in run.call_args_list]
+        self.assertIn("taskkill", commands)
+        self.assertIn("wsl.exe", commands)
 
     def test_output_collection_drains_both_streams(self):
         app, _calls = self._launcher()
@@ -176,6 +178,16 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
         app.destroy.assert_called_once_with()
         self.assertFalse(app._shutdown_in_progress)
+
+    def test_estop_kills_backend_before_bounded_helper_cleanup(self):
+        app, calls = self._launcher()
+        app._terminate_all_ai_processes = lambda: calls.append("helpers")
+        with patch.object(launcher_module.threading, "Thread", ImmediateThread):
+            with patch.object(launcher_module.subprocess, "run", return_value=Result()):
+                app._request_shutdown()
+
+        self.assertLess(calls.index("kill"), calls.index("helpers"))
+        self.assertLess(calls.index("bridge"), calls.index("helpers"))
 
     def test_subprocess_stage_failures_do_not_skip_wsl_shutdown(self):
         app, calls = self._launcher()

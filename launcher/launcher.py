@@ -128,10 +128,11 @@ class TelerobotLauncher(ctk.CTk):
 
     def _invalidate_gripper_safety_context(self, *_args):
         """Invalidate prepared motion whenever its policy/runtime context changes."""
-        self._gripper_context_generation += 1
-        self._live_print_passed = False
-        self._live_print_context = None
-        self._gripper_prepared = None
+        with self._ai_process_lock:
+            self._gripper_context_generation += 1
+            self._live_print_passed = False
+            self._live_print_context = None
+            self._gripper_prepared = None
         button = getattr(self, "btn_gripper_only", None)
         if button is not None:
             button.configure(state="disabled")
@@ -2704,28 +2705,61 @@ class TelerobotLauncher(ctk.CTk):
 
     def _terminate_process_tree(self, process):
         """Best-effort bounded termination of a Windows child and descendants."""
-        if process is None or process.poll() is not None:
+        if process is None:
+            return
+        with self._ai_process_lock:
+            tracked = self._ai_helper_processes.get(id(process))
+        if process.poll() is None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                try:
+                    process.kill()
+                    process.wait(timeout=2)
+                except Exception:
+                    pass
+        if tracked is not None:
+            self._terminate_wsl_ai_process(tracked[0])
+
+    def _terminate_wsl_ai_process(self, label):
+        """Kill only the known Linux-side worker for a tracked launcher task."""
+        patterns = {
+            "live print": "[r]un_live_inference.py",
+            "offline test": "[r]un_offline_inference.py",
+            "gripper preparation": "[r]un_gripper_test.py",
+            "gripper execution": "[_]send_gripper_command.py",
+            "training": "[l]erobot_train.py",
+        }
+        pattern = patterns.get(label)
+        if pattern is None:
             return
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                [
+                    "wsl.exe",
+                    "--",
+                    "bash",
+                    "-lc",
+                    f"pkill -9 -f '{pattern}' || true",
+                ],
                 capture_output=True,
-                timeout=10,
+                timeout=8,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
-        try:
-            process.wait(timeout=5)
-        except Exception:
-            try:
-                process.kill()
-                process.wait(timeout=2)
-            except Exception:
-                pass
+            pass
 
     def _terminate_all_ai_processes(self):
         with self._ai_process_lock:
@@ -3157,8 +3191,20 @@ class TelerobotLauncher(ctk.CTk):
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             self._register_ai_process("gripper execution", proc)
-            proc.stdin.write(request_json)
-            proc.stdin.close()
+            with self._ai_process_lock:
+                dispatch_allowed = (
+                    not self._shutdown_in_progress
+                    and prepared["context"] == self._current_gripper_safety_context()
+                )
+                if dispatch_allowed:
+                    proc.stdin.write(request_json)
+                    proc.stdin.close()
+            if not dispatch_allowed:
+                self._terminate_process_tree(proc)
+                self._unregister_ai_process(proc)
+                raise RuntimeError(
+                    "Policy or backend context changed before command dispatch"
+                )
             self._gripper_exec_finalized = False
 
             def _execution_progress(line):
@@ -3816,15 +3862,19 @@ class TelerobotLauncher(ctk.CTk):
                     bufsize=1,
                     creationflags=_sp.CREATE_NO_WINDOW,
                 )
-                self._register_ai_process("training", proc)
-                try:
-                    if (
+                with self._ai_process_lock:
+                    self._ai_helper_processes[id(proc)] = ("training", proc)
+                    launch_cancelled = (
                         self._train_run_id != train_run_id
                         or self._train_stop_requested
-                    ):
+                        or self._shutdown_in_progress
+                    )
+                    if not launch_cancelled:
+                        self._train_process = proc
+                try:
+                    if launch_cancelled:
                         self._terminate_process_tree(proc)
                         return
-                    self._train_process = proc
                     read_errors = 0
                     for raw_line in iter(proc.stdout.readline, ""):
                         if not raw_line:
@@ -3945,12 +3995,14 @@ class TelerobotLauncher(ctk.CTk):
         thr.start()
 
     def stop_training(self):
-        proc = getattr(self, "_train_process", None)
-        self._train_stop_requested = True
-        self._train_run_id = None
+        with self._ai_process_lock:
+            proc = getattr(self, "_train_process", None)
+            self._train_stop_requested = True
+            self._train_run_id = None
+            if proc == "starting":
+                self._train_process = None
         if proc == "starting":
             # Training hasn't launched yet, nothing to kill
-            self._train_process = None
             self.train_progress_label.configure(
                 text="Training: stopped", text_color="gray"
             )
@@ -5556,6 +5608,9 @@ class TelerobotLauncher(ctk.CTk):
                 8,
             ),
         )
+        self._safe_shutdown_stage(
+            errors, "AI helper process stop", self._terminate_all_ai_processes
+        )
         result = self._safe_shutdown_stage(
             errors,
             "WSL shutdown",
@@ -5601,27 +5656,28 @@ class TelerobotLauncher(ctk.CTk):
         )
 
     def _request_shutdown(self, close_after=False):
-        self._close_after_shutdown = self._close_after_shutdown or close_after
-        if self._shutdown_in_progress:
-            return
-        self._shutdown_in_progress = True
+        with self._ai_process_lock:
+            self._close_after_shutdown = self._close_after_shutdown or close_after
+            if self._shutdown_in_progress:
+                return
+            self._shutdown_in_progress = True
         errors = []
         process = self.server_process
 
         self._safe_shutdown_stage(
             errors, "AI safety invalidation", self._invalidate_gripper_safety_context
         )
-        self._train_stop_requested = True
-        self._train_run_id = None
-        self._safe_shutdown_stage(
-            errors, "AI helper process stop", self._terminate_all_ai_processes
-        )
+        with self._ai_process_lock:
+            self._train_stop_requested = True
+            self._train_run_id = None
+            if getattr(self, "_train_process", None) == "starting":
+                self._train_process = None
         self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
         self._backend_session_id = None
         self.server_process = None
-        self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)
         if process is not None:
             self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
+        self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)
         self._safe_shutdown_stage(errors, "Camera Bridge stop", self.stop_camera_bridge)
         self._safe_shutdown_stage(
             errors,

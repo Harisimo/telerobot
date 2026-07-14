@@ -3036,6 +3036,7 @@ class TelerobotLauncher(ctk.CTk):
             "",
             "All five arm joints will be held at current positions.",
             "Exactly ONE motor command will be sent.",
+            "VR/reset motor dispatch pauses until after-state verification.",
             "No autonomous rollout will run.",
         ]
 

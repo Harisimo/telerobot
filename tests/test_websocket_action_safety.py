@@ -40,6 +40,14 @@ def signed_gripper_request(
     return request
 
 
+def gripper_completion(request):
+    return {
+        "type": "complete_gripper_action",
+        "request_id": request["request_id"],
+        "signature": request["signature"],
+    }
+
+
 class FakeRobot:
     def __init__(self, observation=None, send_error=False):
         self.actions = []
@@ -180,6 +188,63 @@ class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(robot.actions), 1)
         self.assertEqual(websocket.responses[1]["code"], "gripper_request_replayed")
         self.assertEqual(websocket.responses[1]["motor_commands_sent"], 0)
+
+    async def test_gripper_interlock_releases_only_with_verified_after_state(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        request = signed_gripper_request(prepared_state=state)
+        websocket = FakeWebSocket(
+            [json.dumps(request), json.dumps(gripper_completion(request))]
+        )
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(robot.actions), 1)
+        self.assertEqual(websocket.responses[1]["type"], "gripper_action_completed")
+        self.assertEqual(websocket.responses[1]["after_state"], state)
+        self.assertFalse(server.is_gripper_interlock_active())
+
+    async def test_wrong_completion_does_not_release_gripper_interlock(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        request = signed_gripper_request(prepared_state=state)
+        completion = gripper_completion(request)
+        completion["signature"] = "0" * 64
+        websocket = FakeWebSocket([json.dumps(request), json.dumps(completion)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(
+            websocket.responses[1]["code"], "gripper_interlock_mismatch"
+        )
+        self.assertTrue(server.is_gripper_interlock_active())
+
+    async def test_active_interlock_blocks_a_second_gripper_request_until_expiry(self):
+        state = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, state)))
+        first = signed_gripper_request(request_id="1" * 32, prepared_state=state)
+        second = signed_gripper_request(request_id="2" * 32, prepared_state=state)
+        websocket = FakeWebSocket([json.dumps(first), json.dumps(second)])
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        now = [1000.0]
+        server._clock = lambda: now[0]
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(robot.actions), 1)
+        self.assertEqual(websocket.responses[1]["code"], "gripper_interlock_active")
+        now[0] = 1030.01
+        self.assertFalse(server.is_gripper_interlock_active())
 
     async def test_gripper_protocol_is_disabled_without_secret(self):
         state = [0.0] * 6

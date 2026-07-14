@@ -24,17 +24,21 @@ class GripperCommandHelperTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_ack_and_complete_after_state_are_required(self):
         request_id = "b" * 32
-        request = {"request_id": request_id}
+        request = {"request_id": request_id, "signature": "signature"}
         ack = {
             "type": "gripper_action_sent",
             "status": "ok",
             "request_id": request_id,
             "motor_commands_sent": 1,
         }
-        observation = {
-            "data": {key: float(index) for index, key in enumerate(helper.JOINT_ORDER)}
+        completion = {
+            "type": "gripper_action_completed",
+            "status": "ok",
+            "request_id": request_id,
+            "after_state": [float(index) for index in range(6)],
+            "motor_commands_sent": 1,
         }
-        exchange = AsyncMock(side_effect=[ack, observation])
+        exchange = AsyncMock(side_effect=[ack, completion])
         with patch.object(helper, "_select_protocol", AsyncMock(return_value="wss")):
             with patch.object(helper, "_exchange", exchange):
                 with patch.object(helper.time, "sleep"):
@@ -44,6 +48,14 @@ class GripperCommandHelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["motor_commands_sent"], 1)
         self.assertEqual(report["after_state"], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
         self.assertEqual(exchange.await_count, 2)
+        exchange.assert_any_await(
+            "wss",
+            {
+                "type": "complete_gripper_action",
+                "request_id": request_id,
+                "signature": "signature",
+            },
+        )
 
     async def test_extra_ack_fields_fail_closed(self):
         request_id = "c" * 32
@@ -64,14 +76,21 @@ class GripperCommandHelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("exact one-command acknowledgement", report["error"])
 
     def test_after_state_rejects_missing_and_non_finite_values(self):
-        missing = {"data": {key: 0.0 for key in helper.JOINT_ORDER[:-1]}}
+        request_id = "d" * 32
+        missing = {
+            "type": "gripper_action_completed",
+            "status": "ok",
+            "request_id": request_id,
+            "after_state": [0.0] * 5,
+            "motor_commands_sent": 1,
+        }
         with self.assertRaisesRegex(RuntimeError, "missing"):
-            helper._extract_state(missing)
+            helper._extract_completed_state(missing, request_id)
 
-        non_finite = {"data": {key: 0.0 for key in helper.JOINT_ORDER}}
-        non_finite["data"]["gripper.pos"] = float("nan")
+        non_finite = dict(missing)
+        non_finite["after_state"] = [0.0] * 5 + [float("nan")]
         with self.assertRaisesRegex(RuntimeError, "non-finite"):
-            helper._extract_state(non_finite)
+            helper._extract_completed_state(non_finite, request_id)
 
 
 if __name__ == "__main__":

@@ -769,12 +769,16 @@ def main():
         cert_file=SSL_CERT_FILE,
         key_file=SSL_KEY_FILE,
     )
+    # Shared with the WebSocket gripper protocol so VR/reset dispatch cannot
+    # overlap the one confirmed command or its after-state verification.
+    robot_action_lock = threading.RLock()
     teleop_device = setup_websocket_server(
         cert_file=SSL_CERT_FILE,
         key_file=SSL_KEY_FILE,
         robot=duo_robot,
         camera_readers=url_camera_readers,
         action_secret=action_secret,
+        action_lock=robot_action_lock,
     )
 
     controller = build_controller(duo_robot, cfg)
@@ -1180,10 +1184,12 @@ def main():
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(logger, "🔄 Reset action accepted.")
                         if not args.dummy:
-                            if hasattr(controller, "soft_reset"):
-                                controller.soft_reset()
-                            else:
-                                controller.reset()
+                            with robot_action_lock:
+                                if not teleop_device.is_gripper_interlock_active():
+                                    if hasattr(controller, "soft_reset"):
+                                        controller.soft_reset()
+                                    else:
+                                        controller.reset()
                     else:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -1203,10 +1209,12 @@ def main():
                         dataset._shape_warned.clear()
                 elif action_str == "stop_episode" and recording:
                     if not args.dummy:
-                        if hasattr(controller, "soft_reset"):
-                            controller.soft_reset()
-                        else:
-                            controller.reset()
+                        with robot_action_lock:
+                            if not teleop_device.is_gripper_interlock_active():
+                                if hasattr(controller, "soft_reset"):
+                                    controller.soft_reset()
+                                else:
+                                    controller.reset()
                     end_active_episode(dataset, logger)
                     recording = False
                 elif action_str == "save_dataset" and not finalized_dataset:
@@ -1218,7 +1226,11 @@ def main():
                         reset_action_active = False
 
                     if not args.dummy:
-                        result = controller.process_vr_observation(vr_obs)
+                        with robot_action_lock:
+                            if teleop_device.is_gripper_interlock_active():
+                                result = None
+                            else:
+                                result = controller.process_vr_observation(vr_obs)
                         t_control = time.perf_counter()
 
                         if result is not None:

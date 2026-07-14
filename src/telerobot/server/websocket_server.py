@@ -31,6 +31,7 @@ GRIPPER_REQUEST_KEYS = {
     "prepared_state",
     "signature",
 }
+GRIPPER_COMPLETION_KEYS = {"type", "request_id", "signature"}
 GRIPPER_REQUEST_TTL_SECONDS = 30.0
 GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 MAX_PREPARED_STATE_CHANGE = 1.0
@@ -86,6 +87,7 @@ class WebSocketServer:
         robot=None,
         camera_readers=None,
         action_secret=None,
+        action_lock=None,
     ):
         self.connected = False
         self.last_observation = None
@@ -103,7 +105,8 @@ class WebSocketServer:
         ):
             raise ValueError("action_secret must contain at least 32 bytes")
         self._used_gripper_requests = {}
-        self._gripper_action_lock = threading.Lock()
+        self._robot_action_lock = action_lock or threading.RLock()
+        self._active_gripper_request = None
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -163,6 +166,80 @@ class WebSocketServer:
         if request_id is not None:
             response["request_id"] = request_id
         return response
+
+    def _expire_gripper_interlock_locked(self, now=None):
+        active = self._active_gripper_request
+        if active is not None and (
+            self._clock() if now is None else now
+        ) > active["expires_at"]:
+            self._active_gripper_request = None
+
+    def is_gripper_interlock_active(self):
+        """Return whether VR/reset motor dispatch must remain paused."""
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked()
+            return self._active_gripper_request is not None
+
+    def _complete_gripper_request(self, data):
+        if not self._action_secret:
+            return self._gripper_error(
+                "gripper_protocol_disabled",
+                "The one-shot gripper protocol is not enabled",
+            )
+        if set(data) != GRIPPER_COMPLETION_KEYS:
+            return self._gripper_error(
+                "invalid_gripper_completion",
+                "The gripper completion has missing or unexpected fields",
+            )
+
+        request_id = data.get("request_id")
+        signature = data.get("signature")
+        if not isinstance(request_id, str) or not REQUEST_ID_PATTERN.fullmatch(
+            request_id
+        ):
+            return self._gripper_error(
+                "invalid_gripper_completion", "Invalid request ID"
+            )
+        if not isinstance(signature, str):
+            return self._gripper_error(
+                "invalid_gripper_completion",
+                "Invalid completion signature",
+                request_id,
+            )
+
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked()
+            active = self._active_gripper_request
+            if (
+                active is None
+                or active["request_id"] != request_id
+                or not hmac.compare_digest(active["signature"], signature)
+            ):
+                return self._gripper_error(
+                    "gripper_interlock_mismatch",
+                    "No matching active gripper interlock",
+                    request_id,
+                )
+
+            try:
+                after_state = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                after_state = None
+            if after_state is None:
+                return self._gripper_error(
+                    "after_state_unavailable",
+                    "A complete fresh after-state could not be read",
+                    request_id,
+                )
+
+            self._active_gripper_request = None
+            return {
+                "type": "gripper_action_completed",
+                "status": "ok",
+                "request_id": request_id,
+                "after_state": after_state,
+                "motor_commands_sent": 1,
+            }
 
     def _execute_gripper_request(self, data):
         if not self._action_secret:
@@ -244,7 +321,8 @@ class WebSocketServer:
                 request_id,
             )
 
-        with self._gripper_action_lock:
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked(now)
             oldest_allowed = now - GRIPPER_REQUEST_TTL_SECONDS
             self._used_gripper_requests = {
                 key: timestamp
@@ -255,6 +333,12 @@ class WebSocketServer:
                 return self._gripper_error(
                     "gripper_request_replayed",
                     "This gripper request has already been consumed",
+                    request_id,
+                )
+            if self._active_gripper_request is not None:
+                return self._gripper_error(
+                    "gripper_interlock_active",
+                    "Another gripper command is awaiting after-state verification",
                     request_id,
                 )
             if self.robot is None:
@@ -297,6 +381,11 @@ class WebSocketServer:
             # Consume before the motor write. If acknowledgement is lost or the
             # write raises, replay remains forbidden because the result is unknown.
             self._used_gripper_requests[request_id] = now
+            self._active_gripper_request = {
+                "request_id": request_id,
+                "signature": signature,
+                "expires_at": now + GRIPPER_REQUEST_TTL_SECONDS,
+            }
             try:
                 self.robot.send_action(action)
             except Exception:
@@ -400,6 +489,15 @@ class WebSocketServer:
                     )
                     continue
 
+                if (
+                    isinstance(data, dict)
+                    and data.get("type") == "complete_gripper_action"
+                ):
+                    await websocket.send(
+                        json.dumps(self._complete_gripper_request(data))
+                    )
+                    continue
+
                 # Runtime settings messages come from the VR/web UI.
                 # They are handled separately from controller pose frames.
                 if isinstance(data, dict) and data.get("type") == "runtime_settings":
@@ -493,6 +591,7 @@ def setup_websocket_server(
     robot=None,
     camera_readers=None,
     action_secret=None,
+    action_lock=None,
 ) -> WebSocketServer:
     teleop_device = WebSocketServer(
         cert_file=cert_file,
@@ -500,6 +599,7 @@ def setup_websocket_server(
         robot=robot,
         camera_readers=camera_readers,
         action_secret=action_secret,
+        action_lock=action_lock,
     )
     teleop_device.connect()
     return teleop_device

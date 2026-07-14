@@ -65,15 +65,29 @@ def _validate_ack(response, request_id):
         raise RuntimeError("Backend did not return the exact one-command acknowledgement")
 
 
-def _extract_state(response):
-    if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
-        raise RuntimeError("Backend did not return an observation")
-    data = response["data"]
-    if any(key not in data for key in JOINT_ORDER):
+def _extract_completed_state(response, request_id):
+    expected_keys = {
+        "type",
+        "status",
+        "request_id",
+        "after_state",
+        "motor_commands_sent",
+    }
+    if (
+        not isinstance(response, dict)
+        or set(response) != expected_keys
+        or response.get("type") != "gripper_action_completed"
+        or response.get("status") != "ok"
+        or response.get("request_id") != request_id
+        or response.get("motor_commands_sent") != 1
+    ):
+        raise RuntimeError("Backend did not complete the matching gripper interlock")
+
+    values = response.get("after_state")
+    if not isinstance(values, list) or len(values) != len(JOINT_ORDER):
         raise RuntimeError("After-state is missing required .pos values")
     state = []
-    for key in JOINT_ORDER:
-        value = data[key]
+    for value in values:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise RuntimeError("After-state contains a non-numeric .pos value")
         value = float(value)
@@ -128,11 +142,18 @@ async def _run(request):
             "motor_commands_sent": response.get("motor_commands_sent", "unknown"),
         }
 
-    print("[progress] Command acknowledged, reading after state...", flush=True)
+    print("[progress] Command acknowledged, verifying after state...", flush=True)
     time.sleep(0.5)
     try:
-        after_response = await _exchange(protocol, {"type": "get_observation"})
-        after_state = _extract_state(after_response)
+        completion = {
+            "type": "complete_gripper_action",
+            "request_id": request["request_id"],
+            "signature": request["signature"],
+        }
+        completion_response = await _exchange(protocol, completion)
+        after_state = _extract_completed_state(
+            completion_response, request["request_id"]
+        )
     except Exception as exc:
         return {
             "passed": False,

@@ -186,6 +186,10 @@ These settings are written to:
 runtime_settings.yaml
 ```
 
+This machine-local generated file is ignored by Git. The repository includes
+`runtime_settings.example.yaml` as a reference; the launcher creates or updates
+the live file before starting the backend.
+
 The running backend polls this file and applies changes without reconnecting the robot or cameras.
 
 ### Known issue

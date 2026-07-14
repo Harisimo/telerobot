@@ -215,6 +215,11 @@ _runtime/
 _dev_backups/
 _arm_only_config.yaml
 telerobot_calibration_backup/
+/runtime_settings.yaml
+/datasets/
+/checkpoints/
+/.tmp/
+/config_phone_*.yaml
 
 # Generated local HTTPS certificates
 ssl_cert/server.key

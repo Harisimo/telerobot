@@ -87,6 +87,8 @@ class TelerobotLauncher(ctk.CTk):
         self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
+        self._shutdown_in_progress = False
+        self._close_after_shutdown = False
         self.btn_inspect_ckpt = None
         self.btn_test_offline = None
 
@@ -4080,6 +4082,14 @@ class TelerobotLauncher(ctk.CTk):
         self._invalidate_gripper_safety_context()
         self._clear_action_secret()
         self._backend_session_id = None
+        if not self._shutdown_in_progress:
+            try:
+                self.stop_camera_bridge()
+            except Exception:
+                pass
+            self.btn_estop.configure(state="disabled")
+            self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
+            self.log_to_terminal(">> Backend exited. Camera Bridge stopped.\n")
 
     def ensure_usbipd_buses_shared(self, buses, label):
         """Ensure one or more USB devices are shared with usbipd."""
@@ -5380,74 +5390,141 @@ class TelerobotLauncher(ctk.CTk):
         if self.handle_first_time_calibration_if_needed():
             return
 
-        self.start_backend_server()
+        try:
+            self.start_backend_server()
+        except Exception as exc:
+            try:
+                self.stop_camera_bridge()
+            except Exception:
+                pass
+            self.abort_launch(f"Backend failed to start: {type(exc).__name__}: {exc}")
 
-    def stop_server(self):
-        self.log_to_terminal("\n>> [E-STOP] INSTANTLY KILLING SERVER...\n")
-        self._invalidate_gripper_safety_context()
-        self._clear_action_secret()
-        self._backend_session_id = None
-        self.stop_wsl_keepalive()
-        if self.server_process:
-            self.server_process.kill()
-            self.server_process = None
+    def _safe_shutdown_stage(self, errors, label, callback):
+        """Run one cleanup stage without allowing it to skip later stages."""
+        try:
+            return callback()
+        except Exception as exc:
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+            return None
 
-        subprocess.Popen(
-            'wsl -- bash -c "pkill -9 -f telerobot || true"',
-            shell=True,
+    def _run_shutdown_command(self, args, timeout):
+        return subprocess.run(
+            args,
+            capture_output=True,
+            timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-        self.btn_estop.configure(state="disabled")
-        self.btn_launch.configure(state="disabled", text="SHUTTING DOWN WSL...")
-        self.log_to_terminal(
-            ">> Server killed. Waiting for WSL to safely shut down to release ports...\n"
+    def _shutdown_worker(self, process, errors):
+        if process is not None and getattr(process, "pid", None):
+            self._safe_shutdown_stage(
+                errors,
+                "Windows backend process tree",
+                lambda: self._run_shutdown_command(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    5,
+                ),
+            )
+
+        self._safe_shutdown_stage(
+            errors,
+            "WSL backend kill",
+            lambda: self._run_shutdown_command(
+                ["wsl", "--", "bash", "-lc", "pkill -9 -f '[t]elerobot' || true"],
+                8,
+            ),
+        )
+        result = self._safe_shutdown_stage(
+            errors,
+            "WSL shutdown",
+            lambda: self._run_shutdown_command(
+                ["wsl", "--shutdown"],
+                20,
+            ),
+        )
+        if result is not None and result.returncode != 0:
+            errors.append(f"WSL shutdown: exit {result.returncode}")
+
+        try:
+            self.after(0, lambda: self._finish_shutdown(errors))
+        except Exception:
+            self._shutdown_in_progress = False
+
+    def _finish_shutdown(self, errors):
+        self._shutdown_in_progress = False
+        if errors:
+            message = (
+                ">> WARNING: shutdown was not fully confirmed: "
+                + "; ".join(errors)
+                + "\n"
+            )
+        else:
+            message = ">> Backend, Camera Bridge, and WSL shutdown confirmed.\n"
+        self._safe_shutdown_stage(
+            errors, "shutdown status log", lambda: self.log_to_terminal(message)
         )
 
-        def background_shutdown():
-            try:
-                subprocess.run(
-                    ["wsl", "--shutdown"], creationflags=subprocess.CREATE_NO_WINDOW
-                )
-            except:
-                pass
+        if self._close_after_shutdown:
+            self._safe_shutdown_stage(errors, "launcher destroy", self.destroy)
+            return
+        self._safe_shutdown_stage(
+            errors,
+            "Launch button restore",
+            lambda: self.btn_launch.configure(state="normal", text="LAUNCH SERVER"),
+        )
+        self._safe_shutdown_stage(
+            errors,
+            "E-STOP button reset",
+            lambda: self.btn_estop.configure(state="disabled"),
+        )
 
-            def reset_gui():
-                self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
-                self.stop_camera_bridge()
-                self.log_to_terminal(
-                    ">> WSL shutdown complete. Ports are released and ready for restart.\n"
-                )
+    def _request_shutdown(self, close_after=False):
+        self._close_after_shutdown = self._close_after_shutdown or close_after
+        if self._shutdown_in_progress:
+            return
+        self._shutdown_in_progress = True
+        errors = []
+        process = self.server_process
 
-            self.after(0, reset_gui)
+        self._safe_shutdown_stage(
+            errors, "AI safety invalidation", self._invalidate_gripper_safety_context
+        )
+        self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
+        self._backend_session_id = None
+        self.server_process = None
+        self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)
+        if process is not None:
+            self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
+        self._safe_shutdown_stage(errors, "Camera Bridge stop", self.stop_camera_bridge)
+        self._safe_shutdown_stage(
+            errors,
+            "E-STOP button disable",
+            lambda: self.btn_estop.configure(state="disabled"),
+        )
+        self._safe_shutdown_stage(
+            errors,
+            "Launch button disable",
+            lambda: self.btn_launch.configure(
+                state="disabled", text="SHUTTING DOWN WSL..."
+            ),
+        )
 
-        threading.Thread(target=background_shutdown, daemon=True).start()
+        worker = threading.Thread(
+            target=self._shutdown_worker,
+            args=(process, errors),
+            daemon=False,
+        )
+        try:
+            worker.start()
+        except Exception:
+            self._shutdown_worker(process, errors)
+
+    def stop_server(self):
+        self.log_to_terminal("\n>> [E-STOP] INSTANTLY KILLING SERVER...\n")
+        self._request_shutdown(close_after=False)
 
     def on_closing(self):
-        self._invalidate_gripper_safety_context()
-        self._clear_action_secret()
-        self._backend_session_id = None
-        try:
-            self.stop_wsl_keepalive()
-        except Exception:
-            pass
-
-        try:
-            if self.server_process:
-                self.server_process.kill()
-                self.server_process = None
-        except Exception:
-            pass
-
-        try:
-            self.stop_camera_bridge()
-        except Exception:
-            pass
-
-        subprocess.Popen(
-            ["wsl", "--shutdown"], creationflags=subprocess.CREATE_NO_WINDOW
-        )
-        self.destroy()
+        self._request_shutdown(close_after=True)
 
 
 if __name__ == "__main__":

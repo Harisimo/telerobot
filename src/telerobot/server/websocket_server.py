@@ -127,31 +127,22 @@ class WebSocketServer:
                         )
                     continue
 
-                # Handle send_action (gripper-only commands)
+                # Motor execution is intentionally disabled until the backend has
+                # an authenticated, single-use, gripper-only command protocol.
+                # Never forward an arbitrary WebSocket payload to the robot.
                 if isinstance(data, dict) and data.get("type") == "send_action":
-                    try:
-                        action = data.get("action", {})
-                        if self.robot:
-                            self.robot.send_action(action)
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "type": "action_sent",
-                                        "status": "ok",
-                                        "action": action,
-                                    }
-                                )
-                            )
-                        else:
-                            await websocket.send(
-                                json.dumps(
-                                    {"type": "error", "message": "Robot not connected"}
-                                )
-                            )
-                    except Exception as e:
-                        await websocket.send(
-                            json.dumps({"type": "error", "message": str(e)})
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "code": "action_execution_disabled",
+                                "message": (
+                                    "WebSocket motor execution is disabled pending "
+                                    "a backend-enforced one-shot gripper protocol"
+                                ),
+                            }
                         )
+                    )
                     continue
 
                 # Runtime settings messages come from the VR/web UI.

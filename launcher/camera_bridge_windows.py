@@ -3,9 +3,25 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import cv2
+
+
+def consume_token_file(token_file):
+    """Read and immediately remove the launcher's short-lived token handoff."""
+    path = Path(token_file)
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    if len(token) < 24:
+        raise RuntimeError("Camera Bridge token is invalid")
+    return token
 
 
 class CameraState:
@@ -383,7 +399,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
-    parser.add_argument("--token", required=True)
+    parser.add_argument("--token-file", required=True)
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
@@ -393,6 +409,7 @@ def main():
     parser.add_argument("--latency-overlay", action="store_true")
 
     args = parser.parse_args()
+    token = consume_token_file(args.token_file)
 
     state = CameraState(
         args.index,
@@ -407,11 +424,11 @@ def main():
 
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(state, args.token),
+        make_handler(state, token),
     )
 
     print(
-        f"CAMERA_BRIDGE_READY http://{args.host}:{args.port}/video.mjpg?token={args.token}",
+        f"CAMERA_BRIDGE_READY http://{args.host}:{args.port}/video.mjpg",
         flush=True,
     )
 

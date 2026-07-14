@@ -70,23 +70,6 @@ def build_state_tensor(obs_data):
     return values
 
 
-def read_bridge_frame(url):
-    import numpy as np
-    import cv2
-
-    try:
-        cap = cv2.VideoCapture(url)
-        if not cap.isOpened():
-            return None
-        ret, frame = cap.read()
-        cap.release()
-        if not ret or frame is None:
-            return None
-        return frame
-    except Exception:
-        return None
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
@@ -98,8 +81,6 @@ def main():
         default="direct_wsl",
         choices=["direct_wsl", "windows_bridge"],
     )
-    parser.add_argument("--wsl-cameras", type=str, default="{}")
-    parser.add_argument("--bridge-cams", type=str, default="{}")
     args = parser.parse_args()
 
     camera_mode = args.camera_mode

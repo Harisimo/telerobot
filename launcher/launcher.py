@@ -2705,60 +2705,6 @@ class TelerobotLauncher(ctk.CTk):
             is_bridge = bridge_mode.get() if bridge_mode else False
             camera_mode = "windows_bridge" if is_bridge else "direct_wsl"
 
-            if is_bridge:
-                # Bridge mode: collect MJPEG URLs
-                camera_config = {}
-                ports = getattr(self, "camera_bridge_ports", {})
-                tokens = getattr(self, "camera_bridge_tokens", {})
-                for role, port in ports.items():
-                    token = tokens.get(role, "")
-                    if token:
-                        camera_config[role] = (
-                            f"http://127.0.0.1:{port}/video.mjpg?token={token}"
-                        )
-                camera_config_json = json.dumps(camera_config)
-                extra_args = [
-                    "--camera-mode",
-                    camera_mode,
-                    "--bridge-cams",
-                    camera_config_json,
-                ]
-            else:
-                # Direct WSL: pass camera indices/roles from runtime settings
-                import yaml
-
-                camera_config = {}
-                try:
-                    settings_path = project_root / "runtime_settings.yaml"
-                    if settings_path.exists():
-                        with open(str(settings_path)) as f:
-                            rt = yaml.safe_load(f)
-                        cameras = rt.get("cameras", {})
-                        for role, cfg in cameras.items():
-                            if isinstance(cfg, dict) and "index" in cfg:
-                                camera_config[role] = cfg["index"]
-                except Exception:
-                    pass
-                # Fallback: try to read from camera role assignment
-                if not camera_config:
-                    # Use known role indices from camera setup
-                    for role in ["right_wrist", "overhead"]:
-                        idx = getattr(self, f"camera_{role}_index", None)
-                        if idx is not None:
-                            camera_config[role] = idx
-                # If still empty, try detecting from bridge setup (which stores roles)
-                if not camera_config:
-                    roles = getattr(self, "camera_bridge_roles", {})
-                    for role, info in roles.items():
-                        camera_config[role] = info.get("index", 0)
-                camera_config_json = json.dumps(camera_config)
-                extra_args = [
-                    "--camera-mode",
-                    camera_mode,
-                    "--wsl-cameras",
-                    camera_config_json,
-                ]
-
             argv = [
                 "wsl.exe",
                 venv,
@@ -2767,7 +2713,8 @@ class TelerobotLauncher(ctk.CTk):
                 wsl_ds,
                 "--cam-map",
                 json.dumps(cam_map or {}),
-                *extra_args,
+                "--camera-mode",
+                camera_mode,
             ]
 
             proc = subprocess.Popen(
@@ -4640,6 +4587,14 @@ class TelerobotLauncher(ctk.CTk):
         for i, (role, camera_index) in enumerate(role_indices):
             port = base_port + i
             token = secrets.token_urlsafe(24)
+            token_path = self.runtime_dir / (
+                f"camera_bridge_token_{port}_{uuid.uuid4().hex}.txt"
+            )
+            token_path.write_text(token, encoding="utf-8")
+            try:
+                token_path.chmod(0o600)
+            except OSError:
+                pass
 
             self.log_to_terminal(
                 f"Starting bridge for '{role}' -> Windows camera index {camera_index} on port {port}...\n"
@@ -4652,8 +4607,8 @@ class TelerobotLauncher(ctk.CTk):
                 "127.0.0.1",
                 "--port",
                 str(port),
-                "--token",
-                token,
+                "--token-file",
+                str(token_path),
                 "--index",
                 str(camera_index),
                 "--width",
@@ -4680,6 +4635,10 @@ class TelerobotLauncher(ctk.CTk):
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             except Exception as e:
+                try:
+                    token_path.unlink()
+                except OSError:
+                    pass
                 self.log_to_terminal(
                     f"  FAILED to start bridge process for '{role}' (index {camera_index}, port {port}): {e}\n"
                 )
@@ -4710,6 +4669,13 @@ class TelerobotLauncher(ctk.CTk):
                     last_status = f"{type(e).__name__}: {e}"
 
                 time.sleep(0.2)
+
+            try:
+                token_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
 
             if started:
                 self.camera_bridge_processes[role] = proc

@@ -77,6 +77,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app.server_process.kill = stage("kill")
         return app, calls
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows process-tree behavior")
     def test_output_deadline_terminates_tree_and_unregisters_process(self):
         app, _calls = self._launcher()
         process = Mock(pid=9876)
@@ -97,6 +98,47 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         commands = [call.args[0][0] for call in run.call_args_list]
         self.assertIn("taskkill", commands)
         self.assertIn("wsl.exe", commands)
+
+    def test_backend_exit_reports_success_and_failure_distinctly(self):
+        for returncode, expected in ((0, "normally (code 0)"), (7, "unexpectedly (code 7)")):
+            with self.subTest(returncode=returncode):
+                app, _calls = self._launcher()
+                process = app.server_process
+                process.poll.return_value = returncode
+
+                app._handle_backend_exit(process)
+
+                message = app.log_to_terminal.call_args.args[0]
+                self.assertIn(expected, message)
+                self.assertIsNone(app.server_process)
+
+    def test_bridge_mode_releases_only_enabled_camera_buses_before_start(self):
+        app, _calls = self._launcher()
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.camera_bridge_var = Mock()
+        app.camera_bridge_var.get.return_value = True
+        app.camera_roles_prompted_before_attach = True
+        app.pending_camera_roles = [
+            {"busid": "1-2", "role": "overhead"},
+            {"busid": "3-4", "role": "disabled"},
+            {"busid": "5-6", "role": "right_wrist"},
+        ]
+        app.release_camera_buses_to_windows = Mock(return_value=True)
+        app.start_camera_bridges = Mock(
+            return_value={
+                "overhead": "http://127.0.0.1:8766/video.mjpg?token=one",
+                "right_wrist": "http://127.0.0.1:8767/video.mjpg?token=two",
+            }
+        )
+
+        ready = app.setup_physical_cameras("unused usbipd output")
+
+        self.assertTrue(ready)
+        app.release_camera_buses_to_windows.assert_called_once_with(["1-2", "5-6"])
+        app.start_camera_bridges.assert_called_once_with(
+            [("overhead", 0), ("right_wrist", 2)]
+        )
 
     def test_output_collection_drains_both_streams(self):
         app, _calls = self._launcher()

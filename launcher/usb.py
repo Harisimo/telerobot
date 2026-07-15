@@ -175,6 +175,48 @@ def attach_usbipd_device_to_wsl(app, busid, label, attempts=3):
     return False, attach_text
 
 
+def release_usbipd_devices_to_windows(app, buses, label="Camera", settle_s=2.0):
+    """Detach selected USB devices from WSL so Windows can open them again."""
+    unique_buses = []
+    for bus in buses or []:
+        if bus and bus not in unique_buses:
+            unique_buses.append(bus)
+
+    if not unique_buses:
+        return True
+
+    all_released = True
+    for bus in unique_buses:
+        try:
+            result = subprocess.run(
+                ["usbipd", "detach", "--busid", bus],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            output = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
+            already_released = "not attached" in output.lower()
+            if result.returncode == 0 or already_released:
+                app.log_to_terminal(
+                    f"✨ Released {label} BUSID {bus} from WSL for Windows use.\n"
+                )
+            else:
+                all_released = False
+                app.log_to_terminal(
+                    f"⚠️ Could not confirm release of {label} BUSID {bus}: {output}\n"
+                )
+        except Exception as exc:
+            all_released = False
+            app.log_to_terminal(
+                f"⚠️ Could not release {label} BUSID {bus} from WSL: {exc}\n"
+            )
+
+    if settle_s > 0:
+        time.sleep(settle_s)
+    return all_released
+
+
 def find_wsl_serial_port(app, attempts=12, delay_s=1.0):
     """Find the first WSL serial port for the robot arm."""
     for _ in range(attempts):

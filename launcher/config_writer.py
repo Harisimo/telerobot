@@ -1,4 +1,26 @@
 import re
+from pathlib import Path
+
+
+def recording_dataset_dirname(repo_id):
+    """Return a safe project-local directory name for a recording repo ID."""
+    name = str(repo_id or "").strip().replace("\\", "__").replace("/", "__")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    name = re.sub(r"\.{2,}", "_", name)
+    return name[:120] or "telerobot_data"
+
+
+def windows_path_to_wsl(path):
+    """Convert an absolute Windows path to the corresponding WSL mount path."""
+    resolved = Path(path).resolve()
+    resolved_posix = resolved.as_posix()
+    if re.match(r"^/mnt/[A-Za-z]/", resolved_posix):
+        return resolved_posix
+    drive = resolved.drive.rstrip(":").lower()
+    if not drive:
+        raise ValueError(f"Recording path must be on a Windows drive: {resolved}")
+    relative = resolved_posix.split(":", 1)[1].lstrip("/")
+    return f"/mnt/{drive}/{relative}"
 
 
 def camera_config_index(cam):
@@ -112,11 +134,19 @@ teleop:
 """
 
     if app.enable_dataset_var.get():
+        repo_id = app.repo_var.get()
+        recording_root = (
+            Path(config_path).resolve().parent
+            / "datasets"
+            / "recorded"
+            / recording_dataset_dirname(repo_id)
+        )
+        recording_root_wsl = windows_path_to_wsl(recording_root)
         yaml_content += f"""dataset:
-  repo_id: "{app.repo_var.get()}"
+  repo_id: "{repo_id}"
   single_task: "{getattr(app, "task_var", None).get() if getattr(app, "task_var", None) else "Teleoperated robot demonstration"}"
   push_to_hub: {str(app.push_hub_var.get()).lower()}
-  root: "/mnt/c/Users/pavlo/Desktop/telerobot-fork/datasets/recorded"
+  root: "{recording_root_wsl}"
 """
 
     config_path.write_text(yaml_content, encoding="utf-8")

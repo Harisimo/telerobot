@@ -69,6 +69,18 @@ from lerobot.processor import make_default_processors
 from telerobot.logger import log_message
 
 
+def prepare_dataset_root_for_create(dataset_root: Path) -> None:
+    """Make an empty stale root creatable without risking recorded files."""
+    if not dataset_root.exists():
+        return
+    if not dataset_root.is_dir() or any(dataset_root.iterdir()):
+        raise RuntimeError(
+            f"Dataset root exists but has no LeRobot metadata: {dataset_root}. "
+            "Choose a different repo ID or move the existing files."
+        )
+    dataset_root.rmdir()
+
+
 def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
     """Create a LeRobotDataset for episode recording, or None if not configured."""
     if cfg.dataset is None:
@@ -108,6 +120,12 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
         if info.get("total_frames", 0) == 0:
             shutil.rmtree(dataset_root)
             dataset_exists = False
+
+    # LeRobotDataset.create requires the target root itself not to exist. A
+    # prior interrupted startup may leave behind an empty directory, which is
+    # safe to remove. Never delete a non-empty, unrecognized directory.
+    if not dataset_exists:
+        prepare_dataset_root_for_create(dataset_root)
 
     if dataset_exists:
         dataset = LeRobotDataset(

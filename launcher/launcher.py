@@ -22,6 +22,7 @@ from usb import (
     ensure_usbipd_buses_shared,
     attach_usbipd_device_to_wsl,
     find_wsl_serial_port,
+    release_usbipd_devices_to_windows,
 )
 from log_filters import should_hide_log_line
 from camera_candidates import (
@@ -1681,8 +1682,12 @@ class TelerobotLauncher(ctk.CTk):
         self._validate_thread = None
         self.btn_validate_dataset.configure(state="normal")
 
-        self.log_to_terminal(f"🔍 Validator exit code: {returncode}\n")
-        self.log_ai(f"🔍 Validator exit code: {returncode}\n")
+        if returncode == 0:
+            self.log_to_terminal("🔍 Quick Validate completed successfully.\n")
+            self.log_ai("🔍 Quick Validate completed successfully.\n")
+        else:
+            self.log_to_terminal(f"🔍 Quick Validate failed (exit {returncode}).\n")
+            self.log_ai(f"🔍 Quick Validate failed (exit {returncode}).\n")
         if stdout_text:
             self.log_to_terminal(
                 f"📤 stdout ({len(stdout_text)} chars):\n{stdout_text[:2000]}\n"
@@ -2288,8 +2293,12 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
 
-        self.log_to_terminal(f"🔬 Deep Validate exit code: {returncode}\n")
-        self.log_ai(f"🔬 Deep Validate exit code: {returncode}\n")
+        if returncode == 0:
+            self.log_to_terminal("🔬 Deep Validate completed successfully.\n")
+            self.log_ai("🔬 Deep Validate completed successfully.\n")
+        else:
+            self.log_to_terminal(f"🔬 Deep Validate failed (exit {returncode}).\n")
+            self.log_ai(f"🔬 Deep Validate failed (exit {returncode}).\n")
 
         if returncode != 0:
             # FAILURE path: show relevant diagnostics
@@ -4212,6 +4221,10 @@ class TelerobotLauncher(ctk.CTk):
             if line:
                 self.terminal.after(0, self.log_to_terminal, line)
         process.stdout.close()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
         self.after(0, lambda p=process: self._handle_backend_exit(p))
 
     def _handle_backend_exit(self, process):
@@ -4228,7 +4241,16 @@ class TelerobotLauncher(ctk.CTk):
                 pass
             self.btn_estop.configure(state="disabled")
             self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
-            self.log_to_terminal(">> Backend exited. Camera Bridge stopped.\n")
+            returncode = process.poll()
+            if returncode == 0:
+                detail = "normally (code 0)"
+            elif returncode is None:
+                detail = "with an unknown status"
+            else:
+                detail = f"unexpectedly (code {returncode})"
+            self.log_to_terminal(
+                f">> Backend exited {detail}. Camera Bridge stopped.\n"
+            )
 
     def ensure_usbipd_buses_shared(self, buses, label):
         """Ensure one or more USB devices are shared with usbipd."""
@@ -4529,6 +4551,12 @@ class TelerobotLauncher(ctk.CTk):
         """Detach then attach one usbipd device to WSL with retries."""
         return attach_usbipd_device_to_wsl(self, busid, label, attempts=attempts)
 
+    def release_camera_buses_to_windows(self, buses, settle_s=2.0):
+        """Release selected cameras from WSL before Windows Bridge capture."""
+        return release_usbipd_devices_to_windows(
+            self, buses, label="Camera", settle_s=settle_s
+        )
+
     def find_wsl_serial_port(self, attempts=12, delay_s=1.0):
         """Find the first WSL serial port for the robot arm."""
         return find_wsl_serial_port(self, attempts=attempts, delay_s=delay_s)
@@ -4803,7 +4831,7 @@ class TelerobotLauncher(ctk.CTk):
                 "--jpeg-quality",
                 str(bridge_quality),
                 "--backend",
-                "msmf",
+                "auto",
             ]
             if latency_overlay:
                 cmd.append("--latency-overlay")
@@ -4830,7 +4858,7 @@ class TelerobotLauncher(ctk.CTk):
             health_url = f"http://127.0.0.1:{port}/health?token={token}"
             video_url = f"http://127.0.0.1:{port}/video.mjpg?token={token}"
 
-            deadline = time.time() + 6.0
+            deadline = time.time() + 10.0
             last_status = "not ready yet"
             started = False
 
@@ -4904,6 +4932,13 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal(
                 ">> Windows Camera Bridge Mode Active: bypassing WSL USB camera passthrough.\n"
             )
+
+            camera_buses = self.get_enabled_camera_buses(usbipd_out)
+            if camera_buses:
+                self.log_to_terminal(
+                    ">> Releasing selected cameras from WSL for Windows Camera Bridge...\n"
+                )
+                self.release_camera_buses_to_windows(camera_buses)
 
             if getattr(self, "camera_roles_prompted_before_attach", False):
                 pending_roles = getattr(self, "pending_camera_roles", []) or []

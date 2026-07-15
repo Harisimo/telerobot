@@ -3,6 +3,7 @@ import types
 import unittest
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -96,6 +97,49 @@ class LauncherUsabilityTests(unittest.TestCase):
                 self.assertFalse(
                     log_filters.should_hide_log_line(line, debug_enabled=True)
                 )
+
+    def test_wsl_unc_checkpoint_path_converts_without_wslpath(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        unc_path = (
+            r"\\wsl.localhost\Ubuntu-24.04\home\pavlo\telerobot_outputs"
+            r"\train\run\checkpoints\000200"
+        )
+
+        with patch.object(launcher_module.subprocess, "run") as run:
+            converted = app._to_wsl_path(unc_path)
+
+        self.assertEqual(
+            converted,
+            "/home/pavlo/telerobot_outputs/train/run/checkpoints/000200",
+        )
+        run.assert_not_called()
+
+    def test_completed_training_prefers_concrete_step_checkpoint(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._checkpoint_files_exist = Mock(return_value=True)
+
+        checkpoint = app._resolve_completed_training_checkpoint(
+            "/home/pavlo/telerobot_outputs/train/run", 200
+        )
+
+        self.assertEqual(
+            checkpoint,
+            "/home/pavlo/telerobot_outputs/train/run/checkpoints/000200",
+        )
+        app._checkpoint_files_exist.assert_called_once_with(checkpoint)
+
+    def test_completed_training_resolves_last_link_as_fallback(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        resolved = "/home/pavlo/telerobot_outputs/train/run/checkpoints/000199"
+        app._checkpoint_files_exist = Mock(side_effect=[False, True])
+        result = SimpleNamespace(returncode=0, stdout=resolved + "\n")
+
+        with patch.object(launcher_module.subprocess, "run", return_value=result):
+            checkpoint = app._resolve_completed_training_checkpoint(
+                "/home/pavlo/telerobot_outputs/train/run", 200
+            )
+
+        self.assertEqual(checkpoint, resolved)
 
 
 if __name__ == "__main__":

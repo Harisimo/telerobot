@@ -2530,6 +2530,8 @@ class TelerobotLauncher(ctk.CTk):
             return
         # Normalize to WSL path
         wsl_ckpt = self._to_wsl_path(ckpt)
+        if wsl_ckpt != ckpt:
+            self.ckpt_path_var.set(wsl_ckpt)
         # Resolve pretrained_model subfolder
         if wsl_ckpt.endswith("/pretrained_model") or wsl_ckpt.endswith(
             "\\pretrained_model"
@@ -3959,40 +3961,18 @@ class TelerobotLauncher(ctk.CTk):
                 self._finalize_training_progress(
                     final_text, output_path=self._actual_output_dir
                 )
-                # Auto-select checkpoint after successful training
+                # Auto-select the concrete WSL checkpoint after successful training.
                 if hasattr(self, "_actual_output_dir") and self._actual_output_dir:
-                    from pathlib import Path as _P
-
-                    win_dir = (
-                        self._to_windows_path(self._actual_output_dir)
-                        if self._actual_output_dir.startswith("/")
-                        else self._actual_output_dir
+                    checkpoint_path = self._resolve_completed_training_checkpoint(
+                        self._actual_output_dir, self._train_step
                     )
-                    checkpoints_dir = _P(win_dir) / "checkpoints"
-                    if checkpoints_dir.exists():
-                        last_ckpt = checkpoints_dir / "last"
-                        if (
-                            last_ckpt.exists()
-                            and (
-                                last_ckpt / "pretrained_model" / "config.json"
-                            ).exists()
-                        ):
-                            self.ckpt_path_var.set(str(last_ckpt.resolve()))
-                        else:
-                            import re as _re
-
-                            ckpt_dirs = sorted(
-                                [
-                                    d
-                                    for d in checkpoints_dir.iterdir()
-                                    if d.is_dir() and _re.match(r"\d+", d.name)
-                                ],
-                                key=lambda d: int(d.name),
-                                reverse=True,
-                            )
-                            if ckpt_dirs:
-                                self.ckpt_path_var.set(str(ckpt_dirs[0].resolve()))
-                        self.inspect_checkpoint_basic()
+                    if checkpoint_path:
+                        self.after(
+                            0,
+                            lambda path=checkpoint_path: self._select_checkpoint_path(
+                                path
+                            ),
+                        )
             else:
                 final_text = (
                     f"Training failed/incomplete — {self._train_step} / "
@@ -4180,6 +4160,55 @@ class TelerobotLauncher(ctk.CTk):
                 pass
         return path
 
+    def _checkpoint_files_exist(self, checkpoint_path):
+        """Return whether a WSL checkpoint contains its required policy files."""
+        for filename in ("config.json", "model.safetensors"):
+            try:
+                result = subprocess.run(
+                    [
+                        "wsl.exe",
+                        "test",
+                        "-f",
+                        f"{checkpoint_path}/pretrained_model/{filename}",
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                return False
+            if result.returncode != 0:
+                return False
+        return True
+
+    def _resolve_completed_training_checkpoint(self, output_dir, completed_step):
+        """Find a concrete valid WSL checkpoint for a completed training run."""
+        concrete = f"{output_dir.rstrip('/')}/checkpoints/{int(completed_step):06d}"
+        if self._checkpoint_files_exist(concrete):
+            return concrete
+
+        last_link = f"{output_dir.rstrip('/')}/checkpoints/last"
+        try:
+            result = subprocess.run(
+                ["wsl.exe", "readlink", "-f", last_link],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            resolved = result.stdout.strip() if result.returncode == 0 else ""
+        except Exception:
+            resolved = ""
+
+        if resolved and self._checkpoint_files_exist(resolved):
+            return resolved
+        return None
+
+    def _select_checkpoint_path(self, checkpoint_path):
+        """Select and inspect a checkpoint on the UI thread."""
+        self.ckpt_path_var.set(checkpoint_path)
+        self.inspect_checkpoint_basic()
+
     def _to_wsl_path(self, path):
         """Convert a Windows path to a WSL path.
         Handles C:\\... -> /mnt/c/..., \\wsl.localhost\\... -> /home/..."""
@@ -4187,21 +4216,18 @@ class TelerobotLauncher(ctk.CTk):
             return path
         if path.startswith("/") and not path.startswith("//"):
             return path  # Already a WSL path
-        # Handle //wsl.localhost/ or //wsl$/ or \\wsl.localhost\
-        if "wsl.localhost" in path or "wsl$" in path:
-            try:
-                result = subprocess.run(
-                    ["wsl", "wslpath", "-u", path],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except Exception:
-                pass
+        # Parse WSL UNC paths directly. Passing them back through wslpath can
+        # strip their separators and produce a bogus /mnt/c/... path.
+        normalized = str(path).replace("\\", "/")
+        unc_match = re.match(
+            r"^//(?:wsl\.localhost|wsl\$)/[^/]+(?P<linux_path>/.*)$",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        if unc_match:
+            return unc_match.group("linux_path")
         # Standard Windows path: C:\\... -> /mnt/c/...
-        wsl = path.replace("\\", "/")
+        wsl = normalized
         if ":" in wsl:
             drive = wsl[0].lower()
             return f"/mnt/{drive}{wsl[2:]}"

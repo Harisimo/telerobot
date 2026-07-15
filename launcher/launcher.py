@@ -48,7 +48,7 @@ GRIPPER_JOINT_ORDER = (
     "gripper.pos",
 )
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
-BRIDGE_RESOLUTIONS = ("640x480", "960x540", "1280x720", "1920x1080")
+BRIDGE_RESOLUTIONS = ("640x480", "960x720", "1280x960", "1920x1440")
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")

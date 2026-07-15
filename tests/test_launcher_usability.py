@@ -33,6 +33,12 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual(launcher_module.DEFAULT_BRIDGE_RESOLUTION, "640x480")
         self.assertIn("640x480", launcher_module.BRIDGE_RESOLUTIONS)
 
+    def test_every_bridge_resolution_uses_four_by_three_ratio(self):
+        for resolution in launcher_module.BRIDGE_RESOLUTIONS:
+            with self.subTest(resolution=resolution):
+                width, height = (int(value) for value in resolution.split("x"))
+                self.assertEqual(width * 3, height * 4)
+
     def test_choose_dataset_starts_quick_validation_automatically(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.datasets_root = PROJECT_ROOT / "datasets"

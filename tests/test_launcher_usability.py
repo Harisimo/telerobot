@@ -32,6 +32,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual((fps, quality, overlay), (30, 50, False))
         self.assertEqual(launcher_module.DEFAULT_BRIDGE_RESOLUTION, "640x480")
         self.assertIn("640x480", launcher_module.BRIDGE_RESOLUTIONS)
+        self.assertNotIn("1920x1440", launcher_module.BRIDGE_RESOLUTIONS)
 
     def test_every_bridge_resolution_uses_four_by_three_ratio(self):
         for resolution in launcher_module.BRIDGE_RESOLUTIONS:

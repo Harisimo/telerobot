@@ -47,6 +47,8 @@ GRIPPER_JOINT_ORDER = (
     "wrist_roll.pos",
     "gripper.pos",
 )
+DEFAULT_BRIDGE_RESOLUTION = "640x480"
+BRIDGE_RESOLUTIONS = ("640x480", "960x540", "1280x720", "1920x1080")
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -277,7 +279,7 @@ class TelerobotLauncher(ctk.CTk):
         resolution_text = (
             self.camera_bridge_resolution_var.get()
             if hasattr(self, "camera_bridge_resolution_var")
-            else "640x360"
+            else DEFAULT_BRIDGE_RESOLUTION
         )
         try:
             width_text, height_text = resolution_text.lower().split("x", 1)
@@ -456,11 +458,13 @@ class TelerobotLauncher(ctk.CTk):
         )
 
         ctk.CTkLabel(self.bridge_options_frame, text="Res:").pack(side="left")
-        self.camera_bridge_resolution_var = ctk.StringVar(value="960x540")
+        self.camera_bridge_resolution_var = ctk.StringVar(
+            value=DEFAULT_BRIDGE_RESOLUTION
+        )
         ctk.CTkOptionMenu(
             self.bridge_options_frame,
             variable=self.camera_bridge_resolution_var,
-            values=["640x360", "960x540", "1280x720", "1920x1080"],
+            values=list(BRIDGE_RESOLUTIONS),
             width=120,
         ).pack(side="left", padx=5)
 
@@ -1040,14 +1044,15 @@ class TelerobotLauncher(ctk.CTk):
             width=110,
             command=self.import_dataset,
         )
-        # Hidden for now — workflow: Choose Dataset → Validate → Train
+        # Hidden for now; imports use the same automatic validation flow.
         # self.btn_import_dataset.pack(side="left")
+        # Kept as an internal control because validation callbacks use its
+        # enabled state, but selection now starts validation automatically.
         self.btn_validate_dataset = ctk.CTkButton(
             left,
             text="Validate Dataset",
             command=self.validate_selected_dataset,
         )
-        self.btn_validate_dataset.pack(anchor="w", pady=2)
 
         # Dataset Summary
         ctk.CTkLabel(left, text="Dataset Summary", font=("", 12, "bold")).pack(
@@ -1395,6 +1400,11 @@ class TelerobotLauncher(ctk.CTk):
 
     def choose_dataset(self):
         """Open folder picker at project datasets/ and let user choose a dataset."""
+        if self._validate_thread and self._validate_thread.is_alive():
+            self.ds_status_label.configure(
+                text="Dataset Status: Validation already running", text_color="gray"
+            )
+            return
         start_dir = (
             str(self.datasets_root)
             if self.datasets_root and self.datasets_root.exists()
@@ -1407,14 +1417,20 @@ class TelerobotLauncher(ctk.CTk):
         if folder:
             self.dataset_path_var.set(folder)
             self.ds_status_label.configure(
-                text="Dataset Status: Selected, not validated", text_color="gray"
+                text="Dataset Status: Selected, validating...", text_color="gray"
             )
             self._dataset_validation_state = "not_validated"
             self.update_ai_button_states()
+            self.validate_selected_dataset()
 
     def import_dataset(self):
         """Open folder picker anywhere, copy selected folder into datasets/imported/,
         and set Dataset Path to the imported copy."""
+        if self._validate_thread and self._validate_thread.is_alive():
+            self.ds_status_label.configure(
+                text="Dataset Status: Validation already running", text_color="gray"
+            )
+            return
         folder = filedialog.askdirectory(
             title="Select External Dataset Folder to Import"
         )
@@ -1447,11 +1463,12 @@ class TelerobotLauncher(ctk.CTk):
             shutil.copytree(src, dest)
             self.dataset_path_var.set(str(dest))
             self.ds_status_label.configure(
-                text="Dataset Status: Imported, not validated", text_color="gray"
+                text="Dataset Status: Imported, validating...", text_color="gray"
             )
             self._dataset_validation_state = "not_validated"
             self.log_to_terminal(f"📥 Imported dataset to: {dest}\n")
             self.update_ai_button_states()
+            self.validate_selected_dataset()
         except Exception as e:
             self.log_to_terminal(f"⚠️ Import failed: {e}\n")
             self.ds_status_label.configure(

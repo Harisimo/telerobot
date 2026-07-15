@@ -17,6 +17,11 @@ ALWAYS_HIDDEN_KEYWORDS = [
 
 
 NORMAL_MODE_HIDDEN_KEYWORDS = [
+    # Routine handoff/recording implementation details.
+    "Released Camera BUSID",
+    "Releasing selected cameras from WSL",
+    "Streaming video encoding active",
+
     # Detailed USB/camera startup noise.
     "✨ Arm BUSID",
     "✨ Successfully attached Arm BUSID",

@@ -1054,6 +1054,30 @@ class TelerobotLauncher(ctk.CTk):
             command=self.validate_selected_dataset,
         )
 
+        deep_validation_frame = ctk.CTkFrame(left, fg_color="transparent")
+        deep_validation_frame.pack(fill="x", pady=(6, 2))
+        self.btn_deep_validate = ctk.CTkButton(
+            deep_validation_frame,
+            text="Run Deep Validation",
+            command=self.deep_validate_dataset,
+        )
+        self.btn_deep_validate.pack(side="left", padx=(0, 5))
+        self.btn_deep_cancel = ctk.CTkButton(
+            deep_validation_frame,
+            text="Cancel",
+            width=80,
+            command=self.cancel_deep_validation,
+            state="disabled",
+        )
+        self.btn_deep_cancel.pack(side="left")
+        self.deep_progress_label = ctk.CTkLabel(
+            left,
+            text="",
+            font=("", 10),
+            text_color="gray",
+        )
+        self.deep_progress_label.pack(anchor="w", pady=(0, 2))
+
         # Dataset Summary
         ctk.CTkLabel(left, text="Dataset Summary", font=("", 12, "bold")).pack(
             anchor="w", pady=(10, 2)
@@ -1066,6 +1090,25 @@ class TelerobotLauncher(ctk.CTk):
             left, text="Dataset Status: Not selected", font=("", 11), text_color="gray"
         )
         self.ds_status_label.pack(anchor="w", pady=(5, 0))
+
+        # Hub settings are optional; local recording and training do not require
+        # uploads. LeRobot still uses the repo ID as the dataset identity.
+        if not hasattr(self, "task_var"):
+            self.task_var = ctk.StringVar(value="Teleoperated robot demonstration")
+        if not hasattr(self, "repo_var"):
+            self.repo_var = ctk.StringVar(value="my_org/telerobot_data")
+        if not hasattr(self, "push_hub_var"):
+            self.push_hub_var = ctk.BooleanVar(value=False)
+        ctk.CTkLabel(left, text="Hugging Face (Optional)", font=("", 12, "bold")).pack(
+            anchor="w", pady=(14, 2)
+        )
+        ctk.CTkLabel(left, text="Repository ID:", font=("", 11)).pack(anchor="w")
+        ctk.CTkEntry(left, textvariable=self.repo_var, width=260).pack(
+            anchor="w", pady=2
+        )
+        ctk.CTkCheckBox(
+            left, text="Push to Hub when recording stops", variable=self.push_hub_var
+        ).pack(anchor="w", pady=2)
 
         # ============ RIGHT COLUMN: TRAINING ============
         ctk.CTkLabel(right, text="Training", font=("", 16, "bold")).pack(
@@ -1146,6 +1189,21 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.ckpt_status_label.pack(anchor="w", pady=(5, 0))
 
+        checkpoint_tools = ctk.CTkFrame(right, fg_color="transparent")
+        checkpoint_tools.pack(fill="x", pady=(5, 0))
+        self.btn_inspect_ckpt = ctk.CTkButton(
+            checkpoint_tools,
+            text="Checkpoint Details",
+            command=self.inspect_checkpoint,
+        )
+        self.btn_inspect_ckpt.pack(side="left", padx=(0, 5))
+        self.btn_test_offline = ctk.CTkButton(
+            checkpoint_tools,
+            text="Offline Policy Check",
+            command=self.test_offline,
+        )
+        self.btn_test_offline.pack(side="left")
+
         pr = ctk.CTkFrame(right, fg_color="transparent")
         pr.pack(fill="x", pady=5)
         self.btn_live_print = ctk.CTkButton(
@@ -1181,82 +1239,9 @@ class TelerobotLauncher(ctk.CTk):
             right, text="No autonomous rollout.", font=("", 10), text_color="gray"
         ).pack(anchor="w")
 
-        # Advanced / Diagnostics (collapsed)
-        self._adv_visible = False
-        self._adv_btn = ctk.CTkButton(
-            right,
-            text="▶ Advanced / Diagnostics",
-            fg_color="transparent",
-            text_color="#3a8e8e",
-            hover_color="#2a6e6e",
-            command=self._toggle_advanced,
-            anchor="w",
-        )
-        self._adv_btn.pack(anchor="w", pady=(10, 0))
-        self._adv_frame = ctk.CTkFrame(right, fg_color="transparent")
-        ctk.CTkLabel(self._adv_frame, text="Gripper Max Delta:", font=("", 11)).pack(
-            anchor="w", pady=2
-        )
+        # The gripper delta is intentionally no longer user-adjustable. Preserve
+        # the existing fail-closed validation and fixed 10-unit safety limit.
         self.gripper_delta_var = ctk.StringVar(value="10")
-        ctk.CTkEntry(
-            self._adv_frame, textvariable=self.gripper_delta_var, width=80
-        ).pack(anchor="w", pady=2)
-        self.btn_open_logs = ctk.CTkButton(
-            self._adv_frame,
-            text="Open Logs",
-            command=self.open_training_logs,
-        )
-        self.btn_open_logs.pack(anchor="w", pady=2)
-        self.btn_inspect_ckpt = ctk.CTkButton(
-            self._adv_frame,
-            text="Inspect Checkpoint",
-            command=self.inspect_checkpoint,
-        )
-        self.btn_inspect_ckpt.pack(anchor="w", pady=2)
-
-        self.btn_test_offline = ctk.CTkButton(
-            self._adv_frame,
-            text="Test Offline (200 samples)",
-            command=self.test_offline,
-        )
-        self.btn_test_offline.pack(anchor="w", pady=2)
-        # HuggingFace Hub settings (moved from main UI)
-        if not hasattr(self, "task_var"):
-            self.task_var = ctk.StringVar(value="Teleoperated robot demonstration")
-        if not hasattr(self, "repo_var"):
-            self.repo_var = ctk.StringVar(value="my_org/telerobot_data")
-        if not hasattr(self, "push_hub_var"):
-            self.push_hub_var = ctk.BooleanVar(value=False)
-        ctk.CTkLabel(self._adv_frame, text="HuggingFace Repo ID:", font=("", 11)).pack(
-            anchor="w", pady=(5, 0)
-        )
-        ctk.CTkEntry(self._adv_frame, textvariable=self.repo_var, width=260).pack(
-            anchor="w", pady=2
-        )
-        ctk.CTkCheckBox(
-            self._adv_frame, text="Auto-Push to Hub on Stop", variable=self.push_hub_var
-        ).pack(anchor="w", pady=2)
-
-        self.btn_deep_validate = ctk.CTkButton(
-            self._adv_frame,
-            text="Deep Validate Dataset",
-            command=self.deep_validate_dataset,
-        )
-        self.btn_deep_validate.pack(anchor="w", pady=2)
-        self.btn_deep_cancel = ctk.CTkButton(
-            self._adv_frame,
-            text="Cancel Deep Validate",
-            command=self.cancel_deep_validation,
-            state="disabled",
-        )
-        self.btn_deep_cancel.pack(anchor="w", pady=2)
-        self.deep_progress_label = ctk.CTkLabel(
-            self._adv_frame,
-            text="",
-            font=("", 10),
-            text_color="gray",
-        )
-        self.deep_progress_label.pack(anchor="w", pady=(5, 2))
 
         # --- Dedicated AI log (local to Training tab) ---
         self.ai_log_container = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -1388,15 +1373,6 @@ class TelerobotLauncher(ctk.CTk):
                 self.train_progress_label.configure(text=final_text, text_color="white")
 
         self.after(0, _do)
-
-    def _toggle_advanced(self):
-        self._adv_visible = not self._adv_visible
-        if self._adv_visible:
-            self._adv_btn.configure(text="▼ Advanced / Diagnostics")
-            self._adv_frame.pack(fill="x", pady=(0, 10))
-        else:
-            self._adv_btn.configure(text="▶ Advanced / Diagnostics")
-            self._adv_frame.pack_forget()
 
     def choose_dataset(self):
         """Open folder picker at project datasets/ and let user choose a dataset."""

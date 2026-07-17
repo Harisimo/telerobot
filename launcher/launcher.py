@@ -1019,29 +1019,41 @@ class TelerobotLauncher(ctk.CTk):
         right = ctk.CTkFrame(cf, fg_color="transparent")
         right.grid(row=0, column=1, sticky="nsew")
 
-        # ============ LEFT COLUMN: DATASET ============
-        ctk.CTkLabel(left, text="Dataset", font=("", 16, "bold")).pack(
-            anchor="w", pady=(0, 5)
-        )
+        # ============ LEFT COLUMN: DATASETS ============
+        recording_frame = ctk.CTkFrame(left)
+        recording_frame.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            recording_frame, text="Dataset Recording", font=("", 16, "bold")
+        ).pack(anchor="w", padx=12, pady=(10, 5))
+
+        selection_frame = ctk.CTkFrame(left)
+        selection_frame.pack(fill="x")
+        ctk.CTkLabel(
+            selection_frame,
+            text="Dataset Selection & Validation",
+            font=("", 16, "bold"),
+        ).pack(anchor="w", padx=12, pady=(10, 5))
 
         self.enable_dataset_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            left, text="Enable Dataset Recording", variable=self.enable_dataset_var
-        ).pack(anchor="w", pady=2)
+            recording_frame,
+            text="Enable Dataset Recording",
+            variable=self.enable_dataset_var,
+        ).pack(anchor="w", padx=12, pady=2)
 
-        ctk.CTkLabel(left, text="Dataset Name:", font=("", 11)).pack(
-            anchor="w", pady=(5, 0)
+        ctk.CTkLabel(recording_frame, text="Dataset Name:", font=("", 11)).pack(
+            anchor="w", padx=12, pady=(5, 0)
         )
         self.dataset_name_var = ctk.StringVar(value="telerobot_data")
         ctk.CTkEntry(
-            left,
+            recording_frame,
             textvariable=self.dataset_name_var,
             width=260,
             placeholder_text="e.g. red_cube_pick_v1",
-        ).pack(anchor="w", pady=(2, 6))
+        ).pack(anchor="w", padx=12, pady=(2, 6))
 
-        ds_path_frame = ctk.CTkFrame(left, fg_color="transparent")
-        ds_path_frame.pack(fill="x", pady=2)
+        ds_path_frame = ctk.CTkFrame(selection_frame, fg_color="transparent")
+        ds_path_frame.pack(fill="x", padx=12, pady=2)
         self.dataset_path_var = ctk.StringVar(value="")
         ctk.CTkEntry(
             ds_path_frame,
@@ -1066,13 +1078,13 @@ class TelerobotLauncher(ctk.CTk):
         # Kept as an internal control because validation callbacks use its
         # enabled state, but selection now starts validation automatically.
         self.btn_validate_dataset = ctk.CTkButton(
-            left,
+            selection_frame,
             text="Validate Dataset",
             command=self.validate_selected_dataset,
         )
 
-        deep_validation_frame = ctk.CTkFrame(left, fg_color="transparent")
-        deep_validation_frame.pack(fill="x", pady=(6, 2))
+        deep_validation_frame = ctk.CTkFrame(selection_frame, fg_color="transparent")
+        deep_validation_frame.pack(fill="x", padx=12, pady=(6, 2))
         self.btn_deep_validate = ctk.CTkButton(
             deep_validation_frame,
             text="Run Deep Validation",
@@ -1088,25 +1100,28 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_deep_cancel.pack(side="left")
         self.deep_progress_label = ctk.CTkLabel(
-            left,
+            selection_frame,
             text="",
             font=("", 10),
             text_color="gray",
         )
-        self.deep_progress_label.pack(anchor="w", pady=(0, 2))
+        self.deep_progress_label.pack(anchor="w", padx=12, pady=(0, 2))
 
         # Dataset Summary
-        ctk.CTkLabel(left, text="Dataset Summary", font=("", 12, "bold")).pack(
-            anchor="w", pady=(10, 2)
-        )
+        ctk.CTkLabel(
+            selection_frame, text="Dataset Summary", font=("", 12, "bold")
+        ).pack(anchor="w", padx=12, pady=(10, 2))
         self.ds_summary_label = ctk.CTkLabel(
-            left, text="None selected", font=("", 11), justify="left"
+            selection_frame, text="None selected", font=("", 11), justify="left"
         )
-        self.ds_summary_label.pack(anchor="w")
+        self.ds_summary_label.pack(anchor="w", padx=12)
         self.ds_status_label = ctk.CTkLabel(
-            left, text="Dataset Status: Not selected", font=("", 11), text_color="gray"
+            selection_frame,
+            text="Dataset Status: Not selected",
+            font=("", 11),
+            text_color="gray",
         )
-        self.ds_status_label.pack(anchor="w", pady=(5, 0))
+        self.ds_status_label.pack(anchor="w", padx=12, pady=(5, 12))
 
         # Hub settings are optional; local recording and training do not require
         # uploads. LeRobot still uses the repo ID as the dataset identity.
@@ -1116,16 +1131,20 @@ class TelerobotLauncher(ctk.CTk):
             self.repo_var = ctk.StringVar(value="my_org/telerobot_data")
         if not hasattr(self, "push_hub_var"):
             self.push_hub_var = ctk.BooleanVar(value=False)
-        ctk.CTkLabel(left, text="Hugging Face (Optional)", font=("", 12, "bold")).pack(
-            anchor="w", pady=(14, 2)
+        ctk.CTkLabel(
+            recording_frame, text="Hugging Face (Optional)", font=("", 12, "bold")
+        ).pack(anchor="w", padx=12, pady=(8, 2))
+        ctk.CTkLabel(recording_frame, text="Repository ID:", font=("", 11)).pack(
+            anchor="w", padx=12
         )
-        ctk.CTkLabel(left, text="Repository ID:", font=("", 11)).pack(anchor="w")
-        ctk.CTkEntry(left, textvariable=self.repo_var, width=260).pack(
-            anchor="w", pady=2
+        ctk.CTkEntry(recording_frame, textvariable=self.repo_var, width=260).pack(
+            anchor="w", padx=12, pady=2
         )
         ctk.CTkCheckBox(
-            left, text="Push to Hub when recording stops", variable=self.push_hub_var
-        ).pack(anchor="w", pady=2)
+            recording_frame,
+            text="Push to Hub when recording stops",
+            variable=self.push_hub_var,
+        ).pack(anchor="w", padx=12, pady=(2, 12))
 
         # ============ RIGHT COLUMN: TRAINING ============
         ctk.CTkLabel(right, text="Training", font=("", 16, "bold")).pack(

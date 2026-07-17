@@ -1432,7 +1432,7 @@ class TelerobotLauncher(ctk.CTk):
 
         src = Path(folder)
         if not src.exists() or not src.is_dir():
-            self.log_to_terminal(
+            self.log_ai(
                 f"⚠️ Import: selected path does not exist or is not a folder: {folder}\n"
             )
             return
@@ -1448,7 +1448,7 @@ class TelerobotLauncher(ctk.CTk):
             ts = time.strftime("%Y%m%d_%H%M%S")
             dest_name = f"{src.name}_{ts}"
             dest = dest_dir / dest_name
-            self.log_to_terminal(
+            self.log_ai(
                 f"⚠️ Import: '{src.name}' already exists, saving as '{dest_name}'\n"
             )
 
@@ -1459,11 +1459,11 @@ class TelerobotLauncher(ctk.CTk):
                 text="Dataset Status: Imported, validating...", text_color="gray"
             )
             self._dataset_validation_state = "not_validated"
-            self.log_to_terminal(f"📥 Imported dataset to: {dest}\n")
+            self.log_ai(f"📥 Imported dataset to: {dest}\n")
             self.update_ai_button_states()
             self.validate_selected_dataset()
         except Exception as e:
-            self.log_to_terminal(f"⚠️ Import failed: {e}\n")
+            self.log_ai(f"⚠️ Import failed: {e}\n")
             self.ds_status_label.configure(
                 text="Dataset Status: Import failed", text_color="red"
             )
@@ -1474,7 +1474,6 @@ class TelerobotLauncher(ctk.CTk):
         Pre-checks run on UI thread (fast). Actual validation runs async.
         """
         ds_path = self.dataset_path_var.get()
-        self.log_to_terminal(f"🔍 Validate: UI dataset path = '{ds_path}'\n")
         self.log_ai(f"🔍 Validate: UI dataset path = '{ds_path}'\n")
 
         if not ds_path:
@@ -1487,13 +1486,13 @@ class TelerobotLauncher(ctk.CTk):
             self.ds_status_label.configure(
                 text="Dataset Status: Path not found", text_color="red"
             )
-            self.log_to_terminal(f"❌ Validate: path not found on Windows: {ds_path}\n")
+            self.log_ai(f"❌ Validate: path not found on Windows: {ds_path}\n")
             self.update_ai_button_states()
             return
 
         # Prevent double-click
         if self._validate_thread and self._validate_thread.is_alive():
-            self.log_to_terminal("⚠️ Validation already running, please wait.\n")
+            self.log_ai("⚠️ Validation already running, please wait.\n")
             return
 
         self._dataset_validation_state = "validating"
@@ -1525,12 +1524,6 @@ class TelerobotLauncher(ctk.CTk):
                     f"🔍 Quick Validate: info = {info_path_wsl}\n"
                 ),
             )
-            self.log_ai(
-                f"🔍 Quick Validate: path = {ds_path}\n"
-                f"🔍 Quick Validate: WSL  = {ds_path_wsl}\n"
-                f"🔍 Quick Validate: info = {info_path_wsl}\n"
-            )
-
             # Step 1: Read meta/info.json
             result = subprocess.run(
                 ["wsl.exe", "cat", info_path_wsl],
@@ -1693,19 +1686,17 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_validate_dataset.configure(state="normal")
 
         if returncode == 0:
-            self.log_to_terminal("🔍 Quick Validate completed successfully.\n")
             self.log_ai("🔍 Quick Validate completed successfully.\n")
         else:
-            self.log_to_terminal(f"🔍 Quick Validate failed (exit {returncode}).\n")
             self.log_ai(f"🔍 Quick Validate failed (exit {returncode}).\n")
         if stdout_text:
-            self.log_to_terminal(
+            self.log_ai(
                 f"📤 stdout ({len(stdout_text)} chars):\n{stdout_text[:2000]}\n"
             )
         else:
-            self.log_to_terminal(f"📤 stdout: (empty)\n")
+            self.log_ai(f"📤 stdout: (empty)\n")
         if stderr_text:
-            self.log_to_terminal(f"⚠️ stderr:\n{stderr_text[:2000]}\n")
+            self.log_ai(f"⚠️ stderr:\n{stderr_text[:2000]}\n")
 
         if returncode == 0 and stdout_text:
             try:
@@ -1716,7 +1707,7 @@ class TelerobotLauncher(ctk.CTk):
                 )
                 self._dataset_validation_state = "valid"
             except json.JSONDecodeError as je:
-                self.log_to_terminal(f"❌ Validate: JSON parse error: {je}\n")
+                self.log_ai(f"❌ Validate: JSON parse error: {je}\n")
                 self.ds_status_label.configure(
                     text="Dataset Status: Invalid JSON output", text_color="red"
                 )
@@ -1739,18 +1730,6 @@ class TelerobotLauncher(ctk.CTk):
 
         # Log summary
         cam_str = ", ".join(c["key"] for c in cameras) if cameras else "none"
-        self.log_to_terminal(
-            f"🔍 Quick Validate: {'PASS' if passed else 'FAIL'}\n"
-            f"   Episodes: {summary['episodes_total']}\n"
-            f"   Frames:   {summary['total_frames']}\n"
-            f"   FPS:      {summary['fps']}\n"
-            f"   Action dim: {summary['action_dim']}\n"
-            f"   State dim:  {summary['state_dim']}\n"
-            f"   Cameras:  {cam_str}\n"
-            f"   Actions:  {summary['action_names']}\n"
-            f"   Data dir: {'OK' if summary['data_folder'] else 'MISSING'}\n"
-            f"   Videos:   {'OK' if summary['videos_folder'] else 'missing'}\n"
-        )
         self.log_ai(
             f"🔍 Quick Validate: {'PASS' if passed else 'FAIL'}\n"
             f"   Episodes: {summary['episodes_total']}\n"
@@ -1764,7 +1743,6 @@ class TelerobotLauncher(ctk.CTk):
             f"   Videos:   {'OK' if summary['videos_folder'] else 'missing'}\n"
         )
         if issues:
-            self.log_to_terminal(f"   Issues: {', '.join(issues)}\n")
             self.log_ai(f"   Issues: {', '.join(issues)}\n")
 
         # Update summary display
@@ -1794,7 +1772,6 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_validate_dataset.configure(state="normal")
         if hasattr(self, "btn_deep_validate"):
             self.btn_deep_validate.configure(state="normal")
-        self.log_to_terminal("❌ Validate: timed out\n")
         self.log_ai("❌ Validate: timed out\n")
         self.ds_status_label.configure(
             text="Dataset Status: Validation timed out", text_color="red"
@@ -1813,7 +1790,6 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_validate_dataset.configure(state="normal")
         if hasattr(self, "btn_deep_validate"):
             self.btn_deep_validate.configure(state="normal")
-        self.log_to_terminal(f"❌ Validate: exception: {error_msg}\n")
         self.log_ai(f"❌ Validate: exception: {error_msg}\n")
         self.ds_status_label.configure(
             text=f"Dataset Status: Error - {error_msg[:40]}", text_color="red"
@@ -1823,7 +1799,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _log_thread_msg(self, msg):
         """Thread-safe logging helper."""
-        self.log_to_terminal(msg)
+        self.log_ai(msg)
 
     def _update_progress_label(self, text):
         """Update the deep validation progress label."""
@@ -1923,17 +1899,16 @@ class TelerobotLauncher(ctk.CTk):
         Launches in background thread. 1800s timeout."""
         ds_path = self.dataset_path_var.get()
         if not ds_path:
-            self.log_to_terminal("⚠️ Deep Validate: no dataset selected.\n")
+            self.log_ai("⚠️ Deep Validate: no dataset selected.\n")
             return
         if not Path(ds_path).exists():
-            self.log_to_terminal(f"⚠️ Deep Validate: path not found: {ds_path}\n")
+            self.log_ai(f"⚠️ Deep Validate: path not found: {ds_path}\n")
             return
         if self._validate_thread and self._validate_thread.is_alive():
-            self.log_to_terminal("⚠️ Validation already running, please wait.\n")
+            self.log_ai("⚠️ Validation already running, please wait.\n")
             return
 
-        self.log_to_terminal(f"🔬 Deep Validate: starting on {ds_path}\n")
-        self.log_ai(f"🔬 Deep Validate: starting...\n")
+        self.log_ai(f"🔬 Deep Validate: starting on {ds_path}\n")
         self.ds_status_label.configure(
             text="Dataset Status: Deep validating...", text_color="gray"
         )
@@ -2289,7 +2264,6 @@ class TelerobotLauncher(ctk.CTk):
         """Cancel running deep validation."""
         self._deep_cancel = True
         self.btn_deep_cancel.configure(state="disabled")
-        self.log_to_terminal("🔬 Deep Validate: cancelling...\n")
         self.log_ai("🔬 Deep Validate: cancelling...\n")
 
     def _on_deep_validate_complete(
@@ -2304,21 +2278,19 @@ class TelerobotLauncher(ctk.CTk):
             self.deep_progress_label.configure(text="")
 
         if returncode == 0:
-            self.log_to_terminal("🔬 Deep Validate completed successfully.\n")
             self.log_ai("🔬 Deep Validate completed successfully.\n")
         else:
-            self.log_to_terminal(f"🔬 Deep Validate failed (exit {returncode}).\n")
             self.log_ai(f"🔬 Deep Validate failed (exit {returncode}).\n")
 
         if returncode != 0:
             # FAILURE path: show relevant diagnostics
             if stderr_text:
-                self.log_to_terminal(f"⚠️ stderr:\n{stderr_text[:2000]}\n")
+                self.log_ai(f"⚠️ stderr:\n{stderr_text[:2000]}\n")
             if stdout_text:
                 # Show last 50 lines only
                 lines = stdout_text.splitlines()
                 last = lines[-50:] if len(lines) > 50 else lines
-                self.log_to_terminal(
+                self.log_ai(
                     f"📤 Last {len(last)} stdout lines:\n"
                     + "\n".join(last)[:3000]
                     + "\n"
@@ -2333,7 +2305,7 @@ class TelerobotLauncher(ctk.CTk):
 
         # SUCCESS path (exit code 0): parse JSON and show clean summary
         if not stdout_text:
-            self.log_to_terminal("⚠️ Deep Validate: no output produced\n")
+            self.log_ai("⚠️ Deep Validate: no output produced\n")
             self.ds_status_label.configure(
                 text="Dataset Status: Deep validation produced no output",
                 text_color="red",
@@ -2356,10 +2328,10 @@ class TelerobotLauncher(ctk.CTk):
             json_text = stdout_text.strip()
 
         if not json_text:
-            self.log_to_terminal("⚠️ Deep Validate: no JSON report found in output\n")
+            self.log_ai("⚠️ Deep Validate: no JSON report found in output\n")
             lines = stdout_text.splitlines()
             last = lines[-50:] if len(lines) > 50 else lines
-            self.log_to_terminal(
+            self.log_ai(
                 f"📤 Last 50 stdout lines:\n" + "\n".join(last)[:3000] + "\n"
             )
             self.ds_status_label.configure(
@@ -2372,8 +2344,8 @@ class TelerobotLauncher(ctk.CTk):
         try:
             data = json.loads(json_text)
         except json.JSONDecodeError as je:
-            self.log_to_terminal(f"⚠️ Deep Validate: JSON parse failed: {je}\n")
-            self.log_to_terminal(
+            self.log_ai(f"⚠️ Deep Validate: JSON parse failed: {je}\n")
+            self.log_ai(
                 f"📤 JSON text (first 500 chars):\n{json_text[:500]}\n"
             )
             self.ds_status_label.configure(
@@ -2424,7 +2396,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         errors = status.get("errors", len(data.get("issues", [])))
 
-        self.log_to_terminal(
+        self.log_ai(
             f"📊 Deep Validate: {'PASS' if passed else 'FAIL'}\n"
             f"   Frames checked:  {checked} / {total_frames}\n"
             f"   Frame failures:  {lerobot_fail}\n"
@@ -3787,7 +3759,7 @@ class TelerobotLauncher(ctk.CTk):
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             output_name = f"{output_name}_{ts}"
             output_dir = f"/home/pavlo/telerobot_outputs/train/{output_name}"
-            self.log_to_terminal(
+            self.log_ai(
                 f"⚠️ Output folder already exists; using {output_dir}\n"
             )
             self.train_output_var.set(output_name)  # Update UI
@@ -4083,7 +4055,7 @@ class TelerobotLauncher(ctk.CTk):
             if not output_name:
                 return
             wsl_path = f"/home/pavlo/telerobot_outputs/train/{output_name}"
-        self.log_to_terminal(f"📂 Opening training output via WSL: {wsl_path}\n")
+        self.log_ai(f"📂 Opening training output via WSL: {wsl_path}\n")
         try:
             subprocess.run(
                 ["wsl.exe", "bash", "-lc", f'cd "{wsl_path}" && explorer.exe .'],
@@ -4093,12 +4065,12 @@ class TelerobotLauncher(ctk.CTk):
                 else 0,
             )
         except Exception as e:
-            self.log_to_terminal(f"⚠️ Could not open training output: {e}\n")
+            self.log_ai(f"⚠️ Could not open training output: {e}\n")
 
     def open_training_logs(self):
         """Open the training logs folder via WSL explorer."""
         wsl_path = "/home/pavlo/telerobot_outputs/train/logs"
-        self.log_to_terminal(f"📂 Opening training logs via WSL: {wsl_path}\n")
+        self.log_ai(f"📂 Opening training logs via WSL: {wsl_path}\n")
         try:
             subprocess.run(
                 ["wsl.exe", "bash", "-lc", f'cd "{wsl_path}" && explorer.exe .'],
@@ -4108,7 +4080,7 @@ class TelerobotLauncher(ctk.CTk):
                 else 0,
             )
         except Exception as e:
-            self.log_to_terminal(f"⚠️ Could not open logs: {e}\n")
+            self.log_ai(f"⚠️ Could not open logs: {e}\n")
 
     def _to_windows_path(self, path):
         """Convert a WSL path like /home/pavlo/... to a Windows-accessible path.

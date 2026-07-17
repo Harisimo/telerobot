@@ -1,9 +1,9 @@
 /** Read-only mirror of the desktop Control Center terminal. */
 AFRAME.registerComponent('terminal-panel', {
   schema: {
-    width: { type: 'number', default: 1.2 },
-    height: { type: 'number', default: 0.52 },
-    position: { type: 'vec3', default: { x: 0, y: 0.35, z: -1.5 } }
+    width: { type: 'number', default: 0.82 },
+    height: { type: 'number', default: 0.8 },
+    position: { type: 'vec3', default: { x: 0, y: 0.4, z: -1.5 } }
   },
 
   init: function() {
@@ -47,8 +47,8 @@ AFRAME.registerComponent('terminal-panel', {
     this.text.setAttribute('anchor', 'center');
     this.text.setAttribute('baseline', 'top');
     this.text.setAttribute('position', `0 ${height * 0.32} 0.015`);
-    this.text.setAttribute('width', width * 1.82);
-    this.text.setAttribute('wrap-count', '72');
+    this.text.setAttribute('width', width * 0.92);
+    this.text.setAttribute('wrap-count', '48');
     this.text.setAttribute('color', '#d7e3ee');
     this.panel.appendChild(this.text);
 
@@ -64,14 +64,33 @@ AFRAME.registerComponent('terminal-panel', {
       const data = await response.json();
       if (data.revision === this.revision || !Array.isArray(data.lines)) return;
       this.revision = data.revision;
-      const recent = data.lines.slice(-10);
+      const fitted = this.fitLines(data.lines, 48, 14);
       this.text.setAttribute(
         'value',
-        recent.length ? recent.join('\n') : 'Waiting for Control Center logs...'
+        fitted || 'Waiting for Control Center logs...'
       );
     } catch (_error) {
       // The next poll will recover when the server is available again.
     }
+  },
+
+  fitLines: function(lines, columns, maxRows) {
+    const rows = [];
+    lines.slice(-20).forEach((value) => {
+      let remaining = String(value || '');
+      if (!remaining) {
+        rows.push('');
+        return;
+      }
+      while (remaining.length > columns) {
+        let splitAt = remaining.lastIndexOf(' ', columns);
+        if (splitAt < Math.floor(columns * 0.55)) splitAt = columns;
+        rows.push(remaining.slice(0, splitAt));
+        remaining = remaining.slice(splitAt).trimStart();
+      }
+      rows.push(remaining);
+    });
+    return rows.slice(-maxRows).join('\n');
   },
 
   remove: function() {

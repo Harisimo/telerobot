@@ -10,6 +10,39 @@ def recording_dataset_dirname(repo_id):
     return name[:120] or "telerobot_data"
 
 
+def recording_repo_id(repo_id, dataset_name, push_to_hub=False):
+    """Return the LeRobot identity for a named local recording."""
+    configured = str(repo_id or "").strip()
+    if push_to_hub:
+        return configured
+
+    namespace = configured.split("/", 1)[0] if "/" in configured else "my_org"
+    safe_name = recording_dataset_dirname(dataset_name)
+    return f"{namespace}/{safe_name}"
+
+
+def recording_dataset_root(config_path, repo_id, dataset_name):
+    """Return the project-local root for a named recording dataset."""
+    local_repo_id = recording_repo_id(repo_id, dataset_name, push_to_hub=False)
+    return (
+        Path(config_path).resolve().parent
+        / "datasets"
+        / "recorded"
+        / recording_dataset_dirname(local_repo_id)
+    )
+
+
+def next_available_recording_name(config_path, repo_id, dataset_name):
+    """Choose a numbered recording name whose project-local root is unused."""
+    base = recording_dataset_dirname(dataset_name)
+    candidate = base
+    suffix = 2
+    while recording_dataset_root(config_path, repo_id, candidate).exists():
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    return candidate
+
+
 def windows_path_to_wsl(path):
     """Convert an absolute Windows path to the corresponding WSL mount path."""
     resolved = Path(path).resolve()
@@ -134,18 +167,23 @@ teleop:
 """
 
     if app.enable_dataset_var.get():
-        repo_id = app.repo_var.get()
-        recording_root = (
-            Path(config_path).resolve().parent
-            / "datasets"
-            / "recorded"
-            / recording_dataset_dirname(repo_id)
+        configured_repo_id = app.repo_var.get()
+        dataset_name_var = getattr(app, "dataset_name_var", None)
+        dataset_name = (
+            dataset_name_var.get()
+            if dataset_name_var is not None
+            else configured_repo_id.rsplit("/", 1)[-1]
+        )
+        push_to_hub = bool(app.push_hub_var.get())
+        repo_id = recording_repo_id(configured_repo_id, dataset_name, push_to_hub)
+        recording_root = recording_dataset_root(
+            config_path, configured_repo_id, dataset_name
         )
         recording_root_wsl = windows_path_to_wsl(recording_root)
         yaml_content += f"""dataset:
   repo_id: "{repo_id}"
   single_task: "{getattr(app, "task_var", None).get() if getattr(app, "task_var", None) else "Teleoperated robot demonstration"}"
-  push_to_hub: {str(app.push_hub_var.get()).lower()}
+  push_to_hub: {str(push_to_hub).lower()}
   root: "{recording_root_wsl}"
 """
 

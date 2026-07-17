@@ -29,7 +29,13 @@ from camera_candidates import (
     clean_camera_friendly_name,
     build_windows_camera_candidates,
 )
-from config_writer import save_launcher_config, camera_config_index
+from config_writer import (
+    save_launcher_config,
+    camera_config_index,
+    next_available_recording_name,
+    recording_dataset_dirname,
+    recording_dataset_root,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -1022,6 +1028,17 @@ class TelerobotLauncher(ctk.CTk):
         ctk.CTkCheckBox(
             left, text="Enable Dataset Recording", variable=self.enable_dataset_var
         ).pack(anchor="w", pady=2)
+
+        ctk.CTkLabel(left, text="Dataset Name:", font=("", 11)).pack(
+            anchor="w", pady=(5, 0)
+        )
+        self.dataset_name_var = ctk.StringVar(value="telerobot_data")
+        ctk.CTkEntry(
+            left,
+            textvariable=self.dataset_name_var,
+            width=260,
+            placeholder_text="e.g. red_cube_pick_v1",
+        ).pack(anchor="w", pady=(2, 6))
 
         ds_path_frame = ctk.CTkFrame(left, fg_color="transparent")
         ds_path_frame.pack(fill="x", pady=2)
@@ -5576,6 +5593,9 @@ class TelerobotLauncher(ctk.CTk):
         ).start()
 
     def launch_server(self):
+        if not self.confirm_recording_dataset_target():
+            return
+
         self.begin_launch()
 
         usbipd_out = self.scan_windows_usb_devices()
@@ -5616,6 +5636,66 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 pass
             self.abort_launch(f"Backend failed to start: {type(exc).__name__}: {exc}")
+
+    def confirm_recording_dataset_target(self):
+        """Confirm resume or choose a fresh name before hardware setup begins."""
+        if not self.enable_dataset_var.get():
+            return True
+
+        from tkinter import messagebox
+
+        requested = self.dataset_name_var.get().strip()
+        if not requested:
+            messagebox.showerror(
+                "Dataset name required",
+                "Enter a name before starting the server with recording enabled.",
+            )
+            return False
+
+        safe_name = recording_dataset_dirname(requested)
+        if safe_name != requested:
+            self.dataset_name_var.set(safe_name)
+            self.log_to_terminal(f"Dataset name normalized to: {safe_name}\n")
+
+        repo_id = self.repo_var.get()
+        root = recording_dataset_root(CONFIG_PATH, repo_id, safe_name)
+        if not root.exists():
+            return True
+
+        info_path = root / "meta" / "info.json"
+        if not info_path.is_file():
+            try:
+                occupied = any(root.iterdir())
+            except OSError as exc:
+                messagebox.showerror("Dataset unavailable", str(exc))
+                return False
+            if occupied:
+                messagebox.showerror(
+                    "Dataset folder unavailable",
+                    f"The folder already contains files but is not a valid dataset:\n{root}\n\n"
+                    "Choose another dataset name.",
+                )
+                return False
+            return True
+
+        choice = messagebox.askyesnocancel(
+            "Dataset already exists",
+            f"A dataset named '{safe_name}' already exists.\n\n"
+            "Yes: resume recording into it\n"
+            "No: create a new numbered dataset\n"
+            "Cancel: do not start the server",
+            default="cancel",
+        )
+        if choice is None:
+            return False
+        if choice:
+            self.log_to_terminal(f"Dataset recording will resume: {safe_name}\n")
+            return True
+
+        new_name = next_available_recording_name(CONFIG_PATH, repo_id, safe_name)
+        self.dataset_name_var.set(new_name)
+        self.log_to_terminal(f"New dataset selected: {new_name}\n")
+        return True
 
     def _safe_shutdown_stage(self, errors, label, callback):
         """Run one cleanup stage without allowing it to skip later stages."""

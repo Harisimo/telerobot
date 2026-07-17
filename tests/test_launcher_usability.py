@@ -24,6 +24,15 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_cancelled_dataset_choice_stops_before_launch_setup(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.confirm_recording_dataset_target = Mock(return_value=False)
+        app.begin_launch = Mock()
+
+        app.launch_server()
+
+        app.begin_launch.assert_not_called()
+
     def test_bridge_defaults_to_telerobot_480p_resolution(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
 

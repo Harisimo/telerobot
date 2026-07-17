@@ -21,7 +21,7 @@ class Var:
         return self.value
 
 
-def recording_app(repo_id):
+def recording_app(repo_id, dataset_name="telerobot_data"):
     return SimpleNamespace(
         precision_var=Var("Normal"),
         gripper_trigger_mode_var=Var("Analog"),
@@ -33,6 +33,7 @@ def recording_app(repo_id):
         detected_cameras=[],
         enable_dataset_var=Var(True),
         repo_var=Var(repo_id),
+        dataset_name_var=Var(dataset_name),
         task_var=Var("Test recording"),
         push_hub_var=Var(False),
     )
@@ -61,6 +62,38 @@ class RecordingConfigTests(unittest.TestCase):
         self.assertNotIn("/", name)
         self.assertNotIn("\\", name)
         self.assertNotIn("..", name)
+
+    def test_dataset_name_selects_a_separate_local_root_and_identity(self):
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
+            config_path = Path(temp_dir) / "config.yaml"
+            config_writer.save_launcher_config(
+                recording_app("my_org/telerobot_data", "red_cube_pick_v1"),
+                config_path,
+            )
+            content = config_path.read_text(encoding="utf-8")
+
+        expected = config_writer.windows_path_to_wsl(
+            config_path.parent
+            / "datasets"
+            / "recorded"
+            / "my_org__red_cube_pick_v1"
+        )
+        self.assertIn('repo_id: "my_org/red_cube_pick_v1"', content)
+        self.assertIn(f'root: "{expected}"', content)
+
+    def test_next_available_name_does_not_reuse_existing_dataset_folder(self):
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
+            config_path = Path(temp_dir) / "config.yaml"
+            existing = config_writer.recording_dataset_root(
+                config_path, "my_org/telerobot_data", "demo"
+            )
+            existing.mkdir(parents=True)
+
+            name = config_writer.next_available_recording_name(
+                config_path, "my_org/telerobot_data", "demo"
+            )
+
+        self.assertEqual(name, "demo_2")
 
 
 class CameraReleaseTests(unittest.TestCase):

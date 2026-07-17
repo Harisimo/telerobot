@@ -1,8 +1,8 @@
 /** Read-only mirror of the desktop Control Center terminal. */
 AFRAME.registerComponent('terminal-panel', {
   schema: {
-    width: { type: 'number', default: 1.6 },
-    height: { type: 'number', default: 0.75 },
+    width: { type: 'number', default: 1.2 },
+    height: { type: 'number', default: 0.52 },
     position: { type: 'vec3', default: { x: 0, y: 0.35, z: -1.5 } }
   },
 
@@ -48,7 +48,7 @@ AFRAME.registerComponent('terminal-panel', {
     this.text.setAttribute('baseline', 'top');
     this.text.setAttribute('position', `0 ${height * 0.32} 0.015`);
     this.text.setAttribute('width', width * 1.82);
-    this.text.setAttribute('wrap-count', '100');
+    this.text.setAttribute('wrap-count', '72');
     this.text.setAttribute('color', '#d7e3ee');
     this.panel.appendChild(this.text);
 
@@ -64,7 +64,7 @@ AFRAME.registerComponent('terminal-panel', {
       const data = await response.json();
       if (data.revision === this.revision || !Array.isArray(data.lines)) return;
       this.revision = data.revision;
-      const recent = data.lines.slice(-18);
+      const recent = data.lines.slice(-10);
       this.text.setAttribute(
         'value',
         recent.length ? recent.join('\n') : 'Waiting for Control Center logs...'

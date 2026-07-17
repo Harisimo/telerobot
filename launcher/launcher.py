@@ -2588,28 +2588,23 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai("No checkpoint selected.\n")
             return
 
-        ckpt_win = self._to_windows_path(ckpt) if ckpt.startswith("/") else ckpt
-        ckpt_path = Path(ckpt_win)
-        if ckpt_path.name == "pretrained_model":
-            ckpt_path = ckpt_path.parent
-        pm = ckpt_path / "pretrained_model"
-        ts = ckpt_path / "training_state"
+        wsl_ckpt = self._to_wsl_path(ckpt).replace("\\", "/").rstrip("/")
+        if wsl_ckpt.endswith("/pretrained_model"):
+            wsl_ckpt = wsl_ckpt.rsplit("/", 1)[0]
+        if wsl_ckpt != ckpt:
+            self.ckpt_path_var.set(wsl_ckpt)
 
         # Determine checkpoint name for display
-        ckpt_name = ckpt_path.name
+        ckpt_name = wsl_ckpt.rsplit("/", 1)[-1]
 
         # Parse step: training_state/training_step.json → directory name
         step = None
-        step_path = ts / "training_step.json"
-        if step_path.exists():
-            try:
-                import json as _json
-
-                with open(str(step_path)) as f:
-                    step_data = _json.load(f)
-                step = step_data.get("step")
-            except Exception:
-                pass
+        step_path = f"{wsl_ckpt}/training_state/training_step.json"
+        try:
+            step_data = self._read_wsl_json(step_path)
+            step = step_data.get("step")
+        except Exception:
+            pass
         if step is None:
             try:
                 if ckpt_name != "last" and ckpt_name.isdigit():
@@ -2623,16 +2618,12 @@ class TelerobotLauncher(ctk.CTk):
             step = "?"
 
         # Parse policy config from config.json
-        config_path = pm / "config.json"
-        if not config_path.exists():
+        config_path = f"{wsl_ckpt}/pretrained_model/config.json"
+        try:
+            config = self._read_wsl_json(config_path)
+        except FileNotFoundError:
             self.log_ai(f"⚠️ config.json not found: {config_path}\n")
             return
-
-        try:
-            import json as _json
-
-            with open(str(config_path)) as f:
-                config = _json.load(f)
         except Exception as e:
             self.log_ai(f"⚠️ Failed to read config.json: {e}\n")
             return
@@ -2642,14 +2633,12 @@ class TelerobotLauncher(ctk.CTk):
         if not policy_type:
             policy_type = config.get("policy", {}).get("type")
         if not policy_type:
-            train_cfg_path = pm / "train_config.json"
-            if train_cfg_path.exists():
-                try:
-                    with open(str(train_cfg_path)) as f:
-                        train_cfg = _json.load(f)
-                    policy_type = train_cfg.get("policy", {}).get("type")
-                except Exception:
-                    pass
+            train_cfg_path = f"{wsl_ckpt}/pretrained_model/train_config.json"
+            try:
+                train_cfg = self._read_wsl_json(train_cfg_path)
+                policy_type = train_cfg.get("policy", {}).get("type")
+            except Exception:
+                pass
         if not policy_type:
             policy_type = "?"
 
@@ -3383,19 +3372,14 @@ class TelerobotLauncher(ctk.CTk):
         if not ckpt or not getattr(self, "_ckpt_valid", False):
             return False, "Checkpoint not valid", None
 
-        ckpt_win = self._to_windows_path(ckpt) if ckpt.startswith("/") else ckpt
-        ckpt_path = Path(ckpt_win)
-        if ckpt_path.name == "pretrained_model":
-            ckpt_path = ckpt_path.parent
-        config_path = ckpt_path / "pretrained_model" / "config.json"
-        if not config_path.exists():
-            return False, "Checkpoint config.json missing", None
-
+        wsl_ckpt = self._to_wsl_path(ckpt).replace("\\", "/").rstrip("/")
+        if wsl_ckpt.endswith("/pretrained_model"):
+            wsl_ckpt = wsl_ckpt.rsplit("/", 1)[0]
+        config_path = f"{wsl_ckpt}/pretrained_model/config.json"
         try:
-            import json as _json
-
-            with open(str(config_path)) as f:
-                config = _json.load(f)
+            config = self._read_wsl_json(config_path)
+        except FileNotFoundError:
+            return False, "Checkpoint config.json missing", None
         except Exception:
             return False, "Failed to read checkpoint config", None
 
@@ -3418,16 +3402,9 @@ class TelerobotLauncher(ctk.CTk):
         ds_wsl = self._to_wsl_path(ds_path)
         info_path = ds_wsl.rstrip("/") + "/meta/info.json"
         try:
-            result = subprocess.run(
-                ["wsl.exe", "cat", info_path],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if result.returncode != 0:
-                return False, "Failed to read dataset info.json", None
-            ds_info = _json.loads(result.stdout)
+            ds_info = self._read_wsl_json(info_path)
+        except FileNotFoundError:
+            return False, "Failed to read dataset info.json", None
         except Exception:
             return False, "Failed to parse dataset info.json", None
 
@@ -4180,6 +4157,19 @@ class TelerobotLauncher(ctk.CTk):
             if result.returncode != 0:
                 return False
         return True
+
+    def _read_wsl_json(self, path, timeout=30):
+        """Read a JSON file through WSL without relying on Windows UNC paths."""
+        result = subprocess.run(
+            ["wsl.exe", "cat", path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            raise FileNotFoundError(path)
+        return json.loads(result.stdout)
 
     def _resolve_completed_training_checkpoint(self, output_dir, completed_step):
         """Find a concrete valid WSL checkpoint for a completed training run."""

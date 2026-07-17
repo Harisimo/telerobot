@@ -141,6 +141,72 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         self.assertEqual(checkpoint, resolved)
 
+    def test_checkpoint_inspection_reads_wsl_path_without_windows_conversion(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        checkpoint = "/home/pavlo/train/run/checkpoints/005000"
+        app.ckpt_path_var = Mock()
+        app.ckpt_path_var.get.return_value = checkpoint
+        app.log_ai = Mock()
+        app._to_windows_path = Mock(side_effect=AssertionError("must not convert"))
+        config = {
+            "type": "diffusion",
+            "input_features": {
+                "observation.state": {"shape": [6]},
+                "observation.images.right_wrist": {},
+                "observation.images.overhead": {},
+            },
+            "output_features": {"action": {"shape": [6]}},
+        }
+        app._read_wsl_json = Mock(
+            side_effect=[FileNotFoundError("no training state"), config]
+        )
+
+        app.inspect_checkpoint()
+
+        app._to_windows_path.assert_not_called()
+        self.assertIn("Status: Valid", app.log_ai.call_args.args[0])
+        self.assertNotIn("not found", app.log_ai.call_args.args[0].lower())
+
+    def test_compatibility_reads_checkpoint_and_dataset_through_wsl(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        checkpoint = "/home/pavlo/train/run/checkpoints/005000"
+        dataset = "C:/project/datasets/recorded/run"
+        app.ckpt_path_var = Mock()
+        app.ckpt_path_var.get.return_value = checkpoint
+        app.dataset_path_var = Mock()
+        app.dataset_path_var.get.return_value = dataset
+        app._ckpt_valid = True
+        app._dataset_validation_state = "valid"
+        checkpoint_config = {
+            "input_features": {
+                "observation.images.right_wrist": {},
+                "observation.images.overhead": {},
+            },
+            "output_features": {"action": {"shape": [6]}},
+        }
+        dataset_info = {
+            "features": {
+                "action": {"shape": [6]},
+                "observation.state": {"shape": [6]},
+                "observation.images.right_wrist": {},
+                "observation.images.overhead": {},
+            }
+        }
+        app._read_wsl_json = Mock(side_effect=[checkpoint_config, dataset_info])
+
+        compatible, reason, camera_map = app._check_offline_compatibility()
+
+        self.assertTrue(compatible, reason)
+        self.assertIsNone(camera_map)
+        self.assertEqual(
+            app._read_wsl_json.call_args_list[0].args[0],
+            checkpoint + "/pretrained_model/config.json",
+        )
+        self.assertEqual(
+            app._read_wsl_json.call_args_list[1].args[0],
+            "/mnt/c/project/datasets/recorded/run/meta/info.json",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import ssl
 import threading
 import time
 import socket
+import secrets
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -90,14 +92,19 @@ class WebXRServer:
     async def health_check(self, request):
         return web.json_response({"status": "ok", "cameras": list(self.camera_tracks.keys())})
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8765, ssl_context=None, dataset_configured: bool = False):
+    def __init__(self, host: str = "0.0.0.0", port: int = 8765, ssl_context=None,
+                 dataset_configured: bool = False, action_secret: str | None = None):
         self.host = host
         self.port = port
         self.ssl_context = ssl_context
         self.dataset_configured = dataset_configured
+        self.action_secret = action_secret
         self.app = web.Application()
         self.pcs: set = set()
         self.camera_tracks: Dict[str, CameraStreamTrack] = {}
+        self.terminal_lines = deque(maxlen=500)
+        self.terminal_revision = 0
+        self.terminal_last_progress = False
         
         cors = cors_setup(self.app, defaults={
             "*": ResourceOptions(
@@ -111,6 +118,8 @@ class WebXRServer:
         self.app.router.add_post("/offer", self.offer)
         self.app.router.add_get("/cameras", self.get_cameras)
         self.app.router.add_get("/health", self.health_check)
+        self.app.router.add_get("/api/control-terminal", self.get_control_terminal)
+        self.app.router.add_post("/api/control-terminal", self.update_control_terminal)
         self.app.router.add_get("/favicon.ico", self.favicon)
         
         web_ui_path = PACKAGE_DIR / "web_ui"
@@ -162,6 +171,50 @@ class WebXRServer:
 
     async def get_cameras(self, request):
         return web.json_response(list(self.camera_tracks.keys()))
+
+    async def get_control_terminal(self, request):
+        response = web.json_response({
+            "revision": self.terminal_revision,
+            "lines": list(self.terminal_lines),
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def update_control_terminal(self, request):
+        """Accept launcher-filtered log updates; browsers only receive them."""
+        supplied = request.headers.get("X-Telerobot-Action-Secret", "")
+        if not self.action_secret or not secrets.compare_digest(
+            supplied, self.action_secret
+        ):
+            raise web.HTTPUnauthorized()
+
+        data = await request.json()
+        snapshot = data.get("snapshot")
+        if isinstance(snapshot, str):
+            self.terminal_lines.clear()
+            for line in snapshot.splitlines()[-500:]:
+                self.terminal_lines.append(line[:2000])
+            last = self.terminal_lines[-1] if self.terminal_lines else ""
+            self.terminal_last_progress = "Loop" in last[:20]
+
+        lines = data.get("lines", [])
+        if not isinstance(lines, list):
+            raise web.HTTPBadRequest(text="lines must be a list")
+        for value in lines[:200]:
+            if not isinstance(value, str):
+                continue
+            line = value.strip("\r\n")[:2000]
+            if not line:
+                continue
+            is_progress = "Loop" in line[:20]
+            if self.terminal_last_progress and is_progress and self.terminal_lines:
+                self.terminal_lines[-1] = line
+            else:
+                self.terminal_lines.append(line)
+            self.terminal_last_progress = is_progress
+
+        self.terminal_revision += 1
+        return web.json_response({"ok": True, "revision": self.terminal_revision})
     
     async def wait_for_ice_gathering_complete(self, pc, timeout: float = 5.0):
         if pc.iceGatheringState == "complete":
@@ -226,18 +279,25 @@ class WebXRServer:
         async def logging_middleware(request, handler):
             start_time = time.time()
             try:
-                self.logger.info(f"Incoming request: {request.method} {request.path} from {request.remote}")
+                if request.path != "/api/control-terminal":
+                    self.logger.info(f"Incoming request: {request.method} {request.path} from {request.remote}")
                 response = await handler(request)
                 process_time = time.time() - start_time
-                self.logger.info(f"Response: {response.status} in {process_time:.3f}s")
+                if request.path != "/api/control-terminal":
+                    self.logger.info(f"Response: {response.status} in {process_time:.3f}s")
                 return response
+            except web.HTTPException:
+                raise
             except Exception as e:
                 self.logger.error(f"Error processing request: {e}")
                 return web.Response(status=500, text=f"Server error: {str(e)}")
         
         self.app.middlewares.append(logging_middleware)
         
-        runner = web.AppRunner(self.app)
+        # Middleware provides useful debug request logs. Disable aiohttp's
+        # duplicate access logger so terminal-mirror POSTs cannot echo back
+        # into the terminal and create a feedback loop.
+        runner = web.AppRunner(self.app, access_log=None)
         await runner.setup()
         
         if self.ssl_context:
@@ -268,7 +328,9 @@ def create_ssl_context(cert_file: str, key_file: str):
     ssl_context.load_cert_chain(cert_file, key_file)
     return ssl_context
 
-def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=None, dataset_configured: bool = False) -> WebXRServer:
+def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=None,
+                        dataset_configured: bool = False,
+                        action_secret: str | None = None) -> WebXRServer:
     ssl_context = None
     
     if use_https and cert_file and key_file:
@@ -280,7 +342,11 @@ def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=
         ssl_context = create_ssl_context(cert_file, key_file)
         print(f"✅ SSL enabled with {cert_file}")
     
-    server = WebXRServer(ssl_context=ssl_context, dataset_configured=dataset_configured)
+    server = WebXRServer(
+        ssl_context=ssl_context,
+        dataset_configured=dataset_configured,
+        action_secret=action_secret,
+    )
     
     for camera_name in camera_names:
         server.add_camera(camera_name)
@@ -289,7 +355,8 @@ def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=
 
 def setup_webxr_server(robot, logger, dataset_configured: bool = False,
                       cert_file: str = "ssl_cert/server.crt",
-                      key_file: str = "ssl_cert/server.key"):
+                      key_file: str = "ssl_cert/server.key",
+                      action_secret: str | None = None):
     use_https = True
 
     camera_server = create_webxr_server(
@@ -298,6 +365,7 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
         cert_file=cert_file,
         key_file=key_file,
         dataset_configured=dataset_configured,
+        action_secret=action_secret,
     )
 
     server_thread = threading.Thread(target=camera_server.run_in_thread, daemon=True)

@@ -24,6 +24,22 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_webxr_mirror_receives_only_visible_control_log_lines(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.terminal = Mock()
+        app.debug_logs_var = Mock()
+        app.debug_logs_var.get.return_value = False
+        app.last_line_is_progress = False
+        app._webxr_log_active = True
+        app._webxr_log_queue = launcher_module.queue.Queue(maxsize=10)
+
+        app.log_to_terminal("Robot connected\n")
+        app.log_to_terminal("Streaming video encoding active (vcodec=auto)\n")
+
+        self.assertEqual(app._webxr_log_queue.get_nowait(), "Robot connected")
+        with self.assertRaises(launcher_module.queue.Empty):
+            app._webxr_log_queue.get_nowait()
+
     def test_cancelled_dataset_choice_stops_before_launch_setup(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.confirm_recording_dataset_target = Mock(return_value=False)

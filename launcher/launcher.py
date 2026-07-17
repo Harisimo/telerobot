@@ -96,6 +96,9 @@ class TelerobotLauncher(ctk.CTk):
         self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
+        self._webxr_log_active = False
+        self._webxr_log_queue = queue.Queue(maxsize=2000)
+        self._webxr_log_stop = threading.Event()
         self._shutdown_in_progress = False
         self._close_after_shutdown = False
         self._ai_process_lock = threading.RLock()
@@ -148,6 +151,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
+        self._webxr_log_active = False
+        self._webxr_log_stop.set()
         path = self._action_secret_path
         self._action_secret = None
         self._action_secret_path = None
@@ -4232,6 +4237,81 @@ class TelerobotLauncher(ctk.CTk):
 
         self.last_line_is_progress = is_progress
         self.terminal.see("end")
+        if self._webxr_log_active:
+            try:
+                self._webxr_log_queue.put_nowait(clean_text)
+            except queue.Full:
+                try:
+                    self._webxr_log_queue.get_nowait()
+                    self._webxr_log_queue.put_nowait(clean_text)
+                except (queue.Empty, queue.Full):
+                    pass
+
+    def _start_webxr_log_mirror(self, action_secret):
+        """Mirror only already-filtered Control Center lines to WebXR."""
+        snapshot_lines = self.terminal.get("1.0", "end-1c").splitlines()[-500:]
+        snapshot = "\n".join(snapshot_lines)
+        if len(snapshot) > 250000:
+            snapshot = snapshot[-250000:]
+        self._webxr_log_queue = queue.Queue(maxsize=2000)
+        self._webxr_log_stop = threading.Event()
+        self._webxr_log_active = True
+        threading.Thread(
+            target=self._webxr_log_worker,
+            args=(action_secret, snapshot),
+            daemon=True,
+        ).start()
+
+    def _webxr_log_worker(self, action_secret, snapshot):
+        import ssl as _ssl
+        import urllib.error
+        import urllib.request
+
+        ssl_context = _ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = _ssl.CERT_NONE
+        pending_snapshot = snapshot
+        pending_lines = []
+        endpoint = "https://127.0.0.1:8765/api/control-terminal"
+
+        while not self._webxr_log_stop.is_set():
+            if not pending_lines:
+                try:
+                    pending_lines.append(self._webxr_log_queue.get(timeout=0.1))
+                except queue.Empty:
+                    if pending_snapshot is None:
+                        continue
+            while len(pending_lines) < 50:
+                try:
+                    pending_lines.append(self._webxr_log_queue.get_nowait())
+                except queue.Empty:
+                    break
+
+            payload = json.dumps({
+                "snapshot": pending_snapshot,
+                "lines": pending_lines,
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                endpoint,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Telerobot-Action-Secret": action_secret,
+                },
+            )
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=2.0, context=ssl_context
+                ) as response:
+                    if response.status != 200:
+                        raise urllib.error.HTTPError(
+                            endpoint, response.status, "mirror rejected", {}, None
+                        )
+                pending_snapshot = None
+                pending_lines = []
+            except Exception:
+                self._webxr_log_stop.wait(0.5)
 
     def read_process_output(self, process):
         for line in iter(process.stdout.readline, ""):
@@ -5578,6 +5658,8 @@ class TelerobotLauncher(ctk.CTk):
 
         # The real server process now keeps WSL alive; stop the temporary USB attach keepalive.
         self.stop_wsl_keepalive()
+
+        self._start_webxr_log_mirror(self._action_secret)
 
         threading.Thread(
             target=self.read_process_output, args=(self.server_process,), daemon=True

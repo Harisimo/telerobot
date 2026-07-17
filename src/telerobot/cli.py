@@ -768,6 +768,7 @@ def main():
         dataset_configured=cfg.dataset is not None,
         cert_file=SSL_CERT_FILE,
         key_file=SSL_KEY_FILE,
+        action_secret=action_secret,
     )
     # Shared with the WebSocket gripper protocol so VR/reset dispatch cannot
     # overlap the one confirmed command or its after-state verification.

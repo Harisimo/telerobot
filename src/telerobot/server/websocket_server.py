@@ -92,6 +92,12 @@ class WebSocketServer:
         self.connected = False
         self.last_observation = None
         self.last_runtime_settings = None
+        self._dataset_state_lock = threading.Lock()
+        self._dataset_state = {
+            "configured": False,
+            "recording": False,
+            "finalized": False,
+        }
         self.robot = robot
         self.camera_readers = camera_readers if camera_readers is not None else {}
         self._action_secret = (
@@ -132,6 +138,19 @@ class WebSocketServer:
     @property
     def is_connected(self) -> bool:
         return self.connected
+
+    def set_dataset_state(self, *, configured, recording, finalized):
+        """Publish the backend's authoritative recording lifecycle state."""
+        with self._dataset_state_lock:
+            self._dataset_state = {
+                "configured": bool(configured),
+                "recording": bool(recording),
+                "finalized": bool(finalized),
+            }
+
+    def get_dataset_state(self):
+        with self._dataset_state_lock:
+            return dict(self._dataset_state)
 
     @staticmethod
     def _finite_state(values):
@@ -460,6 +479,14 @@ class WebSocketServer:
                         await websocket.send(
                             json.dumps({"type": "error", "message": str(e)})
                         )
+                    continue
+
+                if isinstance(data, dict) and data.get("type") == "get_dataset_state":
+                    await websocket.send(
+                        json.dumps(
+                            {"type": "dataset_state", **self.get_dataset_state()}
+                        )
+                    )
                     continue
 
                 # Motor execution is intentionally disabled until the backend has

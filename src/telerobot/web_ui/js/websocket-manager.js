@@ -18,9 +18,11 @@ class WebSocketManager {
     this.serverUrl = `${wsProtocol}//${origin.hostname}:8080`;
     this.reconnectAttempts = 0;
     this.maxReconnectAttempts = 3;
-    this.currentAction = 'none'; // Current action: none, reset, start_episode, stop_episode, save_dataset
+    this.currentAction = 'none'; // Current action pulse sent with controller frames
     this.actionLocked = false; // Prevents multiple actions within 500ms
     this._connectionObservers = []; // Observers for connection state changes
+    this._datasetStateObservers = [];
+    this._datasetStateTimer = null;
     
     // Store controller data
     this.controllerData = {
@@ -48,6 +50,41 @@ class WebSocketManager {
    */
   removeConnectionChangeListener(callback) {
     this._connectionObservers = this._connectionObservers.filter(cb => cb !== callback);
+  }
+
+  addDatasetStateListener(callback) {
+    this._datasetStateObservers.push(callback);
+  }
+
+  removeDatasetStateListener(callback) {
+    this._datasetStateObservers = this._datasetStateObservers.filter(cb => cb !== callback);
+  }
+
+  _notifyDatasetState(state) {
+    for (const cb of this._datasetStateObservers) {
+      try { cb(state); } catch (e) { console.error('Dataset state observer error:', e); }
+    }
+  }
+
+  requestDatasetState() {
+    if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.socket.send(JSON.stringify({ type: 'get_dataset_state' }));
+    return true;
+  }
+
+  _startDatasetStatePolling() {
+    this._stopDatasetStatePolling();
+    this.requestDatasetState();
+    this._datasetStateTimer = setInterval(() => this.requestDatasetState(), 1000);
+  }
+
+  _stopDatasetStatePolling() {
+    if (this._datasetStateTimer) {
+      clearInterval(this._datasetStateTimer);
+      this._datasetStateTimer = null;
+    }
   }
 
   /**
@@ -83,12 +120,14 @@ class WebSocketManager {
           console.log('✅ WebSocket connected successfully');
           this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
           this.reconnectAttempts = 0;
+          this._startDatasetStatePolling();
           resolve(true);
         };
 
         this.socket.onclose = (event) => {
           console.log(`🔌 WebSocket disconnected (code: ${event.code})`);
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
+          this._stopDatasetStatePolling();
           this.socket = null;
         };
 
@@ -99,7 +138,15 @@ class WebSocketManager {
         };
 
         this.socket.onmessage = (event) => {
-          // Handle incoming messages if needed
+          try {
+            const message = JSON.parse(event.data);
+            if (message && message.type === 'dataset_state') {
+              this._notifyDatasetState(message);
+              return;
+            }
+          } catch (error) {
+            // Non-JSON messages remain visible for diagnostics.
+          }
           console.log('📥 Received message:', event.data);
         };
 
@@ -118,6 +165,7 @@ class WebSocketManager {
       console.log('🔌 Disconnecting WebSocket...');
       this.socket.close();
       this.socket = null;
+      this._stopDatasetStatePolling();
       this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
     }
   }
@@ -217,7 +265,7 @@ class WebSocketManager {
 
   /**
    * Trigger an action for a specified duration
-   * @param {string} action - One of: 'reset', 'start_episode', 'stop_episode', 'save_dataset'
+   * @param {string} action - One of the supported backend action pulses
    * @param {number} durationMs - Duration in milliseconds to keep action active
    * @returns {Promise<void>} - Resolves when action period is complete
    */
@@ -229,7 +277,7 @@ class WebSocketManager {
         return;
       }
 
-      const validActions = ['reset', 'start_episode', 'stop_episode', 'save_dataset'];
+      const validActions = ['reset', 'start_episode', 'stop_episode', 'discard_episode', 'save_dataset'];
       if (!validActions.includes(action)) {
         console.error('❌ Invalid action:', action);
         reject(new Error('Invalid action: ' + action));

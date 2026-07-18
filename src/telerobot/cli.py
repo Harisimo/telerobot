@@ -928,6 +928,15 @@ def main():
     finalized_dataset = False
     push_to_hub = cfg.dataset.push_to_hub if cfg.dataset else False
 
+    def _publish_dataset_state() -> None:
+        teleop_device.set_dataset_state(
+            configured=dataset is not None,
+            recording=recording,
+            finalized=finalized_dataset,
+        )
+
+    _publish_dataset_state()
+
     def _reset_after_recording() -> None:
         if args.dummy:
             return
@@ -1261,6 +1270,7 @@ def main():
                         f"🔴 Recording episode...",
                     )
                     recording = True
+                    _publish_dataset_state()
                     # Clear per-session diagnostics for the new episode
                     if hasattr(dataset, "_record_error_reported"):
                         dataset._record_error_reported = False
@@ -1281,6 +1291,7 @@ def main():
                         )
                     else:
                         recording = False
+                        _publish_dataset_state()
                 elif action_str == "discard_episode" and recording:
                     try:
                         _close_episode_before_reset(
@@ -1296,6 +1307,7 @@ def main():
                         )
                     else:
                         recording = False
+                        _publish_dataset_state()
                 elif action_str == "save_dataset" and recording:
                     log_message(
                         logger,
@@ -1306,6 +1318,7 @@ def main():
                 ):
                     finalize_dataset(dataset, push_to_hub, logger)
                     finalized_dataset = True
+                    _publish_dataset_state()
                 elif action_str in {
                     "start_episode",
                     "stop_episode",
@@ -1418,6 +1431,7 @@ def main():
                                             f"Failed to discard incomplete episode: {type(discard_error).__name__}: {discard_error}",
                                         )
                                     recording = False
+                                    _publish_dataset_state()
 
             # Camera streaming
             if mock_cameras:

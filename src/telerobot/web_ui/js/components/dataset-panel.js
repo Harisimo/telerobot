@@ -1,39 +1,65 @@
 /**
- * Dataset Panel Component
- * Creates a UI panel for recording and saving dataset episodes
- * with a countdown timer before recording begins.
+ * Dataset recording controls. Button state follows the backend's authoritative
+ * recording lifecycle instead of assuming that an action succeeded.
  */
 AFRAME.registerComponent('dataset-panel', {
   schema: {
     width: { type: 'number', default: 0.5 },
-    height: { type: 'number', default: 0.5 },
+    height: { type: 'number', default: 0.62 },
     position: { type: 'vec3', default: { x: 1.5, y: 1.2, z: -1.5 } }
   },
 
   init: function() {
     this.isCountingDown = false;
-    this.isRecording = false;
-    this.countdownValue = 0;
     this.countdownTimer = null;
-    this.datasetConfigured = !!(window.telerobotConfig && window.telerobotConfig.datasetConfigured);
+    this.pendingTimer = null;
+    this.pendingLabel = '';
+    this.pendingExpected = null;
+    this.notice = '';
+    this.discardConfirmationTimer = null;
+    this.discardConfirmation = false;
+    if (this.notice === 'press Discard again to confirm') this.notice = '';
+    this.backendState = {
+      configured: !!(window.telerobotConfig && window.telerobotConfig.datasetConfigured),
+      recording: false,
+      finalized: false
+    };
 
-    // Bind methods
-    this.onRecordButtonAction = this.onRecordButtonAction.bind(this);
-    this.onSaveDatasetButtonAction = this.onSaveDatasetButtonAction.bind(this);
+    this.onStartAction = this.onStartAction.bind(this);
+    this.onStopAction = this.onStopAction.bind(this);
+    this.onDiscardAction = this.onDiscardAction.bind(this);
+    this.onFinalizeAction = this.onFinalizeAction.bind(this);
     this.onConnectionChange = this.onConnectionChange.bind(this);
+    this.onDatasetState = this.onDatasetState.bind(this);
 
     this.createPanel();
-
-    // Subscribe to connection state changes
     if (window.webSocketManager) {
       window.webSocketManager.addConnectionChangeListener(this.onConnectionChange);
+      window.webSocketManager.addDatasetStateListener(this.onDatasetState);
     }
+    this.refreshUi();
+  },
+
+  createButton: function(text, color, hoverColor, pressedColor, y, handler) {
+    const button = document.createElement('a-entity');
+    button.setAttribute('vr-button', {
+      width: this.data.width * 0.72,
+      height: this.data.height * 0.105,
+      color: color,
+      hoverColor: hoverColor,
+      pressedColor: pressedColor,
+      text: text,
+      textWidth: this.data.width * 1.35,
+      disabled: true
+    });
+    button.setAttribute('position', `0 ${y} 0.015`);
+    button.addEventListener('button-action', handler);
+    this.panel.appendChild(button);
+    return button;
   },
 
   createPanel: function() {
     const { width, height, position } = this.data;
-
-    // Main panel container
     this.panel = document.createElement('a-box');
     this.panel.setAttribute('class', 'draggable');
     this.panel.setAttribute('position', `${position.x} ${position.y} ${position.z}`);
@@ -42,237 +68,230 @@ AFRAME.registerComponent('dataset-panel', {
     this.panel.setAttribute('depth', '0.02');
     this.panel.setAttribute('color', '#1a1a2e');
     this.panel.setAttribute('opacity', '0.9');
-    if (window.panelsLocked) {
-      this.panel.setAttribute('grabbable', 'startButtons: none; endButtons: none');
-    } else {
-      this.panel.setAttribute('grabbable', 'startButtons: triggerdown; endButtons: triggerup');
-    }
+    this.panel.setAttribute(
+      'grabbable',
+      window.panelsLocked
+        ? 'startButtons: none; endButtons: none'
+        : 'startButtons: triggerdown; endButtons: triggerup'
+    );
     this.panel.setAttribute('draggable', '');
     this.panel.setAttribute('look-at-headset', 'smoothing: 0.05');
 
-    // Title
     const title = document.createElement('a-text');
     title.setAttribute('value', 'Dataset');
     title.setAttribute('align', 'center');
-    title.setAttribute('position', `0 ${height * 0.32} 0.015`);
+    title.setAttribute('position', `0 ${height * 0.40} 0.015`);
     title.setAttribute('width', width * 1.5);
     title.setAttribute('color', '#ffffff');
     this.panel.appendChild(title);
 
-    // Status / countdown text (always visible)
-    this.countdownText = document.createElement('a-text');
-    this.countdownText.setAttribute('value', this.datasetConfigured ? 'not recording' : 'no dataset configured');
-    this.countdownText.setAttribute('align', 'center');
-    this.countdownText.setAttribute('position', `0 ${height * 0.08} 0.015`);
-    this.countdownText.setAttribute('width', width * 2.5);
-    this.countdownText.setAttribute('color', this.datasetConfigured ? '#FFD54F' : '#EF9A9A');
-    this.panel.appendChild(this.countdownText);
+    this.statusText = document.createElement('a-text');
+    this.statusText.setAttribute('align', 'center');
+    this.statusText.setAttribute('position', `0 ${height * 0.24} 0.015`);
+    this.statusText.setAttribute('width', width * 2.2);
+    this.panel.appendChild(this.statusText);
 
-    // Record / Save button
-    this.recordButton = document.createElement('a-entity');
-    this.recordButton.setAttribute('vr-button', {
-      width: width * 0.7,
-      height: height * 0.14,
-      color: '#4CAF50',
-      hoverColor: '#66BB6A',
-      pressedColor: '#2E7D32',
-      text: 'Record Episode',
-      textWidth: width * 1.5,
-      disabled: true
-    });
-    this.recordButton.setAttribute('position', `0 ${-height * 0.12} 0.015`);
+    this.startButton = this.createButton(
+      'Start Episode', '#4CAF50', '#66BB6A', '#2E7D32', height * 0.08,
+      this.onStartAction
+    );
+    this.stopButton = this.createButton(
+      'Stop & Save', '#f44336', '#ef5350', '#c62828', -height * 0.055,
+      this.onStopAction
+    );
+    this.discardButton = this.createButton(
+      'Discard Episode', '#FB8C00', '#FFA726', '#EF6C00', -height * 0.19,
+      this.onDiscardAction
+    );
+    this.finalizeButton = this.createButton(
+      'Finalize Dataset', '#2196F3', '#42A5F5', '#1565C0', -height * 0.325,
+      this.onFinalizeAction
+    );
 
-    this.recordButton.addEventListener('button-action', this.onRecordButtonAction);
-
-    this.panel.appendChild(this.recordButton);
-
-    // Save Dataset button
-    this.saveDatasetButton = document.createElement('a-entity');
-    this.saveDatasetButton.setAttribute('vr-button', {
-      width: width * 0.7,
-      height: height * 0.14,
-      color: '#2196F3',
-      hoverColor: '#42A5F5',
-      pressedColor: '#1565C0',
-      text: 'Save Dataset',
-      textWidth: width * 1.5,
-      disabled: true
-    });
-    this.saveDatasetButton.setAttribute('position', `0 ${-height * 0.30} 0.015`);
-
-    this.saveDatasetButton.addEventListener('button-action', this.onSaveDatasetButtonAction);
-
-    this.panel.appendChild(this.saveDatasetButton);
     this.el.appendChild(this.panel);
     if (!window._panelElements) window._panelElements = [];
     window._panelElements.push(this.panel);
   },
 
-  onRecordButtonAction: async function() {
-    if (this.isCountingDown) return;
-
-    // Cooldown: ignore repeated calls within 2 seconds.
-    // This prevents accidental double-fires from the VR trigger when the
-    // laser sweeps over the button during normal gripper operation.
-    var now = performance.now();
-    if (this._lastRecordActionTime && (now - this._lastRecordActionTime) < 2000) {
-      return;
-    }
-    this._lastRecordActionTime = now;
-
-    if (this.isRecording) {
-      // Stop episode
-      this.isRecording = false;
-
-      if (window.webSocketManager && window.webSocketManager.isConnected) {
-        try {
-          await window.webSocketManager.triggerAction('stop_episode');
-        } catch (error) {
-          console.error('❌ stop_episode error:', error);
-        }
-      }
-
-      console.log('💾 Episode saved');
-      this.countdownText.setAttribute('value', 'not recording');
-
-      const buttonComponent = this.recordButton.components['vr-button'];
-      if (buttonComponent) {
-        buttonComponent.setColor('#4CAF50');
-        buttonComponent.setText('Record Episode');
-      }
-      return;
-    }
-
-    // Start countdown
-    this.startCountdown();
+  setButtonDisabled: function(button, disabled) {
+    const component = button && button.components['vr-button'];
+    if (component) component.setDisabled(disabled);
   },
 
-  startCountdown: function() {
-    this.isCountingDown = true;
-    this.countdownValue = 3;
+  refreshUi: function() {
+    const connected = !!(window.webSocketManager && window.webSocketManager.isConnected);
+    const configured = this.backendState.configured;
+    const recording = this.backendState.recording;
+    const finalized = this.backendState.finalized;
+    const pending = !!this.pendingExpected;
 
-    // Disable button during countdown
-    const buttonComponent = this.recordButton.components['vr-button'];
-    if (buttonComponent) {
-      buttonComponent.setDisabled(true);
-      buttonComponent.setText('Record Episode');
+    let status = 'not recording';
+    let color = '#FFD54F';
+    if (!connected) {
+      status = 'disconnected';
+      color = '#EF9A9A';
+    } else if (!configured) {
+      status = 'no dataset configured';
+      color = '#EF9A9A';
+    } else if (finalized) {
+      status = 'dataset finalized';
+      color = '#90CAF9';
+    } else if (this.isCountingDown) {
+      status = String(this.countdownValue);
+    } else if (pending) {
+      status = this.pendingLabel;
+      color = '#CE93D8';
+    } else if (this.notice) {
+      status = this.notice;
+      color = '#EF9A9A';
+    } else if (recording) {
+      status = 'recording';
+      color = '#EF5350';
     }
+    this.statusText.setAttribute('value', status);
+    this.statusText.setAttribute('color', color);
 
-    // Show countdown value
-    this.countdownText.setAttribute('value', String(this.countdownValue));
+    const usable = connected && configured && !pending && !this.isCountingDown;
+    this.setButtonDisabled(this.startButton, !usable || recording || finalized);
+    this.setButtonDisabled(this.stopButton, !usable || !recording || finalized);
+    this.setButtonDisabled(this.discardButton, !usable || !recording || finalized);
+    this.setButtonDisabled(this.finalizeButton, !usable || recording || finalized);
+  },
 
-    this.countdownTimer = setInterval(() => {
-      this.countdownValue--;
+  beginPending: function(label, expected) {
+    this.clearPending();
+    this.notice = '';
+    this.pendingLabel = label;
+    this.pendingExpected = expected;
+    this.pendingTimer = setTimeout(() => {
+      this.pendingTimer = null;
+      this.pendingExpected = null;
+      this.notice = 'backend did not confirm';
+      this.refreshUi();
+    }, 20000);
+    this.refreshUi();
+  },
 
-      if (this.countdownValue > 0) {
-        this.countdownText.setAttribute('value', String(this.countdownValue));
-      } else {
-        // Countdown finished
-        clearInterval(this.countdownTimer);
-        this.countdownTimer = null;
-        this.isCountingDown = false;
-        this.isRecording = true;
+  clearPending: function() {
+    if (this.pendingTimer) clearTimeout(this.pendingTimer);
+    this.pendingTimer = null;
+    this.pendingExpected = null;
+    this.pendingLabel = '';
+  },
 
-        // Show recording status
-        this.countdownText.setAttribute('value', 'recording');
+  clearDiscardConfirmation: function() {
+    if (this.discardConfirmationTimer) clearTimeout(this.discardConfirmationTimer);
+    this.discardConfirmationTimer = null;
+    this.discardConfirmation = false;
+    const component = this.discardButton && this.discardButton.components['vr-button'];
+    if (component) component.setText('Discard Episode');
+  },
 
-        // Trigger start_episode action
-        if (window.webSocketManager && window.webSocketManager.isConnected) {
-          window.webSocketManager.triggerAction('start_episode').catch((error) => {
-            console.error('❌ start_episode error:', error);
-          });
-        }
+  failPending: function(error) {
+    console.error('Dataset action failed:', error);
+    this.clearPending();
+    this.notice = 'action not sent';
+    this.refreshUi();
+  },
 
-        // Re-enable button and switch to "Save Episode"
-        if (buttonComponent) {
-          buttonComponent.setDisabled(false);
-          buttonComponent.setColor('#f44336');
-          buttonComponent.setText('Save Episode');
-        }
-
-        console.log('🔴 Recording started');
-      }
-    }, 1000);
+  onDatasetState: function(state) {
+    if (!this.discardConfirmation) this.notice = '';
+    this.backendState = {
+      configured: state.configured === true,
+      recording: state.recording === true,
+      finalized: state.finalized === true
+    };
+    if (!this.backendState.recording) this.clearDiscardConfirmation();
+    if (
+      this.pendingExpected &&
+      (this.pendingExpected(this.backendState) ||
+        !this.backendState.configured || this.backendState.finalized)
+    ) {
+      this.clearPending();
+    }
+    this.refreshUi();
   },
 
   onConnectionChange: function(status) {
-    const isConnected = status === 'connected';
-
-    if (!isConnected) {
-      // Disconnected: cancel any in-progress recording state so buttons
-      // are not left visually/behaviorally stuck.
-      if (this.countdownTimer) {
-        clearInterval(this.countdownTimer);
-        this.countdownTimer = null;
-      }
+    if (status !== 'connected') {
+      if (this.countdownTimer) clearInterval(this.countdownTimer);
+      this.countdownTimer = null;
       this.isCountingDown = false;
-      this.isRecording = false;
+      this.clearPending();
+      this.clearDiscardConfirmation();
+    } else if (window.webSocketManager) {
+      window.webSocketManager.requestDatasetState();
     }
-
-    const canUseDataset = isConnected && this.datasetConfigured;
-
-    const recordBtnComp = this.recordButton.components['vr-button'];
-    if (recordBtnComp) {
-      if (!this.isCountingDown) {
-        recordBtnComp.setDisabled(!canUseDataset);
-      }
-      if (!isConnected || !this.datasetConfigured) {
-        recordBtnComp.setColor('#4CAF50');
-        recordBtnComp.setText('Record Episode');
-      }
-    }
-
-    const saveBtnComp = this.saveDatasetButton.components['vr-button'];
-    if (saveBtnComp) {
-      saveBtnComp.setDisabled(!canUseDataset);
-    }
+    this.refreshUi();
   },
 
-  onSaveDatasetButtonAction: async function() {
-    if (!window.webSocketManager || !window.webSocketManager.isConnected) {
-      console.warn('⚠️ WebSocket not connected');
-      return;
-    }
-
-    // Cooldown: ignore repeated calls within 2 seconds.
-    var now = performance.now();
-    if (this._lastSaveActionTime && (now - this._lastSaveActionTime) < 2000) {
-      return;
-    }
-    this._lastSaveActionTime = now;
-
-    const buttonComponent = this.saveDatasetButton.components['vr-button'];
-    if (buttonComponent) {
-      buttonComponent.setDisabled(true);
-      buttonComponent.setText('...');
-    }
-
-    try {
-      await window.webSocketManager.triggerAction('save_dataset');
-      console.log('💾 Dataset saved');
-    } catch (error) {
-      console.error('❌ save_dataset error:', error);
-    } finally {
-      if (buttonComponent) {
-        buttonComponent.setDisabled(false);
-        buttonComponent.setText('Save Dataset');
+  onStartAction: function() {
+    if (this.isCountingDown || this.backendState.recording) return;
+    this.isCountingDown = true;
+    this.countdownValue = 3;
+    this.refreshUi();
+    this.countdownTimer = setInterval(() => {
+      this.countdownValue -= 1;
+      if (this.countdownValue > 0) {
+        this.refreshUi();
+        return;
       }
+      clearInterval(this.countdownTimer);
+      this.countdownTimer = null;
+      this.isCountingDown = false;
+      this.beginPending('starting...', state => state.recording);
+      window.webSocketManager.triggerAction('start_episode')
+        .catch(error => this.failPending(error));
+    }, 1000);
+  },
+
+  onStopAction: function() {
+    if (!this.backendState.recording) return;
+    this.beginPending('saving & resetting...', state => !state.recording);
+    window.webSocketManager.triggerAction('stop_episode')
+      .catch(error => this.failPending(error));
+  },
+
+  onDiscardAction: function() {
+    if (!this.backendState.recording) return;
+    if (!this.discardConfirmation) {
+      this.discardConfirmation = true;
+      this.notice = 'press Discard again to confirm';
+      const component = this.discardButton.components['vr-button'];
+      if (component) component.setText('Confirm Discard');
+      this.discardConfirmationTimer = setTimeout(() => {
+        this.clearDiscardConfirmation();
+        this.notice = '';
+        this.refreshUi();
+      }, 5000);
+      this.refreshUi();
+      return;
     }
+    this.clearDiscardConfirmation();
+    this.beginPending('discarding & resetting...', state => !state.recording);
+    window.webSocketManager.triggerAction('discard_episode')
+      .catch(error => this.failPending(error));
+  },
+
+  onFinalizeAction: function() {
+    if (this.backendState.recording || this.backendState.finalized) return;
+    this.beginPending('finalizing...', state => state.finalized);
+    window.webSocketManager.triggerAction('save_dataset')
+      .catch(error => this.failPending(error));
   },
 
   remove: function() {
-    if (this.countdownTimer) {
-      clearInterval(this.countdownTimer);
-    }
-
+    if (this.countdownTimer) clearInterval(this.countdownTimer);
+    this.clearPending();
+    this.clearDiscardConfirmation();
     if (window.webSocketManager) {
       window.webSocketManager.removeConnectionChangeListener(this.onConnectionChange);
+      window.webSocketManager.removeDatasetStateListener(this.onDatasetState);
     }
-    this.recordButton.removeEventListener('button-action', this.onRecordButtonAction);
-    this.saveDatasetButton.removeEventListener('button-action', this.onSaveDatasetButtonAction);
-
-    if (this.panel && this.panel.parentNode) {
-      this.panel.parentNode.removeChild(this.panel);
-    }
+    this.startButton.removeEventListener('button-action', this.onStartAction);
+    this.stopButton.removeEventListener('button-action', this.onStopAction);
+    this.discardButton.removeEventListener('button-action', this.onDiscardAction);
+    this.finalizeButton.removeEventListener('button-action', this.onFinalizeAction);
+    if (this.panel && this.panel.parentNode) this.panel.parentNode.removeChild(this.panel);
   }
 });

@@ -84,6 +84,31 @@ class FakeWebSocket:
 
 
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dataset_state_reports_authoritative_backend_values(self):
+        server = WebSocketServer(use_ssl=False)
+        server.set_dataset_state(
+            configured=True,
+            recording=True,
+            finalized=False,
+        )
+        websocket = FakeWebSocket(
+            [json.dumps({"type": "get_dataset_state"})]
+        )
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(
+            websocket.responses,
+            [
+                {
+                    "type": "dataset_state",
+                    "configured": True,
+                    "recording": True,
+                    "finalized": False,
+                }
+            ],
+        )
+
     async def test_full_arm_action_is_rejected_without_robot_call(self):
         robot = FakeRobot()
         websocket = FakeWebSocket(

@@ -1,6 +1,7 @@
 from telerobot.dataset.dataset import (
     setup_dataset,
     end_active_episode,
+    discard_active_episode,
     record_step,
     finalize_dataset,
 )
@@ -8,6 +9,7 @@ from telerobot.dataset.dataset import (
 __all__ = [
     "setup_dataset",
     "end_active_episode",
+    "discard_active_episode",
     "record_step",
     "finalize_dataset",
 ]

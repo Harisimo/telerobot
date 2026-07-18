@@ -1,0 +1,128 @@
+import unittest
+from unittest.mock import Mock
+
+from telerobot.cli import (
+    _close_episode_before_reset,
+    _finalize_request_allowed,
+    _reset_request_allowed,
+)
+from telerobot.dataset import discard_active_episode
+
+
+class FakeDataset:
+    def __init__(self, events, *, fail_save=False, fail_cancel=False):
+        self.events = events
+        self.fail_save = fail_save
+        self.fail_cancel = fail_cancel
+        self.num_episodes = 0
+        self.num_frames = 12
+
+    def save_episode(self):
+        self.events.append("save")
+        if self.fail_save:
+            raise RuntimeError("save failed")
+        self.num_episodes += 1
+
+    def cancel_episode(self):
+        self.events.append("discard")
+        if self.fail_cancel:
+            raise RuntimeError("discard failed")
+
+
+class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_reset_is_blocked_during_recording(self):
+        self.assertFalse(
+            _reset_request_allowed(
+                recording=True, reset_action_active=False, elapsed_s=100.0
+            )
+        )
+        self.assertTrue(
+            _reset_request_allowed(
+                recording=False, reset_action_active=False, elapsed_s=100.0
+            )
+        )
+
+    def test_finalize_is_blocked_during_recording_or_after_finalize(self):
+        self.assertFalse(
+            _finalize_request_allowed(recording=True, finalized=False)
+        )
+        self.assertFalse(
+            _finalize_request_allowed(recording=False, finalized=True)
+        )
+        self.assertTrue(
+            _finalize_request_allowed(recording=False, finalized=False)
+        )
+
+    def test_save_completes_before_reset(self):
+        events = []
+        dataset = FakeDataset(events)
+
+        _close_episode_before_reset(
+            dataset,
+            Mock(),
+            discard=False,
+            reset_callback=lambda: events.append("reset"),
+        )
+
+        self.assertEqual(events, ["save", "reset"])
+        self.assertEqual(dataset.num_episodes, 1)
+
+    def test_discard_completes_before_reset_without_incrementing_count(self):
+        events = []
+        dataset = FakeDataset(events)
+
+        _close_episode_before_reset(
+            dataset,
+            Mock(),
+            discard=True,
+            reset_callback=lambda: events.append("reset"),
+        )
+
+        self.assertEqual(events, ["discard", "reset"])
+        self.assertEqual(dataset.num_episodes, 0)
+
+    def test_close_failure_never_starts_reset(self):
+        events = []
+        dataset = FakeDataset(events, fail_save=True)
+
+        with self.assertRaisesRegex(RuntimeError, "save failed"):
+            _close_episode_before_reset(
+                dataset,
+                Mock(),
+                discard=False,
+                reset_callback=lambda: events.append("reset"),
+            )
+
+        self.assertEqual(events, ["save"])
+
+    def test_reset_failure_does_not_repeat_or_undo_completed_save(self):
+        events = []
+        dataset = FakeDataset(events)
+
+        def fail_reset():
+            events.append("reset")
+            raise RuntimeError("reset failed")
+
+        _close_episode_before_reset(
+            dataset,
+            Mock(),
+            discard=False,
+            reset_callback=fail_reset,
+        )
+
+        self.assertEqual(events, ["save", "reset"])
+        self.assertEqual(dataset.num_episodes, 1)
+
+    def test_discard_helper_preserves_saved_episode_count(self):
+        events = []
+        dataset = FakeDataset(events)
+        dataset.num_episodes = 4
+
+        discard_active_episode(dataset, Mock())
+
+        self.assertEqual(events, ["discard"])
+        self.assertEqual(dataset.num_episodes, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

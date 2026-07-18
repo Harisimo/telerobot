@@ -162,6 +162,16 @@ def end_active_episode(
             f"✅ Episode {dataset.num_episodes - 1} saved ({dataset.num_frames} total frames)",
         )
 
+def discard_active_episode(
+    dataset: LeRobotDataset | None,
+    logger,
+) -> None:
+    """Cancel the buffered episode without changing previously saved episodes."""
+    if dataset is not None:
+        dataset.cancel_episode()
+        log_message(logger, "Episode discarded. Previously saved episodes are unchanged.")
+
+
 def record_step(
     dataset: LeRobotDataset | None,
     cfg,

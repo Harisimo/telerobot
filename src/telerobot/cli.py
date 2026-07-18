@@ -20,11 +20,45 @@ from telerobot.controller import build_controller
 from telerobot.dataset import (
     setup_dataset,
     end_active_episode,
+    discard_active_episode,
     record_step,
     finalize_dataset,
 )
 from telerobot.logger import get_logger, log_message, maybe_log_loop_timing
 from telerobot.server import setup_webxr_server, setup_websocket_server
+
+
+def _reset_request_allowed(
+    *, recording: bool, reset_action_active: bool, elapsed_s: float
+) -> bool:
+    return not recording and not reset_action_active and elapsed_s > 8.0
+
+
+def _finalize_request_allowed(*, recording: bool, finalized: bool) -> bool:
+    return not recording and not finalized
+
+
+def _close_episode_before_reset(
+    dataset,
+    logger,
+    *,
+    discard: bool,
+    reset_callback,
+) -> None:
+    """Close the recording buffer before any automatic robot reset begins."""
+    if discard:
+        discard_active_episode(dataset, logger)
+        outcome = "discarded"
+    else:
+        end_active_episode(dataset, logger)
+        outcome = "saved"
+    try:
+        reset_callback()
+    except Exception as e:
+        log_message(
+            logger,
+            f"Episode {outcome}, but automatic reset failed: {type(e).__name__}: {e}",
+        )
 
 
 def _load_action_secret():
@@ -894,6 +928,16 @@ def main():
     finalized_dataset = False
     push_to_hub = cfg.dataset.push_to_hub if cfg.dataset else False
 
+    def _reset_after_recording() -> None:
+        if args.dummy:
+            return
+        with robot_action_lock:
+            if not teleop_device.is_gripper_interlock_active():
+                if hasattr(controller, "soft_reset"):
+                    controller.soft_reset()
+                else:
+                    controller.reset()
+
     # Real-arm bridge mode: URL cameras were removed from duo_robot.cameras so LeRobot
     # keeps the arm connected. Open them here with TeLeRobot's low-latency URL reader.
     if bridge_url_cameras_for_manual_read and not mock_cameras:
@@ -1171,11 +1215,19 @@ def main():
                 if action_str == "reset":
                     now_reset = time.perf_counter()
 
+                    if recording and not reset_action_active:
+                        log_message(
+                            logger,
+                            "Reset blocked while an episode is recording. Save or discard the episode first.",
+                        )
+
                     # Safety guard:
                     # Accept reset only on the rising edge of a reset action,
                     # and never more often than once every 8 seconds.
-                    reset_allowed = (
-                        not reset_action_active and (now_reset - last_reset_time) > 8.0
+                    reset_allowed = _reset_request_allowed(
+                        recording=recording,
+                        reset_action_active=reset_action_active,
+                        elapsed_s=now_reset - last_reset_time,
                     )
 
                     reset_action_active = True
@@ -1196,32 +1248,73 @@ def main():
                             log_message(
                                 logger, "Ignored repeated/reset-cooldown reset action."
                             )
+                elif action_str == "start_episode" and dataset is None:
+                    log_message(logger, "Start Episode ignored: no dataset is configured.")
+                elif action_str == "start_episode" and finalized_dataset:
+                    log_message(
+                        logger,
+                        "Start Episode ignored: the dataset is already finalized. Restart the server to record more episodes.",
+                    )
                 elif action_str == "start_episode" and not recording:
                     log_message(
                         logger,
                         f"🔴 Recording episode...",
                     )
                     recording = True
-                    finalized_dataset = False
                     # Clear per-session diagnostics for the new episode
                     if hasattr(dataset, "_record_error_reported"):
                         dataset._record_error_reported = False
                     if hasattr(dataset, "_shape_warned"):
                         dataset._shape_warned.clear()
                 elif action_str == "stop_episode" and recording:
-                    if not args.dummy:
-                        with robot_action_lock:
-                            if not teleop_device.is_gripper_interlock_active():
-                                if hasattr(controller, "soft_reset"):
-                                    controller.soft_reset()
-                                else:
-                                    controller.reset()
-                    end_active_episode(dataset, logger)
-                    recording = False
-                elif action_str == "save_dataset" and not finalized_dataset:
+                    try:
+                        _close_episode_before_reset(
+                            dataset,
+                            logger,
+                            discard=False,
+                            reset_callback=_reset_after_recording,
+                        )
+                    except Exception as e:
+                        log_message(
+                            logger,
+                            f"Episode save failed; reset was not started: {type(e).__name__}: {e}",
+                        )
+                    else:
+                        recording = False
+                elif action_str == "discard_episode" and recording:
+                    try:
+                        _close_episode_before_reset(
+                            dataset,
+                            logger,
+                            discard=True,
+                            reset_callback=_reset_after_recording,
+                        )
+                    except Exception as e:
+                        log_message(
+                            logger,
+                            f"Episode discard failed; reset was not started: {type(e).__name__}: {e}",
+                        )
+                    else:
+                        recording = False
+                elif action_str == "save_dataset" and recording:
+                    log_message(
+                        logger,
+                        "Finalize Dataset blocked while an episode is recording. Save or discard the episode first.",
+                    )
+                elif action_str == "save_dataset" and _finalize_request_allowed(
+                    recording=recording, finalized=finalized_dataset
+                ):
                     finalize_dataset(dataset, push_to_hub, logger)
-                    recording = False
                     finalized_dataset = True
+                elif action_str in {
+                    "start_episode",
+                    "stop_episode",
+                    "discard_episode",
+                    "save_dataset",
+                }:
+                    # Repeated/invalid dataset-control pulses never fall through
+                    # into the robot teleoperation processor.
+                    pass
                 else:
                     if action_str != "reset":
                         reset_action_active = False
@@ -1317,11 +1410,14 @@ def main():
                                             f"Dataset record error: {type(e).__name__}: {e}",
                                         )
                                         dataset._record_error_reported = True
-                                    recording = False
                                     try:
-                                        end_active_episode(dataset, logger)
-                                    except Exception:
-                                        pass
+                                        discard_active_episode(dataset, logger)
+                                    except Exception as discard_error:
+                                        log_message(
+                                            logger,
+                                            f"Failed to discard incomplete episode: {type(discard_error).__name__}: {discard_error}",
+                                        )
+                                    recording = False
 
             # Camera streaming
             if mock_cameras:
@@ -1428,6 +1524,14 @@ def main():
                 reader.release()
             except Exception:
                 pass
+        if recording:
+            try:
+                discard_active_episode(dataset, logger)
+            except Exception as e:
+                log_message(
+                    logger,
+                    f"Failed to discard active episode during shutdown: {type(e).__name__}: {e}",
+                )
         finalize_dataset(dataset, push_to_hub, logger)
 
 

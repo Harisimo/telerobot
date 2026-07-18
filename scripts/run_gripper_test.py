@@ -101,11 +101,19 @@ def main():
         emit_failure("loading_checkpoint", f"Checkpoint not found at {policy_path}")
         sys.exit(1)
 
-    import torch
-    from lerobot.policies.factory import make_pre_post_processors
-    from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+    with open(policy_path / "config.json", encoding="utf-8") as f:
+        cfg = json.load(f)
+    policy_type = cfg.get("type")
+    if policy_type not in {"act", "diffusion"}:
+        emit_failure(
+            "loading_checkpoint", f"Unsupported policy type: {policy_type}"
+        )
+        sys.exit(1)
 
-    policy = DiffusionPolicy.from_pretrained(str(policy_path))
+    import torch
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+
+    policy = get_policy_class(policy_type).from_pretrained(str(policy_path))
     policy.eval()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
@@ -117,8 +125,6 @@ def main():
     )
 
     # Read checkpoint config for camera expectations
-    with open(policy_path / "config.json") as f:
-        cfg = json.load(f)
     expected_cam_keys = [
         k.replace("observation.images.", "")
         for k in cfg.get("input_features", {})

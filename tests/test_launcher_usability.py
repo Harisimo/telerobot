@@ -24,6 +24,30 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_training_choices_resolve_to_reviewed_lerobot_values(self):
+        self.assertEqual(
+            launcher_module.resolve_training_configuration(
+                "ACT (Recommended)", "Full Training: 50,000 steps"
+            ),
+            ("act", 50_000, 8),
+        )
+        self.assertEqual(
+            launcher_module.resolve_training_configuration(
+                "Diffusion", "Short Run: 5,000 steps"
+            ),
+            ("diffusion", 5_000, 2),
+        )
+
+    def test_training_choices_reject_unreviewed_values(self):
+        with self.assertRaises(ValueError):
+            launcher_module.resolve_training_configuration(
+                "Unknown", "Quick Test: 200 steps"
+            )
+        with self.assertRaises(ValueError):
+            launcher_module.resolve_training_configuration(
+                "ACT (Recommended)", "Custom shell text"
+            )
+
     def test_webxr_mirror_receives_only_visible_control_log_lines(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.terminal = Mock()

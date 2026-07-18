@@ -298,14 +298,18 @@ def main():
 
     print("[progress] stage=loading_checkpoint", flush=True)
     import torch
-    from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
-    from lerobot.policies.factory import make_pre_post_processors
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+
+    policy_type = config.get("type")
+    if policy_type not in {"act", "diffusion"}:
+        print(json.dumps({"passed": False, "error": f"Unsupported policy type: {policy_type}"}))
+        sys.exit(1)
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    policy = DiffusionPolicy.from_pretrained(str(ckpt_model))
+    policy = get_policy_class(policy_type).from_pretrained(str(ckpt_model))
     policy.eval()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":

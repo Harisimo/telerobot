@@ -55,6 +55,26 @@ GRIPPER_JOINT_ORDER = (
 )
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_RESOLUTIONS = ("640x480", "960x720", "1280x960")
+TRAINING_POLICIES = {
+    "ACT (Recommended)": {"type": "act", "batch_size": 8},
+    "Diffusion": {"type": "diffusion", "batch_size": 2},
+}
+TRAINING_PRESETS = {
+    "Quick Test: 200 steps": 200,
+    "Short Run: 5,000 steps": 5_000,
+    "Full Training: 50,000 steps": 50_000,
+    "Extended Training: 100,000 steps": 100_000,
+}
+
+
+def resolve_training_configuration(policy_label, preset_label):
+    """Resolve reviewed UI choices into safe LeRobot command values."""
+    if policy_label not in TRAINING_POLICIES:
+        raise ValueError(f"Unsupported policy: {policy_label}")
+    if preset_label not in TRAINING_PRESETS:
+        raise ValueError(f"Unsupported training preset: {preset_label}")
+    policy = TRAINING_POLICIES[policy_label]
+    return policy["type"], TRAINING_PRESETS[preset_label], policy["batch_size"]
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -1156,11 +1176,20 @@ class TelerobotLauncher(ctk.CTk):
             anchor="w", pady=(0, 5)
         )
 
+        ctk.CTkLabel(right, text="Policy:", font=("", 11)).pack(anchor="w")
+        self.train_policy_var = ctk.StringVar(value="ACT (Recommended)")
+        ctk.CTkOptionMenu(
+            right,
+            values=list(TRAINING_POLICIES),
+            variable=self.train_policy_var,
+            width=200,
+        ).pack(anchor="w", pady=2)
+
         ctk.CTkLabel(right, text="Preset:", font=("", 11)).pack(anchor="w")
         self.train_preset_var = ctk.StringVar(value="Quick Test: 200 steps")
         ctk.CTkOptionMenu(
             right,
-            values=["Quick Test: 200 steps", "Standard: 5000 steps", "Custom"],
+            values=list(TRAINING_PRESETS),
             variable=self.train_preset_var,
             width=200,
         ).pack(anchor="w", pady=2)
@@ -3806,15 +3835,13 @@ class TelerobotLauncher(ctk.CTk):
         ):
             return
 
-        # Determine steps from preset
-        preset = self.train_preset_var.get()
-        if preset == "Quick Test: 200 steps":
-            steps = 200
-        elif preset == "Standard: 5000 steps":
-            steps = 5000
-        else:
+        try:
+            policy_type, steps, batch_size = resolve_training_configuration(
+                self.train_policy_var.get(), self.train_preset_var.get()
+            )
+        except ValueError as error:
             self.train_progress_label.configure(
-                text="Training: Custom not implemented", text_color="red"
+                text=f"Training: {error}", text_color="red"
             )
             return
 
@@ -3854,7 +3881,8 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         self.train_progress_label.configure(
-            text=f"Training: starting ({steps} steps)...", text_color="white"
+            text=f"Training: starting {policy_type.upper()} ({steps} steps)...",
+            text_color="white",
         )
         self._training_finalized = False
         self._train_stop_requested = False
@@ -3883,13 +3911,13 @@ class TelerobotLauncher(ctk.CTk):
                 f"cd /mnt/c/Users/pavlo/Desktop/telerobot-fork && "
                 f"mkdir -p {log_dir} && "
                 f"python /home/pavlo/telerobot-venv/lib/python3.12/site-packages/lerobot/scripts/lerobot_train.py "
-                f"--policy.type=diffusion "
+                f"--policy.type={policy_type} "
                 f"--policy.push_to_hub=false "
                 f"--dataset.root={ds_path} "
                 f"--dataset.repo_id=telerobot_training "
                 f"--output_dir={output_dir} "
                 f"--wandb.enable=false "
-                f"--batch_size=2 "
+                f"--batch_size={batch_size} "
                 f"--steps={steps} "
                 f"--save_freq={min(steps, 1000)} "
                 f"--log_freq=100 "

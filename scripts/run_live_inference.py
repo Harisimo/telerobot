@@ -103,12 +103,20 @@ def main():
         print("__LIVE_JSON_END__")
         sys.exit(1)
 
+    with open(policy_path / "config.json", encoding="utf-8") as f:
+        cfg = json.load(f)
+    policy_type = cfg.get("type")
+    if policy_type not in {"act", "diffusion"}:
+        print("__LIVE_JSON_START__")
+        print(json.dumps({"passed": False, "error": f"Unsupported policy type: {policy_type}"}))
+        print("__LIVE_JSON_END__")
+        sys.exit(1)
+
     import torch
-    from lerobot.policies.factory import make_pre_post_processors
-    from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 
     print("[progress] Loading checkpoint...", flush=True)
-    policy = DiffusionPolicy.from_pretrained(str(policy_path))
+    policy = get_policy_class(policy_type).from_pretrained(str(policy_path))
     policy.eval()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
@@ -147,8 +155,6 @@ def main():
     policy_obs = {"observation.state": state_tensor}
 
     # Read expected camera keys from checkpoint config
-    with open(policy_path / "config.json") as f:
-        cfg = json.load(f)
     expected_cam_keys = [
         k.replace("observation.images.", "")
         for k in cfg.get("input_features", {})
@@ -269,8 +275,6 @@ def main():
     print(f"  camera_mapping: {cam_map}", flush=True)
 
     # Read expected inputs from config
-    with open(policy_path / "config.json") as f:
-        cfg = json.load(f)
     expected = list(cfg.get("input_features", {}).keys())
     print(f"  expected inputs: {expected}", flush=True)
 

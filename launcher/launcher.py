@@ -15,6 +15,7 @@ import hmac
 import math
 import secrets
 import uuid
+from collections import defaultdict
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -67,6 +68,46 @@ TRAINING_PRESETS = {
 }
 
 
+def summarize_motion_audit(report):
+    """Build a concise user-facing summary from a motion audit report."""
+    dataset = report.get("dataset", {})
+    flagged_by_reason = defaultdict(list)
+    informational_counts = defaultdict(int)
+    for episode in report.get("episodes", []):
+        episode_index = episode.get("episode")
+        for flag in episode.get("flags", []):
+            flagged_by_reason[flag].append(episode_index)
+        for flag in episode.get("informational_flags", []):
+            informational_counts[flag] += 1
+
+    flagged = report.get("episodes_requiring_review", [])
+    lines = [
+        "Motion Quality Audit: COMPLETE",
+        f"   Episodes: {dataset.get('episodes', '?')}   Frames: {dataset.get('frames', '?')}",
+        f"   Finite failures: {report.get('finite_failures', '?')}",
+        (
+            "   Episodes to review: " + ", ".join(str(value) for value in flagged)
+            if flagged
+            else "   Episodes to review: none"
+        ),
+    ]
+    readable_names = {
+        "large_action_state_gap": "Large action/state gap",
+        "arm_boundary_heavy": "Arm boundary-heavy",
+    }
+    for reason, episodes in sorted(flagged_by_reason.items()):
+        label = readable_names.get(reason, reason.replace("_", " ").title())
+        lines.append(f"   {label}: {', '.join(str(value) for value in episodes)}")
+    if informational_counts:
+        details = ", ".join(
+            f"{name.replace('_', ' ')} in {count} episode(s)"
+            for name, count in sorted(informational_counts.items())
+        )
+        lines.append(f"   Informational only: {details}")
+    lines.append("   Dataset files were not modified.")
+    return "\n".join(lines) + "\n"
+
+
 def resolve_training_configuration(policy_label, preset_label):
     """Resolve reviewed UI choices into safe LeRobot command values."""
     if policy_label not in TRAINING_POLICIES:
@@ -102,6 +143,8 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_process = None
         self._deep_cancel = False
         self.btn_deep_cancel = None
+        self.btn_motion_audit = None
+        self._motion_audit_process = None
         self.deep_progress_label = None
         self._last_heartbeat_log = 0
         self._raw_log_path = None
@@ -1124,6 +1167,13 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
         )
         self.btn_deep_cancel.pack(side="left")
+        self.btn_motion_audit = ctk.CTkButton(
+            deep_validation_frame,
+            text="Motion Quality Audit",
+            width=145,
+            command=self.motion_quality_audit,
+        )
+        self.btn_motion_audit.pack(side="left", padx=(5, 0))
         self.deep_progress_label = ctk.CTkLabel(
             selection_frame,
             text="",
@@ -1555,6 +1605,8 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_validate_dataset.configure(state="disabled")
         self.update_ai_button_states()
+        if self.btn_motion_audit is not None:
+            self.btn_motion_audit.configure(state="disabled")
 
         self._validate_thread = threading.Thread(
             target=self._run_validation_thread,
@@ -1948,6 +2000,146 @@ class TelerobotLauncher(ctk.CTk):
         lines.append(f"Status: {'PASS' if summary.get('passed') else 'FAIL'}")
         self.ds_summary_label.configure(text="\n".join(lines))
 
+    def motion_quality_audit(self):
+        """Run the read-only dataset motion audit in a background thread."""
+        ds_path = self.dataset_path_var.get()
+        if not ds_path:
+            self.log_ai("Motion Quality Audit: no dataset selected.\n")
+            return
+        if not Path(ds_path).exists():
+            self.log_ai(f"Motion Quality Audit: path not found: {ds_path}\n")
+            return
+        if self._validate_thread and self._validate_thread.is_alive():
+            self.log_ai("Dataset validation or audit is already running.\n")
+            return
+
+        self.log_ai(f"Motion Quality Audit: starting on {ds_path}\n")
+        self.deep_progress_label.configure(text="Motion Quality Audit: working...")
+        self.btn_motion_audit.configure(state="disabled")
+        self.btn_deep_validate.configure(state="disabled")
+        self.btn_validate_dataset.configure(state="disabled")
+        self._validate_thread = threading.Thread(
+            target=self._run_motion_quality_audit_thread,
+            args=(ds_path,),
+            daemon=True,
+        )
+        self._validate_thread.start()
+
+    def _run_motion_quality_audit_thread(self, ds_path):
+        proc = None
+        try:
+            project_root = Path(__file__).resolve().parent.parent
+            argv = [
+                "wsl.exe",
+                "/home/pavlo/telerobot-venv/bin/python",
+                self._to_wsl_path(
+                    str(project_root / "scripts" / "audit_dataset_motion.py")
+                ),
+                self._to_wsl_path(ds_path),
+                "--json",
+            ]
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW
+                if sys.platform == "win32"
+                else 0,
+            )
+            self._motion_audit_process = proc
+            with self._ai_process_lock:
+                self._ai_helper_processes[id(proc)] = ("motion audit", proc)
+            try:
+                stdout, _ = proc.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                self._terminate_process_tree(proc)
+                self.after(0, lambda: self._on_motion_audit_timeout())
+                return
+            finally:
+                self._unregister_ai_process(proc)
+            self.after(
+                0,
+                lambda rc=proc.returncode, output=stdout: self._on_motion_audit_complete(
+                    rc, output
+                ),
+            )
+        except Exception as error:
+            if proc is not None and proc.poll() is None:
+                self._terminate_process_tree(proc)
+            self.after(
+                0,
+                lambda message=str(error): self._on_motion_audit_error(message),
+            )
+
+    def _finish_motion_audit_ui(self):
+        self._validate_thread = None
+        self._motion_audit_process = None
+        self.btn_motion_audit.configure(state="normal")
+        self.btn_deep_validate.configure(state="normal")
+        self.btn_validate_dataset.configure(state="normal")
+
+    def _on_motion_audit_timeout(self):
+        self._finish_motion_audit_ui()
+        self.deep_progress_label.configure(text="Motion Quality Audit: timed out")
+        self.log_ai("Motion Quality Audit: timed out after 300 seconds.\n")
+        self.update_ai_button_states()
+
+    def _on_motion_audit_error(self, message):
+        self._finish_motion_audit_ui()
+        self.deep_progress_label.configure(text="Motion Quality Audit: error")
+        self.log_ai(f"Motion Quality Audit: error: {message}\n")
+        self.update_ai_button_states()
+
+    def _on_motion_audit_complete(self, returncode, stdout_text):
+        self._finish_motion_audit_ui()
+        start_marker = "__MOTION_AUDIT_JSON_START__"
+        end_marker = "__MOTION_AUDIT_JSON_END__"
+        start = stdout_text.find(start_marker)
+        end = stdout_text.find(end_marker)
+        if returncode != 0 or start == -1 or end <= start:
+            self.deep_progress_label.configure(text="Motion Quality Audit: failed")
+            tail = "\n".join(stdout_text.splitlines()[-20:])
+            self.log_ai(
+                f"Motion Quality Audit: failed (exit {returncode}).\n{tail[:2000]}\n"
+            )
+            self.update_ai_button_states()
+            return
+        try:
+            report = json.loads(
+                stdout_text[start + len(start_marker) : end].strip()
+            )
+        except json.JSONDecodeError as error:
+            self.deep_progress_label.configure(text="Motion Quality Audit: invalid report")
+            self.log_ai(f"Motion Quality Audit: report parse error: {error}\n")
+            self.update_ai_button_states()
+            return
+
+        flagged = report.get("episodes_requiring_review", [])
+        finite_failures = report.get("finite_failures", 0)
+        self.log_ai(summarize_motion_audit(report))
+        if finite_failures:
+            self.deep_progress_label.configure(
+                text=f"Motion Quality Audit: FAIL — {finite_failures} finite failure(s)"
+            )
+            self.ds_status_label.configure(
+                text="Dataset Status: Motion audit found invalid values",
+                text_color="red",
+            )
+            self._dataset_validation_state = "invalid"
+        else:
+            self.deep_progress_label.configure(
+                text=f"Motion Quality Audit: COMPLETE — {len(flagged)} episode(s) to review"
+            )
+            if self._dataset_validation_state == "valid":
+                self.ds_status_label.configure(
+                    text=f"Dataset Status: Valid — audit flagged {len(flagged)} for review",
+                    text_color="#3a8e8e",
+                )
+        self.update_ai_button_states()
+
     def deep_validate_dataset(self):
         """Run the full heavy validate_dataset.py on the current dataset.
         Launches in background thread. 1800s timeout."""
@@ -1970,6 +2162,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_deep_cancel.configure(state="normal")
         self.btn_validate_dataset.configure(state="disabled")
         self.update_ai_button_states()
+        self.btn_motion_audit.configure(state="disabled")
 
         self._validate_thread = threading.Thread(
             target=self._run_deep_validation_thread,
@@ -3799,6 +3992,10 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_validate_dataset.configure(
             state="disabled" if validating else "normal"
         )
+        if getattr(self, "btn_motion_audit", None) is not None:
+            self.btn_motion_audit.configure(
+                state="disabled" if validating else "normal"
+            )
 
         # Open Output Folder: enabled if checkpoint dir exists (WSL check)
         if hasattr(self, "btn_open_output"):

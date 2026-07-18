@@ -24,6 +24,38 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_motion_audit_summary_groups_flagged_episodes(self):
+        report = {
+            "dataset": {"episodes": 3, "frames": 1200},
+            "finite_failures": 0,
+            "episodes_requiring_review": [1, 2],
+            "episodes": [
+                {
+                    "episode": 0,
+                    "flags": [],
+                    "informational_flags": ["large_gripper_steps"],
+                },
+                {
+                    "episode": 1,
+                    "flags": ["large_action_state_gap"],
+                    "informational_flags": [],
+                },
+                {
+                    "episode": 2,
+                    "flags": ["arm_boundary_heavy"],
+                    "informational_flags": ["large_gripper_steps"],
+                },
+            ],
+        }
+
+        summary = launcher_module.summarize_motion_audit(report)
+
+        self.assertIn("Episodes to review: 1, 2", summary)
+        self.assertIn("Large action/state gap: 1", summary)
+        self.assertIn("Arm boundary-heavy: 2", summary)
+        self.assertIn("large gripper steps in 2 episode(s)", summary)
+        self.assertIn("Dataset files were not modified", summary)
+
     def test_training_choices_resolve_to_reviewed_lerobot_values(self):
         self.assertEqual(
             launcher_module.resolve_training_configuration(

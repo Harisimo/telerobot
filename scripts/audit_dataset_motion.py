@@ -339,6 +339,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit a machine-readable report between JSON markers.",
+    )
     args = parser.parse_args()
     dataset_path = args.dataset.expanduser().resolve()
     info, rows = _load_rows(dataset_path)
@@ -347,7 +352,12 @@ def main() -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
         report["report_path"] = str(args.report.resolve())
-    print(render_summary(report))
+    if args.json:
+        print("__MOTION_AUDIT_JSON_START__")
+        print(json.dumps(report))
+        print("__MOTION_AUDIT_JSON_END__")
+    else:
+        print(render_summary(report))
     if args.report:
         print(f"Report: {args.report.resolve()}")
     return 0 if report["finite_failures"] == 0 else 1

@@ -168,7 +168,17 @@ def discard_active_episode(
 ) -> None:
     """Cancel the buffered episode without changing previously saved episodes."""
     if dataset is not None:
-        dataset.cancel_episode()
+        if hasattr(dataset, "clear_episode_buffer"):
+            # Current LeRobot API. This also cancels an active streaming video
+            # encoder and removes only the unsaved episode's temporary files.
+            dataset.clear_episode_buffer()
+        elif hasattr(dataset, "cancel_episode"):
+            # Compatibility with older LeRobot dataset implementations.
+            dataset.cancel_episode()
+        else:
+            raise RuntimeError(
+                "Installed LeRobot dataset has no supported episode discard method"
+            )
         log_message(logger, "Episode discarded. Previously saved episodes are unchanged.")
 
 
@@ -205,7 +215,7 @@ def finalize_dataset(dataset: LeRobotDataset | None, push_to_hub: bool, logger) 
         return
 
     # Stop the image writer only when not using streaming encoding (streaming
-    # encoder threads manage their own lifecycle via finish_episode / cancel_episode).
+    # encoder threads manage their own lifecycle via save/clear episode operations).
     streaming_encoder = getattr(dataset, "_streaming_encoder", None)
     if streaming_encoder is None:
         safe_stop_image_writer(dataset)

@@ -10,10 +10,10 @@ from telerobot.dataset import discard_active_episode
 
 
 class FakeDataset:
-    def __init__(self, events, *, fail_save=False, fail_cancel=False):
+    def __init__(self, events, *, fail_save=False, fail_discard=False):
         self.events = events
         self.fail_save = fail_save
-        self.fail_cancel = fail_cancel
+        self.fail_discard = fail_discard
         self.num_episodes = 0
         self.num_frames = 12
 
@@ -23,10 +23,19 @@ class FakeDataset:
             raise RuntimeError("save failed")
         self.num_episodes += 1
 
-    def cancel_episode(self):
+    def clear_episode_buffer(self):
         self.events.append("discard")
-        if self.fail_cancel:
+        if self.fail_discard:
             raise RuntimeError("discard failed")
+
+
+class LegacyFakeDataset:
+    def __init__(self, events):
+        self.events = events
+        self.num_episodes = 2
+
+    def cancel_episode(self):
+        self.events.append("legacy_discard")
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
@@ -122,6 +131,15 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
 
         self.assertEqual(events, ["discard"])
         self.assertEqual(dataset.num_episodes, 4)
+
+    def test_discard_helper_supports_legacy_dataset_api(self):
+        events = []
+        dataset = LegacyFakeDataset(events)
+
+        discard_active_episode(dataset, Mock())
+
+        self.assertEqual(events, ["legacy_discard"])
+        self.assertEqual(dataset.num_episodes, 2)
 
 
 if __name__ == "__main__":

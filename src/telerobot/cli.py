@@ -1076,6 +1076,8 @@ def main():
     runtime_settings_mtime = None
     last_runtime_settings_check = 0.0
     last_vr_runtime_settings = None
+    robot_io_failures = 0
+    robot_io_failure_limit = 5
 
     try:
         while True:
@@ -1333,11 +1335,47 @@ def main():
                         reset_action_active = False
 
                     if not args.dummy:
-                        with robot_action_lock:
-                            if teleop_device.is_gripper_interlock_active():
-                                result = None
-                            else:
-                                result = controller.process_vr_observation(vr_obs)
+                        try:
+                            with robot_action_lock:
+                                if teleop_device.is_gripper_interlock_active():
+                                    result = None
+                                else:
+                                    result = controller.process_vr_observation(vr_obs)
+                        except (ConnectionError, TimeoutError) as error:
+                            robot_io_failures += 1
+                            if robot_io_failures == 1:
+                                log_message(
+                                    logger,
+                                    "Robot communication interrupted; motor commands are paused while the backend retries.",
+                                )
+
+                            if recording:
+                                try:
+                                    discard_active_episode(dataset, logger)
+                                except Exception as discard_error:
+                                    log_message(
+                                        logger,
+                                        f"Failed to discard interrupted episode: {type(discard_error).__name__}: {discard_error}",
+                                    )
+                                    recording = False
+                                    _publish_dataset_state()
+                                    break
+                                recording = False
+                                _publish_dataset_state()
+
+                            if robot_io_failures >= robot_io_failure_limit:
+                                log_message(
+                                    logger,
+                                    "Robot communication did not recover after 5 attempts. Stopping the backend safely; check arm power and USB before restarting.",
+                                )
+                                break
+
+                            time.sleep(0.25)
+                            continue
+                        else:
+                            if robot_io_failures:
+                                log_message(logger, "Robot communication restored.")
+                                robot_io_failures = 0
                         t_control = time.perf_counter()
 
                         if result is not None:

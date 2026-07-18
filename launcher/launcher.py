@@ -1866,6 +1866,15 @@ class TelerobotLauncher(ctk.CTk):
             )
             self._dataset_validation_state = "invalid"
         self.update_ai_button_states()
+        if passed:
+            selected_path = self.dataset_path_var.get()
+            self.log_ai("Motion Quality Audit: queued after Quick Validation.\n")
+            self.after(
+                0,
+                lambda path=selected_path: self.motion_quality_audit(
+                    expected_path=path
+                ),
+            )
 
     def _on_validation_timeout(self):
         """Called on UI thread when validation times out."""
@@ -2000,9 +2009,14 @@ class TelerobotLauncher(ctk.CTk):
         lines.append(f"Status: {'PASS' if summary.get('passed') else 'FAIL'}")
         self.ds_summary_label.configure(text="\n".join(lines))
 
-    def motion_quality_audit(self):
+    def motion_quality_audit(self, expected_path=None):
         """Run the read-only dataset motion audit in a background thread."""
         ds_path = self.dataset_path_var.get()
+        if expected_path is not None and ds_path != expected_path:
+            self.log_ai(
+                "Motion Quality Audit: skipped because the dataset selection changed.\n"
+            )
+            return
         if not ds_path:
             self.log_ai("Motion Quality Audit: no dataset selected.\n")
             return

@@ -24,6 +24,62 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def _quick_validation_app(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._validate_thread = Mock()
+        app.btn_validate_dataset = Mock()
+        app.log_ai = Mock()
+        app._display_quick_summary = Mock()
+        app.ds_status_label = Mock()
+        app.update_ai_button_states = Mock()
+        app.dataset_path_var = Mock()
+        app.dataset_path_var.get.return_value = "C:/datasets/selected"
+        app.motion_quality_audit = Mock()
+        app.after = Mock(side_effect=lambda _delay, callback: callback())
+        return app
+
+    def test_successful_quick_validation_starts_motion_audit(self):
+        app = self._quick_validation_app()
+        summary = {
+            "passed": True,
+            "issues": [],
+            "cameras": [],
+            "episodes_total": 2,
+            "total_frames": 100,
+            "fps": 30,
+            "action_dim": 6,
+            "state_dim": 6,
+            "action_names": [],
+            "data_folder": True,
+            "videos_folder": True,
+        }
+
+        app._on_quick_validate_complete(summary, {}, "/mnt/c/datasets/selected")
+
+        app.motion_quality_audit.assert_called_once_with(
+            expected_path="C:/datasets/selected"
+        )
+
+    def test_failed_quick_validation_does_not_start_motion_audit(self):
+        app = self._quick_validation_app()
+        summary = {
+            "passed": False,
+            "issues": ["bad metadata"],
+            "cameras": [],
+            "episodes_total": 0,
+            "total_frames": 0,
+            "fps": 30,
+            "action_dim": 6,
+            "state_dim": 6,
+            "action_names": [],
+            "data_folder": False,
+            "videos_folder": False,
+        }
+
+        app._on_quick_validate_complete(summary, {}, "/mnt/c/datasets/selected")
+
+        app.motion_quality_audit.assert_not_called()
+
     def test_motion_audit_summary_groups_flagged_episodes(self):
         report = {
             "dataset": {"episodes": 3, "frames": 1200},

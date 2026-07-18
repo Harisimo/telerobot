@@ -143,7 +143,6 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_process = None
         self._deep_cancel = False
         self.btn_deep_cancel = None
-        self.btn_motion_audit = None
         self._motion_audit_process = None
         self.deep_progress_label = None
         self._last_heartbeat_log = 0
@@ -1167,13 +1166,6 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
         )
         self.btn_deep_cancel.pack(side="left")
-        self.btn_motion_audit = ctk.CTkButton(
-            deep_validation_frame,
-            text="Motion Quality Audit",
-            width=145,
-            command=self.motion_quality_audit,
-        )
-        self.btn_motion_audit.pack(side="left", padx=(5, 0))
         self.deep_progress_label = ctk.CTkLabel(
             selection_frame,
             text="",
@@ -1605,9 +1597,6 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_validate_dataset.configure(state="disabled")
         self.update_ai_button_states()
-        if self.btn_motion_audit is not None:
-            self.btn_motion_audit.configure(state="disabled")
-
         self._validate_thread = threading.Thread(
             target=self._run_validation_thread,
             args=(ds_path,),
@@ -2029,7 +2018,6 @@ class TelerobotLauncher(ctk.CTk):
 
         self.log_ai(f"Motion Quality Audit: starting on {ds_path}\n")
         self.deep_progress_label.configure(text="Motion Quality Audit: working...")
-        self.btn_motion_audit.configure(state="disabled")
         self.btn_deep_validate.configure(state="disabled")
         self.btn_validate_dataset.configure(state="disabled")
         self._validate_thread = threading.Thread(
@@ -2091,7 +2079,6 @@ class TelerobotLauncher(ctk.CTk):
     def _finish_motion_audit_ui(self):
         self._validate_thread = None
         self._motion_audit_process = None
-        self.btn_motion_audit.configure(state="normal")
         self.btn_deep_validate.configure(state="normal")
         self.btn_validate_dataset.configure(state="normal")
 
@@ -2176,8 +2163,6 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_deep_cancel.configure(state="normal")
         self.btn_validate_dataset.configure(state="disabled")
         self.update_ai_button_states()
-        self.btn_motion_audit.configure(state="disabled")
-
         self._validate_thread = threading.Thread(
             target=self._run_deep_validation_thread,
             args=(ds_path,),
@@ -4006,11 +3991,6 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_validate_dataset.configure(
             state="disabled" if validating else "normal"
         )
-        if getattr(self, "btn_motion_audit", None) is not None:
-            self.btn_motion_audit.configure(
-                state="disabled" if validating else "normal"
-            )
-
         # Open Output Folder: enabled if checkpoint dir exists (WSL check)
         if hasattr(self, "btn_open_output"):
             try:

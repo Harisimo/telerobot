@@ -1,8 +1,257 @@
 #!/usr/bin/env python3
-"""Run offline policy inference on a dataset. No robot hardware."""
+"""Offline policy inference and saturation diagnostics. No robot hardware."""
 
-import json, sys, time, argparse
+import argparse
+import json
+import math
+import sys
+import time
 from pathlib import Path
+
+
+DEFAULT_JOINT_NAMES = [
+    "shoulder_pan.pos",
+    "shoulder_lift.pos",
+    "elbow_flex.pos",
+    "wrist_flex.pos",
+    "wrist_roll.pos",
+    "gripper.pos",
+]
+
+
+def percentile(values, quantile):
+    values = sorted(float(value) for value in values if math.isfinite(float(value)))
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    position = (len(values) - 1) * quantile
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return values[lower]
+    fraction = position - lower
+    return values[lower] * (1.0 - fraction) + values[upper] * fraction
+
+
+def summarize(values):
+    finite = [float(value) for value in values if math.isfinite(float(value))]
+    if not finite:
+        return {"count": 0}
+    return {
+        "count": len(finite),
+        "min": min(finite),
+        "q01": percentile(finite, 0.01),
+        "q10": percentile(finite, 0.10),
+        "q50": percentile(finite, 0.50),
+        "q90": percentile(finite, 0.90),
+        "q99": percentile(finite, 0.99),
+        "max": max(finite),
+        "mean": sum(finite) / len(finite),
+    }
+
+
+def _column(rows, index):
+    return [row[index] for row in rows if len(row) > index]
+
+
+def _stats_value(action_stats, field, index):
+    values = action_stats.get(field, []) if isinstance(action_stats, dict) else []
+    if isinstance(values, list) and len(values) > index:
+        try:
+            return float(values[index])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def build_saturation_diagnostics(
+    joint_names,
+    raw_predictions,
+    normalized_predictions,
+    recorded_actions,
+    observed_states,
+    action_stats,
+    locations,
+    normalization_mode,
+):
+    """Build pure-Python per-joint diagnostics from sampled inference results."""
+    joints = []
+    events = []
+    event_counts = {}
+    arm_hard_hits = 0
+    arm_near_hits = 0
+    arm_outside_hits = 0
+    min_max_mode = "MIN_MAX" in str(normalization_mode).upper()
+
+    for index, name in enumerate(joint_names):
+        predictions = _column(raw_predictions, index)
+        normalized = _column(normalized_predictions, index)
+        recorded = _column(recorded_actions, index)
+        states = _column(observed_states, index)
+        dataset_min = _stats_value(action_stats, "min", index)
+        dataset_max = _stats_value(action_stats, "max", index)
+        dataset_range = (
+            dataset_max - dataset_min
+            if dataset_min is not None and dataset_max is not None
+            else None
+        )
+        near_margin = max(abs(dataset_range or 0.0) * 0.01, 1e-6)
+        exact_margin = max(abs(dataset_range or 0.0) * 1e-6, 1e-6)
+
+        raw_near_count = 0
+        raw_hard_count = 0
+        hard_sample_count = 0
+        outside_count = 0
+        normalized_hard_count = 0
+        dataset_near_count = 0
+
+        for sample_index, prediction in enumerate(predictions):
+            raw_near = False
+            raw_hard = False
+            outside = False
+            if dataset_min is not None and dataset_max is not None:
+                raw_near = (
+                    prediction <= dataset_min + near_margin
+                    or prediction >= dataset_max - near_margin
+                )
+                raw_hard = (
+                    prediction <= dataset_min + exact_margin
+                    or prediction >= dataset_max - exact_margin
+                )
+                outside = (
+                    prediction < dataset_min - exact_margin
+                    or prediction > dataset_max + exact_margin
+                )
+            normalized_value = (
+                normalized[sample_index] if sample_index < len(normalized) else None
+            )
+            normalized_hard = bool(
+                min_max_mode
+                and normalized_value is not None
+                and abs(normalized_value) >= 0.999
+            )
+            raw_near_count += int(raw_near)
+            raw_hard_count += int(raw_hard)
+            outside_count += int(outside)
+            normalized_hard_count += int(normalized_hard)
+
+            hard = raw_hard or outside or normalized_hard
+            hard_sample_count += int(hard)
+            if index < 5 and (raw_near or hard):
+                arm_near_hits += int(raw_near)
+                arm_hard_hits += int(hard)
+                arm_outside_hits += int(outside)
+                if len(events) < 50 and event_counts.get(name, 0) < 10:
+                    location = locations[sample_index] if sample_index < len(locations) else {}
+                    state = states[sample_index] if sample_index < len(states) else None
+                    events.append(
+                        {
+                            **location,
+                            "joint": name,
+                            "prediction_raw": prediction,
+                            "prediction_normalized": normalized_value,
+                            "dataset_min": dataset_min,
+                            "dataset_max": dataset_max,
+                            "observed_state": state,
+                            "target_delta": prediction - state if state is not None else None,
+                            "near_boundary": raw_near,
+                            "hard_saturation": hard,
+                            "outside_dataset_range": outside,
+                        }
+                    )
+                    event_counts[name] = event_counts.get(name, 0) + 1
+
+        if dataset_min is not None and dataset_max is not None:
+            dataset_near_count = sum(
+                1
+                for value in recorded
+                if value <= dataset_min + near_margin
+                or value >= dataset_max - near_margin
+            )
+
+        target_deltas = [
+            abs(prediction - state)
+            for prediction, state in zip(predictions, states)
+        ]
+        recorded_target_deltas = [
+            abs(action - state) for action, state in zip(recorded, states)
+        ]
+        target_delta_excess = [
+            max(0.0, prediction_delta - recorded_delta)
+            for prediction_delta, recorded_delta in zip(
+                target_deltas, recorded_target_deltas
+            )
+        ]
+        imitation_errors = [
+            abs(prediction - action)
+            for prediction, action in zip(predictions, recorded)
+        ]
+        sample_total = max(1, len(predictions))
+        joints.append(
+            {
+                "index": index,
+                "name": name,
+                "is_arm_joint": index < 5,
+                "dataset_full_stats": {
+                    field: _stats_value(action_stats, field, index)
+                    for field in ("min", "q01", "q10", "q50", "q90", "q99", "max")
+                },
+                "recorded_samples": summarize(recorded),
+                "prediction_raw": summarize(predictions),
+                "prediction_normalized": summarize(normalized),
+                "absolute_target_delta": summarize(target_deltas),
+                "absolute_recorded_target_delta": summarize(recorded_target_deltas),
+                "target_delta_excess_over_recording": summarize(target_delta_excess),
+                "absolute_imitation_error": summarize(imitation_errors),
+                "boundary": {
+                    "near_margin_fraction": 0.01,
+                    "prediction_near_count": raw_near_count,
+                    "prediction_near_rate": raw_near_count / sample_total,
+                    "prediction_hard_count": raw_hard_count,
+                    "hard_sample_count": hard_sample_count,
+                    "normalized_hard_count": normalized_hard_count,
+                    "outside_dataset_count": outside_count,
+                    "recorded_sample_near_count": dataset_near_count,
+                    "recorded_sample_near_rate": dataset_near_count
+                    / max(1, len(recorded)),
+                },
+            }
+        )
+
+    return {
+        "normalization_mode": normalization_mode,
+        "joints": joints,
+        "arm_near_boundary_hits": arm_near_hits,
+        "arm_hard_saturation_hits": arm_hard_hits,
+        "arm_outside_dataset_hits": arm_outside_hits,
+        "saturation_gate_passed": arm_hard_hits == 0 and arm_outside_hits == 0,
+        "events": events,
+    }
+
+
+def _tensor_vector(value):
+    if value is None:
+        return None
+    return [float(item) for item in value.detach().cpu().reshape(-1).tolist()]
+
+
+def _scalar(value):
+    try:
+        if hasattr(value, "item"):
+            return int(value.item())
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _action_normalization_mode(config):
+    mapping = config.get("normalization_mapping", {})
+    if isinstance(mapping, dict):
+        for key in ("ACTION", "action"):
+            if key in mapping:
+                return str(mapping[key])
+    return "unknown"
 
 
 def main():
@@ -10,29 +259,51 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--samples", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+
+    if args.samples <= 0:
+        parser.error("--samples must be positive")
 
     ckpt = args.checkpoint.resolve()
     if ckpt.name == "pretrained_model":
         ckpt = ckpt.parent
     ckpt_model = ckpt / "pretrained_model"
-
     config_path = ckpt_model / "config.json"
     model_path = ckpt_model / "model.safetensors"
-
-    if not config_path.exists():
-        sys.exit(1)
-    if not model_path.exists():
+    if not config_path.exists() or not model_path.exists():
         sys.exit(1)
 
-    with open(config_path) as f:
-        config = json.load(f)
+    with config_path.open(encoding="utf-8") as file:
+        config = json.load(file)
 
-    print(f"[progress] stage=loading_checkpoint", flush=True)
+    dataset_info_path = args.dataset / "meta" / "info.json"
+    dataset_stats_path = args.dataset / "meta" / "stats.json"
+    dataset_info = {}
+    dataset_stats = {}
+    if dataset_info_path.exists():
+        with dataset_info_path.open(encoding="utf-8") as file:
+            dataset_info = json.load(file)
+    if dataset_stats_path.exists():
+        with dataset_stats_path.open(encoding="utf-8") as file:
+            dataset_stats = json.load(file)
 
+    action_feature = dataset_info.get("features", {}).get("action", {})
+    joint_names = action_feature.get("names") or DEFAULT_JOINT_NAMES
+    action_dim = int((action_feature.get("shape") or [len(joint_names)])[0])
+    joint_names = list(joint_names)[:action_dim]
+    if len(joint_names) < action_dim:
+        joint_names.extend(f"action_{index}" for index in range(len(joint_names), action_dim))
+
+    print("[progress] stage=loading_checkpoint", flush=True)
     import torch
-    from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+    from lerobot.policies.factory import make_pre_post_processors
+
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
 
     policy = DiffusionPolicy.from_pretrained(str(ckpt_model))
     policy.eval()
@@ -45,97 +316,173 @@ def main():
         preprocessor_overrides={"device_processor": {"device": device}},
     )
 
-    print(f"[progress] stage=loading_dataset", flush=True)
+    print("[progress] stage=loading_dataset", flush=True)
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     ds_dir = str(args.dataset)
     ds_repo = args.dataset.name
-    # Local datasets: pass dataset dir directly as root
     try:
         dataset = LeRobotDataset(repo_id=ds_repo, root=ds_dir)
     except Exception:
-        # Fallback: parent/repo pattern
         try:
             dataset = LeRobotDataset(repo_id=ds_repo, root=str(args.dataset.parent))
-        except Exception as e2:
-            print(
-                json.dumps(
-                    {
-                        "passed": False,
-                        "error": f"Dataset load failed (root={ds_dir}): {e2}",
-                    }
-                )
-            )
+        except Exception as exc:
+            print(json.dumps({"passed": False, "error": f"Dataset load failed: {exc}"}))
             sys.exit(1)
 
     total_frames = dataset.num_frames
+    if total_frames <= 0:
+        print(json.dumps({"passed": False, "error": "Dataset contains no frames"}))
+        sys.exit(1)
     sample_count = min(args.samples, total_frames)
     step = max(1, total_frames // sample_count)
     indices = list(range(0, total_frames, step))[:sample_count]
 
-    all_finite = True
-    outputs = []
+    raw_predictions = []
+    normalized_predictions = []
+    recorded_actions = []
+    observed_states = []
+    locations = []
     times_list = []
-    failures = 0
+    failure_details = []
+    all_finite = True
 
-    for i, idx in enumerate(indices):
-        if i % max(1, sample_count // 20) == 0:
+    for sample_number, frame_index in enumerate(indices):
+        if sample_number % max(1, sample_count // 20) == 0:
             print(
-                f"[progress] stage=running checked={i} total={sample_count}", flush=True
+                f"[progress] stage=running checked={sample_number} total={sample_count}",
+                flush=True,
             )
         try:
-            sample = dataset[int(idx)]
-            obs = {}
-            for key in sample:
-                val = sample[key]
-                if isinstance(val, torch.Tensor):
-                    if val.dim() >= 3 and "image" in key:
-                        obs[key] = val
-                    elif key == "observation.state":
-                        obs[key] = val
+            sample = dataset[int(frame_index)]
+            obs = {
+                key: value
+                for key, value in sample.items()
+                if isinstance(value, torch.Tensor)
+                and (key == "observation.state" or (value.dim() >= 3 and "image" in key))
+            }
+            recorded = _tensor_vector(sample.get("action"))
+            state = _tensor_vector(sample.get("observation.state"))
+            if recorded is None or state is None:
+                raise ValueError("sample is missing action or observation.state")
+            if len(recorded) != action_dim or len(state) != action_dim:
+                raise ValueError(
+                    f"dataset shape mismatch: action={len(recorded)}, state={len(state)}, expected={action_dim}"
+                )
 
-            t0 = time.time()
+            started = time.time()
             policy.reset()
             with torch.no_grad():
                 processed_obs = preprocessor(obs)
                 normalized_action = policy.select_action(processed_obs)
                 action = postprocessor(normalized_action)
-            elapsed = time.time() - t0
-            times_list.append(elapsed)
+            times_list.append(time.time() - started)
 
-            if action is not None:
-                action = action.cpu()
-                outputs.append(action)
-                if not torch.isfinite(action).all():
-                    all_finite = False
-            else:
-                failures += 1
-        except Exception as e:
-            failures += 1
+            raw = _tensor_vector(action)
+            normalized = _tensor_vector(normalized_action)
+            if len(raw) != action_dim or len(normalized) != action_dim:
+                raise ValueError(
+                    f"action shape mismatch: raw={len(raw)}, normalized={len(normalized)}, expected={action_dim}"
+                )
+            finite = all(math.isfinite(value) for value in raw + normalized)
+            all_finite = all_finite and finite
+            raw_predictions.append(raw)
+            normalized_predictions.append(normalized)
+            recorded_actions.append(recorded[:action_dim])
+            observed_states.append(state[:action_dim])
+            locations.append(
+                {
+                    "dataset_index": int(frame_index),
+                    "episode_index": _scalar(sample.get("episode_index")),
+                    "frame_index": _scalar(sample.get("frame_index")),
+                }
+            )
+        except Exception as exc:
+            if len(failure_details) < 20:
+                failure_details.append(
+                    {"dataset_index": int(frame_index), "error": f"{type(exc).__name__}: {exc}"}
+                )
 
-    outputs_tensor = torch.cat(outputs) if outputs else torch.tensor([])
-    avg_time = sum(times_list) / len(times_list) if times_list else 0
+    normalization_mode = _action_normalization_mode(config)
+    saturation = build_saturation_diagnostics(
+        joint_names,
+        raw_predictions,
+        normalized_predictions,
+        recorded_actions,
+        observed_states,
+        dataset_stats.get("action", {}),
+        locations,
+        normalization_mode,
+    )
+    avg_time = sum(times_list) / len(times_list) if times_list else 0.0
+    inference_passed = all_finite and not failure_details and len(raw_predictions) == sample_count
 
     report = {
-        "passed": all_finite and failures == 0,
-        "samples_checked": sample_count,
-        "samples_failed": failures,
+        "passed": inference_passed,
+        "sampled_saturation_gate_passed": inference_passed
+        and saturation["saturation_gate_passed"],
+        "autonomy_ready": False,
+        "autonomy_status": "BLOCKED_PENDING_SHADOW_AND_SUPERVISED_TESTS",
+        "samples_requested": args.samples,
+        "samples_checked": len(raw_predictions),
+        "samples_failed": len(failure_details),
+        "failure_details": failure_details,
         "all_finite": all_finite,
-        "output_shape": list(outputs_tensor.shape) if outputs_tensor.numel() else [],
-        "output_min": float(outputs_tensor.min()) if outputs_tensor.numel() else None,
-        "output_max": float(outputs_tensor.max()) if outputs_tensor.numel() else None,
+        "action_dim": action_dim,
+        "output_shape": [len(raw_predictions), action_dim],
+        "joint_names": joint_names,
         "avg_inference_time_s": round(avg_time, 5),
-        "policy_type": config.get(
-            "type", config.get("policy", {}).get("type", "unknown")
-        ),
+        "policy_type": config.get("type", config.get("policy", {}).get("type", "unknown")),
         "checkpoint_step": config.get("step", "?"),
         "device": device,
+        "normalization": {
+            "action_mode": normalization_mode,
+            "processor_source": str(ckpt_model),
+            "saved_checkpoint_processors_used": True,
+            "dataset_statistics_source": str(dataset_stats_path),
+            "dataset_statistics_found": dataset_stats_path.exists(),
+            "checkpoint_processor_artifacts": sorted(
+                str(path.relative_to(ckpt_model))
+                for path in ckpt_model.rglob("*")
+                if path.is_file() and "processor" in path.name.lower()
+            ),
+        },
+        "sampling": {
+            "dataset_total_frames": total_frames,
+            "strategy": "evenly_spaced",
+            "diffusion_seed": args.seed,
+            "indices": indices,
+        },
+        "saturation": saturation,
     }
+
+    print(
+        "[diagnostic] saturation_gate="
+        + ("PASS" if report["sampled_saturation_gate_passed"] else "BLOCKED"),
+        flush=True,
+    )
+    for joint in saturation["joints"]:
+        boundary = joint["boundary"]
+        delta = joint["absolute_target_delta"]
+        recorded_delta = joint["absolute_recorded_target_delta"]
+        print(
+            f"[diagnostic] {joint['name']}: near={boundary['prediction_near_count']} "
+            f"hard={boundary['hard_sample_count']} "
+            f"outside={boundary['outside_dataset_count']} "
+            f"target_delta_p99={delta.get('q99')} "
+            f"recorded_delta_p99={recorded_delta.get('q99')}",
+            flush=True,
+        )
+
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        report["report_path"] = str(args.report)
+        args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print("__VALIDATION_JSON_START__")
     print(json.dumps(report))
     print("__VALIDATION_JSON_END__")
-    sys.exit(0 if report["passed"] else 1)
+    sys.exit(0 if inference_passed else 1)
 
 
 if __name__ == "__main__":

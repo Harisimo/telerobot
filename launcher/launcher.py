@@ -1240,7 +1240,8 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_inspect_ckpt.pack(side="left", padx=(0, 5))
         self.btn_test_offline = ctk.CTkButton(
             checkpoint_tools,
-            text="Offline Policy Check",
+            text="Offline Policy Diagnostics",
+            width=190,
             command=self.test_offline,
         )
         self.btn_test_offline.pack(side="left")
@@ -3477,9 +3478,21 @@ class TelerobotLauncher(ctk.CTk):
             wsl_script = self._to_wsl_path(script)
             wsl_ckpt = self._to_wsl_path(ckpt_path)
             wsl_ds = self._to_wsl_path(ds_path)
+            report_path = self.runtime_dir / "offline_policy_diagnostics.json"
+            wsl_report = self._to_wsl_path(str(report_path))
             venv = "/home/pavlo/telerobot-venv/bin/python"
 
-            argv = ["wsl.exe", venv, wsl_script, wsl_ckpt, wsl_ds, "--samples", "200"]
+            argv = [
+                "wsl.exe",
+                venv,
+                wsl_script,
+                wsl_ckpt,
+                wsl_ds,
+                "--samples",
+                "200",
+                "--report",
+                wsl_report,
+            ]
 
             # Preflight: verify checkpoint exists in WSL
             for check_path, label in [
@@ -3613,6 +3626,14 @@ class TelerobotLauncher(ctk.CTk):
             samples = data.get("samples_checked", "?")
             avg_ms = round(data.get("avg_inference_time_s", 0) * 1000, 1)
             shape = data.get("output_shape", [])
+            saturation = data.get("saturation", {})
+            gate_passed = data.get("sampled_saturation_gate_passed", False)
+
+            def _fmt(value):
+                try:
+                    return f"{float(value):.3f}"
+                except (TypeError, ValueError):
+                    return "?"
 
             result_line = (
                 f"Offline test: {'PASS' if passed else 'FAIL'} — "
@@ -3620,7 +3641,39 @@ class TelerobotLauncher(ctk.CTk):
                 f"{avg_ms} ms avg, "
                 f"output {shape}"
             )
-            self.after(0, lambda: self.log_ai(f"{result_line}\n"))
+            diagnostic_lines = [
+                result_line,
+                "Sampled saturation gate: "
+                + ("PASS" if gate_passed else "BLOCKED"),
+                f"Action normalization: {data.get('normalization', {}).get('action_mode', 'unknown')}",
+                f"Arm hard saturation hits: {saturation.get('arm_hard_saturation_hits', '?')}",
+                f"Arm near-boundary hits: {saturation.get('arm_near_boundary_hits', '?')}",
+                f"Arm outside-dataset hits: {saturation.get('arm_outside_dataset_hits', '?')}",
+            ]
+            for joint in saturation.get("joints", []):
+                boundary = joint.get("boundary", {})
+                delta = joint.get("absolute_target_delta", {})
+                recorded_delta = joint.get("absolute_recorded_target_delta", {})
+                raw = joint.get("prediction_raw", {})
+                diagnostic_lines.append(
+                    f"  {joint.get('name', '?')}: "
+                    f"pred=[{_fmt(raw.get('min'))}, {_fmt(raw.get('max'))}] "
+                    f"near={boundary.get('prediction_near_count', '?')} "
+                    f"hard={boundary.get('hard_sample_count', '?')} "
+                    f"outside={boundary.get('outside_dataset_count', '?')} "
+                    f"|policy delta| p99={_fmt(delta.get('q99'))} "
+                    f"|recorded delta| p99={_fmt(recorded_delta.get('q99'))}"
+                )
+            for event in saturation.get("events", [])[:5]:
+                diagnostic_lines.append(
+                    f"  event episode={event.get('episode_index', '?')} "
+                    f"frame={event.get('frame_index', '?')} "
+                    f"joint={event.get('joint', '?')} "
+                    f"prediction={_fmt(event.get('prediction_raw'))}"
+                )
+            diagnostic_lines.append(f"Report: {report_path}")
+            diagnostic_text = "\n".join(diagnostic_lines) + "\n"
+            self.after(0, lambda text=diagnostic_text: self.log_ai(text))
             self.after(
                 0, lambda r=result_line: self._update_training_progress_display(r)
             )

@@ -1,0 +1,39 @@
+import importlib.util
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "run_offline_inference",
+    PROJECT_ROOT / "scripts" / "run_offline_inference.py",
+)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+class OfflineSaturationDiagnosticsTests(unittest.TestCase):
+    def test_percentile_interpolates_small_series(self):
+        self.assertEqual(MODULE.percentile([0, 10], 0.5), 5)
+
+    def test_min_max_boundary_predictions_block_saturation_gate(self):
+        report = MODULE.build_saturation_diagnostics(
+            ["joint_a.pos", "joint_b.pos"],
+            raw_predictions=[[-100.0, 10.0], [0.0, 50.0]],
+            normalized_predictions=[[-1.0, 0.0], [0.0, 1.1]],
+            recorded_actions=[[-100.0, 10.0], [0.0, 25.0]],
+            observed_states=[[-90.0, 8.0], [-5.0, 20.0]],
+            action_stats={"min": [-100.0, 0.0], "max": [100.0, 50.0]},
+            locations=[{"dataset_index": 0}, {"dataset_index": 1}],
+            normalization_mode="MIN_MAX",
+        )
+
+        self.assertFalse(report["saturation_gate_passed"])
+        self.assertEqual(report["arm_hard_saturation_hits"], 2)
+        self.assertEqual(report["joints"][0]["boundary"]["hard_sample_count"], 1)
+        self.assertEqual(report["joints"][1]["boundary"]["hard_sample_count"], 1)
+        self.assertEqual(len(report["events"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

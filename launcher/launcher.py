@@ -3098,6 +3098,9 @@ class TelerobotLauncher(ctk.CTk):
             wsl_ckpt = self._to_wsl_path(ckpt_path)
             ds_path = self.dataset_path_var.get()
             wsl_ds = self._to_wsl_path(ds_path) if ds_path else ""
+            envelope_report = self._to_wsl_path(
+                str(self.runtime_dir / "offline_policy_diagnostics.json")
+            )
             venv = "/home/pavlo/telerobot-venv/bin/python"
 
             # Detect camera mode
@@ -3111,6 +3114,8 @@ class TelerobotLauncher(ctk.CTk):
                 wsl_script,
                 wsl_ckpt,
                 wsl_ds,
+                "--envelope-report",
+                envelope_report,
                 "--cam-map",
                 json.dumps(cam_map or {}),
                 "--camera-mode",
@@ -3196,14 +3201,46 @@ class TelerobotLauncher(ctk.CTk):
 
     def _show_live_print_result(self, data, live_context):
         passed = data.get("passed", False)
+        inference_passed = data.get("inference_passed", False)
         action = data.get("action_raw", [])
         joints = data.get("joint_names", [])
+        envelope = data.get("safety_envelope", {})
         error = data.get("error", "")
         tb = data.get("traceback", "")
         etype = data.get("exception_type", "")
 
-        lines = [f"Live Print-Only: {'PASS' if passed else 'FAIL'}"]
-        if joints and action:
+        status = "PASS" if passed else "BLOCKED" if inference_passed else "FAIL"
+        lines = [f"Live Print-Only Shadow: {status}", "  Motor commands sent: 0"]
+        if envelope:
+            lines.append(
+                "  Safety envelope: "
+                + ("PASS" if envelope.get("passed", False) else "BLOCKED")
+            )
+            lines.append(
+                f"  Corrected coordinates: {envelope.get('corrected_coordinate_count', '?')}"
+            )
+            lines.append(
+                f"  Rejected coordinates: {envelope.get('rejected_coordinate_count', '?')}"
+            )
+            for joint in envelope.get("joints", []):
+                correction = joint.get("correction")
+                if joint.get("rejected") or (
+                    correction is not None and correction > 1e-6
+                ):
+                    raw = joint.get("prediction_raw")
+                    bounded = joint.get("bounded_target")
+                    raw_text = f"{raw:.3f}" if isinstance(raw, (int, float)) else "?"
+                    bounded_text = (
+                        f"{bounded:.3f}"
+                        if isinstance(bounded, (int, float))
+                        else "rejected"
+                    )
+                    suffix = " REJECTED" if joint.get("rejected") else ""
+                    lines.append(
+                        f"    {joint.get('joint', '?')}: {raw_text} → "
+                        f"{bounded_text}{suffix}"
+                    )
+        elif joints and action:
             for name, val in zip(joints, action):
                 lines.append(f"  {name}: {val:.4f}")
         lines.append(f"  All finite: {data.get('all_finite', False)}")

@@ -358,6 +358,96 @@ def build_safety_envelope_simulation(
     }
 
 
+def apply_saved_safety_envelope(
+    joint_names, raw_prediction, observed_state, envelope_config
+):
+    """Apply a previously simulated envelope to one observation, offline only."""
+    configs = {
+        joint.get("name"): joint for joint in envelope_config.get("joints", [])
+    }
+    results = []
+    bounded_action = []
+    corrected_count = 0
+    rejected_count = 0
+    configuration_valid = bool(envelope_config.get("configuration_valid"))
+
+    if len(raw_prediction) != len(joint_names) or len(observed_state) != len(
+        joint_names
+    ):
+        configuration_valid = False
+
+    for index, name in enumerate(joint_names):
+        config = configs.get(name, {})
+        prediction = raw_prediction[index] if index < len(raw_prediction) else None
+        state = observed_state[index] if index < len(observed_state) else None
+        dataset_min = config.get("dataset_min")
+        dataset_max = config.get("dataset_max")
+        delta_limit = config.get("sampled_recorded_action_state_delta_q99")
+        reject_threshold = config.get("correction_reject_threshold")
+        valid = bool(
+            config.get("configuration_valid")
+            and all(
+                value is not None and math.isfinite(float(value))
+                for value in (
+                    prediction,
+                    state,
+                    dataset_min,
+                    dataset_max,
+                    delta_limit,
+                    reject_threshold,
+                )
+            )
+        )
+        corrected = None
+        correction = None
+        rejected = not valid
+        allowed_min = None
+        allowed_max = None
+        if valid:
+            prediction = float(prediction)
+            state = float(state)
+            dataset_min = float(dataset_min)
+            dataset_max = float(dataset_max)
+            delta_limit = float(delta_limit)
+            reject_threshold = float(reject_threshold)
+            allowed_min = max(dataset_min, state - delta_limit)
+            allowed_max = min(dataset_max, state + delta_limit)
+            if allowed_min <= allowed_max:
+                corrected = min(max(prediction, allowed_min), allowed_max)
+                correction = abs(prediction - corrected)
+                rejected = correction > reject_threshold + 1e-6
+            else:
+                rejected = True
+        configuration_valid = configuration_valid and valid
+        corrected_count += int(correction is not None and correction > 1e-6)
+        rejected_count += int(rejected)
+        bounded_action.append(corrected)
+        results.append(
+            {
+                "joint": name,
+                "prediction_raw": prediction,
+                "observed_state": state,
+                "allowed_min": allowed_min,
+                "allowed_max": allowed_max,
+                "bounded_target": corrected,
+                "correction": correction,
+                "rejected": rejected,
+            }
+        )
+
+    return {
+        "simulation_only": True,
+        "hardware_accessed": False,
+        "execution_authorized": False,
+        "configuration_valid": configuration_valid,
+        "passed": configuration_valid and rejected_count == 0,
+        "corrected_coordinate_count": corrected_count,
+        "rejected_coordinate_count": rejected_count,
+        "bounded_action": bounded_action,
+        "joints": results,
+    }
+
+
 def _tensor_vector(value):
     if value is None:
         return None

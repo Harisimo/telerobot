@@ -3,6 +3,7 @@
 
 import json, sys, argparse, asyncio
 from pathlib import Path
+from run_offline_inference import apply_saved_safety_envelope
 
 JOINT_ORDER = [
     "shoulder_pan.pos",
@@ -74,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("dataset", type=Path)
+    parser.add_argument("--envelope-report", type=Path, required=True)
     parser.add_argument("--cam-map", type=str, default="{}")
     parser.add_argument(
         "--camera-mode",
@@ -109,6 +111,45 @@ def main():
     if policy_type not in {"act", "diffusion"}:
         print("__LIVE_JSON_START__")
         print(json.dumps({"passed": False, "error": f"Unsupported policy type: {policy_type}"}))
+        print("__LIVE_JSON_END__")
+        sys.exit(1)
+
+    try:
+        with args.envelope_report.open(encoding="utf-8") as file:
+            offline_report = json.load(file)
+        expected_processor = policy_path.resolve()
+        expected_stats = (args.dataset / "meta" / "stats.json").resolve()
+        report_processor = Path(
+            offline_report.get("normalization", {}).get("processor_source", "")
+        ).resolve()
+        report_stats = Path(
+            offline_report.get("normalization", {}).get(
+                "dataset_statistics_source", ""
+            )
+        ).resolve()
+        envelope_config = offline_report.get("safety_envelope_simulation", {})
+        envelope_matches = bool(
+            report_processor == expected_processor
+            and report_stats == expected_stats
+            and envelope_config.get("configuration_valid")
+        )
+    except Exception:
+        envelope_matches = False
+        envelope_config = {}
+    if not envelope_matches:
+        print("__LIVE_JSON_START__")
+        print(
+            json.dumps(
+                {
+                    "passed": False,
+                    "error": (
+                        "Matching offline safety-envelope report not found; "
+                        "run Offline Policy Diagnostics first"
+                    ),
+                    "motor_commands_sent": 0,
+                }
+            )
+        )
         print("__LIVE_JSON_END__")
         sys.exit(1)
 
@@ -310,14 +351,20 @@ def main():
     normalized_action = normalized_action.cpu().squeeze(0)
     all_finite = torch.isfinite(action).all().item()
     normalized_all_finite = torch.isfinite(normalized_action).all().item()
+    raw_action = action.tolist()
+    envelope = apply_saved_safety_envelope(
+        JOINT_ORDER, raw_action, state_list, envelope_config
+    )
+    inference_passed = bool(
+        all_finite
+        and normalized_all_finite
+        and action.shape[0] == 6
+        and normalized_action.shape[0] == 6
+    )
 
     result = {
-        "passed": (
-            all_finite
-            and normalized_all_finite
-            and action.shape[0] == 6
-            and normalized_action.shape[0] == 6
-        ),
+        "passed": inference_passed and envelope["passed"],
+        "inference_passed": inference_passed,
         "observation_source": "websocket backend",
         "state_shape": list(state_tensor.shape),
         "camera_keys": list(camera_shapes.keys()),
@@ -326,10 +373,12 @@ def main():
         "policy_obs_keys": list(policy_obs.keys()),
         "expected_inputs": expected,
         "action_shape": list(action.shape),
-        "action_raw": action.tolist(),
+        "action_raw": raw_action,
+        "action_bounded": envelope["bounded_action"],
         "action_normalized": normalized_action.tolist(),
         "joint_names": JOINT_NAMES,
         "all_finite": all_finite,
+        "safety_envelope": envelope,
         "device": device,
         "motor_commands_sent": 0,
     }

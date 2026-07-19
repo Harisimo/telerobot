@@ -79,6 +79,25 @@ class OfflineSaturationDiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["rejected_arm_coordinate_count"], 1)
         self.assertTrue(report["events"][0]["rejected"])
 
+    def test_saved_envelope_bounds_one_live_prediction(self):
+        config = MODULE.build_safety_envelope_simulation(
+            ["joint_a.pos"],
+            raw_predictions=[[11.0]],
+            recorded_actions=[[10.0]],
+            observed_states=[[9.0]],
+            action_stats={"min": [0.0], "max": [10.0]},
+            locations=[{"dataset_index": 0}],
+        )
+
+        result = MODULE.apply_saved_safety_envelope(
+            ["joint_a.pos"], [11.0], [9.0], config
+        )
+
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["bounded_action"], [10.0])
+        self.assertEqual(result["corrected_coordinate_count"], 1)
+        self.assertFalse(result["execution_authorized"])
+
 
 if __name__ == "__main__":
     unittest.main()

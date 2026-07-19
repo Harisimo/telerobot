@@ -45,9 +45,13 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
             def __init__(self):
                 self.initial_obs = {"joint.pos": 1.0}
                 self.seen_target = None
+                self.soft_reset_kwargs = None
+                self.robot = Mock()
+                self.robot.get_observation.return_value = {"joint.pos": 1.0}
 
-            def soft_reset(self):
+            def soft_reset(self, **kwargs):
                 self.seen_target = dict(self.initial_obs)
+                self.soft_reset_kwargs = kwargs
 
         controller = Controller()
         original = controller.initial_obs
@@ -56,6 +60,19 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
 
         self.assertEqual(controller.seen_target, {"joint.pos": 2.0})
         self.assertIs(controller.initial_obs, original)
+        self.assertEqual(
+            controller.soft_reset_kwargs,
+            {"duration_s": 5.0, "steps": 2},
+        )
+
+    def test_dataset_pose_move_uses_half_degree_steps(self):
+        controller = Mock()
+        controller.initial_obs = {"joint.pos": 0.0}
+        controller.robot.get_observation.return_value = {"joint.pos": 0.0}
+
+        _move_controller_to_dataset_pose(controller, {"joint.pos": 8.615})
+
+        controller.soft_reset.assert_called_once_with(duration_s=5.0, steps=18)
 
     def test_reset_is_blocked_during_recording(self):
         self.assertFalse(

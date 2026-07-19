@@ -155,7 +155,10 @@ def load_runtime(args):
 def evaluate_start_pose(state, start_pose, arm_margin=2.0):
     """Check that inference begins in the recorded episode-start region."""
     if not start_pose:
-        return {"passed": False, "error": "Recorded start pose is unavailable"}
+        return {
+            "passed": False,
+            "error": "Dataset-derived starting pose is unavailable",
+        }
     names = start_pose.get("joint_names")
     target = start_pose.get("target")
     lower = start_pose.get("q05")
@@ -164,7 +167,7 @@ def evaluate_start_pose(state, start_pose, arm_margin=2.0):
     if not all(
         isinstance(values, list) and len(values) == 6 for values in pose_vectors
     ):
-        return {"passed": False, "error": "Recorded start pose is invalid"}
+        return {"passed": False, "error": "Dataset-derived starting pose is invalid"}
     joints = []
     for index, name in enumerate(names):
         current = float(state[index])
@@ -218,7 +221,7 @@ def run_one_inference(runtime, reset_policy=True):
         return {
             "passed": False,
             "inference_passed": False,
-            "error": "Robot is outside the recorded episode-start pose",
+            "error": "Robot is outside the dataset-derived starting pose",
             "start_pose_check": start_pose_check,
             "motor_commands_sent": 0,
         }

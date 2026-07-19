@@ -160,7 +160,7 @@ def summarize_dataset_validation(quick_summary, audit_report):
             f"{name.replace('.pos', '')}={float(value):.2f}"
             for name, value in zip(names, target)
         )
-        lines.append(f"   Recorded start pose: {pose}")
+        lines.append(f"   Dataset-Derived Starting Pose: {pose}")
     return "\n".join(lines) + "\n"
 
 
@@ -1664,7 +1664,7 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(
             right,
-            text="Checks the recorded start pose, then requires confirmation for one timestep.",
+            text="Checks the dataset-derived starting pose, then confirms one timestep.",
             font=("", 10),
             text_color="gray",
         ).pack(anchor="w")
@@ -3672,8 +3672,13 @@ class TelerobotLauncher(ctk.CTk):
             errors = [abs(float(value) - target[index]) for index, value in enumerate(after)]
             verified = all(error <= (2.0 if index < 5 else 5.0) for index, error in enumerate(errors))
             if not verified:
+                details = ", ".join(
+                    f"{key.replace('.pos', '')}={error:.3f}"
+                    for key, error in zip(GRIPPER_JOINT_ORDER, errors)
+                )
                 raise RuntimeError(
-                    f"Robot stopped outside tolerance (maximum error {max(errors):.3f})"
+                    f"Robot stopped outside tolerance (maximum error {max(errors):.3f}; "
+                    f"joint errors: {details})"
                 )
             self._dataset_pose_verified_context = (
                 self._backend_session_id,
@@ -4133,7 +4138,7 @@ class TelerobotLauncher(ctk.CTk):
         start_pose = data.get("start_pose_check", {})
         if start_pose:
             lines.append(
-                "  Recorded start pose: "
+                "  Dataset-Derived Starting Pose: "
                 + ("MATCH" if start_pose.get("passed") else "MISMATCH")
             )
             for joint in start_pose.get("joints", []):

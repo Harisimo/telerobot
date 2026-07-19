@@ -1,4 +1,5 @@
 import argparse
+import math
 import sys
 import builtins
 import logging
@@ -86,9 +87,24 @@ def _move_controller_to_dataset_pose(controller, target_state):
     original_initial_obs = getattr(controller, "initial_obs", None)
     if original_initial_obs is None or not hasattr(controller, "soft_reset"):
         raise RuntimeError("Soft pose transition is unavailable")
+    current_state = controller.robot.get_observation()
+    deltas = [
+        abs(float(target_state[key]) - float(current_state[key]))
+        for key in target_state
+        if key in current_state
+    ]
+    if len(deltas) != len(target_state):
+        raise RuntimeError("Current robot state is incomplete")
+    max_delta = max(deltas, default=0.0)
+    steps = max(2, min(60, math.ceil(max_delta / 0.5)))
+    print(
+        "Dataset-derived pose move: "
+        f"max delta {max_delta:.3f}, {steps} steps over 5 seconds.",
+        flush=True,
+    )
     controller.initial_obs = dict(target_state)
     try:
-        controller.soft_reset()
+        controller.soft_reset(duration_s=5.0, steps=steps)
     finally:
         controller.initial_obs = original_initial_obs
 

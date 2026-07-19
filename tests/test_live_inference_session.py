@@ -1,0 +1,59 @@
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+SPEC = importlib.util.spec_from_file_location(
+    "run_live_inference", PROJECT_ROOT / "scripts" / "run_live_inference.py"
+)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+class LiveInferenceSessionTests(unittest.TestCase):
+    def test_persistent_session_runs_one_fresh_inference_per_request(self):
+        requests = io.StringIO(
+            json.dumps({"type": "infer", "request_id": "one"})
+            + "\n"
+            + json.dumps({"type": "infer", "request_id": "two"})
+            + "\n"
+            + json.dumps({"type": "quit"})
+            + "\n"
+        )
+        calls = []
+
+        def infer_once():
+            calls.append(len(calls))
+            return {"passed": True, "motor_commands_sent": 0}
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            MODULE.run_persistent_session(infer_once, requests)
+
+        self.assertEqual(len(calls), 2)
+        text = output.getvalue()
+        self.assertIn("__MANUAL_STEP_SESSION_READY__", text)
+        self.assertIn('"manual_request_id": "one"', text)
+        self.assertIn('"manual_request_id": "two"', text)
+        self.assertEqual(text.count("__LIVE_JSON_START__"), 2)
+
+    def test_persistent_session_rejects_malformed_request_without_inference(self):
+        requests = io.StringIO('{"type":"infer","extra":true}\n')
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            MODULE.run_persistent_session(
+                lambda: self.fail("inference must not run"), requests
+            )
+
+        self.assertIn("Invalid manual-step request", output.getvalue())
+        self.assertIn('"motor_commands_sent": 0', output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

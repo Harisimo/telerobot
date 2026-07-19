@@ -197,6 +197,10 @@ class TelerobotLauncher(ctk.CTk):
         self._gripper_prepared = None  # {"action": {...}, "data": {...}}
         self._supervised_step_prepared = None
         self._supervised_step_executing = False
+        self._manual_step_process = None
+        self._manual_step_session_context = None
+        self._manual_step_ready = False
+        self._manual_step_pending = None
         self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
@@ -223,10 +227,10 @@ class TelerobotLauncher(ctk.CTk):
 
         self.build_control_center()
         self.build_training_center()
-        self.dataset_path_var.trace_add("write", self._invalidate_gripper_safety_context)
+        self.dataset_path_var.trace_add("write", self._on_policy_runtime_context_changed)
         self.ckpt_path_var.trace_add("write", self._on_checkpoint_path_changed)
         self.camera_bridge_var.trace_add(
-            "write", self._invalidate_gripper_safety_context
+            "write", self._on_policy_runtime_context_changed
         )
 
         # Reset training progress display to idle
@@ -260,6 +264,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_checkpoint_path_changed(self, *_args):
         """Invalidate motion context and inspect a settled checkpoint path."""
+        self._stop_manual_step_session()
         self._invalidate_gripper_safety_context()
         self._ckpt_valid = False
         pending = getattr(self, "_checkpoint_inspection_after_id", None)
@@ -286,6 +291,10 @@ class TelerobotLauncher(ctk.CTk):
         if current != expected_path or current == self._checkpoint_last_inspected:
             return
         self.inspect_checkpoint_basic()
+
+    def _on_policy_runtime_context_changed(self, *_args):
+        self._stop_manual_step_session()
+        self._invalidate_gripper_safety_context()
 
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
@@ -1467,12 +1476,20 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_gripper_only.pack(side="left", padx=2)
         self.btn_supervised_step = ctk.CTkButton(
             pr,
-            text="Supervised Single Step",
+            text="Prepare Manual Step",
             fg_color="#9b3d19",
             state="disabled",
             command=self.supervised_single_step,
         )
         self.btn_supervised_step.pack(side="left", padx=2)
+        self.btn_manual_step_stop = ctk.CTkButton(
+            pr,
+            text="Stop Manual Mode",
+            width=120,
+            state="disabled",
+            command=self._stop_manual_step_session,
+        )
+        self.btn_manual_step_stop.pack(side="left", padx=2)
 
         ctk.CTkLabel(
             right,
@@ -3108,6 +3125,7 @@ class TelerobotLauncher(ctk.CTk):
         """Kill only the known Linux-side worker for a tracked launcher task."""
         patterns = {
             "live print": "[r]un_live_inference.py",
+            "manual step session": "[r]un_live_inference.py",
             "offline test": "[r]un_offline_inference.py",
             "gripper preparation": "[r]un_gripper_test.py",
             "gripper execution": "[_]send_gripper_command.py",
@@ -3309,7 +3327,12 @@ class TelerobotLauncher(ctk.CTk):
         etype = data.get("exception_type", "")
 
         status = "PASS" if passed else "BLOCKED" if inference_passed else "FAIL"
-        lines = [f"Live Print-Only Shadow: {status}"]
+        source_label = (
+            "Manual Step Preparation"
+            if data.get("manual_request_id")
+            else "Live Print-Only Shadow"
+        )
+        lines = [f"{source_label}: {status}"]
         if envelope:
             lines.append(
                 "  Safety envelope: "
@@ -3407,11 +3430,223 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_live_print.configure(state="normal")
         self.update_ai_button_states()
 
+    def _manual_step_stable_context(self, cam_map):
+        bridge = bool(getattr(self, "camera_bridge_var", None).get())
+        return (
+            self._backend_session_id,
+            self.ckpt_path_var.get().strip(),
+            self.dataset_path_var.get().strip(),
+            bridge,
+            json.dumps(cam_map or {}, sort_keys=True),
+        )
+
+    def _start_manual_step_session(self, cam_map, live_context):
+        stable_context = self._manual_step_stable_context(cam_map)
+        current = self._manual_step_process
+        if current is not None and current.poll() is None:
+            if self._manual_step_session_context == stable_context:
+                if self._manual_step_ready:
+                    self._request_manual_step_inference(live_context)
+                return
+            self._stop_manual_step_session(announce=False)
+
+        project_root = Path(__file__).resolve().parent.parent
+        wsl_script = self._to_wsl_path(
+            str(project_root / "scripts" / "run_live_inference.py")
+        )
+        envelope_report = self._to_wsl_path(
+            str(self.runtime_dir / "offline_policy_diagnostics.json")
+        )
+        bridge = bool(getattr(self, "camera_bridge_var", None).get())
+        argv = [
+            "wsl.exe",
+            "/home/pavlo/telerobot-venv/bin/python",
+            "-u",
+            wsl_script,
+            self._to_wsl_path(self.ckpt_path_var.get()),
+            self._to_wsl_path(self.dataset_path_var.get()),
+            "--envelope-report",
+            envelope_report,
+            "--cam-map",
+            json.dumps(cam_map or {}),
+            "--camera-mode",
+            "windows_bridge" if bridge else "direct_wsl",
+            "--persistent",
+        ]
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        with self._ai_process_lock:
+            self._manual_step_process = proc
+            self._manual_step_session_context = stable_context
+            self._manual_step_ready = False
+            self._manual_step_pending = None
+        self._register_ai_process("manual step session", proc)
+        self._update_training_progress_display("Manual Step: loading checkpoint once...")
+        self.update_ai_button_states()
+        threading.Thread(
+            target=self._read_manual_step_session,
+            args=(proc, live_context),
+            daemon=True,
+        ).start()
+
+    def _read_manual_step_session(self, proc, initial_live_context):
+        buffer = None
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                stripped = line.strip()
+                if stripped == "__MANUAL_STEP_SESSION_READY__":
+                    with self._ai_process_lock:
+                        if self._manual_step_process is not proc:
+                            return
+                        self._manual_step_ready = True
+                    self.after(
+                        0,
+                        lambda: self._request_manual_step_inference(
+                            initial_live_context
+                        ),
+                    )
+                    continue
+                if stripped == "__LIVE_JSON_START__":
+                    buffer = []
+                    continue
+                if stripped == "__LIVE_JSON_END__" and buffer is not None:
+                    try:
+                        data = json.loads("".join(buffer))
+                    except Exception as exc:
+                        self.after(
+                            0,
+                            lambda e=str(exc): self.log_ai(
+                                f"Manual Step: invalid inference result — {e}\n"
+                            ),
+                        )
+                        buffer = None
+                        continue
+                    with self._ai_process_lock:
+                        pending = self._manual_step_pending
+                        if pending and data.get("manual_request_id") == pending["id"]:
+                            self._manual_step_pending = None
+                        else:
+                            pending = None
+                    if pending is not None:
+                        self.after(
+                            0,
+                            lambda d=data, c=pending["context"]: self._show_live_print_result(
+                                d, c
+                            ),
+                        )
+                    elif data.get("error"):
+                        self.after(
+                            0,
+                            lambda e=data["error"]: self.log_ai(
+                                f"Manual Step: session failed — {e}\n"
+                            ),
+                        )
+                    buffer = None
+                    continue
+                if buffer is not None:
+                    buffer.append(line)
+                elif stripped.startswith("[progress]"):
+                    message = stripped.replace("[progress] ", "")
+                    self.after(
+                        0,
+                        lambda m=message: self._update_training_progress_display(
+                            f"Manual Step: {m}"
+                        ),
+                    )
+        finally:
+            self._unregister_ai_process(proc)
+            with self._ai_process_lock:
+                if self._manual_step_process is proc:
+                    self._manual_step_process = None
+                    self._manual_step_session_context = None
+                    self._manual_step_ready = False
+                    self._manual_step_pending = None
+            self.after(0, self.update_ai_button_states)
+
+    def _request_manual_step_inference(self, live_context=None):
+        live_context = live_context or self._current_gripper_safety_context()
+        with self._ai_process_lock:
+            proc = self._manual_step_process
+            if (
+                proc is None
+                or proc.poll() is not None
+                or not self._manual_step_ready
+                or self._manual_step_pending is not None
+                or self._supervised_step_executing
+            ):
+                return
+            request_id = secrets.token_hex(16)
+            self._manual_step_pending = {"id": request_id, "context": live_context}
+            try:
+                proc.stdin.write(
+                    json.dumps({"type": "infer", "request_id": request_id}) + "\n"
+                )
+                proc.stdin.flush()
+            except Exception:
+                self._manual_step_pending = None
+                raise
+        self._update_training_progress_display("Manual Step: fresh inference...")
+        self.update_ai_button_states()
+
+    def _stop_manual_step_session(self, announce=True):
+        if not hasattr(self, "_ai_process_lock"):
+            self._manual_step_process = None
+            self._manual_step_session_context = None
+            self._manual_step_ready = False
+            self._manual_step_pending = None
+            self._supervised_step_prepared = None
+            return
+        with self._ai_process_lock:
+            proc = self._manual_step_process
+            self._manual_step_process = None
+            self._manual_step_session_context = None
+            self._manual_step_ready = False
+            self._manual_step_pending = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write(json.dumps({"type": "quit"}) + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    proc.wait(timeout=3)
+                except Exception:
+                    self._terminate_process_tree(proc)
+            self._unregister_ai_process(proc)
+        self._supervised_step_prepared = None
+        if announce:
+            self.log_ai("Manual Step Mode stopped.\n")
+        if hasattr(self, "btn_manual_step_stop"):
+            self.update_ai_button_states()
+
     def supervised_single_step(self):
         """Show a Cancel-default confirmation for one prepared six-joint step."""
         prepared = self._supervised_step_prepared
         if prepared is None:
-            self.log_ai("Supervised Step: run Live Print-Only again first.\n")
+            if self._supervised_step_executing or self._manual_step_pending is not None:
+                return
+            if (
+                self._backend_session_id is None
+                or self.server_process is None
+                or self.server_process.poll() is not None
+            ):
+                self.log_ai("Manual Step: backend must be running first.\n")
+                return
+            compatible, reason, cam_map = self._check_offline_compatibility()
+            if not compatible:
+                self.log_ai(f"Manual Step: incompatible — {reason}\n")
+                return
+            self._invalidate_gripper_safety_context()
+            live_context = self._current_gripper_safety_context()
+            self._start_manual_step_session(cam_map, live_context)
             return
         if self._supervised_step_executing:
             return
@@ -3447,6 +3682,7 @@ class TelerobotLauncher(ctk.CTk):
         dialog.geometry("620x520")
         dialog.transient(self)
         dialog.grab_set()
+        self.btn_supervised_step.configure(state="disabled")
         self.btn_gripper_only.configure(state="disabled")
         self.btn_live_print.configure(state="disabled")
         textbox = ctk.CTkTextbox(dialog, width=580, height=395, font=("Consolas", 11))
@@ -4434,18 +4670,57 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_gripper_only.configure(state="normal" if gripper_ok else "disabled")
         step = getattr(self, "_supervised_step_prepared", None)
-        step_ok = (
+        backend_ok = (
+            self._backend_session_id is not None
+            and self.server_process is not None
+            and self.server_process.poll() is None
+        )
+        step_ready = (
             step is not None
             and not getattr(self, "_supervised_step_executing", False)
             and step.get("context") == self._current_gripper_safety_context()
             and time.monotonic() - step.get("prepared_at", 0) <= 30.0
-            and self._backend_session_id is not None
-            and self.server_process is not None
-            and self.server_process.poll() is None
+            and backend_ok
+        )
+        session_loading = (
+            self._manual_step_process is not None
+            and self._manual_step_process.poll() is None
+            and not self._manual_step_ready
+        )
+        pending = self._manual_step_pending is not None
+        if getattr(self, "_supervised_step_executing", False):
+            step_text = "Step In Progress..."
+        elif step_ready:
+            step_text = "Review & Send Step"
+        elif session_loading:
+            step_text = "Loading Manual Mode..."
+        elif pending:
+            step_text = "Running Inference..."
+        else:
+            step_text = "Prepare Manual Step"
+        step_available = bool(
+            step_ready
+            or (
+                ckpt_valid
+                and ds_valid
+                and backend_ok
+                and not session_loading
+                and not pending
+                and not getattr(self, "_supervised_step_executing", False)
+            )
         )
         self.btn_supervised_step.configure(
-            state="normal" if step_ok else "disabled"
+            text=step_text,
+            state="normal" if step_available else "disabled",
         )
+        manual_running = (
+            self._manual_step_process is not None
+            and self._manual_step_process.poll() is None
+        )
+        if hasattr(self, "btn_manual_step_stop"):
+            self.btn_manual_step_stop.configure(
+                state="normal" if manual_running else "disabled"
+            )
 
         # Offline diagnostics button
         if hasattr(self, "btn_test_offline"):

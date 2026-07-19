@@ -131,7 +131,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertIn("Large action/state gap: 1", summary)
         self.assertIn("Arm boundary-heavy: 2", summary)
         self.assertIn("large gripper steps in 2 episode(s)", summary)
-        self.assertIn("Dataset files were not modified", summary)
+        self.assertNotIn("Dataset files were not modified", summary)
 
     def test_training_choices_resolve_to_reviewed_lerobot_values(self):
         self.assertEqual(

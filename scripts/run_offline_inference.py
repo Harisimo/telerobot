@@ -401,6 +401,7 @@ def apply_saved_safety_envelope(
         corrected = None
         correction = None
         rejected = not valid
+        rejection_reason = "invalid_configuration" if rejected else None
         allowed_min = None
         allowed_max = None
         if valid:
@@ -416,8 +417,11 @@ def apply_saved_safety_envelope(
                 corrected = min(max(prediction, allowed_min), allowed_max)
                 correction = abs(prediction - corrected)
                 rejected = correction > reject_threshold + 1e-6
+                if rejected:
+                    rejection_reason = "correction_exceeds_threshold"
             else:
                 rejected = True
+                rejection_reason = "state_outside_feasible_envelope"
         configuration_valid = configuration_valid and valid
         corrected_count += int(correction is not None and correction > 1e-6)
         rejected_count += int(rejected)
@@ -432,6 +436,7 @@ def apply_saved_safety_envelope(
                 "bounded_target": corrected,
                 "correction": correction,
                 "rejected": rejected,
+                "rejection_reason": rejection_reason,
             }
         )
 

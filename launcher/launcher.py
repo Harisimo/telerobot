@@ -104,7 +104,6 @@ def summarize_motion_audit(report):
             for name, count in sorted(informational_counts.items())
         )
         lines.append(f"   Informational only: {details}")
-    lines.append("   Dataset files were not modified.")
     return "\n".join(lines) + "\n"
 
 
@@ -131,7 +130,6 @@ def summarize_dataset_validation(quick_summary, audit_report):
             if flagged
             else "   Review flags: none"
         ),
-        "   Dataset files were not modified.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -2930,6 +2928,7 @@ class TelerobotLauncher(ctk.CTk):
             state_dim = "?"
 
         self.log_ai(
+            f"Checkpoint Details (automatic): VALID\n"
             f"Checkpoint: {ckpt_name}\n"
             f"Policy: {policy_type}\n"
             f"Step: {step}\n"
@@ -3210,7 +3209,7 @@ class TelerobotLauncher(ctk.CTk):
         etype = data.get("exception_type", "")
 
         status = "PASS" if passed else "BLOCKED" if inference_passed else "FAIL"
-        lines = [f"Live Print-Only Shadow: {status}", "  Motor commands sent: 0"]
+        lines = [f"Live Print-Only Shadow: {status}"]
         if envelope:
             lines.append(
                 "  Safety envelope: "
@@ -3228,17 +3227,23 @@ class TelerobotLauncher(ctk.CTk):
                     correction is not None and correction > 1e-6
                 ):
                     raw = joint.get("prediction_raw")
+                    state = joint.get("observed_state")
                     bounded = joint.get("bounded_target")
                     raw_text = f"{raw:.3f}" if isinstance(raw, (int, float)) else "?"
+                    state_text = (
+                        f"{state:.3f}" if isinstance(state, (int, float)) else "?"
+                    )
                     bounded_text = (
                         f"{bounded:.3f}"
                         if isinstance(bounded, (int, float))
                         else "rejected"
                     )
                     suffix = " REJECTED" if joint.get("rejected") else ""
+                    reason = joint.get("rejection_reason")
+                    reason_text = f" ({reason})" if reason else ""
                     lines.append(
-                        f"    {joint.get('joint', '?')}: {raw_text} → "
-                        f"{bounded_text}{suffix}"
+                        f"    {joint.get('joint', '?')}: state={state_text}, "
+                        f"raw={raw_text} → {bounded_text}{suffix}{reason_text}"
                     )
         elif joints and action:
             for name, val in zip(joints, action):

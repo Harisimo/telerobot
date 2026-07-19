@@ -37,6 +37,10 @@ class LauncherUsabilityTests(unittest.TestCase):
         audit = {
             "finite_failures": 0,
             "episodes_requiring_review": [3, 32],
+            "episodes": [
+                {"episode": 3, "flags": ["large_action_state_gap"]},
+                {"episode": 32, "flags": ["arm_boundary_heavy"]},
+            ],
         }
 
         summary = launcher_module.summarize_dataset_validation(quick, audit)
@@ -44,6 +48,8 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual(summary.count("Dataset Validation & Audit:"), 1)
         self.assertIn("Dataset Validation & Audit: PASS", summary)
         self.assertIn("Review flags: 3, 32", summary)
+        self.assertIn("Boundary-heavy episodes: 32", summary)
+        self.assertIn("Action/state-gap episodes: 3", summary)
 
     def _quick_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -305,6 +311,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.ckpt_path_var = Mock()
         app.ckpt_path_var.get.return_value = checkpoint
         app.log_ai = Mock()
+        app.ckpt_status_label = Mock()
         app._to_windows_path = Mock(side_effect=AssertionError("must not convert"))
         config = {
             "type": "diffusion",
@@ -324,6 +331,10 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._to_windows_path.assert_not_called()
         self.assertIn("Status: Valid", app.log_ai.call_args.args[0])
         self.assertNotIn("not found", app.log_ai.call_args.args[0].lower())
+        self.assertIn(
+            "Policy: diffusion",
+            app.ckpt_status_label.configure.call_args.kwargs["text"],
+        )
 
     def test_basic_checkpoint_validation_loads_details_automatically(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

@@ -112,6 +112,10 @@ def summarize_dataset_validation(quick_summary, audit_report):
     cameras = quick_summary.get("cameras", [])
     camera_names = ", ".join(camera.get("key", "?") for camera in cameras)
     flagged = audit_report.get("episodes_requiring_review", [])
+    flagged_by_reason = defaultdict(list)
+    for episode in audit_report.get("episodes", []):
+        for flag in episode.get("flags", []):
+            flagged_by_reason[flag].append(episode.get("episode"))
     finite_failures = audit_report.get("finite_failures", 0)
     passed = bool(quick_summary.get("passed")) and finite_failures == 0
     lines = [
@@ -131,6 +135,15 @@ def summarize_dataset_validation(quick_summary, audit_report):
             else "   Review flags: none"
         ),
     ]
+    for reason, label in (
+        ("arm_boundary_heavy", "Boundary-heavy episodes"),
+        ("large_action_state_gap", "Action/state-gap episodes"),
+    ):
+        episodes = flagged_by_reason.get(reason, [])
+        if episodes:
+            lines.append(
+                f"   {label}: {', '.join(str(value) for value in episodes)}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -2927,16 +2940,22 @@ class TelerobotLauncher(ctk.CTk):
         if state_dim is None:
             state_dim = "?"
 
-        self.log_ai(
-            f"Checkpoint Details (automatic): VALID\n"
+        camera_text = ", ".join(cameras) if cameras else "?"
+        details = (
             f"Checkpoint: {ckpt_name}\n"
             f"Policy: {policy_type}\n"
             f"Step: {step}\n"
             f"Action dim: {action_dim}\n"
             f"State dim: {state_dim}\n"
-            f"Cameras: {', '.join(cameras) if cameras else '?'}\n"
+            f"Cameras: {camera_text}\n"
             f"Status: Valid\n"
         )
+        self.ckpt_status_label.configure(
+            text="Checkpoint Details\n" + details.rstrip(),
+            text_color="#3a8e8e",
+            justify="left",
+        )
+        self.log_ai("Checkpoint Details (automatic): VALID\n" + details)
 
     def live_print_test(self):
         self._invalidate_gripper_safety_context()

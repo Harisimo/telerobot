@@ -49,6 +49,36 @@ class OfflineSaturationDiagnosticsTests(unittest.TestCase):
 
         self.assertEqual(len(report["events"]), sample_count)
 
+    def test_candidate_envelope_contains_small_overshoot_offline(self):
+        report = MODULE.build_safety_envelope_simulation(
+            ["joint_a.pos"],
+            raw_predictions=[[11.0]],
+            recorded_actions=[[10.0]],
+            observed_states=[[9.0]],
+            action_stats={"min": [0.0], "max": [10.0]},
+            locations=[{"dataset_index": 0}],
+        )
+
+        self.assertTrue(report["candidate_gate_passed"])
+        self.assertEqual(report["corrected_arm_coordinate_count"], 1)
+        self.assertEqual(report["rejected_arm_coordinate_count"], 0)
+        self.assertFalse(report["execution_authorized"])
+        self.assertEqual(report["events"][0]["corrected_target"], 10.0)
+
+    def test_candidate_envelope_rejects_excessive_correction(self):
+        report = MODULE.build_safety_envelope_simulation(
+            ["joint_a.pos"],
+            raw_predictions=[[20.0]],
+            recorded_actions=[[10.0]],
+            observed_states=[[9.0]],
+            action_stats={"min": [0.0], "max": [10.0]},
+            locations=[{"dataset_index": 0}],
+        )
+
+        self.assertFalse(report["candidate_gate_passed"])
+        self.assertEqual(report["rejected_arm_coordinate_count"], 1)
+        self.assertTrue(report["events"][0]["rejected"])
+
 
 if __name__ == "__main__":
     unittest.main()

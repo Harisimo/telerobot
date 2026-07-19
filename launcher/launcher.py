@@ -3843,6 +3843,7 @@ class TelerobotLauncher(ctk.CTk):
             avg_ms = round(data.get("avg_inference_time_s", 0) * 1000, 1)
             shape = data.get("output_shape", [])
             saturation = data.get("saturation", {})
+            envelope = data.get("safety_envelope_simulation", {})
             gate_passed = data.get("sampled_saturation_gate_passed", False)
 
             def _fmt(value):
@@ -3865,6 +3866,17 @@ class TelerobotLauncher(ctk.CTk):
                 f"Arm hard saturation hits: {saturation.get('arm_hard_saturation_hits', '?')}",
                 f"Arm near-boundary hits: {saturation.get('arm_near_boundary_hits', '?')}",
                 f"Arm outside-dataset hits: {saturation.get('arm_outside_dataset_hits', '?')}",
+                "Offline safety-envelope simulation: "
+                + (
+                    "PASS"
+                    if envelope.get("candidate_gate_passed", False)
+                    else "BLOCKED"
+                ),
+                "  Simulation only — execution remains blocked",
+                f"  Arm coordinates corrected: {envelope.get('corrected_arm_coordinate_count', '?')}",
+                f"  Arm coordinates rejected: {envelope.get('rejected_arm_coordinate_count', '?')}",
+                "  Maximum arm correction: "
+                + _fmt(envelope.get("absolute_arm_correction", {}).get("max")),
             ]
             for joint in saturation.get("joints", []):
                 boundary = joint.get("boundary", {})

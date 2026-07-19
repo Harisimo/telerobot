@@ -233,6 +233,131 @@ def build_saturation_diagnostics(
     }
 
 
+def build_safety_envelope_simulation(
+    joint_names,
+    raw_predictions,
+    recorded_actions,
+    observed_states,
+    action_stats,
+    locations,
+):
+    """Simulate conservative target bounds without authorizing execution."""
+    joints = []
+    events = []
+    corrected_arm_coordinates = 0
+    rejected_arm_coordinates = 0
+    corrected_arm_samples = set()
+    rejected_arm_samples = set()
+    arm_corrections = []
+    configuration_valid = True
+
+    for index, name in enumerate(joint_names):
+        predictions = _column(raw_predictions, index)
+        recorded = _column(recorded_actions, index)
+        states = _column(observed_states, index)
+        dataset_min = _stats_value(action_stats, "min", index)
+        dataset_max = _stats_value(action_stats, "max", index)
+        recorded_deltas = [
+            abs(action - state) for action, state in zip(recorded, states)
+        ]
+        delta_limit = percentile(recorded_deltas, 0.99)
+        joint_valid = bool(
+            dataset_min is not None
+            and dataset_max is not None
+            and dataset_min <= dataset_max
+            and delta_limit is not None
+            and math.isfinite(delta_limit)
+            and delta_limit >= 0.0
+        )
+        configuration_valid = configuration_valid and joint_valid
+        corrected_count = 0
+        rejected_count = 0
+        corrections = []
+
+        if joint_valid:
+            for sample_index, (prediction, state) in enumerate(
+                zip(predictions, states)
+            ):
+                finite = math.isfinite(prediction) and math.isfinite(state)
+                allowed_min = max(dataset_min, state - delta_limit)
+                allowed_max = min(dataset_max, state + delta_limit)
+                feasible = finite and allowed_min <= allowed_max
+                corrected = None
+                correction = None
+                rejected = not feasible
+                if feasible:
+                    corrected = min(max(prediction, allowed_min), allowed_max)
+                    correction = abs(prediction - corrected)
+                    corrected_count += int(correction > 1e-6)
+                    # A correction larger than the demonstrated p99 target gap
+                    # is not silently accepted by the candidate envelope.
+                    rejected = correction > delta_limit + 1e-6
+                    corrections.append(correction)
+
+                rejected_count += int(rejected)
+                if index < 5:
+                    if correction is not None and correction > 1e-6:
+                        corrected_arm_coordinates += 1
+                        corrected_arm_samples.add(sample_index)
+                        arm_corrections.append(correction)
+                    if rejected:
+                        rejected_arm_coordinates += 1
+                        rejected_arm_samples.add(sample_index)
+
+                if (rejected or (correction is not None and correction > 1e-6)) and len(events) < 250:
+                    location = (
+                        locations[sample_index]
+                        if sample_index < len(locations)
+                        else {}
+                    )
+                    events.append(
+                        {
+                            **location,
+                            "joint": name,
+                            "prediction_raw": prediction,
+                            "observed_state": state,
+                            "allowed_min": allowed_min,
+                            "allowed_max": allowed_max,
+                            "corrected_target": corrected,
+                            "correction": correction,
+                            "rejected": rejected,
+                        }
+                    )
+
+        joints.append(
+            {
+                "index": index,
+                "name": name,
+                "is_arm_joint": index < 5,
+                "configuration_valid": joint_valid,
+                "dataset_min": dataset_min,
+                "dataset_max": dataset_max,
+                "sampled_recorded_action_state_delta_q99": delta_limit,
+                "correction_reject_threshold": delta_limit,
+                "corrected_coordinate_count": corrected_count,
+                "rejected_coordinate_count": rejected_count,
+                "absolute_correction": summarize(corrections),
+            }
+        )
+
+    candidate_passed = configuration_valid and rejected_arm_coordinates == 0
+    return {
+        "simulation_only": True,
+        "hardware_accessed": False,
+        "execution_authorized": False,
+        "strategy": "dataset_range_and_sampled_recorded_delta_q99",
+        "configuration_valid": configuration_valid,
+        "candidate_gate_passed": candidate_passed,
+        "corrected_arm_coordinate_count": corrected_arm_coordinates,
+        "corrected_arm_sample_count": len(corrected_arm_samples),
+        "rejected_arm_coordinate_count": rejected_arm_coordinates,
+        "rejected_arm_sample_count": len(rejected_arm_samples),
+        "absolute_arm_correction": summarize(arm_corrections),
+        "joints": joints,
+        "events": events,
+    }
+
+
 def _tensor_vector(value):
     if value is None:
         return None
@@ -421,6 +546,14 @@ def main():
         locations,
         normalization_mode,
     )
+    safety_envelope = build_safety_envelope_simulation(
+        joint_names,
+        raw_predictions,
+        recorded_actions,
+        observed_states,
+        dataset_stats.get("action", {}),
+        locations,
+    )
     avg_time = sum(times_list) / len(times_list) if times_list else 0.0
     inference_passed = all_finite and not failure_details and len(raw_predictions) == sample_count
 
@@ -461,6 +594,7 @@ def main():
             "indices": indices,
         },
         "saturation": saturation,
+        "safety_envelope_simulation": safety_envelope,
     }
 
     print(
@@ -480,6 +614,13 @@ def main():
             f"recorded_delta_p99={recorded_delta.get('q99')}",
             flush=True,
         )
+    print(
+        "[diagnostic] safety_envelope_simulation="
+        + ("PASS" if safety_envelope["candidate_gate_passed"] else "BLOCKED")
+        + f" corrected_arm_coordinates={safety_envelope['corrected_arm_coordinate_count']}"
+        + f" rejected_arm_coordinates={safety_envelope['rejected_arm_coordinate_count']}",
+        flush=True,
+    )
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

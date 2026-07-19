@@ -24,6 +24,16 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_manual_step_proposal_has_a_practical_but_bounded_review_window(self):
+        prepared_at = 1000.0
+
+        self.assertTrue(
+            launcher_module.manual_step_proposal_is_fresh(prepared_at, now=1119.9)
+        )
+        self.assertFalse(
+            launcher_module.manual_step_proposal_is_fresh(prepared_at, now=1120.1)
+        )
+
     def test_combined_dataset_validation_has_one_result_header(self):
         quick = {
             "passed": True,

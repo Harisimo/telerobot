@@ -66,6 +66,13 @@ TRAINING_PRESETS = {
     "Full Training: 50,000 steps": 50_000,
     "Extended Training: 100,000 steps": 100_000,
 }
+MANUAL_STEP_PROPOSAL_TTL_SECONDS = 120.0
+
+
+def manual_step_proposal_is_fresh(prepared_at, now=None):
+    """Return whether a UI proposal is still recent enough to review."""
+    current = time.monotonic() if now is None else now
+    return current - prepared_at <= MANUAL_STEP_PROPOSAL_TTL_SECONDS
 
 
 def summarize_motion_audit(report):
@@ -266,7 +273,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_checkpoint_path_changed(self, *_args):
         """Invalidate motion context and inspect a settled checkpoint path."""
-        self._stop_manual_step_session()
+        self._stop_manual_step_session(announce=False)
         self._invalidate_gripper_safety_context()
         self._ckpt_valid = False
         pending = getattr(self, "_checkpoint_inspection_after_id", None)
@@ -295,7 +302,7 @@ class TelerobotLauncher(ctk.CTk):
         self.inspect_checkpoint_basic()
 
     def _on_policy_runtime_context_changed(self, *_args):
-        self._stop_manual_step_session()
+        self._stop_manual_step_session(announce=False)
         self._invalidate_gripper_safety_context()
 
     def _clear_action_secret(self):
@@ -3924,10 +3931,13 @@ class TelerobotLauncher(ctk.CTk):
             return
         if self._supervised_step_executing:
             return
-        if time.monotonic() - prepared["prepared_at"] > 30.0:
+        if not manual_step_proposal_is_fresh(prepared["prepared_at"]):
             self._supervised_step_prepared = None
-            self.log_ai("Supervised Step: proposal expired - run Live Print-Only again.\n")
+            self.log_ai(
+                "Manual Step: proposal expired; refreshing from current state...\n"
+            )
             self.update_ai_button_states()
+            self.after(0, self.supervised_single_step)
             return
         if prepared["context"] != self._current_gripper_safety_context():
             self._supervised_step_prepared = None
@@ -3977,10 +3987,13 @@ class TelerobotLauncher(ctk.CTk):
             self._supervised_step_prepared = None
             if confirmed is None or self._supervised_step_executing:
                 return
-            if time.monotonic() - confirmed["prepared_at"] > 30.0:
+            if not manual_step_proposal_is_fresh(confirmed["prepared_at"]):
                 dialog.destroy()
-                self.log_ai("Supervised Step: confirmation expired - prepare again.\n")
+                self.log_ai(
+                    "Manual Step: confirmation expired; refreshing from current state...\n"
+                )
                 self.update_ai_button_states()
+                self.after(0, self.supervised_single_step)
                 return
             if confirmed["context"] != self._current_gripper_safety_context():
                 dialog.destroy()
@@ -4953,7 +4966,7 @@ class TelerobotLauncher(ctk.CTk):
             step is not None
             and not getattr(self, "_supervised_step_executing", False)
             and step.get("context") == self._current_gripper_safety_context()
-            and time.monotonic() - step.get("prepared_at", 0) <= 30.0
+            and manual_step_proposal_is_fresh(step.get("prepared_at", 0))
             and backend_ok
         )
         session_loading = (

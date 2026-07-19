@@ -32,10 +32,24 @@ GRIPPER_REQUEST_KEYS = {
     "signature",
 }
 GRIPPER_COMPLETION_KEYS = {"type", "request_id", "signature"}
+SUPERVISED_STEP_REQUEST_KEYS = {
+    "type",
+    "request_id",
+    "issued_at",
+    "target_action",
+    "prepared_state",
+    "signature",
+}
+SUPERVISED_STEP_COMPLETION_KEYS = {"type", "request_id", "signature"}
 GRIPPER_REQUEST_TTL_SECONDS = 30.0
 GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 MAX_PREPARED_STATE_CHANGE = 1.0
 MAX_GRIPPER_DELTA = 10.0
+MAX_SUPERVISED_ARM_DELTA = 1.0
+MAX_SUPERVISED_GRIPPER_DELTA = 2.0
+SUPERVISED_STEP_MIN_VERIFY_DELAY_SECONDS = 0.4
+MAX_SUPERVISED_AFTER_ARM_MOVEMENT = 1.5
+MAX_SUPERVISED_AFTER_GRIPPER_MOVEMENT = 2.5
 REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -50,6 +64,25 @@ def create_gripper_signature(
             "issued_at": issued_at,
             "prepared_state": prepared_state,
             "request_id": request_id,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
+
+
+def create_supervised_step_signature(
+    secret, request_id, issued_at, target_action, prepared_state
+):
+    """Bind one supervised request to its exact six targets and before-state."""
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = json.dumps(
+        {
+            "issued_at": issued_at,
+            "prepared_state": prepared_state,
+            "request_id": request_id,
+            "target_action": target_action,
         },
         allow_nan=False,
         separators=(",", ":"),
@@ -111,8 +144,10 @@ class WebSocketServer:
         ):
             raise ValueError("action_secret must contain at least 32 bytes")
         self._used_gripper_requests = {}
+        self._used_supervised_step_requests = {}
         self._robot_action_lock = action_lock or threading.RLock()
         self._active_gripper_request = None
+        self._active_supervised_step_request = None
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -193,11 +228,289 @@ class WebSocketServer:
         ) > active["expires_at"]:
             self._active_gripper_request = None
 
+    def _expire_supervised_step_interlock_locked(self, now=None):
+        active = self._active_supervised_step_request
+        if active is not None and (
+            self._clock() if now is None else now
+        ) > active["expires_at"]:
+            self._active_supervised_step_request = None
+
     def is_gripper_interlock_active(self):
         """Return whether VR/reset motor dispatch must remain paused."""
         with self._robot_action_lock:
             self._expire_gripper_interlock_locked()
-            return self._active_gripper_request is not None
+            self._expire_supervised_step_interlock_locked()
+            return (
+                self._active_gripper_request is not None
+                or self._active_supervised_step_request is not None
+            )
+
+    @staticmethod
+    def _supervised_step_error(code, message, request_id=None):
+        response = {
+            "type": "error",
+            "code": code,
+            "message": message,
+            "motor_commands_sent": 0,
+        }
+        if request_id is not None:
+            response["request_id"] = request_id
+        return response
+
+    @staticmethod
+    def _finite_target_action(value):
+        if not isinstance(value, dict) or set(value) != set(JOINT_ORDER):
+            return None
+        result = {}
+        for key in JOINT_ORDER:
+            item = value.get(key)
+            if (
+                isinstance(item, bool)
+                or not isinstance(item, (int, float))
+                or not math.isfinite(float(item))
+            ):
+                return None
+            result[key] = float(item)
+        return result
+
+    def _complete_supervised_step_request(self, data):
+        if not self._action_secret:
+            return self._supervised_step_error(
+                "supervised_step_protocol_disabled",
+                "The supervised single-step protocol is not enabled",
+            )
+        if set(data) != SUPERVISED_STEP_COMPLETION_KEYS:
+            return self._supervised_step_error(
+                "invalid_supervised_step_completion",
+                "The completion has missing or unexpected fields",
+            )
+        request_id = data.get("request_id")
+        signature = data.get("signature")
+        if not isinstance(request_id, str) or not REQUEST_ID_PATTERN.fullmatch(
+            request_id
+        ):
+            return self._supervised_step_error(
+                "invalid_supervised_step_completion", "Invalid request ID"
+            )
+        if not isinstance(signature, str):
+            return self._supervised_step_error(
+                "invalid_supervised_step_completion",
+                "Invalid completion signature",
+                request_id,
+            )
+
+        with self._robot_action_lock:
+            self._expire_supervised_step_interlock_locked()
+            active = self._active_supervised_step_request
+            if (
+                active is None
+                or active["request_id"] != request_id
+                or not hmac.compare_digest(active["signature"], signature)
+            ):
+                return self._supervised_step_error(
+                    "supervised_step_interlock_mismatch",
+                    "No matching active supervised-step interlock",
+                    request_id,
+                )
+            if self._clock() - active["sent_at"] < SUPERVISED_STEP_MIN_VERIFY_DELAY_SECONDS:
+                return self._supervised_step_error(
+                    "supervised_step_verification_too_early",
+                    "After-state verification was requested too early",
+                    request_id,
+                )
+            try:
+                after_state = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                after_state = None
+            if after_state is None:
+                return self._supervised_step_error(
+                    "after_state_unavailable",
+                    "A complete fresh after-state could not be read",
+                    request_id,
+                )
+            for index, value in enumerate(after_state):
+                limit = (
+                    MAX_SUPERVISED_AFTER_ARM_MOVEMENT
+                    if index < 5
+                    else MAX_SUPERVISED_AFTER_GRIPPER_MOVEMENT
+                )
+                if abs(value - active["prepared_state"][index]) > limit + 1e-6:
+                    return self._supervised_step_error(
+                        "after_state_movement_exceeded",
+                        f"After-state movement for {JOINT_ORDER[index]} exceeded the limit",
+                        request_id,
+                    )
+            self._active_supervised_step_request = None
+            return {
+                "type": "supervised_step_completed",
+                "status": "ok",
+                "request_id": request_id,
+                "after_state": after_state,
+                "motor_commands_sent": 1,
+            }
+
+    def _execute_supervised_step_request(self, data):
+        if not self._action_secret:
+            return self._supervised_step_error(
+                "supervised_step_protocol_disabled",
+                "The supervised single-step protocol is not enabled",
+            )
+        if set(data) != SUPERVISED_STEP_REQUEST_KEYS:
+            return self._supervised_step_error(
+                "invalid_supervised_step_request",
+                "The request has missing or unexpected fields",
+            )
+        request_id = data.get("request_id")
+        if not isinstance(request_id, str) or not REQUEST_ID_PATTERN.fullmatch(
+            request_id
+        ):
+            return self._supervised_step_error(
+                "invalid_supervised_step_request", "Invalid request ID"
+            )
+        issued_at = data.get("issued_at")
+        if (
+            isinstance(issued_at, bool)
+            or not isinstance(issued_at, (int, float))
+            or not math.isfinite(float(issued_at))
+        ):
+            return self._supervised_step_error(
+                "invalid_supervised_step_request",
+                "Request timestamp must be finite",
+                request_id,
+            )
+        issued_at = float(issued_at)
+        prepared_state = self._finite_state(data.get("prepared_state"))
+        target_action = self._finite_target_action(data.get("target_action"))
+        if prepared_state is None or target_action is None:
+            return self._supervised_step_error(
+                "invalid_supervised_step_request",
+                "Request must contain six finite .pos targets and before-state values",
+                request_id,
+            )
+        try:
+            expected_signature = create_supervised_step_signature(
+                self._action_secret,
+                request_id,
+                issued_at,
+                target_action,
+                prepared_state,
+            )
+        except (TypeError, ValueError):
+            return self._supervised_step_error(
+                "invalid_supervised_step_request",
+                "Request could not be signed",
+                request_id,
+            )
+        signature = data.get("signature")
+        if not isinstance(signature, str) or not hmac.compare_digest(
+            signature, expected_signature
+        ):
+            return self._supervised_step_error(
+                "supervised_step_authorization_failed",
+                "Supervised-step authorization failed",
+                request_id,
+            )
+
+        now = self._clock()
+        age = now - issued_at
+        if (
+            age < -GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS
+            or age > GRIPPER_REQUEST_TTL_SECONDS
+        ):
+            return self._supervised_step_error(
+                "supervised_step_request_expired",
+                "The confirmed supervised step has expired",
+                request_id,
+            )
+
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked(now)
+            self._expire_supervised_step_interlock_locked(now)
+            oldest_allowed = now - GRIPPER_REQUEST_TTL_SECONDS
+            self._used_supervised_step_requests = {
+                key: timestamp
+                for key, timestamp in self._used_supervised_step_requests.items()
+                if timestamp >= oldest_allowed
+            }
+            if request_id in self._used_supervised_step_requests:
+                return self._supervised_step_error(
+                    "supervised_step_request_replayed",
+                    "This supervised step has already been consumed",
+                    request_id,
+                )
+            if (
+                self._active_gripper_request is not None
+                or self._active_supervised_step_request is not None
+            ):
+                return self._supervised_step_error(
+                    "motor_interlock_active",
+                    "Another one-shot command awaits after-state verification",
+                    request_id,
+                )
+            if self.robot is None:
+                return self._supervised_step_error(
+                    "robot_not_connected", "Robot not connected", request_id
+                )
+            try:
+                fresh_state = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                fresh_state = None
+            if fresh_state is None:
+                return self._supervised_step_error(
+                    "fresh_state_unavailable",
+                    "A complete fresh robot state could not be read",
+                    request_id,
+                )
+            if max(
+                abs(fresh - prepared)
+                for fresh, prepared in zip(fresh_state, prepared_state)
+            ) > MAX_PREPARED_STATE_CHANGE:
+                return self._supervised_step_error(
+                    "prepared_state_stale",
+                    "Robot state changed after confirmation; prepare again",
+                    request_id,
+                )
+            for index, key in enumerate(JOINT_ORDER):
+                limit = (
+                    MAX_SUPERVISED_ARM_DELTA
+                    if index < 5
+                    else MAX_SUPERVISED_GRIPPER_DELTA
+                )
+                target = target_action[key]
+                if (
+                    abs(target - prepared_state[index]) > limit + 1e-6
+                    or abs(target - fresh_state[index]) > limit + 1e-6
+                ):
+                    return self._supervised_step_error(
+                        "supervised_step_delta_exceeded",
+                        f"Target for {key} exceeds the backend single-step cap",
+                        request_id,
+                    )
+
+            self._used_supervised_step_requests[request_id] = now
+            self._active_supervised_step_request = {
+                "request_id": request_id,
+                "signature": signature,
+                "sent_at": now,
+                "expires_at": now + GRIPPER_REQUEST_TTL_SECONDS,
+                "prepared_state": prepared_state,
+            }
+            try:
+                self.robot.send_action(target_action)
+            except Exception:
+                return {
+                    "type": "error",
+                    "code": "supervised_step_result_unknown",
+                    "message": "The motor result is unknown; do not retry this request",
+                    "request_id": request_id,
+                    "motor_commands_sent": "unknown",
+                }
+        return {
+            "type": "supervised_step_sent",
+            "status": "ok",
+            "request_id": request_id,
+            "motor_commands_sent": 1,
+        }
 
     def _complete_gripper_request(self, data):
         if not self._action_secret:
@@ -342,6 +655,7 @@ class WebSocketServer:
 
         with self._robot_action_lock:
             self._expire_gripper_interlock_locked(now)
+            self._expire_supervised_step_interlock_locked(now)
             oldest_allowed = now - GRIPPER_REQUEST_TTL_SECONDS
             self._used_gripper_requests = {
                 key: timestamp
@@ -354,10 +668,13 @@ class WebSocketServer:
                     "This gripper request has already been consumed",
                     request_id,
                 )
-            if self._active_gripper_request is not None:
+            if (
+                self._active_gripper_request is not None
+                or self._active_supervised_step_request is not None
+            ):
                 return self._gripper_error(
                     "gripper_interlock_active",
-                    "Another gripper command is awaiting after-state verification",
+                    "Another one-shot command is awaiting after-state verification",
                     request_id,
                 )
             if self.robot is None:
@@ -522,6 +839,24 @@ class WebSocketServer:
                 ):
                     await websocket.send(
                         json.dumps(self._complete_gripper_request(data))
+                    )
+                    continue
+
+                if (
+                    isinstance(data, dict)
+                    and data.get("type") == "send_supervised_step"
+                ):
+                    await websocket.send(
+                        json.dumps(self._execute_supervised_step_request(data))
+                    )
+                    continue
+
+                if (
+                    isinstance(data, dict)
+                    and data.get("type") == "complete_supervised_step"
+                ):
+                    await websocket.send(
+                        json.dumps(self._complete_supervised_step_request(data))
                     )
                     continue
 

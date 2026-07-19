@@ -7,8 +7,10 @@ fail closed whenever command authorization or process state is uncertain.
 
 - Never access robot hardware or send motor commands unless the user explicitly
   requests a supervised hardware test.
-- Full-arm AI policy execution remains blocked. Do not add autonomous rollout,
-  continuous inference, or execution of a complete policy action.
+- Autonomous or continuous full-arm AI policy execution remains blocked. The
+  only permitted full-arm path is one explicitly confirmed supervised step,
+  capped to 1 degree per arm joint and 2 gripper units, signed, expiring,
+  single-use, fresh-state checked, interlocked, and after-state verified.
 - Gripper-Only execution must remain exactly one explicitly confirmed, clamped
   command. It must contain exactly six `.pos` keys, hold all five arm joints at
   freshly read positions, and preserve finite-value, drift, acknowledgement,
@@ -77,6 +79,9 @@ fail closed whenever command authorization or process state is uncertain.
 - Unauthorized WebSocket motor actions are blocked.
 - Gripper authorization is signed, expiring, non-replayable, context-bound, and
   acknowledged with after-state drift checks.
+- Supervised full-arm execution is limited to one freshly prepared, explicitly
+  confirmed command; arbitrary `send_action` and autonomous rollout remain
+  blocked.
 - Saved checkpoint preprocessors/postprocessors are used for inference.
 - E-STOP kills the backend before bounded helper cleanup.
 - Training cancellation and helper launch/termination are synchronized.

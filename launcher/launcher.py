@@ -195,6 +195,8 @@ class TelerobotLauncher(ctk.CTk):
         self._live_print_passed = False
         self._live_print_context = None
         self._gripper_prepared = None  # {"action": {...}, "data": {...}}
+        self._supervised_step_prepared = None
+        self._supervised_step_executing = False
         self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
@@ -248,9 +250,13 @@ class TelerobotLauncher(ctk.CTk):
             self._live_print_passed = False
             self._live_print_context = None
             self._gripper_prepared = None
+            self._supervised_step_prepared = None
         button = getattr(self, "btn_gripper_only", None)
         if button is not None:
             button.configure(state="disabled")
+        step_button = getattr(self, "btn_supervised_step", None)
+        if step_button is not None:
+            step_button.configure(state="disabled")
 
     def _on_checkpoint_path_changed(self, *_args):
         """Invalidate motion context and inspect a settled checkpoint path."""
@@ -352,6 +358,66 @@ class TelerobotLauncher(ctk.CTk):
         ).hexdigest()
         return {
             "type": "send_gripper_action",
+            **signed_payload,
+            "signature": signature,
+        }
+
+    def _create_signed_supervised_step_request(self, prepared):
+        """Bind one request to the exact proposal shown in the confirmation."""
+        if not self._action_secret or not self._backend_session_id:
+            raise RuntimeError("Backend action authorization is not active")
+        action = prepared.get("action")
+        data = prepared.get("data", {})
+        joints = data.get("joints")
+        if (
+            not isinstance(action, dict)
+            or list(action) != list(GRIPPER_JOINT_ORDER)
+            or not isinstance(joints, list)
+            or len(joints) != 6
+        ):
+            raise ValueError("Prepared step must contain six ordered .pos targets")
+        prepared_state = []
+        target_action = {}
+        for index, key in enumerate(GRIPPER_JOINT_ORDER):
+            joint = joints[index]
+            if joint.get("joint") != key:
+                raise ValueError("Prepared step joint order does not match")
+            state = joint.get("observed_state")
+            target = joint.get("final_target")
+            action_target = action.get(key)
+            values = (state, target, action_target)
+            if any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                for value in values
+            ) or float(target) != float(action_target):
+                raise ValueError("Prepared step contains invalid or mismatched values")
+            limit = 1.0 if index < 5 else 2.0
+            if abs(float(target) - float(state)) > limit + 1e-6:
+                raise ValueError("Prepared step exceeds the launcher safety cap")
+            prepared_state.append(float(state))
+            target_action[key] = float(target)
+
+        request_id = secrets.token_hex(16)
+        issued_at = time.time()
+        signed_payload = {
+            "issued_at": issued_at,
+            "prepared_state": prepared_state,
+            "request_id": request_id,
+            "target_action": target_action,
+        }
+        canonical = json.dumps(
+            signed_payload,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        signature = hmac.new(
+            self._action_secret.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+        return {
+            "type": "send_supervised_step",
             **signed_payload,
             "signature": signature,
         }
@@ -1399,6 +1465,14 @@ class TelerobotLauncher(ctk.CTk):
             command=self.gripper_only_test,
         )
         self.btn_gripper_only.pack(side="left", padx=2)
+        self.btn_supervised_step = ctk.CTkButton(
+            pr,
+            text="Supervised Single Step",
+            fg_color="#9b3d19",
+            state="disabled",
+            command=self.supervised_single_step,
+        )
+        self.btn_supervised_step.pack(side="left", padx=2)
 
         ctk.CTkLabel(
             right,
@@ -1409,6 +1483,12 @@ class TelerobotLauncher(ctk.CTk):
         ctk.CTkLabel(
             right,
             text="Gripper-Only sends one clamped command. Arm joints held.",
+            font=("", 10),
+            text_color="gray",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            right,
+            text="Supervised Single Step requires a fresh proposal and confirmation.",
             font=("", 10),
             text_color="gray",
         ).pack(anchor="w")
@@ -3311,12 +3391,247 @@ class TelerobotLauncher(ctk.CTk):
         if passed and live_context == self._current_gripper_safety_context():
             self._live_print_passed = True
             self._live_print_context = live_context
+            if preparation.get("ready") and isinstance(
+                preparation.get("command"), dict
+            ):
+                self._supervised_step_prepared = {
+                    "action": dict(preparation["command"]),
+                    "data": preparation,
+                    "context": live_context,
+                    "prepared_at": time.monotonic(),
+                }
+            else:
+                self._supervised_step_prepared = None
         else:
             self._invalidate_gripper_safety_context()
         self.btn_live_print.configure(state="normal")
         self.update_ai_button_states()
 
+    def supervised_single_step(self):
+        """Show a Cancel-default confirmation for one prepared six-joint step."""
+        prepared = self._supervised_step_prepared
+        if prepared is None:
+            self.log_ai("Supervised Step: run Live Print-Only again first.\n")
+            return
+        if self._supervised_step_executing:
+            return
+        if time.monotonic() - prepared["prepared_at"] > 30.0:
+            self._supervised_step_prepared = None
+            self.log_ai("Supervised Step: proposal expired - run Live Print-Only again.\n")
+            self.update_ai_button_states()
+            return
+        if prepared["context"] != self._current_gripper_safety_context():
+            self._supervised_step_prepared = None
+            self.log_ai("Supervised Step: context changed - prepare again.\n")
+            self.update_ai_button_states()
+            return
+
+        lines = [
+            "SUPERVISED SINGLE STEP — CONFIRMATION REQUIRED",
+            "",
+            "This will move all six motors with exactly ONE command.",
+            "Arm joints are capped to 1.0°; gripper is capped to 2.0 units.",
+            "VR/reset motor dispatch pauses through after-state verification.",
+            "No retry and no autonomous or continuous rollout will run.",
+            "",
+            "Current → confirmed target (delta):",
+        ]
+        for joint in prepared["data"].get("joints", []):
+            lines.append(
+                f"  {joint['joint']}: {joint['observed_state']:.4f} → "
+                f"{joint['final_target']:.4f} ({joint['final_delta']:+.4f})"
+            )
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Supervised Single-Step Confirmation")
+        dialog.geometry("620x520")
+        dialog.transient(self)
+        dialog.grab_set()
+        self.btn_gripper_only.configure(state="disabled")
+        self.btn_live_print.configure(state="disabled")
+        textbox = ctk.CTkTextbox(dialog, width=580, height=395, font=("Consolas", 11))
+        textbox.pack(padx=20, pady=(20, 10))
+        textbox.insert("1.0", "\n".join(lines))
+        textbox.configure(state="disabled")
+        btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        btn_frame.pack(fill="x", padx=20, pady=(0, 20))
+
+        def on_cancel():
+            self._supervised_step_prepared = None
+            dialog.destroy()
+            self.log_ai("Supervised Step: cancelled — 0 commands sent\n")
+            self.update_ai_button_states()
+
+        def on_send():
+            confirmed = self._supervised_step_prepared
+            self._supervised_step_prepared = None
+            if confirmed is None or self._supervised_step_executing:
+                return
+            if time.monotonic() - confirmed["prepared_at"] > 30.0:
+                dialog.destroy()
+                self.log_ai("Supervised Step: confirmation expired - prepare again.\n")
+                self.update_ai_button_states()
+                return
+            if confirmed["context"] != self._current_gripper_safety_context():
+                dialog.destroy()
+                self.log_ai("Supervised Step: context changed - prepare again.\n")
+                self.update_ai_button_states()
+                return
+            self._supervised_step_executing = True
+            send_btn.configure(state="disabled")
+            dialog.destroy()
+            self.btn_supervised_step.configure(state="disabled")
+            self._update_training_progress_display("Supervised Step: sending...")
+            threading.Thread(
+                target=self._execute_supervised_step_command,
+                args=(confirmed,),
+                daemon=True,
+            ).start()
+
+        cancel_btn = ctk.CTkButton(btn_frame, text="Cancel", command=on_cancel)
+        cancel_btn.pack(side="left", padx=(0, 10))
+        cancel_btn.focus_set()
+        send_btn = ctk.CTkButton(
+            btn_frame,
+            text="Send Exactly One Command",
+            fg_color="#9b3d19",
+            hover_color="#712b12",
+            command=on_send,
+        )
+        send_btn.pack(side="left")
+        dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+
+    def _execute_supervised_step_command(self, prepared):
+        """Dispatch one signed request, then verify its exact acknowledgement."""
+        try:
+            if prepared["context"] != self._current_gripper_safety_context():
+                raise RuntimeError("Policy or backend context changed before execution")
+            project_root = Path(__file__).resolve().parent.parent
+            wsl_script = self._to_wsl_path(
+                str(project_root / "scripts" / "_send_supervised_step.py")
+            )
+            request_json = json.dumps(
+                self._create_signed_supervised_step_request(prepared),
+                allow_nan=False,
+            )
+            proc = subprocess.Popen(
+                ["wsl.exe", "/home/pavlo/telerobot-venv/bin/python", "-u", wsl_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_ai_process("supervised step execution", proc)
+            with self._ai_process_lock:
+                dispatch_allowed = (
+                    not self._shutdown_in_progress
+                    and prepared["context"] == self._current_gripper_safety_context()
+                )
+                if dispatch_allowed:
+                    proc.stdin.write(request_json)
+                    proc.stdin.close()
+            if not dispatch_allowed:
+                self._terminate_process_tree(proc)
+                self._unregister_ai_process(proc)
+                raise RuntimeError("Context changed before command dispatch")
+
+            def progress(line):
+                stripped = line.strip()
+                if stripped.startswith("[progress]"):
+                    message = stripped.replace("[progress] ", "")
+                    self.after(
+                        0,
+                        lambda m=message: self._update_training_progress_display(m),
+                    )
+
+            full, _stderr = self._collect_ai_process_output(proc, 30, progress)
+            start = full.find("__SUPERVISED_STEP_JSON_START__")
+            end = full.find("__SUPERVISED_STEP_JSON_END__")
+            if start == -1 or end == -1:
+                raise RuntimeError("No execution result; command status is unknown")
+            result = json.loads(
+                full[start + len("__SUPERVISED_STEP_JSON_START__") : end]
+            )
+            commands_sent = result.get("motor_commands_sent", "unknown")
+            if not result.get("passed"):
+                error = result.get("error", "unknown execution failure")
+                self.after(
+                    0,
+                    lambda e=error, c=commands_sent: self.log_ai(
+                        f"Supervised Step: FAIL — commands sent: {c}\nError: {e}\n"
+                    ),
+                )
+                return
+            if proc.returncode != 0 or commands_sent != 1:
+                raise RuntimeError("Execution result and process status disagree")
+
+            after = result.get("after_state")
+            joints = prepared["data"].get("joints", [])
+            if (
+                not isinstance(after, list)
+                or len(after) != 6
+                or len(joints) != 6
+                or not all(
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(float(value))
+                    for value in after
+                )
+            ):
+                raise RuntimeError("Verified after-state is incomplete or invalid")
+            rows = []
+            safe = True
+            for index, (key, joint) in enumerate(zip(GRIPPER_JOINT_ORDER, joints)):
+                before = float(joint["observed_state"])
+                target = float(joint["final_target"])
+                actual = float(after[index])
+                moved = actual - before
+                error = actual - target
+                movement_limit = 1.5 if index < 5 else 2.5
+                tracking_limit = 1.5 if index < 5 else 3.0
+                safe = safe and abs(moved) <= movement_limit and abs(error) <= tracking_limit
+                rows.append(
+                    f"  {key}: before={before:.4f}, target={target:.4f}, "
+                    f"after={actual:.4f}, moved={moved:+.4f}, error={error:+.4f}"
+                )
+            self.after(
+                0,
+                lambda r=rows, p=safe: self.log_ai(
+                    f"Supervised Step: {'PASS' if p else 'FAIL'}\n"
+                    + "\n".join(r)
+                    + "\n  Commands sent: exactly 1\n"
+                ),
+            )
+            self.after(
+                0,
+                lambda p=safe: self._update_training_progress_display(
+                    f"Supervised Step: {'PASS' if p else 'FAIL'} — 1 command"
+                ),
+            )
+        except subprocess.TimeoutExpired:
+            self.after(
+                0,
+                lambda: self.log_ai(
+                    "Supervised Step: timed out — command status unknown; do not retry\n"
+                ),
+            )
+        except Exception as exc:
+            self.after(
+                0,
+                lambda e=str(exc): self.log_ai(f"Supervised Step: error — {e}\n"),
+            )
+        finally:
+            self._supervised_step_executing = False
+            self._supervised_step_prepared = None
+            self.after(0, self._invalidate_gripper_safety_context)
+            self.after(0, self.update_ai_button_states)
+
     def gripper_only_test(self):
+        self._supervised_step_prepared = None
+        self.btn_supervised_step.configure(state="disabled")
         current_context = self._current_gripper_safety_context()
         if (
             not getattr(self, "_live_print_passed", False)
@@ -4118,6 +4433,19 @@ class TelerobotLauncher(ctk.CTk):
             and self.server_process.poll() is None
         )
         self.btn_gripper_only.configure(state="normal" if gripper_ok else "disabled")
+        step = getattr(self, "_supervised_step_prepared", None)
+        step_ok = (
+            step is not None
+            and not getattr(self, "_supervised_step_executing", False)
+            and step.get("context") == self._current_gripper_safety_context()
+            and time.monotonic() - step.get("prepared_at", 0) <= 30.0
+            and self._backend_session_id is not None
+            and self.server_process is not None
+            and self.server_process.poll() is None
+        )
+        self.btn_supervised_step.configure(
+            state="normal" if step_ok else "disabled"
+        )
 
         # Offline diagnostics button
         if hasattr(self, "btn_test_offline"):

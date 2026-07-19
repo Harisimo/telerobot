@@ -82,6 +82,54 @@ class LauncherGripperSafetyTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate(invalid)
 
+    def _prepared_step(self):
+        state = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        targets = [1.5, 1.5, 3.25, 4.0, 4.25, 7.5]
+        action = dict(zip(launcher_module.GRIPPER_JOINT_ORDER, targets))
+        return {
+            "action": action,
+            "data": {
+                "joints": [
+                    {
+                        "joint": key,
+                        "observed_state": state[index],
+                        "final_target": targets[index],
+                    }
+                    for index, key in enumerate(launcher_module.GRIPPER_JOINT_ORDER)
+                ]
+            },
+        }
+
+    def test_supervised_step_signature_matches_backend_verifier(self):
+        launcher = self._launcher()
+        with patch.object(launcher_module.secrets, "token_hex", return_value="b" * 32):
+            with patch.object(launcher_module.time, "time", return_value=1234.5):
+                request = launcher._create_signed_supervised_step_request(
+                    self._prepared_step()
+                )
+
+        expected = websocket_server.create_supervised_step_signature(
+            launcher._action_secret,
+            request["request_id"],
+            request["issued_at"],
+            request["target_action"],
+            request["prepared_state"],
+        )
+        self.assertEqual(request["signature"], expected)
+        self.assertEqual(request["type"], "send_supervised_step")
+
+    def test_launcher_rejects_tampered_or_over_limit_supervised_step(self):
+        tampered = self._prepared_step()
+        tampered["action"]["shoulder_pan.pos"] += 0.1
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            self._launcher()._create_signed_supervised_step_request(tampered)
+
+        too_large = self._prepared_step()
+        too_large["data"]["joints"][0]["final_target"] = 2.01
+        too_large["action"]["shoulder_pan.pos"] = 2.01
+        with self.assertRaisesRegex(ValueError, "safety cap"):
+            self._launcher()._create_signed_supervised_step_request(too_large)
+
 
 if __name__ == "__main__":
     unittest.main()

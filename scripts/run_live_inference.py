@@ -291,6 +291,86 @@ def run_one_inference(runtime, reset_policy=True):
     }
 
 
+def summarize_action_chunk(results):
+    """Summarize a zero-motion sequence of policy actions."""
+    if not results:
+        return {"passed": False, "error": "No preview actions were produced"}
+    joint_rows = []
+    first_actionable_step = None
+    corrected = 0
+    rejected = 0
+    for index, joint_name in enumerate(JOINT_ORDER):
+        raw_values = []
+        bounded_values = []
+        safe_deltas = []
+        joint_first_actionable = None
+        for step, result in enumerate(results, start=1):
+            envelope = result["safety_envelope"]
+            joint = envelope["joints"][index]
+            raw = float(joint["prediction_raw"])
+            bounded = joint.get("bounded_target")
+            state = float(joint["observed_state"])
+            raw_values.append(raw)
+            if bounded is not None:
+                bounded = float(bounded)
+                bounded_values.append(bounded)
+                safe_deltas.append(abs(bounded - state))
+                threshold = 1.0 if index < 5 else 2.0
+                if (
+                    joint_first_actionable is None
+                    and abs(bounded - state) >= threshold - 1e-6
+                ):
+                    joint_first_actionable = step
+                    first_actionable_step = (
+                        step
+                        if first_actionable_step is None
+                        else min(first_actionable_step, step)
+                    )
+        max_safe_delta = max(safe_deltas, default=None)
+        joint_rows.append(
+            {
+                "joint": joint_name,
+                "raw_min": min(raw_values),
+                "raw_max": max(raw_values),
+                "bounded_min": min(bounded_values) if bounded_values else None,
+                "bounded_max": max(bounded_values) if bounded_values else None,
+                "max_safe_delta_from_state": max_safe_delta,
+                "first_actionable_step": joint_first_actionable,
+            }
+        )
+    for result in results:
+        envelope = result["safety_envelope"]
+        corrected += int(envelope.get("corrected_coordinate_count", 0))
+        rejected += int(envelope.get("rejected_coordinate_count", 0))
+    return {
+        "passed": True,
+        "preview_only": True,
+        "steps": len(results),
+        "first_actionable_step": first_actionable_step,
+        "corrected_coordinates": corrected,
+        "rejected_coordinates": rejected,
+        "joints": joint_rows,
+        "motor_commands_sent": 0,
+    }
+
+
+def run_action_chunk_preview(runtime, steps):
+    """Advance a policy action chunk without creating any motor request."""
+    results = []
+    for index in range(steps):
+        print(f"[progress] Previewing action {index + 1}/{steps}...", flush=True)
+        result = run_one_inference(runtime, reset_policy=index == 0)
+        if not result.get("inference_passed"):
+            return {
+                "passed": False,
+                "error": result.get("error", "Action preview inference failed"),
+                "steps": len(results),
+                "motor_commands_sent": 0,
+            }
+        results.append(result)
+    return summarize_action_chunk(results)
+
+
 def run_persistent_session(infer_once, input_stream=None):
     input_stream = sys.stdin if input_stream is None else input_stream
     print("__MANUAL_STEP_SESSION_READY__", flush=True)
@@ -330,6 +410,7 @@ def main():
         choices=["direct_wsl", "windows_bridge"],
     )
     parser.add_argument("--persistent", action="store_true")
+    parser.add_argument("--preview-steps", type=int, default=0)
     args = parser.parse_args()
     try:
         print(f"[progress] Camera mode: {args.camera_mode}", flush=True)
@@ -346,6 +427,15 @@ def main():
             )
         )
         return
+    if args.preview_steps:
+        if not 1 <= args.preview_steps <= 120:
+            emit_live_result(
+                {"passed": False, "error": "Preview steps must be between 1 and 120"}
+            )
+            raise SystemExit(1)
+        result = run_action_chunk_preview(runtime, args.preview_steps)
+        emit_live_result(result)
+        raise SystemExit(0 if result.get("passed") else 1)
     result = run_one_inference(runtime)
     emit_live_result(result)
     raise SystemExit(0 if result.get("passed") else 1)

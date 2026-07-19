@@ -3,7 +3,10 @@
 
 import json, sys, argparse, asyncio
 from pathlib import Path
-from run_offline_inference import apply_saved_safety_envelope
+from run_offline_inference import (
+    apply_saved_safety_envelope,
+    prepare_supervised_single_step,
+)
 
 JOINT_ORDER = [
     "shoulder_pan.pos",
@@ -355,6 +358,7 @@ def main():
     envelope = apply_saved_safety_envelope(
         JOINT_ORDER, raw_action, state_list, envelope_config
     )
+    single_step_preparation = prepare_supervised_single_step(envelope)
     inference_passed = bool(
         all_finite
         and normalized_all_finite
@@ -379,6 +383,7 @@ def main():
         "joint_names": JOINT_NAMES,
         "all_finite": all_finite,
         "safety_envelope": envelope,
+        "single_step_preparation": single_step_preparation,
         "device": device,
         "motor_commands_sent": 0,
     }

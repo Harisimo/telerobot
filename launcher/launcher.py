@@ -3223,6 +3223,7 @@ class TelerobotLauncher(ctk.CTk):
         action = data.get("action_raw", [])
         joints = data.get("joint_names", [])
         envelope = data.get("safety_envelope", {})
+        preparation = data.get("single_step_preparation", {})
         error = data.get("error", "")
         tb = data.get("traceback", "")
         etype = data.get("exception_type", "")
@@ -3267,6 +3268,31 @@ class TelerobotLauncher(ctk.CTk):
         elif joints and action:
             for name, val in zip(joints, action):
                 lines.append(f"  {name}: {val:.4f}")
+        if preparation:
+            lines.append(
+                "  Single-Step Preparation: "
+                + ("READY" if preparation.get("ready", False) else "BLOCKED")
+            )
+            lines.append("    Preparation only — execution is not authorized")
+            lines.append(
+                f"    Per-step caps: arm {preparation.get('arm_delta_limit', '?')}°, "
+                f"gripper {preparation.get('gripper_delta_limit', '?')}"
+            )
+            for joint in preparation.get("joints", []):
+                state = joint.get("observed_state")
+                raw = joint.get("prediction_raw")
+                bounded = joint.get("envelope_target")
+                final = joint.get("final_target")
+                delta = joint.get("final_delta")
+                values = (state, raw, bounded, final, delta)
+                if all(isinstance(value, (int, float)) for value in values):
+                    lines.append(
+                        f"    {joint.get('joint', '?')}: current={state:.3f}, "
+                        f"raw={raw:.3f}, envelope={bounded:.3f}, "
+                        f"proposed={final:.3f}, delta={delta:+.3f}"
+                    )
+            for issue in preparation.get("issues", []):
+                lines.append(f"    Blocked: {issue}")
         lines.append(f"  All finite: {data.get('all_finite', False)}")
         if data.get("camera_shapes"):
             lines.append(f"  Cameras: {data['camera_shapes']}")

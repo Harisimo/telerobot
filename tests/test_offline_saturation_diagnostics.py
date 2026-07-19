@@ -98,6 +98,57 @@ class OfflineSaturationDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["corrected_coordinate_count"], 1)
         self.assertFalse(result["execution_authorized"])
 
+    def test_supervised_single_step_is_six_joint_capped_and_unapproved(self):
+        raw_targets = [3.0, -3.0, 0.5, -0.5, 0.0, 5.0]
+        envelope = {
+            "passed": True,
+            "joints": [
+                {
+                    "joint": name,
+                    "observed_state": 0.0,
+                    "prediction_raw": raw,
+                    "bounded_target": raw,
+                    "allowed_min": -10.0,
+                    "allowed_max": 10.0,
+                }
+                for name, raw in zip(MODULE.DEFAULT_JOINT_NAMES, raw_targets)
+            ],
+        }
+
+        result = MODULE.prepare_supervised_single_step(envelope)
+
+        self.assertTrue(result["ready"])
+        self.assertTrue(result["preparation_only"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertEqual(list(result["command"]), MODULE.DEFAULT_JOINT_NAMES)
+        self.assertTrue(all(key.endswith(".pos") for key in result["command"]))
+        self.assertEqual(
+            list(result["command"].values()), [1.0, -1.0, 0.5, -0.5, 0.0, 2.0]
+        )
+
+    def test_supervised_single_step_blocks_target_outside_envelope(self):
+        envelope = {
+            "passed": True,
+            "joints": [
+                {
+                    "joint": name,
+                    "observed_state": -5.0 if index == 0 else 0.0,
+                    "prediction_raw": 0.0,
+                    "bounded_target": 0.0,
+                    "allowed_min": 0.0 if index == 0 else -10.0,
+                    "allowed_max": 10.0,
+                }
+                for index, name in enumerate(MODULE.DEFAULT_JOINT_NAMES)
+            ],
+        }
+
+        result = MODULE.prepare_supervised_single_step(envelope)
+
+        self.assertFalse(result["ready"])
+        self.assertIsNone(result["command"])
+        self.assertFalse(result["execution_authorized"])
+        self.assertIn("outside envelope", " ".join(result["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

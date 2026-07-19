@@ -453,6 +453,84 @@ def apply_saved_safety_envelope(
     }
 
 
+def prepare_supervised_single_step(
+    envelope_result, *, arm_delta_limit=1.0, gripper_delta_limit=2.0
+):
+    """Prepare, but never authorize, one tightly capped six-joint target."""
+    expected_keys = DEFAULT_JOINT_NAMES
+    joints_by_name = {
+        joint.get("joint"): joint for joint in envelope_result.get("joints", [])
+    }
+    prepared_joints = []
+    command = {}
+    issues = []
+
+    if not envelope_result.get("passed"):
+        issues.append("safety envelope did not pass")
+
+    for index, name in enumerate(expected_keys):
+        joint = joints_by_name.get(name)
+        if not joint:
+            issues.append(f"missing joint: {name}")
+            continue
+        state = joint.get("observed_state")
+        raw = joint.get("prediction_raw")
+        bounded = joint.get("bounded_target")
+        allowed_min = joint.get("allowed_min")
+        allowed_max = joint.get("allowed_max")
+        values = (state, raw, bounded, allowed_min, allowed_max)
+        if not all(
+            value is not None and math.isfinite(float(value)) for value in values
+        ):
+            issues.append(f"invalid values for {name}")
+            continue
+
+        state = float(state)
+        raw = float(raw)
+        bounded = float(bounded)
+        allowed_min = float(allowed_min)
+        allowed_max = float(allowed_max)
+        delta_limit = arm_delta_limit if index < 5 else gripper_delta_limit
+        desired_delta = bounded - state
+        final_delta = min(max(desired_delta, -delta_limit), delta_limit)
+        final_target = state + final_delta
+        within_envelope = allowed_min - 1e-6 <= final_target <= allowed_max + 1e-6
+        if not within_envelope:
+            issues.append(f"capped target remains outside envelope for {name}")
+
+        command[name] = final_target
+        prepared_joints.append(
+            {
+                "joint": name,
+                "observed_state": state,
+                "prediction_raw": raw,
+                "envelope_target": bounded,
+                "final_target": final_target,
+                "final_delta": final_delta,
+                "delta_limit": delta_limit,
+                "within_envelope": within_envelope,
+            }
+        )
+
+    exact_keys = list(command) == expected_keys and all(
+        key.endswith(".pos") for key in command
+    )
+    if not exact_keys:
+        issues.append("prepared command does not contain exactly six ordered .pos keys")
+    ready = not issues and len(prepared_joints) == 6
+    return {
+        "ready": ready,
+        "preparation_only": True,
+        "execution_authorized": False,
+        "requires_explicit_confirmation": True,
+        "arm_delta_limit": arm_delta_limit,
+        "gripper_delta_limit": gripper_delta_limit,
+        "command": command if ready else None,
+        "joints": prepared_joints,
+        "issues": issues,
+    }
+
+
 def _tensor_vector(value):
     if value is None:
         return None

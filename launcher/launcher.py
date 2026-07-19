@@ -152,6 +152,15 @@ def summarize_dataset_validation(quick_summary, audit_report):
             lines.append(
                 f"   {label}: {', '.join(str(value) for value in episodes)}"
             )
+    start_pose = audit_report.get("inference_start_pose") or {}
+    names = start_pose.get("joint_names") or []
+    target = start_pose.get("target") or []
+    if len(names) == len(target) == 6:
+        pose = ", ".join(
+            f"{name.replace('.pos', '')}={float(value):.2f}"
+            for name, value in zip(names, target)
+        )
+        lines.append(f"   Recorded start pose: {pose}")
     return "\n".join(lines) + "\n"
 
 
@@ -192,6 +201,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_deep_cancel = None
         self._motion_audit_process = None
         self._pending_quick_validation_summary = None
+        self._latest_motion_audit_report = None
         self.deep_progress_label = None
         self._last_heartbeat_log = 0
         self._raw_log_path = None
@@ -240,7 +250,7 @@ class TelerobotLauncher(ctk.CTk):
 
         self.build_control_center()
         self.build_training_center()
-        self.dataset_path_var.trace_add("write", self._on_policy_runtime_context_changed)
+        self.dataset_path_var.trace_add("write", self._on_dataset_runtime_context_changed)
         self.ckpt_path_var.trace_add("write", self._on_checkpoint_path_changed)
         self.camera_bridge_var.trace_add(
             "write", self._on_policy_runtime_context_changed
@@ -308,6 +318,14 @@ class TelerobotLauncher(ctk.CTk):
     def _on_policy_runtime_context_changed(self, *_args):
         self._stop_manual_step_session(announce=False)
         self._invalidate_gripper_safety_context()
+
+    def _on_dataset_runtime_context_changed(self, *_args):
+        self._on_policy_runtime_context_changed()
+        self._latest_motion_audit_report = None
+
+    def _start_pose_json(self):
+        report = getattr(self, "_latest_motion_audit_report", None) or {}
+        return json.dumps(report.get("inference_start_pose") or {}, allow_nan=False)
 
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
@@ -1473,8 +1491,8 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.train_progress_label.pack(anchor="w", pady=2)
 
-        # ============ RIGHT COLUMN: POLICY TESTING ============
-        ctk.CTkLabel(right, text="Policy Testing", font=("", 16, "bold")).pack(
+        # ============ RIGHT COLUMN: POLICY EVALUATION ============
+        ctk.CTkLabel(right, text="Policy Evaluation", font=("", 16, "bold")).pack(
             anchor="w", pady=(10, 5)
         )
 
@@ -1506,7 +1524,7 @@ class TelerobotLauncher(ctk.CTk):
         checkpoint_tools.pack(fill="x", pady=(5, 0))
         self.btn_test_offline = ctk.CTkButton(
             checkpoint_tools,
-            text="Offline Policy Diagnostics",
+            text="Deep Policy Check",
             width=190,
             command=self.test_offline,
         )
@@ -1518,7 +1536,8 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.preview_action_chunk,
         )
-        self.btn_preview_chunk.pack(side="left", padx=(5, 0))
+        # Retained internally for compatibility with existing sessions, but no
+        # longer exposed as a separate prerequisite in the normal workflow.
 
         pr = ctk.CTkFrame(right, fg_color="transparent")
         pr.pack(fill="x", pady=5)
@@ -1529,7 +1548,6 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.live_print_test,
         )
-        self.btn_live_print.pack(side="left", padx=2)
         self.btn_gripper_only = ctk.CTkButton(
             pr,
             text="Gripper-Only Test",
@@ -1537,10 +1555,9 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.gripper_only_test,
         )
-        self.btn_gripper_only.pack(side="left", padx=2)
         self.btn_supervised_step = ctk.CTkButton(
             pr,
-            text="Prepare Manual Step",
+            text="Run One Supervised Step",
             fg_color="#9b3d19",
             state="disabled",
             command=self.supervised_single_step,
@@ -1557,19 +1574,7 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(
             right,
-            text="Live Print-Only never sends motor commands.",
-            font=("", 10),
-            text_color="gray",
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            right,
-            text="Gripper-Only sends one clamped command. Arm joints held.",
-            font=("", 10),
-            text_color="gray",
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            right,
-            text="Supervised Single Step requires a fresh proposal and confirmation.",
+            text="Checks the recorded start pose, then requires confirmation for one timestep.",
             font=("", 10),
             text_color="gray",
         ).pack(anchor="w")
@@ -2329,6 +2334,8 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai(f"Dataset Validation & Audit: FAIL — invalid report: {error}\n")
             self.update_ai_button_states()
             return
+
+        self._latest_motion_audit_report = report
 
         flagged = report.get("episodes_requiring_review", [])
         finite_failures = report.get("finite_failures", 0)
@@ -3418,6 +3425,8 @@ class TelerobotLauncher(ctk.CTk):
                 self._to_wsl_path(
                     str(self.runtime_dir / "offline_policy_diagnostics.json")
                 ),
+                "--start-pose-json",
+                self._start_pose_json(),
                 "--cam-map",
                 json.dumps(cam_map or {}),
                 "--camera-mode",
@@ -3658,6 +3667,8 @@ class TelerobotLauncher(ctk.CTk):
                 wsl_ds,
                 "--envelope-report",
                 envelope_report,
+                "--start-pose-json",
+                self._start_pose_json(),
                 "--cam-map",
                 json.dumps(cam_map or {}),
                 "--camera-mode",
@@ -3759,6 +3770,18 @@ class TelerobotLauncher(ctk.CTk):
             else "Live Print-Only Shadow"
         )
         lines = [f"{source_label}: {status}"]
+        start_pose = data.get("start_pose_check", {})
+        if start_pose:
+            lines.append(
+                "  Recorded start pose: "
+                + ("MATCH" if start_pose.get("passed") else "MISMATCH")
+            )
+            for joint in start_pose.get("joints", []):
+                if not joint.get("matched"):
+                    lines.append(
+                        f"    {joint.get('joint', '?')}: current={joint.get('current', 0):.3f}, "
+                        f"recorded={joint.get('target', 0):.3f}"
+                    )
         if envelope:
             lines.append(
                 "  Safety envelope: "
@@ -3893,6 +3916,8 @@ class TelerobotLauncher(ctk.CTk):
             self._to_wsl_path(self.dataset_path_var.get()),
             "--envelope-report",
             envelope_report,
+            "--start-pose-json",
+            self._start_pose_json(),
             "--cam-map",
             json.dumps(cam_map or {}),
             "--camera-mode",
@@ -5209,7 +5234,7 @@ class TelerobotLauncher(ctk.CTk):
         elif pending:
             step_text = "Running Inference..."
         else:
-            step_text = "Prepare Manual Step"
+            step_text = "Run One Supervised Step"
         step_available = bool(
             step_ready
             or (

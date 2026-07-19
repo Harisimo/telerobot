@@ -38,6 +38,10 @@ class DatasetMotionAuditTests(unittest.TestCase):
         self.assertNotIn("abrupt_arm_action", report["episodes"][0]["flags"])
         self.assertIn("abrupt_arm_action", report["episodes"][1]["flags"])
         self.assertFalse(report["automatic_episode_deletion_recommended"])
+        self.assertEqual(
+            report["inference_start_pose"]["target"],
+            [0.0, 0.0],
+        )
 
     def test_gripper_step_is_informational_not_arm_failure(self):
         info = {

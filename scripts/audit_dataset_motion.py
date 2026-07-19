@@ -130,6 +130,23 @@ def build_motion_audit(
     for row, action, state in zip(rows, actions, states):
         grouped.setdefault(int(row["episode_index"]), []).append((row, action, state))
 
+    episode_start_states: list[list[float]] = []
+    for items in grouped.values():
+        first = min(items, key=lambda item: int(item[0]["frame_index"]))
+        episode_start_states.append(first[2])
+    start_target = [
+        percentile([state[index] for state in episode_start_states], 0.50)
+        for index in range(dimension)
+    ]
+    start_q05 = [
+        percentile([state[index] for state in episode_start_states], 0.05)
+        for index in range(dimension)
+    ]
+    start_q95 = [
+        percentile([state[index] for state in episode_start_states], 0.95)
+        for index in range(dimension)
+    ]
+
     episodes: list[dict[str, Any]] = []
     all_action_deltas: list[list[float]] = []
     all_state_deltas: list[list[float]] = []
@@ -286,6 +303,14 @@ def build_motion_audit(
         "read_only": True,
         "hardware_accessed": False,
         "finite_failures": finite_failures,
+        "inference_start_pose": {
+            "method": "median_first_observation_state",
+            "episode_count": len(episode_start_states),
+            "joint_names": joint_names,
+            "target": start_target,
+            "q05": start_q05,
+            "q95": start_q95,
+        },
         "thresholds": {
             "near_boundary_fraction_of_dataset_range": 0.01,
             "arm_action_jump_per_frame": arm_jump_threshold,

@@ -148,6 +148,47 @@ def load_runtime(args):
         "explicit_cam_map": json.loads(args.cam_map),
         "expected_cam_shapes": expected_cam_shapes,
         "envelope_config": envelope,
+        "start_pose": json.loads(args.start_pose_json),
+    }
+
+
+def evaluate_start_pose(state, start_pose, arm_margin=2.0):
+    """Check that inference begins in the recorded episode-start region."""
+    if not start_pose:
+        return {"passed": False, "error": "Recorded start pose is unavailable"}
+    names = start_pose.get("joint_names")
+    target = start_pose.get("target")
+    lower = start_pose.get("q05")
+    upper = start_pose.get("q95")
+    pose_vectors = (names, target, lower, upper)
+    if not all(
+        isinstance(values, list) and len(values) == 6 for values in pose_vectors
+    ):
+        return {"passed": False, "error": "Recorded start pose is invalid"}
+    joints = []
+    for index, name in enumerate(names):
+        current = float(state[index])
+        median = float(target[index])
+        low = float(lower[index])
+        high = float(upper[index])
+        margin = arm_margin if index < 5 else 5.0
+        matched = low - margin <= current <= high + margin
+        joints.append(
+            {
+                "joint": name,
+                "current": current,
+                "target": median,
+                "recorded_q05": low,
+                "recorded_q95": high,
+                "margin": margin,
+                "matched": matched,
+            }
+        )
+    return {
+        "passed": all(joint["matched"] for joint in joints[:5]),
+        "method": start_pose.get("method"),
+        "episodes": start_pose.get("episode_count"),
+        "joints": joints,
     }
 
 
@@ -172,6 +213,15 @@ def run_one_inference(runtime, reset_policy=True):
             "motor_commands_sent": 0,
         }
     state_tensor = torch.tensor(state_list, dtype=torch.float32)
+    start_pose_check = evaluate_start_pose(state_list, runtime["start_pose"])
+    if not start_pose_check.get("passed"):
+        return {
+            "passed": False,
+            "inference_passed": False,
+            "error": "Robot is outside the recorded episode-start pose",
+            "start_pose_check": start_pose_check,
+            "motor_commands_sent": 0,
+        }
     policy_obs = {"observation.state": state_tensor}
     cfg = runtime["cfg"]
     expected_cam_keys = [
@@ -286,6 +336,7 @@ def run_one_inference(runtime, reset_policy=True):
         "all_finite": all_finite,
         "safety_envelope": envelope,
         "single_step_preparation": preparation,
+        "start_pose_check": start_pose_check,
         "device": runtime["device"],
         "motor_commands_sent": 0,
     }
@@ -403,6 +454,7 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--envelope-report", type=Path, required=True)
+    parser.add_argument("--start-pose-json", type=str, required=True)
     parser.add_argument("--cam-map", type=str, default="{}")
     parser.add_argument(
         "--camera-mode",

@@ -49,6 +49,8 @@ RESET_REQUEST_KEYS = {
     "target_state",
     "signature",
 }
+DATASET_POSE_PREVIEW_KEYS = {"type", "target_state", "dataset_digest"}
+DATASET_POSE_REQUEST_KEYS = RESET_REQUEST_KEYS | {"dataset_digest"}
 GRIPPER_REQUEST_TTL_SECONDS = 30.0
 GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 MAX_PREPARED_STATE_CHANGE = 1.0
@@ -118,6 +120,26 @@ def create_reset_signature(
     return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
 
 
+def create_dataset_pose_signature(
+    secret, request_id, issued_at, prepared_state, target_state, dataset_digest
+):
+    """Bind one dataset-pose transition to its exact dataset-derived target."""
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = json.dumps(
+        {
+            "dataset_digest": dataset_digest,
+            "issued_at": issued_at,
+            "prepared_state": prepared_state,
+            "request_id": request_id,
+            "target_state": target_state,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
+
+
 def get_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -173,12 +195,15 @@ class WebSocketServer:
         self._used_gripper_requests = {}
         self._used_supervised_step_requests = {}
         self._used_reset_requests = {}
+        self._used_dataset_pose_requests = {}
         self._robot_action_lock = action_lock or threading.RLock()
         self._active_gripper_request = None
         self._active_supervised_step_request = None
         self._reset_callback = None
         self._reset_target_provider = None
         self._reset_active = False
+        self._dataset_pose_callback = None
+        self._dataset_pose_active = False
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -224,6 +249,12 @@ class WebSocketServer:
             raise ValueError("Reset callback and target provider must be callable")
         self._reset_callback = callback
         self._reset_target_provider = target_provider
+
+    def configure_dataset_pose(self, callback):
+        """Attach the AI-only dataset-pose transition callback."""
+        if not callable(callback):
+            raise ValueError("Dataset-pose callback must be callable")
+        self._dataset_pose_callback = callback
 
     @staticmethod
     def _finite_state(values):
@@ -282,7 +313,151 @@ class WebSocketServer:
                 self._active_gripper_request is not None
                 or self._active_supervised_step_request is not None
                 or self._reset_active
+                or self._dataset_pose_active
             )
+
+    def _dataset_pose_preview(self, data):
+        if self.robot is None or self._dataset_pose_callback is None:
+            return self._supervised_step_error(
+                "dataset_pose_unavailable", "Dataset-pose movement is unavailable"
+            )
+        if set(data) != DATASET_POSE_PREVIEW_KEYS:
+            return self._supervised_step_error(
+                "invalid_dataset_pose_preview", "Dataset-pose preview is invalid"
+            )
+        target = self._finite_state(data.get("target_state"))
+        digest = data.get("dataset_digest")
+        if target is None or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return self._supervised_step_error(
+                "invalid_dataset_pose_preview", "Dataset target or digest is invalid"
+            )
+        if self.get_dataset_state().get("recording"):
+            return self._supervised_step_error(
+                "dataset_pose_blocked_while_recording",
+                "Save or discard the active episode before moving the robot",
+            )
+        with self._robot_action_lock:
+            if self.is_gripper_interlock_active():
+                return self._supervised_step_error(
+                    "motor_interlock_active", "Another motor operation is active"
+                )
+            try:
+                current = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                current = None
+            if current is None:
+                return self._supervised_step_error(
+                    "dataset_pose_state_unavailable", "Current robot state is unavailable"
+                )
+        return {
+            "type": "dataset_pose_preview",
+            "status": "ok",
+            "current_state": current,
+            "target_state": target,
+            "dataset_digest": digest,
+            "max_delta": max(abs(a - b) for a, b in zip(current, target)),
+            "motor_commands_sent": 0,
+        }
+
+    def _execute_dataset_pose_request(self, data):
+        if not self._action_secret or self._dataset_pose_callback is None:
+            return self._supervised_step_error(
+                "dataset_pose_protocol_disabled", "Dataset-pose movement is unavailable"
+            )
+        if set(data) != DATASET_POSE_REQUEST_KEYS:
+            return self._supervised_step_error(
+                "invalid_dataset_pose_request", "Dataset-pose request fields are invalid"
+            )
+        request_id = data.get("request_id")
+        issued_at = data.get("issued_at")
+        digest = data.get("dataset_digest")
+        prepared = self._finite_state(data.get("prepared_state"))
+        target = self._finite_state(data.get("target_state"))
+        if (
+            not isinstance(request_id, str)
+            or not REQUEST_ID_PATTERN.fullmatch(request_id)
+            or isinstance(issued_at, bool)
+            or not isinstance(issued_at, (int, float))
+            or not math.isfinite(float(issued_at))
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or prepared is None
+            or target is None
+        ):
+            return self._supervised_step_error(
+                "invalid_dataset_pose_request", "Dataset-pose request is invalid", request_id
+            )
+        issued_at = float(issued_at)
+        expected = create_dataset_pose_signature(
+            self._action_secret, request_id, issued_at, prepared, target, digest
+        )
+        signature = data.get("signature")
+        if not isinstance(signature, str) or not hmac.compare_digest(signature, expected):
+            return self._supervised_step_error(
+                "dataset_pose_authorization_failed", "Dataset-pose authorization failed", request_id
+            )
+        now = self._clock()
+        if not -GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS <= now - issued_at <= GRIPPER_REQUEST_TTL_SECONDS:
+            return self._supervised_step_error(
+                "dataset_pose_request_expired", "Confirmed dataset-pose request expired", request_id
+            )
+        if self.get_dataset_state().get("recording"):
+            return self._supervised_step_error(
+                "dataset_pose_blocked_while_recording",
+                "Save or discard the active episode before moving the robot",
+                request_id,
+            )
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked(now)
+            self._expire_supervised_step_interlock_locked(now)
+            if self.is_gripper_interlock_active():
+                return self._supervised_step_error(
+                    "motor_interlock_active", "Another motor operation is active", request_id
+                )
+            oldest = now - GRIPPER_REQUEST_TTL_SECONDS
+            self._used_dataset_pose_requests = {
+                key: timestamp
+                for key, timestamp in self._used_dataset_pose_requests.items()
+                if timestamp >= oldest
+            }
+            if request_id in self._used_dataset_pose_requests:
+                return self._supervised_step_error(
+                    "dataset_pose_request_replayed", "Dataset-pose request was already consumed", request_id
+                )
+            try:
+                fresh = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                fresh = None
+            if fresh is None or max(abs(a - b) for a, b in zip(fresh, prepared)) > MAX_PREPARED_STATE_CHANGE:
+                return self._supervised_step_error(
+                    "prepared_state_stale", "Robot state changed after confirmation", request_id
+                )
+            self._used_dataset_pose_requests[request_id] = now
+            self._dataset_pose_active = True
+            try:
+                self._dataset_pose_callback(dict(zip(JOINT_ORDER, target)))
+                after = self._fresh_robot_state(self.robot.get_observation())
+                if after is None:
+                    raise RuntimeError("after-state unavailable")
+            except Exception as exc:
+                self._dataset_pose_active = False
+                return {
+                    "type": "error",
+                    "code": "dataset_pose_result_unknown",
+                    "message": f"Dataset-pose result is unknown: {type(exc).__name__}",
+                    "request_id": request_id,
+                    "motor_commands_sent": "unknown_sequence",
+                }
+            self._dataset_pose_active = False
+        return {
+            "type": "dataset_pose_completed",
+            "status": "ok",
+            "request_id": request_id,
+            "target_state": target,
+            "after_state": after,
+            "max_target_error": max(abs(a - b) for a, b in zip(after, target)),
+            "motor_commands_sent": "bounded_soft_transition",
+        }
 
     def _reset_target_state(self):
         if self._reset_target_provider is None:
@@ -1035,6 +1210,13 @@ class WebSocketServer:
                     await websocket.send(json.dumps(self._reset_preview()))
                     continue
 
+                if (
+                    isinstance(data, dict)
+                    and data.get("type") == "get_dataset_pose_preview"
+                ):
+                    await websocket.send(json.dumps(self._dataset_pose_preview(data)))
+                    continue
+
                 # Arbitrary motor execution remains disabled. The narrow command
                 # protocols below own their authentication and safety interlocks.
                 # Never forward an arbitrary WebSocket payload to the robot.
@@ -1091,6 +1273,15 @@ class WebSocketServer:
 
                 if isinstance(data, dict) and data.get("type") == "execute_reset":
                     await websocket.send(json.dumps(self._execute_reset_request(data)))
+                    continue
+
+                if (
+                    isinstance(data, dict)
+                    and data.get("type") == "execute_dataset_pose"
+                ):
+                    await websocket.send(
+                        json.dumps(self._execute_dataset_pose_request(data))
+                    )
                     continue
 
                 # Runtime settings messages come from the VR/web UI.

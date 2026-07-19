@@ -64,6 +64,29 @@ class DatasetMotionAuditTests(unittest.TestCase):
         self.assertIn("large_gripper_steps", report["episodes"][0]["informational_flags"])
         self.assertEqual(report["episodes_requiring_review"], [])
 
+    def test_start_target_is_an_actual_recorded_first_state(self):
+        info = {
+            "fps": 30,
+            "features": {"action": {"names": ["arm.pos", "gripper.pos"]}},
+        }
+        starts = ([0.0, 10.0], [10.0, 0.0])
+        rows = [
+            {
+                "action": list(start),
+                "observation.state": list(start),
+                "timestamp": 0.0,
+                "frame_index": 0,
+                "episode_index": episode,
+                "index": episode,
+            }
+            for episode, start in enumerate(starts)
+        ]
+
+        pose = MODULE.build_motion_audit(info, rows)["inference_start_pose"]
+
+        self.assertEqual(pose["component_median"], [5.0, 5.0])
+        self.assertIn(pose["target"], [list(start) for start in starts])
+
 
 if __name__ == "__main__":
     unittest.main()

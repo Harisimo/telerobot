@@ -130,10 +130,11 @@ def build_motion_audit(
     for row, action, state in zip(rows, actions, states):
         grouped.setdefault(int(row["episode_index"]), []).append((row, action, state))
 
-    episode_start_states: list[list[float]] = []
-    for items in grouped.values():
+    episode_starts: list[tuple[int, list[float]]] = []
+    for episode_index, items in sorted(grouped.items()):
         first = min(items, key=lambda item: int(item[0]["frame_index"]))
-        episode_start_states.append(first[2])
+        episode_starts.append((episode_index, first[2]))
+    episode_start_states = [state for _episode, state in episode_starts]
     start_target = [
         percentile([state[index] for state in episode_start_states], 0.50)
         for index in range(dimension)
@@ -146,6 +147,15 @@ def build_motion_audit(
         percentile([state[index] for state in episode_start_states], 0.95)
         for index in range(dimension)
     ]
+    medoid_index = min(
+        range(len(episode_start_states)),
+        key=lambda candidate: sum(
+            abs(episode_start_states[candidate][index] - start_target[index])
+            for index in range(dimension)
+        ),
+    )
+    medoid_target = episode_start_states[medoid_index]
+    medoid_episode = episode_starts[medoid_index][0]
 
     episodes: list[dict[str, Any]] = []
     all_action_deltas: list[list[float]] = []
@@ -307,7 +317,9 @@ def build_motion_audit(
             "method": "median_first_observation_state",
             "episode_count": len(episode_start_states),
             "joint_names": joint_names,
-            "target": start_target,
+            "target": medoid_target,
+            "component_median": start_target,
+            "source_episode": medoid_episode,
             "q05": start_q05,
             "q95": start_q95,
         },

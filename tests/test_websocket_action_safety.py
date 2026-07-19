@@ -13,6 +13,7 @@ JOINT_ORDER = websocket_server.JOINT_ORDER
 create_gripper_signature = websocket_server.create_gripper_signature
 create_supervised_step_signature = websocket_server.create_supervised_step_signature
 create_reset_signature = websocket_server.create_reset_signature
+create_dataset_pose_signature = websocket_server.create_dataset_pose_signature
 
 ACTION_SECRET = "a" * 64
 
@@ -113,6 +114,34 @@ def signed_reset_request(
     return request
 
 
+def signed_dataset_pose_request(
+    request_id="8" * 32,
+    issued_at=1000.0,
+    prepared_state=None,
+    target_state=None,
+    dataset_digest="b" * 64,
+):
+    prepared_state = [0.0] * 6 if prepared_state is None else prepared_state
+    target_state = [1.0] * 6 if target_state is None else target_state
+    request = {
+        "type": "execute_dataset_pose",
+        "request_id": request_id,
+        "issued_at": issued_at,
+        "prepared_state": prepared_state,
+        "target_state": target_state,
+        "dataset_digest": dataset_digest,
+    }
+    request["signature"] = create_dataset_pose_signature(
+        ACTION_SECRET,
+        request_id,
+        issued_at,
+        prepared_state,
+        target_state,
+        dataset_digest,
+    )
+    return request
+
+
 class FakeRobot:
     def __init__(self, observation=None, send_error=False):
         self.actions = []
@@ -149,6 +178,60 @@ class FakeWebSocket:
 
 
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dataset_pose_is_signed_single_use_and_verified(self):
+        prepared = [0.0] * 6
+        target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        robot = FakeRobot(dict(zip(JOINT_ORDER, prepared)))
+        callback_targets = []
+
+        def move_callback(action):
+            callback_targets.append(action)
+            robot.observation = action
+
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server.configure_dataset_pose(move_callback)
+        server._clock = lambda: 1000.0
+        request = signed_dataset_pose_request(
+            prepared_state=prepared, target_state=target
+        )
+        websocket = FakeWebSocket([json.dumps(request), json.dumps(request)])
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(callback_targets), 1)
+        self.assertEqual(set(callback_targets[0]), set(JOINT_ORDER))
+        self.assertEqual(websocket.responses[0]["type"], "dataset_pose_completed")
+        self.assertEqual(websocket.responses[1]["code"], "dataset_pose_request_replayed")
+
+    async def test_dataset_pose_tampering_and_recording_are_blocked(self):
+        prepared = [0.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, prepared)))
+        callbacks = []
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server.configure_dataset_pose(lambda target: callbacks.append(target))
+        server._clock = lambda: 1000.0
+        tampered = signed_dataset_pose_request(prepared_state=prepared)
+        tampered["target_state"][0] = 10.0
+        server.set_dataset_state(configured=True, recording=True, finalized=False)
+        recording = signed_dataset_pose_request(
+            request_id="9" * 32, prepared_state=prepared
+        )
+        websocket = FakeWebSocket([json.dumps(tampered), json.dumps(recording)])
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(callbacks, [])
+        self.assertEqual(
+            websocket.responses[0]["code"], "dataset_pose_authorization_failed"
+        )
+        self.assertEqual(
+            websocket.responses[1]["code"], "dataset_pose_blocked_while_recording"
+        )
+
     async def test_dataset_state_reports_authoritative_backend_values(self):
         server = WebSocketServer(use_ssl=False)
         server.set_dataset_state(

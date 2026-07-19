@@ -4,6 +4,7 @@ from unittest.mock import Mock
 from telerobot.cli import (
     _close_episode_before_reset,
     _finalize_request_allowed,
+    _move_controller_to_dataset_pose,
     _reset_request_allowed,
 )
 from telerobot.dataset import discard_active_episode
@@ -39,6 +40,23 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_dataset_pose_move_restores_teleop_reset_target(self):
+        class Controller:
+            def __init__(self):
+                self.initial_obs = {"joint.pos": 1.0}
+                self.seen_target = None
+
+            def soft_reset(self):
+                self.seen_target = dict(self.initial_obs)
+
+        controller = Controller()
+        original = controller.initial_obs
+
+        _move_controller_to_dataset_pose(controller, {"joint.pos": 2.0})
+
+        self.assertEqual(controller.seen_target, {"joint.pos": 2.0})
+        self.assertIs(controller.initial_obs, original)
+
     def test_reset_is_blocked_during_recording(self):
         self.assertFalse(
             _reset_request_allowed(

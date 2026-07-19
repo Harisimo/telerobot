@@ -81,6 +81,18 @@ def _load_action_secret():
     return secret
 
 
+def _move_controller_to_dataset_pose(controller, target_state):
+    """Run the existing soft reset against a temporary AI-only target."""
+    original_initial_obs = getattr(controller, "initial_obs", None)
+    if original_initial_obs is None or not hasattr(controller, "soft_reset"):
+        raise RuntimeError("Soft pose transition is unavailable")
+    controller.initial_obs = dict(target_state)
+    try:
+        controller.soft_reset()
+    finally:
+        controller.initial_obs = original_initial_obs
+
+
 # Resolve default config path relative to the project root
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
@@ -821,6 +833,12 @@ def main():
         controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,
         lambda: getattr(controller, "initial_obs", None),
     )
+
+    def _move_to_dataset_pose(target_state):
+        """Reuse the existing soft reset without changing its stored target."""
+        _move_controller_to_dataset_pose(controller, target_state)
+
+    teleop_device.configure_dataset_pose(_move_to_dataset_pose)
     dataset = setup_dataset(duo_robot, cfg, logger)
 
     # --- DUMMY MODE HARDWARE BYPASS ---

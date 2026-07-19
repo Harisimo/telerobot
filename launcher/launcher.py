@@ -224,6 +224,9 @@ class TelerobotLauncher(ctk.CTk):
         self._chunk_preview_process = None
         self._reset_executing = False
         self._reset_preview_data = None
+        self._dataset_pose_executing = False
+        self._dataset_pose_preview_data = None
+        self._dataset_pose_verified_context = None
         self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
@@ -322,10 +325,44 @@ class TelerobotLauncher(ctk.CTk):
     def _on_dataset_runtime_context_changed(self, *_args):
         self._on_policy_runtime_context_changed()
         self._latest_motion_audit_report = None
+        self._dataset_pose_verified_context = None
+        if hasattr(self, "dataset_pose_status_label"):
+            self.dataset_pose_status_label.configure(
+                text="Dataset start pose: not prepared", text_color="gray"
+            )
 
     def _start_pose_json(self):
         report = getattr(self, "_latest_motion_audit_report", None) or {}
         return json.dumps(report.get("inference_start_pose") or {}, allow_nan=False)
+
+    def _dataset_pose_target(self):
+        start_pose = (getattr(self, "_latest_motion_audit_report", None) or {}).get(
+            "inference_start_pose"
+        ) or {}
+        target = start_pose.get("target")
+        if (
+            not isinstance(target, list)
+            or len(target) != 6
+            or not all(
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+                for value in target
+            )
+        ):
+            raise ValueError("Validated dataset start pose is unavailable")
+        return [float(value) for value in target]
+
+    def _dataset_pose_digest(self, target):
+        payload = {
+            "dataset": self.dataset_path_var.get().strip(),
+            "joint_order": list(GRIPPER_JOINT_ORDER),
+            "target": target,
+        }
+        canonical = json.dumps(
+            payload, allow_nan=False, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
 
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
@@ -334,6 +371,7 @@ class TelerobotLauncher(ctk.CTk):
         path = self._action_secret_path
         self._action_secret = None
         self._action_secret_path = None
+        self._dataset_pose_verified_context = None
         if path is not None:
             try:
                 path.unlink()
@@ -491,6 +529,41 @@ class TelerobotLauncher(ctk.CTk):
             self._action_secret.encode("utf-8"), canonical, hashlib.sha256
         ).hexdigest()
         return {"type": "execute_reset", **payload, "signature": signature}
+
+    def _create_signed_dataset_pose_request(self, preview):
+        if not self._action_secret or not self._backend_session_id:
+            raise RuntimeError("Backend action authorization is not active")
+        prepared = [float(value) for value in preview["current_state"]]
+        target = [float(value) for value in preview["target_state"]]
+        digest = preview.get("dataset_digest")
+        if (
+            len(prepared) != 6
+            or len(target) != 6
+            or not all(math.isfinite(value) for value in prepared + target)
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("Dataset-pose preview contains invalid values")
+        request_id = secrets.token_hex(16)
+        issued_at = time.time()
+        payload = {
+            "dataset_digest": digest,
+            "issued_at": issued_at,
+            "prepared_state": prepared,
+            "request_id": request_id,
+            "target_state": target,
+        }
+        canonical = json.dumps(
+            payload, allow_nan=False, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+        signature = hmac.new(
+            self._action_secret.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+        return {
+            "type": "execute_dataset_pose",
+            **payload,
+            "signature": signature,
+        }
 
     def is_usbipd_busid(self, value):
         """Return True only for real usbipd BUSIDs like '1-4' or '2-2'.
@@ -1539,6 +1612,23 @@ class TelerobotLauncher(ctk.CTk):
         # Retained internally for compatibility with existing sessions, but no
         # longer exposed as a separate prerequisite in the normal workflow.
 
+        self.btn_move_dataset_pose = ctk.CTkButton(
+            right,
+            text="Move Robot to Dataset-Derived Starting Pose",
+            width=360,
+            fg_color="#8a5000",
+            state="disabled",
+            command=self.move_to_dataset_start_pose,
+        )
+        self.btn_move_dataset_pose.pack(anchor="w", pady=(8, 2))
+        self.dataset_pose_status_label = ctk.CTkLabel(
+            right,
+            text="Dataset start pose: not prepared",
+            font=("", 10),
+            text_color="gray",
+        )
+        self.dataset_pose_status_label.pack(anchor="w")
+
         pr = ctk.CTkFrame(right, fg_color="transparent")
         pr.pack(fill="x", pady=5)
         self.btn_live_print = ctk.CTkButton(
@@ -2336,6 +2426,10 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         self._latest_motion_audit_report = report
+        self._dataset_pose_verified_context = None
+        self.dataset_pose_status_label.configure(
+            text="Dataset start pose: ready", text_color="gray"
+        )
 
         flagged = report.get("episodes_requiring_review", [])
         finite_failures = report.get("finite_failures", 0)
@@ -3353,6 +3447,271 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_return_start.configure(state="normal" if running else "disabled")
 
+    def _dataset_pose_helper_argv(self, target, digest, preview=False):
+        script = self._to_wsl_path(
+            str(
+                Path(__file__).resolve().parent.parent
+                / "scripts"
+                / "_request_dataset_pose.py"
+            )
+        )
+        argv = [
+            "wsl.exe",
+            "/home/pavlo/telerobot-venv/bin/python",
+            "-u",
+            script,
+            "--target-json",
+            json.dumps(target, allow_nan=False, separators=(",", ":")),
+            "--dataset-digest",
+            digest,
+        ]
+        if preview:
+            argv.append("--preview")
+        return argv
+
+    @staticmethod
+    def _parse_dataset_pose_output(output):
+        start = output.find("__DATASET_POSE_JSON_START__")
+        end = output.find("__DATASET_POSE_JSON_END__")
+        if start == -1 or end == -1:
+            raise RuntimeError("Dataset-pose helper returned no structured result")
+        return json.loads(output[start + len("__DATASET_POSE_JSON_START__") : end])
+
+    def move_to_dataset_start_pose(self):
+        if self._dataset_pose_executing:
+            return
+        if (
+            self._backend_session_id is None
+            or self.server_process is None
+            or self.server_process.poll() is not None
+        ):
+            self.log_ai("Dataset start pose: backend must be running first.\n")
+            return
+        if self._dataset_validation_state != "valid":
+            self.log_ai("Dataset start pose: select and validate a dataset first.\n")
+            return
+        try:
+            target = self._dataset_pose_target()
+            digest = self._dataset_pose_digest(target)
+        except ValueError as exc:
+            self.log_ai(f"Dataset start pose: {exc}.\n")
+            return
+        self._stop_manual_step_session(announce=False)
+        self._invalidate_gripper_safety_context()
+        self._dataset_pose_executing = True
+        self._dataset_pose_verified_context = None
+        self.dataset_pose_status_label.configure(
+            text="Dataset start pose: reading current robot state...",
+            text_color="gray",
+        )
+        self.update_ai_button_states()
+        threading.Thread(
+            target=self._prepare_dataset_pose_transition,
+            args=(target, digest),
+            daemon=True,
+        ).start()
+
+    def _prepare_dataset_pose_transition(self, target, digest):
+        try:
+            proc = subprocess.Popen(
+                self._dataset_pose_helper_argv(target, digest, preview=True),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_ai_process("dataset pose helper", proc)
+            output, _stderr = self._collect_ai_process_output(proc, 20)
+            result = self._parse_dataset_pose_output(output)
+            preview = result.get("preview")
+            if proc.returncode != 0 or not result.get("passed") or not isinstance(
+                preview, dict
+            ):
+                raise RuntimeError(result.get("error", "Dataset-pose preview failed"))
+            if preview.get("target_state") != target or preview.get("dataset_digest") != digest:
+                raise RuntimeError("Backend preview does not match the selected dataset")
+            self._dataset_pose_preview_data = {
+                **preview,
+                "backend_session_id": self._backend_session_id,
+                "dataset_path": self.dataset_path_var.get().strip(),
+                "prepared_at": time.monotonic(),
+            }
+            self.after(0, self._show_dataset_pose_dialog)
+        except Exception as exc:
+            self._dataset_pose_executing = False
+            self._dataset_pose_preview_data = None
+            self.after(
+                0,
+                lambda e=str(exc): self.log_ai(
+                    f"Dataset start pose: preview failed — {e}\n"
+                ),
+            )
+            self.after(
+                0,
+                lambda: self.dataset_pose_status_label.configure(
+                    text="Dataset start pose: preview failed", text_color="red"
+                ),
+            )
+            self.after(0, self.update_ai_button_states)
+
+    def _show_dataset_pose_dialog(self):
+        preview = self._dataset_pose_preview_data
+        if preview is None:
+            self._dataset_pose_executing = False
+            self.update_ai_button_states()
+            return
+        lines = [
+            "MOVE TO DATASET-DERIVED STARTING POSE",
+            "",
+            "Target: an actual recorded first frame nearest the median start pose.",
+            "The robot will reuse the existing slow soft-reset movement.",
+            "No policy actions will run. Recording and other motor operations are blocked.",
+            "",
+            f"Maximum requested joint change: {preview.get('max_delta', 0):.3f}",
+            "",
+            "Current → recorded target:",
+        ]
+        for key, current, target in zip(
+            GRIPPER_JOINT_ORDER,
+            preview["current_state"],
+            preview["target_state"],
+        ):
+            lines.append(
+                f"  {key}: {current:.4f} → {target:.4f} ({target-current:+.4f})"
+            )
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Move Robot to Dataset Start Pose")
+        dialog.geometry("680x560")
+        dialog.transient(self)
+        dialog.grab_set()
+        textbox = ctk.CTkTextbox(dialog, width=640, height=430, font=("Consolas", 11))
+        textbox.pack(padx=20, pady=(20, 10))
+        textbox.insert("1.0", "\n".join(lines))
+        textbox.configure(state="disabled")
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(fill="x", padx=20, pady=(0, 20))
+
+        def cancel():
+            self._dataset_pose_preview_data = None
+            self._dataset_pose_executing = False
+            dialog.destroy()
+            self.dataset_pose_status_label.configure(
+                text="Dataset start pose: cancelled", text_color="gray"
+            )
+            self.update_ai_button_states()
+
+        def confirm():
+            confirmed = self._dataset_pose_preview_data
+            self._dataset_pose_preview_data = None
+            if confirmed is None:
+                return
+            context_changed = (
+                confirmed["backend_session_id"] != self._backend_session_id
+                or confirmed["dataset_path"] != self.dataset_path_var.get().strip()
+            )
+            if time.monotonic() - confirmed["prepared_at"] > 30.0 or context_changed:
+                dialog.destroy()
+                self._dataset_pose_executing = False
+                self.log_ai("Dataset start pose: confirmation expired or context changed.\n")
+                self.update_ai_button_states()
+                return
+            send_button.configure(state="disabled")
+            dialog.destroy()
+            self.dataset_pose_status_label.configure(
+                text="Dataset start pose: moving...", text_color="#d98c00"
+            )
+            threading.Thread(
+                target=self._execute_dataset_pose_transition,
+                args=(confirmed,),
+                daemon=True,
+            ).start()
+
+        cancel_button = ctk.CTkButton(buttons, text="Cancel", command=cancel)
+        cancel_button.pack(side="left", padx=(0, 10))
+        cancel_button.focus_set()
+        send_button = ctk.CTkButton(
+            buttons,
+            text="Begin Slow Confirmed Move",
+            fg_color="#8a5000",
+            hover_color="#6a3d00",
+            command=confirm,
+        )
+        send_button.pack(side="left")
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+
+    def _execute_dataset_pose_transition(self, preview):
+        try:
+            request = json.dumps(
+                self._create_signed_dataset_pose_request(preview), allow_nan=False
+            )
+            proc = subprocess.Popen(
+                self._dataset_pose_helper_argv(
+                    preview["target_state"], preview["dataset_digest"]
+                ),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_ai_process("dataset pose helper", proc)
+            proc.stdin.write(request)
+            proc.stdin.close()
+            output, _stderr = self._collect_ai_process_output(proc, 30)
+            result = self._parse_dataset_pose_output(output)
+            if not result.get("passed"):
+                raise RuntimeError(result.get("error", "Movement result is unknown"))
+            after = result.get("after_state")
+            target = preview["target_state"]
+            if not isinstance(after, list) or len(after) != 6:
+                raise RuntimeError("Verified after-state is unavailable")
+            errors = [abs(float(value) - target[index]) for index, value in enumerate(after)]
+            verified = all(error <= (2.0 if index < 5 else 5.0) for index, error in enumerate(errors))
+            if not verified:
+                raise RuntimeError(
+                    f"Robot stopped outside tolerance (maximum error {max(errors):.3f})"
+                )
+            self._dataset_pose_verified_context = (
+                self._backend_session_id,
+                self.dataset_path_var.get().strip(),
+                preview["dataset_digest"],
+            )
+            self.after(
+                0,
+                lambda e=max(errors): self.log_ai(
+                    "Dataset Start Pose: VERIFIED\n"
+                    f"  Maximum target error: {e:.4f}\n"
+                    "  Ready for supervised inference.\n"
+                ),
+            )
+            self.after(
+                0,
+                lambda: self.dataset_pose_status_label.configure(
+                    text="Dataset start pose: verified", text_color="#3a8e8e"
+                ),
+            )
+        except Exception as exc:
+            self._dataset_pose_verified_context = None
+            self.after(
+                0,
+                lambda e=str(exc): self.log_ai(f"Dataset start pose: failed — {e}\n"),
+            )
+            self.after(
+                0,
+                lambda: self.dataset_pose_status_label.configure(
+                    text="Dataset start pose: failed", text_color="red"
+                ),
+            )
+        finally:
+            self._dataset_pose_executing = False
+            self._dataset_pose_preview_data = None
+            self.after(0, self._invalidate_gripper_safety_context)
+            self.after(0, self.update_ai_button_states)
+
     def live_print_test(self):
         self._invalidate_gripper_safety_context()
         if (
@@ -3561,6 +3920,7 @@ class TelerobotLauncher(ctk.CTk):
             "action chunk preview": "[r]un_live_inference.py",
             "manual step session": "[r]un_live_inference.py",
             "reset helper": "[_]request_server_reset.py",
+            "dataset pose helper": "[_]request_dataset_pose.py",
             "offline test": "[r]un_offline_inference.py",
             "gripper preparation": "[r]un_gripper_test.py",
             "gripper execution": "[_]send_gripper_command.py",
@@ -5203,6 +5563,26 @@ class TelerobotLauncher(ctk.CTk):
             and self.server_process is not None
             and self.server_process.poll() is None
         )
+        if hasattr(self, "btn_move_dataset_pose"):
+            start_pose = (
+                (getattr(self, "_latest_motion_audit_report", None) or {}).get(
+                    "inference_start_pose"
+                )
+                or {}
+            )
+            pose_available = isinstance(start_pose.get("target"), list) and len(
+                start_pose["target"]
+            ) == 6
+            self.btn_move_dataset_pose.configure(
+                state=(
+                    "normal"
+                    if ds_valid
+                    and backend_ok
+                    and pose_available
+                    and not self._dataset_pose_executing
+                    else "disabled"
+                )
+            )
         if hasattr(self, "btn_preview_chunk"):
             preview_running = self._chunk_preview_process is not None
             self.btn_preview_chunk.configure(
@@ -5885,6 +6265,11 @@ class TelerobotLauncher(ctk.CTk):
         self._invalidate_gripper_safety_context()
         self._clear_action_secret()
         self._backend_session_id = None
+        self._dataset_pose_executing = False
+        if hasattr(self, "dataset_pose_status_label"):
+            self.dataset_pose_status_label.configure(
+                text="Dataset start pose: backend stopped", text_color="gray"
+            )
         if not self._shutdown_in_progress:
             try:
                 self.stop_camera_bridge()

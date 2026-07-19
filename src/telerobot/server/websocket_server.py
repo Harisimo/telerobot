@@ -41,6 +41,14 @@ SUPERVISED_STEP_REQUEST_KEYS = {
     "signature",
 }
 SUPERVISED_STEP_COMPLETION_KEYS = {"type", "request_id", "signature"}
+RESET_REQUEST_KEYS = {
+    "type",
+    "request_id",
+    "issued_at",
+    "prepared_state",
+    "target_state",
+    "signature",
+}
 GRIPPER_REQUEST_TTL_SECONDS = 30.0
 GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 MAX_PREPARED_STATE_CHANGE = 1.0
@@ -83,6 +91,25 @@ def create_supervised_step_signature(
             "prepared_state": prepared_state,
             "request_id": request_id,
             "target_action": target_action,
+        },
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
+
+
+def create_reset_signature(
+    secret, request_id, issued_at, prepared_state, target_state
+):
+    """Bind one reset confirmation to the displayed current and startup poses."""
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = json.dumps(
+        {
+            "issued_at": issued_at,
+            "prepared_state": prepared_state,
+            "request_id": request_id,
+            "target_state": target_state,
         },
         allow_nan=False,
         separators=(",", ":"),
@@ -145,9 +172,13 @@ class WebSocketServer:
             raise ValueError("action_secret must contain at least 32 bytes")
         self._used_gripper_requests = {}
         self._used_supervised_step_requests = {}
+        self._used_reset_requests = {}
         self._robot_action_lock = action_lock or threading.RLock()
         self._active_gripper_request = None
         self._active_supervised_step_request = None
+        self._reset_callback = None
+        self._reset_target_provider = None
+        self._reset_active = False
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -186,6 +217,13 @@ class WebSocketServer:
     def get_dataset_state(self):
         with self._dataset_state_lock:
             return dict(self._dataset_state)
+
+    def configure_reset(self, callback, target_provider):
+        """Attach the existing controller reset without transferring robot ownership."""
+        if not callable(callback) or not callable(target_provider):
+            raise ValueError("Reset callback and target provider must be callable")
+        self._reset_callback = callback
+        self._reset_target_provider = target_provider
 
     @staticmethod
     def _finite_state(values):
@@ -243,7 +281,194 @@ class WebSocketServer:
             return (
                 self._active_gripper_request is not None
                 or self._active_supervised_step_request is not None
+                or self._reset_active
             )
+
+    def _reset_target_state(self):
+        if self._reset_target_provider is None:
+            return None
+        try:
+            raw_target = self._reset_target_provider()
+        except Exception:
+            return None
+        if not isinstance(raw_target, dict):
+            return None
+        return self._finite_state([raw_target.get(key) for key in JOINT_ORDER])
+
+    def _reset_preview(self):
+        if self.robot is None or self._reset_callback is None:
+            return self._supervised_step_error(
+                "reset_unavailable", "Server-start pose reset is not available"
+            )
+        if self.get_dataset_state().get("recording"):
+            return self._supervised_step_error(
+                "reset_blocked_while_recording",
+                "Save or discard the active episode before resetting",
+            )
+        with self._robot_action_lock:
+            if self.is_gripper_interlock_active():
+                return self._supervised_step_error(
+                    "motor_interlock_active",
+                    "Another motor operation is active",
+                )
+            try:
+                current = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                current = None
+            target = self._reset_target_state()
+            if current is None or target is None:
+                return self._supervised_step_error(
+                    "reset_preview_unavailable",
+                    "Current or server-start pose could not be read",
+                )
+            return {
+                "type": "reset_preview",
+                "status": "ok",
+                "current_state": current,
+                "target_state": target,
+                "max_delta": max(abs(a - b) for a, b in zip(current, target)),
+                "motor_commands_sent": 0,
+            }
+
+    def _execute_reset_request(self, data):
+        if not self._action_secret or self._reset_callback is None:
+            return self._supervised_step_error(
+                "reset_protocol_disabled", "Server-start pose reset is not enabled"
+            )
+        if set(data) != RESET_REQUEST_KEYS:
+            return self._supervised_step_error(
+                "invalid_reset_request", "Reset request fields are invalid"
+            )
+        request_id = data.get("request_id")
+        issued_at = data.get("issued_at")
+        if (
+            not isinstance(request_id, str)
+            or not REQUEST_ID_PATTERN.fullmatch(request_id)
+            or isinstance(issued_at, bool)
+            or not isinstance(issued_at, (int, float))
+            or not math.isfinite(float(issued_at))
+        ):
+            return self._supervised_step_error(
+                "invalid_reset_request", "Reset request ID or timestamp is invalid"
+            )
+        issued_at = float(issued_at)
+        prepared = self._finite_state(data.get("prepared_state"))
+        target = self._finite_state(data.get("target_state"))
+        if prepared is None or target is None:
+            return self._supervised_step_error(
+                "invalid_reset_request", "Reset states must contain six finite values"
+            )
+        try:
+            expected = create_reset_signature(
+                self._action_secret, request_id, issued_at, prepared, target
+            )
+        except (TypeError, ValueError):
+            return self._supervised_step_error(
+                "invalid_reset_request", "Reset request could not be signed"
+            )
+        signature = data.get("signature")
+        if not isinstance(signature, str) or not hmac.compare_digest(
+            signature, expected
+        ):
+            return self._supervised_step_error(
+                "reset_authorization_failed", "Reset authorization failed", request_id
+            )
+        now = self._clock()
+        age = now - issued_at
+        if (
+            age < -GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS
+            or age > GRIPPER_REQUEST_TTL_SECONDS
+        ):
+            return self._supervised_step_error(
+                "reset_request_expired", "Confirmed reset has expired", request_id
+            )
+        if self.get_dataset_state().get("recording"):
+            return self._supervised_step_error(
+                "reset_blocked_while_recording",
+                "Save or discard the active episode before resetting",
+                request_id,
+            )
+
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked(now)
+            self._expire_supervised_step_interlock_locked(now)
+            if self.get_dataset_state().get("recording"):
+                return self._supervised_step_error(
+                    "reset_blocked_while_recording",
+                    "Save or discard the active episode before resetting",
+                    request_id,
+                )
+            oldest = now - GRIPPER_REQUEST_TTL_SECONDS
+            self._used_reset_requests = {
+                key: timestamp
+                for key, timestamp in self._used_reset_requests.items()
+                if timestamp >= oldest
+            }
+            if request_id in self._used_reset_requests:
+                return self._supervised_step_error(
+                    "reset_request_replayed",
+                    "This reset request has already been consumed",
+                    request_id,
+                )
+            if (
+                self._active_gripper_request is not None
+                or self._active_supervised_step_request is not None
+                or self._reset_active
+            ):
+                return self._supervised_step_error(
+                    "motor_interlock_active",
+                    "Another motor operation is active",
+                    request_id,
+                )
+            try:
+                fresh = self._fresh_robot_state(self.robot.get_observation())
+            except Exception:
+                fresh = None
+            fresh_target = self._reset_target_state()
+            if fresh is None or fresh_target is None:
+                return self._supervised_step_error(
+                    "reset_state_unavailable",
+                    "Fresh current or server-start pose could not be read",
+                    request_id,
+                )
+            if max(abs(a - b) for a, b in zip(fresh, prepared)) > MAX_PREPARED_STATE_CHANGE:
+                return self._supervised_step_error(
+                    "prepared_state_stale",
+                    "Robot state changed after reset confirmation",
+                    request_id,
+                )
+            if max(abs(a - b) for a, b in zip(fresh_target, target)) > 1e-6:
+                return self._supervised_step_error(
+                    "reset_target_changed",
+                    "Server-start pose changed after confirmation",
+                    request_id,
+                )
+            self._used_reset_requests[request_id] = now
+            self._reset_active = True
+            try:
+                self._reset_callback()
+                after = self._fresh_robot_state(self.robot.get_observation())
+                if after is None:
+                    raise RuntimeError("after-state unavailable")
+            except Exception as exc:
+                self._reset_active = False
+                return {
+                    "type": "error",
+                    "code": "reset_result_unknown",
+                    "message": f"Reset result is unknown: {type(exc).__name__}",
+                    "request_id": request_id,
+                    "motor_commands_sent": "unknown_sequence",
+                }
+            self._reset_active = False
+            return {
+                "type": "reset_completed",
+                "status": "ok",
+                "request_id": request_id,
+                "target_state": target,
+                "after_state": after,
+                "max_target_error": max(abs(a - b) for a, b in zip(after, target)),
+                "motor_commands_sent": "bounded_soft_reset_sequence",
+            }
 
     @staticmethod
     def _supervised_step_error(code, message, request_id=None):
@@ -806,8 +1031,12 @@ class WebSocketServer:
                     )
                     continue
 
-                # Motor execution is intentionally disabled until the backend has
-                # an authenticated, single-use, gripper-only command protocol.
+                if isinstance(data, dict) and data.get("type") == "get_reset_preview":
+                    await websocket.send(json.dumps(self._reset_preview()))
+                    continue
+
+                # Arbitrary motor execution remains disabled. The narrow command
+                # protocols below own their authentication and safety interlocks.
                 # Never forward an arbitrary WebSocket payload to the robot.
                 if isinstance(data, dict) and data.get("type") == "send_action":
                     await websocket.send(
@@ -816,8 +1045,8 @@ class WebSocketServer:
                                 "type": "error",
                                 "code": "action_execution_disabled",
                                 "message": (
-                                    "WebSocket motor execution is disabled pending "
-                                    "a backend-enforced one-shot gripper protocol"
+                                    "Arbitrary WebSocket motor execution is disabled; "
+                                    "use a backend-enforced narrow safety protocol"
                                 ),
                             }
                         )
@@ -858,6 +1087,10 @@ class WebSocketServer:
                     await websocket.send(
                         json.dumps(self._complete_supervised_step_request(data))
                     )
+                    continue
+
+                if isinstance(data, dict) and data.get("type") == "execute_reset":
+                    await websocket.send(json.dumps(self._execute_reset_request(data)))
                     continue
 
                 # Runtime settings messages come from the VR/web UI.

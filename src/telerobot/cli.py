@@ -817,6 +817,10 @@ def main():
     )
 
     controller = build_controller(duo_robot, cfg)
+    teleop_device.configure_reset(
+        controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,
+        lambda: getattr(controller, "initial_obs", None),
+    )
     dataset = setup_dataset(duo_robot, cfg, logger)
 
     # --- DUMMY MODE HARDWARE BYPASS ---

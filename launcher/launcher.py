@@ -201,6 +201,8 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_step_session_context = None
         self._manual_step_ready = False
         self._manual_step_pending = None
+        self._reset_executing = False
+        self._reset_preview_data = None
         self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
@@ -431,6 +433,36 @@ class TelerobotLauncher(ctk.CTk):
             "signature": signature,
         }
 
+    def _create_signed_reset_request(self, preview):
+        if not self._action_secret or not self._backend_session_id:
+            raise RuntimeError("Backend action authorization is not active")
+        prepared = [float(value) for value in preview["current_state"]]
+        target = [float(value) for value in preview["target_state"]]
+        if (
+            len(prepared) != 6
+            or len(target) != 6
+            or not all(math.isfinite(value) for value in prepared + target)
+        ):
+            raise ValueError("Reset preview contains invalid state values")
+        request_id = secrets.token_hex(16)
+        issued_at = time.time()
+        payload = {
+            "issued_at": issued_at,
+            "prepared_state": prepared,
+            "request_id": request_id,
+            "target_state": target,
+        }
+        canonical = json.dumps(
+            payload,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        signature = hmac.new(
+            self._action_secret.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+        return {"type": "execute_reset", **payload, "signature": signature}
+
     def is_usbipd_busid(self, value):
         """Return True only for real usbipd BUSIDs like '1-4' or '2-2'.
 
@@ -450,6 +482,8 @@ class TelerobotLauncher(ctk.CTk):
         self.log_to_terminal(message + "\n")
         self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
         self.btn_estop.configure(state="disabled")
+        if hasattr(self, "btn_return_start"):
+            self.btn_return_start.configure(state="disabled")
         self.server_process = None
 
     def camera_config_index(self, cam):
@@ -917,6 +951,17 @@ class TelerobotLauncher(ctk.CTk):
             command=self.launch_server,
         )
         self.btn_launch.pack(side="left", fill="x", expand=True, padx=5)
+
+        self.btn_return_start = ctk.CTkButton(
+            action_frame,
+            text="RETURN TO SERVER START POSE",
+            fg_color="#8a5000",
+            hover_color="#6a3d00",
+            height=50,
+            command=self.return_to_server_start_pose,
+            state="disabled",
+        )
+        self.btn_return_start.pack(side="left", fill="x", expand=True, padx=5)
 
         self.btn_estop = ctk.CTkButton(
             action_frame,
@@ -3054,6 +3099,234 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.log_ai("Checkpoint Details (automatic): VALID\n" + details)
 
+    def return_to_server_start_pose(self):
+        """Preview the captured startup pose before any reset motion is authorized."""
+        if self._reset_executing:
+            return
+        if (
+            self._backend_session_id is None
+            or self.server_process is None
+            or self.server_process.poll() is not None
+        ):
+            self.log_to_terminal("Return to Start Pose: backend must be running.\n")
+            return
+        self._stop_manual_step_session(announce=False)
+        self._reset_executing = True
+        self.btn_return_start.configure(state="disabled")
+        threading.Thread(target=self._prepare_server_start_reset, daemon=True).start()
+
+    def _reset_helper_argv(self, preview=False):
+        script = self._to_wsl_path(
+            str(Path(__file__).resolve().parent.parent / "scripts" / "_request_server_reset.py")
+        )
+        argv = [
+            "wsl.exe",
+            "/home/pavlo/telerobot-venv/bin/python",
+            "-u",
+            script,
+        ]
+        if preview:
+            argv.append("--preview")
+        return argv
+
+    @staticmethod
+    def _parse_reset_helper_output(output):
+        start = output.find("__RESET_JSON_START__")
+        end = output.find("__RESET_JSON_END__")
+        if start == -1 or end == -1:
+            raise RuntimeError("Reset helper returned no structured result")
+        return json.loads(output[start + len("__RESET_JSON_START__") : end])
+
+    def _prepare_server_start_reset(self):
+        try:
+            proc = subprocess.Popen(
+                self._reset_helper_argv(preview=True),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_ai_process("reset helper", proc)
+            output, _stderr = self._collect_ai_process_output(proc, 20)
+            result = self._parse_reset_helper_output(output)
+            preview = result.get("preview")
+            if proc.returncode != 0 or not result.get("passed") or not isinstance(
+                preview, dict
+            ):
+                raise RuntimeError(result.get("error", "Reset preview failed"))
+            current = preview.get("current_state")
+            target = preview.get("target_state")
+            if not isinstance(current, list) or not isinstance(target, list):
+                raise RuntimeError("Reset preview contains no complete state")
+            self._reset_preview_data = {
+                **preview,
+                "backend_session_id": self._backend_session_id,
+                "prepared_at": time.monotonic(),
+            }
+            self.after(0, self._show_server_start_reset_dialog)
+        except Exception as exc:
+            self._reset_executing = False
+            self._reset_preview_data = None
+            self.after(
+                0,
+                lambda e=str(exc): self.log_to_terminal(
+                    f"Return to Start Pose: preview failed — {e}\n"
+                ),
+            )
+            self.after(0, self._update_reset_button_state)
+
+    def _show_server_start_reset_dialog(self):
+        preview = self._reset_preview_data
+        if preview is None:
+            self._reset_executing = False
+            self._update_reset_button_state()
+            return
+        lines = [
+            "RETURN TO SERVER START POSE — CONFIRMATION REQUIRED",
+            "",
+            "This is the arm pose captured when this server session connected.",
+            "It is not a universal hard-coded pose.",
+            "The existing soft reset may send up to 60 small commands over 5 seconds.",
+            "It stops early if movement appears stalled or resisted.",
+            "Reset is blocked while an episode or another motor operation is active.",
+            "",
+            f"Maximum requested joint change: {preview.get('max_delta', '?'):.3f}",
+            "",
+            "Current → server-start target:",
+        ]
+        for key, current, target in zip(
+            GRIPPER_JOINT_ORDER,
+            preview["current_state"],
+            preview["target_state"],
+        ):
+            lines.append(
+                f"  {key}: {current:.4f} → {target:.4f} ({target-current:+.4f})"
+            )
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Return to Server Start Pose")
+        dialog.geometry("650x560")
+        dialog.transient(self)
+        dialog.grab_set()
+        textbox = ctk.CTkTextbox(dialog, width=610, height=430, font=("Consolas", 11))
+        textbox.pack(padx=20, pady=(20, 10))
+        textbox.insert("1.0", "\n".join(lines))
+        textbox.configure(state="disabled")
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(fill="x", padx=20, pady=(0, 20))
+
+        def cancel():
+            self._reset_preview_data = None
+            self._reset_executing = False
+            dialog.destroy()
+            self.log_to_terminal("Return to Start Pose: cancelled.\n")
+            self._update_reset_button_state()
+
+        def confirm():
+            confirmed = self._reset_preview_data
+            self._reset_preview_data = None
+            if confirmed is None:
+                return
+            if (
+                time.monotonic() - confirmed["prepared_at"] > 30.0
+                or confirmed["backend_session_id"] != self._backend_session_id
+            ):
+                dialog.destroy()
+                self._reset_executing = False
+                self.log_to_terminal(
+                    "Return to Start Pose: confirmation expired or server changed.\n"
+                )
+                self._update_reset_button_state()
+                return
+            send_btn.configure(state="disabled")
+            dialog.destroy()
+            threading.Thread(
+                target=self._execute_server_start_reset,
+                args=(confirmed,),
+                daemon=True,
+            ).start()
+
+        cancel_btn = ctk.CTkButton(buttons, text="Cancel", command=cancel)
+        cancel_btn.pack(side="left", padx=(0, 10))
+        cancel_btn.focus_set()
+        send_btn = ctk.CTkButton(
+            buttons,
+            text="Begin Confirmed Soft Reset",
+            fg_color="#8a5000",
+            hover_color="#6a3d00",
+            command=confirm,
+        )
+        send_btn.pack(side="left")
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+
+    def _execute_server_start_reset(self, preview):
+        try:
+            request = json.dumps(
+                self._create_signed_reset_request(preview), allow_nan=False
+            )
+            proc = subprocess.Popen(
+                self._reset_helper_argv(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_ai_process("reset helper", proc)
+            proc.stdin.write(request)
+            proc.stdin.close()
+            output, _stderr = self._collect_ai_process_output(proc, 25)
+            result = self._parse_reset_helper_output(output)
+            if not result.get("passed"):
+                raise RuntimeError(
+                    result.get("error", "Reset result unknown; do not retry")
+                )
+            max_error = result.get("max_target_error")
+            if not isinstance(max_error, (int, float)) or not math.isfinite(max_error):
+                raise RuntimeError("Reset after-state verification is invalid")
+            status = "PASS" if max_error <= 2.0 else "WARN"
+            self.after(
+                0,
+                lambda s=status, e=max_error: self.log_to_terminal(
+                    f"Return to Start Pose: {s}\n"
+                    f"  Maximum target error: {e:.4f}\n"
+                    "  Existing bounded soft-reset sequence completed.\n"
+                ),
+            )
+        except subprocess.TimeoutExpired:
+            self.after(
+                0,
+                lambda: self.log_to_terminal(
+                    "Return to Start Pose: timed out — result unknown; do not retry.\n"
+                ),
+            )
+        except Exception as exc:
+            self.after(
+                0,
+                lambda e=str(exc): self.log_to_terminal(
+                    f"Return to Start Pose: failed — {e}\n"
+                ),
+            )
+        finally:
+            self._reset_executing = False
+            self._reset_preview_data = None
+            self.after(0, self._invalidate_gripper_safety_context)
+            self.after(0, self._update_reset_button_state)
+
+    def _update_reset_button_state(self):
+        if not hasattr(self, "btn_return_start"):
+            return
+        running = (
+            self._backend_session_id is not None
+            and self.server_process is not None
+            and self.server_process.poll() is None
+            and not self._reset_executing
+        )
+        self.btn_return_start.configure(state="normal" if running else "disabled")
+
     def live_print_test(self):
         self._invalidate_gripper_safety_context()
         if (
@@ -3126,6 +3399,7 @@ class TelerobotLauncher(ctk.CTk):
         patterns = {
             "live print": "[r]un_live_inference.py",
             "manual step session": "[r]un_live_inference.py",
+            "reset helper": "[_]request_server_reset.py",
             "offline test": "[r]un_offline_inference.py",
             "gripper preparation": "[r]un_gripper_test.py",
             "gripper execution": "[_]send_gripper_command.py",
@@ -5332,6 +5606,8 @@ class TelerobotLauncher(ctk.CTk):
         for line in iter(process.stdout.readline, ""):
             if line:
                 self.terminal.after(0, self.log_to_terminal, line)
+                if "Starting teleop loop" in line:
+                    self.after(0, self._update_reset_button_state)
         process.stdout.close()
         try:
             process.wait(timeout=1)
@@ -5352,6 +5628,8 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 pass
             self.btn_estop.configure(state="disabled")
+            if hasattr(self, "btn_return_start"):
+                self.btn_return_start.configure(state="disabled")
             self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
             returncode = process.poll()
             if returncode == 0:
@@ -5702,6 +5980,7 @@ class TelerobotLauncher(ctk.CTk):
         self.warn_if_firewall_rules_missing()
         self.btn_launch.configure(state="disabled", text="RUNNING...")
         self.btn_estop.configure(state="normal")
+        self.btn_return_start.configure(state="disabled")
 
     def scan_windows_usb_devices(self):
         """Return raw output from `usbipd list`."""
@@ -6866,6 +7145,12 @@ class TelerobotLauncher(ctk.CTk):
             "E-STOP button reset",
             lambda: self.btn_estop.configure(state="disabled"),
         )
+        if hasattr(self, "btn_return_start"):
+            self._safe_shutdown_stage(
+                errors,
+                "Reset button disable",
+                lambda: self.btn_return_start.configure(state="disabled"),
+            )
 
     def _request_shutdown(self, close_after=False):
         with self._ai_process_lock:
@@ -6896,6 +7181,12 @@ class TelerobotLauncher(ctk.CTk):
             "E-STOP button disable",
             lambda: self.btn_estop.configure(state="disabled"),
         )
+        if hasattr(self, "btn_return_start"):
+            self._safe_shutdown_stage(
+                errors,
+                "Reset button disable",
+                lambda: self.btn_return_start.configure(state="disabled"),
+            )
         self._safe_shutdown_stage(
             errors,
             "Launch button disable",

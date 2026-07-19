@@ -130,6 +130,26 @@ class LauncherGripperSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "safety cap"):
             self._launcher()._create_signed_supervised_step_request(too_large)
 
+    def test_reset_signature_matches_backend_verifier(self):
+        launcher = self._launcher()
+        preview = {
+            "current_state": [0.0] * 6,
+            "target_state": [1.0] * 6,
+        }
+        with patch.object(launcher_module.secrets, "token_hex", return_value="c" * 32):
+            with patch.object(launcher_module.time, "time", return_value=1234.5):
+                request = launcher._create_signed_reset_request(preview)
+
+        expected = websocket_server.create_reset_signature(
+            launcher._action_secret,
+            request["request_id"],
+            request["issued_at"],
+            request["prepared_state"],
+            request["target_state"],
+        )
+        self.assertEqual(request["signature"], expected)
+        self.assertEqual(request["type"], "execute_reset")
+
 
 if __name__ == "__main__":
     unittest.main()

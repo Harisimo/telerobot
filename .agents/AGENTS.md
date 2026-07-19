@@ -82,6 +82,10 @@ fail closed whenever command authorization or process state is uncertain.
 - Supervised full-arm execution is limited to one freshly prepared, explicitly
   confirmed command; arbitrary `send_action` and autonomous rollout remain
   blocked.
+- Desktop reset may only invoke the existing controller soft reset toward the
+  pose captured at server startup. It must preview the exact target, block
+  during recording or another motor operation, and require signed, expiring,
+  non-replayable confirmation. Do not substitute a hard-coded pose.
 - Saved checkpoint preprocessors/postprocessors are used for inference.
 - E-STOP kills the backend before bounded helper cleanup.
 - Training cancellation and helper launch/termination are synchronized.

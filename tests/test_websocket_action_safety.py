@@ -12,6 +12,7 @@ WebSocketServer = websocket_server.WebSocketServer
 JOINT_ORDER = websocket_server.JOINT_ORDER
 create_gripper_signature = websocket_server.create_gripper_signature
 create_supervised_step_signature = websocket_server.create_supervised_step_signature
+create_reset_signature = websocket_server.create_reset_signature
 
 ACTION_SECRET = "a" * 64
 
@@ -85,6 +86,31 @@ def supervised_step_completion(request):
         "request_id": request["request_id"],
         "signature": request["signature"],
     }
+
+
+def signed_reset_request(
+    request_id="7" * 32,
+    issued_at=1000.0,
+    prepared_state=None,
+    target_state=None,
+):
+    prepared_state = [0.0] * 6 if prepared_state is None else prepared_state
+    target_state = [1.0] * 6 if target_state is None else target_state
+    request = {
+        "type": "execute_reset",
+        "request_id": request_id,
+        "issued_at": issued_at,
+        "prepared_state": prepared_state,
+        "target_state": target_state,
+    }
+    request["signature"] = create_reset_signature(
+        ACTION_SECRET,
+        request_id,
+        issued_at,
+        prepared_state,
+        target_state,
+    )
+    return request
 
 
 class FakeRobot:
@@ -588,6 +614,91 @@ class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(robot.actions), 1)
         self.assertEqual(websocket.responses[1]["code"], "gripper_interlock_active")
+
+    async def test_reset_preview_is_read_only_and_uses_captured_start_pose(self):
+        current = [0.0] * 6
+        target = [1.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, current)))
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server.configure_reset(lambda: None, lambda: dict(zip(JOINT_ORDER, target)))
+        websocket = FakeWebSocket([json.dumps({"type": "get_reset_preview"})])
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(websocket.responses[0]["type"], "reset_preview")
+        self.assertEqual(websocket.responses[0]["current_state"], current)
+        self.assertEqual(websocket.responses[0]["target_state"], target)
+
+    async def test_signed_reset_runs_existing_callback_once_and_cannot_replay(self):
+        current = [0.0] * 6
+        target = [1.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, current)))
+        calls = []
+
+        def reset_callback():
+            calls.append(True)
+            robot.observation = dict(zip(JOINT_ORDER, target))
+
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server.configure_reset(
+            reset_callback, lambda: dict(zip(JOINT_ORDER, target))
+        )
+        server._clock = lambda: 1000.0
+        request = signed_reset_request(
+            prepared_state=current, target_state=target
+        )
+        websocket = FakeWebSocket([json.dumps(request), json.dumps(request)])
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(websocket.responses[0]["type"], "reset_completed")
+        self.assertEqual(websocket.responses[0]["after_state"], target)
+        self.assertEqual(websocket.responses[1]["code"], "reset_request_replayed")
+
+    async def test_reset_is_blocked_during_recording_and_on_tampering(self):
+        current = [0.0] * 6
+        target = [1.0] * 6
+        robot = FakeRobot(dict(zip(JOINT_ORDER, current)))
+        calls = []
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server.configure_reset(
+            lambda: calls.append(True), lambda: dict(zip(JOINT_ORDER, target))
+        )
+        server._clock = lambda: 1000.0
+        recording_request = signed_reset_request(
+            request_id="8" * 32,
+            prepared_state=current,
+            target_state=target,
+        )
+        server.set_dataset_state(configured=True, recording=True, finalized=False)
+        recording_socket = FakeWebSocket([json.dumps(recording_request)])
+        await server.on_observation_received(recording_socket)
+
+        server.set_dataset_state(configured=True, recording=False, finalized=False)
+        tampered = signed_reset_request(
+            request_id="9" * 32,
+            prepared_state=current,
+            target_state=target,
+        )
+        tampered["target_state"][0] = 2.0
+        tampered_socket = FakeWebSocket([json.dumps(tampered)])
+        await server.on_observation_received(tampered_socket)
+
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            recording_socket.responses[0]["code"], "reset_blocked_while_recording"
+        )
+        self.assertEqual(
+            tampered_socket.responses[0]["code"], "reset_authorization_failed"
+        )
 
     async def test_supervised_step_tampering_and_large_delta_are_rejected(self):
         state = [0.0] * 6

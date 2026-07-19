@@ -45,7 +45,7 @@ CONFIG_PATH = ROOT_DIR / "config.yaml"
 RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 RUNTIME_DIR = ROOT_DIR / "_runtime"
 RUNTIME_DIR.mkdir(exist_ok=True)
-WSL_VENV_PATH = os.environ.get("TELEROBOT_WSL_VENV", "~/telerobot-venv")
+WSL_VENV_PATH = os.environ.get("TELEROBOT_WSL_VENV", "~/telerobot-venv-0.6")
 GRIPPER_JOINT_ORDER = (
     "shoulder_pan.pos",
     "shoulder_lift.pos",
@@ -2335,7 +2335,7 @@ class TelerobotLauncher(ctk.CTk):
             project_root = Path(__file__).resolve().parent.parent
             argv = [
                 "wsl.exe",
-                "/home/pavlo/telerobot-venv/bin/python",
+                "/home/pavlo/telerobot-venv-0.6/bin/python",
                 self._to_wsl_path(
                     str(project_root / "scripts" / "audit_dataset_motion.py")
                 ),
@@ -2495,7 +2495,7 @@ class TelerobotLauncher(ctk.CTk):
             script_wsl = self._to_wsl_path(
                 str(project_root / "scripts" / "validate_dataset.py")
             )
-            venv_python = "/home/pavlo/telerobot-venv/bin/python"
+            venv_python = "/home/pavlo/telerobot-venv-0.6/bin/python"
 
             argv = ["wsl.exe", venv_python, script_wsl, ds_path_wsl, "--json"]
 
@@ -3241,7 +3241,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         argv = [
             "wsl.exe",
-            "/home/pavlo/telerobot-venv/bin/python",
+            "/home/pavlo/telerobot-venv-0.6/bin/python",
             "-u",
             script,
         ]
@@ -3457,7 +3457,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         argv = [
             "wsl.exe",
-            "/home/pavlo/telerobot-venv/bin/python",
+            "/home/pavlo/telerobot-venv-0.6/bin/python",
             "-u",
             script,
             "--target-json",
@@ -3780,7 +3780,7 @@ class TelerobotLauncher(ctk.CTk):
             project_root = Path(__file__).resolve().parent.parent
             argv = [
                 "wsl.exe",
-                "/home/pavlo/telerobot-venv/bin/python",
+                "/home/pavlo/telerobot-venv-0.6/bin/python",
                 "-u",
                 self._to_wsl_path(str(project_root / "scripts" / "run_live_inference.py")),
                 self._to_wsl_path(ckpt_path),
@@ -4017,7 +4017,7 @@ class TelerobotLauncher(ctk.CTk):
             envelope_report = self._to_wsl_path(
                 str(self.runtime_dir / "offline_policy_diagnostics.json")
             )
-            venv = "/home/pavlo/telerobot-venv/bin/python"
+            venv = "/home/pavlo/telerobot-venv-0.6/bin/python"
 
             # Detect camera mode
             bridge_mode = getattr(self, "camera_bridge_var", None)
@@ -4274,7 +4274,7 @@ class TelerobotLauncher(ctk.CTk):
         bridge = bool(getattr(self, "camera_bridge_var", None).get())
         argv = [
             "wsl.exe",
-            "/home/pavlo/telerobot-venv/bin/python",
+            "/home/pavlo/telerobot-venv-0.6/bin/python",
             "-u",
             wsl_script,
             self._to_wsl_path(self.ckpt_path_var.get()),
@@ -4615,7 +4615,7 @@ class TelerobotLauncher(ctk.CTk):
                 allow_nan=False,
             )
             proc = subprocess.Popen(
-                ["wsl.exe", "/home/pavlo/telerobot-venv/bin/python", "-u", wsl_script],
+                ["wsl.exe", "/home/pavlo/telerobot-venv-0.6/bin/python", "-u", wsl_script],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -4792,7 +4792,7 @@ class TelerobotLauncher(ctk.CTk):
             wsl_script = self._to_wsl_path(
                 str(project_root / "scripts" / "run_gripper_test.py")
             )
-            venv = "/home/pavlo/telerobot-venv/bin/python"
+            venv = "/home/pavlo/telerobot-venv-0.6/bin/python"
             ckpt = self.ckpt_path_var.get()
             wsl_ckpt = self._to_wsl_path(ckpt)
             ds_path = self.dataset_path_var.get()
@@ -4979,7 +4979,7 @@ class TelerobotLauncher(ctk.CTk):
             wsl_script = self._to_wsl_path(
                 str(project_root / "scripts" / "_send_gripper_command.py")
             )
-            venv = "/home/pavlo/telerobot-venv/bin/python"
+            venv = "/home/pavlo/telerobot-venv-0.6/bin/python"
             request_json = json.dumps(
                 self._create_signed_gripper_request(prepared), allow_nan=False
             )
@@ -5277,7 +5277,7 @@ class TelerobotLauncher(ctk.CTk):
             wsl_ds = self._to_wsl_path(ds_path)
             report_path = self.runtime_dir / "offline_policy_diagnostics.json"
             wsl_report = self._to_wsl_path(str(report_path))
-            venv = "/home/pavlo/telerobot-venv/bin/python"
+            venv = "/home/pavlo/telerobot-venv-0.6/bin/python"
 
             argv = [
                 "wsl.exe",
@@ -5763,10 +5763,10 @@ class TelerobotLauncher(ctk.CTk):
                 "wsl",
                 "bash",
                 "-c",
-                f"source ~/telerobot-venv/bin/activate && "
+                f"source ~/telerobot-venv-0.6/bin/activate && "
                 f"cd /mnt/c/Users/pavlo/Desktop/telerobot-fork && "
                 f"mkdir -p {log_dir} && "
-                f"python /home/pavlo/telerobot-venv/lib/python3.12/site-packages/lerobot/scripts/lerobot_train.py "
+                f"python /home/pavlo/telerobot-venv-0.6/lib/python3.12/site-packages/lerobot/scripts/lerobot_train.py "
                 f"--policy.type={policy_type} "
                 f"--policy.push_to_hub=false "
                 f"--dataset.root={ds_path} "

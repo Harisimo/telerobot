@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
+from lerobot.configs.video import RGBEncoderConfig
 from lerobot.datasets.image_writer import safe_stop_image_writer
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -142,7 +143,7 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
             robot_type=robot.name,
             features=dataset_features,
             use_videos=True,
-            vcodec=VCODEC,
+            rgb_encoder=RGBEncoderConfig(vcodec=VCODEC),
             streaming_encoding=True,
         )
         log_message(logger, f"📁 Dataset recording enabled: {cfg.dataset.repo_id}")

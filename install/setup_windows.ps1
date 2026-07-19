@@ -437,8 +437,8 @@ Write-Step "Creating/updating WSL virtual environment from locked dependencies"
 $SetupScriptTemplate = @'
 set -e
 
-python3 -m venv ~/telerobot-venv
-source ~/telerobot-venv/bin/activate
+python3 -m venv ~/telerobot-venv-0.6
+source ~/telerobot-venv-0.6/bin/activate
 
 python3 -m pip install --upgrade pip wheel 'setuptools>=71,<81'
 
@@ -465,24 +465,7 @@ python3 -m pip show telerobot
 python3 -c 'import telerobot; print(telerobot.__file__)'
 
 echo 'Checking installed dependencies...'
-PIP_CHECK_OUTPUT="$(python3 -m pip check 2>&1)" || PIP_CHECK_FAILED=1
-
-if [ "${PIP_CHECK_FAILED:-0}" = "1" ]; then
-  echo "$PIP_CHECK_OUTPUT"
-
-  # Known metadata-only warning for this pinned LeRobot 0.5.1 + placo stack.
-  # Installing coal-library causes slow/source builds and is not needed for the tested runtime.
-  REAL_PIP_CHECK_ERRORS="$(echo "$PIP_CHECK_OUTPUT" | grep -v 'requires coal-library, which is not installed' || true)"
-
-  if [ -n "$REAL_PIP_CHECK_ERRORS" ]; then
-    echo 'ERROR: pip check found real dependency issues.'
-    exit 1
-  else
-    echo 'WARNING: Ignored known coal-library metadata warning.'
-  fi
-else
-  echo "$PIP_CHECK_OUTPUT"
-fi
+python3 -m pip check
 '@
 
 $SetupScript = $SetupScriptTemplate.Replace("__PROJECT_ROOT_WSL__", $ProjectRootWsl)
@@ -562,7 +545,7 @@ Write-Step "Verifying runtime imports"
 
 Invoke-WslScript @'
 set -e
-source ~/telerobot-venv/bin/activate
+source ~/telerobot-venv-0.6/bin/activate
 
 PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])')
 export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH

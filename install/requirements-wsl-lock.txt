@@ -1,4 +1,4 @@
-﻿accelerate==1.13.0
+﻿accelerate==1.14.0
 aiohappyeyeballs==2.6.1
 aiohttp==3.13.5
 aiohttp-cors==0.8.1
@@ -48,6 +48,7 @@ Farama-Notifications==0.0.6
 feetech-servo-sdk==1.0.0
 filelock==3.29.0
 fonttools==4.62.1
+foxglove-sdk==0.25.3
 frozenlist==1.8.0
 fsspec==2026.2.0
 gitdb==4.0.12
@@ -71,7 +72,7 @@ jedi==0.20.0
 Jinja2==3.1.6
 jsonlines==4.0.0
 kiwisolver==1.5.0
-lerobot==0.5.1
+lerobot==0.6.0
 markdown-it-py==4.2.0
 MarkupSafe==3.0.3
 matplotlib==3.10.9
@@ -103,12 +104,12 @@ nvidia-nvtx-cu12==12.8.90
 opencv-python-headless==4.13.0.92
 orderly-set==5.5.0
 packaging==25.0
-pandas==3.0.2
+pandas==2.3.3
 parso==0.8.7
 pexpect==4.9.0
 pillow==12.2.0
 pin==3.4.0
-placo==0.9.16
+placo==0.9.15
 platformdirs==4.9.6
 prompt_toolkit==3.0.52
 propcache==0.5.2
@@ -133,6 +134,7 @@ python-xlib==0.33
 PyYAML==6.0.3
 pyyaml-include==1.4.1
 pyzmq==27.1.0
+pytz==2026.2
 regex==2026.5.9
 requests==2.33.1
 rerun-sdk==0.26.2
@@ -159,6 +161,7 @@ typer==0.25.1
 typing-inspect==0.9.0
 typing-inspection==0.4.2
 typing_extensions==4.15.0
+tzdata==2026.3
 u-msgpack-python==2.8.0
 urllib3==2.7.0
 wandb==0.24.2

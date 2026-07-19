@@ -226,11 +226,11 @@ if ($script:WslDistro) {
     Invoke-WslScript @'
 set -e
 
-if [ -d "$HOME/telerobot-venv" ]; then
-    rm -rf "$HOME/telerobot-venv"
-    echo "Removed ~/telerobot-venv"
+if [ -d "$HOME/telerobot-venv-0.6" ]; then
+    rm -rf "$HOME/telerobot-venv-0.6"
+    echo "Removed ~/telerobot-venv-0.6"
 else
-    echo "~/telerobot-venv does not exist"
+    echo "~/telerobot-venv-0.6 does not exist"
 fi
 '@
 } else {

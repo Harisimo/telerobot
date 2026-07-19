@@ -166,7 +166,6 @@ class TelerobotLauncher(ctk.CTk):
         self._ai_process_lock = threading.RLock()
         self._ai_helper_processes = {}
         self._train_run_id = None
-        self.btn_inspect_ckpt = None
         self.btn_test_offline = None
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -1303,12 +1302,6 @@ class TelerobotLauncher(ctk.CTk):
 
         checkpoint_tools = ctk.CTkFrame(right, fg_color="transparent")
         checkpoint_tools.pack(fill="x", pady=(5, 0))
-        self.btn_inspect_ckpt = ctk.CTkButton(
-            checkpoint_tools,
-            text="Checkpoint Details",
-            command=self.inspect_checkpoint,
-        )
-        self.btn_inspect_ckpt.pack(side="left", padx=(0, 5))
         self.btn_test_offline = ctk.CTkButton(
             checkpoint_tools,
             text="Offline Policy Diagnostics",
@@ -2791,6 +2784,8 @@ class TelerobotLauncher(ctk.CTk):
                 text="Checkpoint Status: Not a valid checkpoint", text_color="red"
             )
         self.update_ai_button_states()
+        if self._ckpt_valid:
+            self.inspect_checkpoint()
 
     def inspect_checkpoint(self):
         """Read checkpoint files and display structured summary."""
@@ -3975,11 +3970,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_gripper_only.configure(state="normal" if gripper_ok else "disabled")
 
-        # Inspect + Test Offline buttons
-        if hasattr(self, "btn_inspect_ckpt"):
-            self.btn_inspect_ckpt.configure(
-                state="normal" if ckpt_valid else "disabled"
-            )
+        # Offline diagnostics button
         if hasattr(self, "btn_test_offline"):
             self.btn_test_offline.configure(
                 state="normal" if ckpt_valid and ds_valid else "disabled"

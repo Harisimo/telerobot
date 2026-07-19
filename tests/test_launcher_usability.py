@@ -304,6 +304,28 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertIn("Status: Valid", app.log_ai.call_args.args[0])
         self.assertNotIn("not found", app.log_ai.call_args.args[0].lower())
 
+    def test_basic_checkpoint_validation_loads_details_automatically(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        checkpoint = "/home/pavlo/train/run/checkpoints/050000"
+        app.ckpt_path_var = Mock()
+        app.ckpt_path_var.get.return_value = checkpoint
+        app._to_wsl_path = Mock(return_value=checkpoint)
+        app.ckpt_status_label = Mock()
+        app.update_ai_button_states = Mock()
+        app.inspect_checkpoint = Mock()
+        result = SimpleNamespace(returncode=0)
+
+        with (
+            patch.object(launcher_module.subprocess, "run", return_value=result),
+            patch.object(
+                launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+            ),
+        ):
+            app.inspect_checkpoint_basic()
+
+        app.inspect_checkpoint.assert_called_once_with()
+        self.assertTrue(app._ckpt_valid)
+
     def test_compatibility_reads_checkpoint_and_dataset_through_wsl(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         checkpoint = "/home/pavlo/train/run/checkpoints/005000"

@@ -34,6 +34,21 @@ class OfflineSaturationDiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["joints"][1]["boundary"]["hard_sample_count"], 1)
         self.assertEqual(len(report["events"]), 2)
 
+    def test_report_retains_more_than_ten_events_per_joint(self):
+        sample_count = 12
+        report = MODULE.build_saturation_diagnostics(
+            ["joint_a.pos"],
+            raw_predictions=[[11.0] for _ in range(sample_count)],
+            normalized_predictions=[[0.0] for _ in range(sample_count)],
+            recorded_actions=[[5.0] for _ in range(sample_count)],
+            observed_states=[[5.0] for _ in range(sample_count)],
+            action_stats={"min": [0.0], "max": [10.0]},
+            locations=[{"dataset_index": index} for index in range(sample_count)],
+            normalization_mode="MEAN_STD",
+        )
+
+        self.assertEqual(len(report["events"]), sample_count)
+
 
 if __name__ == "__main__":
     unittest.main()

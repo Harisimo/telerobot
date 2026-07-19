@@ -142,7 +142,10 @@ def build_saturation_diagnostics(
                 arm_near_hits += int(raw_near)
                 arm_hard_hits += int(hard)
                 arm_outside_hits += int(outside)
-                if len(events) < 50 and event_counts.get(name, 0) < 10:
+                # A 200-sample diagnostic is small enough to retain every
+                # boundary event needed for root-cause analysis. Keep a
+                # generous global bound so reports remain predictably sized.
+                if len(events) < 250 and event_counts.get(name, 0) < 200:
                     location = locations[sample_index] if sample_index < len(locations) else {}
                     state = states[sample_index] if sample_index < len(states) else None
                     events.append(

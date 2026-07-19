@@ -108,6 +108,34 @@ def summarize_motion_audit(report):
     return "\n".join(lines) + "\n"
 
 
+def summarize_dataset_validation(quick_summary, audit_report):
+    """Combine automatic metadata and motion checks into one result."""
+    cameras = quick_summary.get("cameras", [])
+    camera_names = ", ".join(camera.get("key", "?") for camera in cameras)
+    flagged = audit_report.get("episodes_requiring_review", [])
+    finite_failures = audit_report.get("finite_failures", 0)
+    passed = bool(quick_summary.get("passed")) and finite_failures == 0
+    lines = [
+        f"Dataset Validation & Audit: {'PASS' if passed else 'FAIL'}",
+        f"   Episodes: {quick_summary.get('episodes_total', '?')}",
+        f"   Frames: {quick_summary.get('total_frames', '?')}",
+        f"   FPS: {quick_summary.get('fps', '?')}",
+        (
+            f"   Action / state dimensions: {quick_summary.get('action_dim', '?')} / "
+            f"{quick_summary.get('state_dim', '?')}"
+        ),
+        f"   Cameras: {camera_names or 'none'}",
+        f"   Finite failures: {finite_failures}",
+        (
+            "   Review flags: " + ", ".join(str(value) for value in flagged)
+            if flagged
+            else "   Review flags: none"
+        ),
+        "   Dataset files were not modified.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def resolve_training_configuration(policy_label, preset_label):
     """Resolve reviewed UI choices into safe LeRobot command values."""
     if policy_label not in TRAINING_POLICIES:
@@ -144,6 +172,7 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_cancel = False
         self.btn_deep_cancel = None
         self._motion_audit_process = None
+        self._pending_quick_validation_summary = None
         self.deep_progress_label = None
         self._last_heartbeat_log = 0
         self._raw_log_path = None
@@ -167,6 +196,8 @@ class TelerobotLauncher(ctk.CTk):
         self._ai_helper_processes = {}
         self._train_run_id = None
         self.btn_test_offline = None
+        self._checkpoint_inspection_after_id = None
+        self._checkpoint_last_inspected = None
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -180,7 +211,7 @@ class TelerobotLauncher(ctk.CTk):
         self.build_control_center()
         self.build_training_center()
         self.dataset_path_var.trace_add("write", self._invalidate_gripper_safety_context)
-        self.ckpt_path_var.trace_add("write", self._invalidate_gripper_safety_context)
+        self.ckpt_path_var.trace_add("write", self._on_checkpoint_path_changed)
         self.camera_bridge_var.trace_add(
             "write", self._invalidate_gripper_safety_context
         )
@@ -209,6 +240,35 @@ class TelerobotLauncher(ctk.CTk):
         button = getattr(self, "btn_gripper_only", None)
         if button is not None:
             button.configure(state="disabled")
+
+    def _on_checkpoint_path_changed(self, *_args):
+        """Invalidate motion context and inspect a settled checkpoint path."""
+        self._invalidate_gripper_safety_context()
+        self._ckpt_valid = False
+        pending = getattr(self, "_checkpoint_inspection_after_id", None)
+        if pending is not None:
+            try:
+                self.after_cancel(pending)
+            except Exception:
+                pass
+        checkpoint = self.ckpt_path_var.get().strip()
+        if not checkpoint:
+            self._checkpoint_inspection_after_id = None
+            self._checkpoint_last_inspected = None
+            return
+        self._checkpoint_inspection_after_id = self.after(
+            400,
+            lambda expected=checkpoint: self._inspect_checkpoint_if_unchanged(
+                expected
+            ),
+        )
+
+    def _inspect_checkpoint_if_unchanged(self, expected_path):
+        self._checkpoint_inspection_after_id = None
+        current = self.ckpt_path_var.get().strip()
+        if current != expected_path or current == self._checkpoint_last_inspected:
+            return
+        self.inspect_checkpoint_basic()
 
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
@@ -1563,7 +1623,6 @@ class TelerobotLauncher(ctk.CTk):
         Pre-checks run on UI thread (fast). Actual validation runs async.
         """
         ds_path = self.dataset_path_var.get()
-        self.log_ai(f"🔍 Validate: UI dataset path = '{ds_path}'\n")
 
         if not ds_path:
             self.ds_status_label.configure(
@@ -1604,14 +1663,6 @@ class TelerobotLauncher(ctk.CTk):
             ds_path_wsl = self._to_wsl_path(ds_path)
             info_path_wsl = ds_path_wsl.rstrip("/") + "/meta/info.json"
 
-            self.after(
-                0,
-                lambda: self._log_thread_msg(
-                    f"🔍 Quick Validate: path = {ds_path}\n"
-                    f"🔍 Quick Validate: WSL  = {ds_path_wsl}\n"
-                    f"🔍 Quick Validate: info = {info_path_wsl}\n"
-                ),
-            )
             # Step 1: Read meta/info.json
             result = subprocess.run(
                 ["wsl.exe", "cat", info_path_wsl],
@@ -1814,24 +1865,6 @@ class TelerobotLauncher(ctk.CTk):
 
         passed = summary["passed"]
         issues = summary.get("issues", [])
-        cameras = summary.get("cameras", [])
-
-        # Log summary
-        cam_str = ", ".join(c["key"] for c in cameras) if cameras else "none"
-        self.log_ai(
-            f"🔍 Quick Validate: {'PASS' if passed else 'FAIL'}\n"
-            f"   Episodes: {summary['episodes_total']}\n"
-            f"   Frames:   {summary['total_frames']}\n"
-            f"   FPS:      {summary['fps']}\n"
-            f"   Action dim: {summary['action_dim']}\n"
-            f"   State dim:  {summary['state_dim']}\n"
-            f"   Cameras:  {cam_str}\n"
-            f"   Actions:  {summary['action_names']}\n"
-            f"   Data dir: {'OK' if summary['data_folder'] else 'MISSING'}\n"
-            f"   Videos:   {'OK' if summary['videos_folder'] else 'missing'}\n"
-        )
-        if issues:
-            self.log_ai(f"   Issues: {', '.join(issues)}\n")
 
         # Update summary display
         self._display_quick_summary(summary)
@@ -1847,10 +1880,20 @@ class TelerobotLauncher(ctk.CTk):
                 text_color="red",
             )
             self._dataset_validation_state = "invalid"
+            self._pending_quick_validation_summary = None
+            self.log_ai(
+                "Dataset Validation & Audit: FAIL\n"
+                f"   Quick validation issues: {', '.join(issues) or 'unknown'}\n"
+                "   Motion audit was not run.\n"
+            )
         self.update_ai_button_states()
         if passed:
             selected_path = self.dataset_path_var.get()
-            self.log_ai("Motion Quality Audit: queued after Quick Validation.\n")
+            self._pending_quick_validation_summary = summary
+            self.ds_status_label.configure(
+                text="Dataset Status: Metadata valid, auditing motion...",
+                text_color="gray",
+            )
             self.after(
                 0,
                 lambda path=selected_path: self.motion_quality_audit(
@@ -2009,7 +2052,6 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai("Dataset validation or audit is already running.\n")
             return
 
-        self.log_ai(f"Motion Quality Audit: starting on {ds_path}\n")
         self.deep_progress_label.configure(text="Motion Quality Audit: working...")
         self.btn_deep_validate.configure(state="disabled")
         self.btn_validate_dataset.configure(state="disabled")
@@ -2078,13 +2120,15 @@ class TelerobotLauncher(ctk.CTk):
     def _on_motion_audit_timeout(self):
         self._finish_motion_audit_ui()
         self.deep_progress_label.configure(text="Motion Quality Audit: timed out")
-        self.log_ai("Motion Quality Audit: timed out after 300 seconds.\n")
+        self._pending_quick_validation_summary = None
+        self.log_ai("Dataset Validation & Audit: FAIL — motion audit timed out.\n")
         self.update_ai_button_states()
 
     def _on_motion_audit_error(self, message):
         self._finish_motion_audit_ui()
         self.deep_progress_label.configure(text="Motion Quality Audit: error")
-        self.log_ai(f"Motion Quality Audit: error: {message}\n")
+        self._pending_quick_validation_summary = None
+        self.log_ai(f"Dataset Validation & Audit: FAIL — {message}\n")
         self.update_ai_button_states()
 
     def _on_motion_audit_complete(self, returncode, stdout_text):
@@ -2096,8 +2140,10 @@ class TelerobotLauncher(ctk.CTk):
         if returncode != 0 or start == -1 or end <= start:
             self.deep_progress_label.configure(text="Motion Quality Audit: failed")
             tail = "\n".join(stdout_text.splitlines()[-20:])
+            self._pending_quick_validation_summary = None
             self.log_ai(
-                f"Motion Quality Audit: failed (exit {returncode}).\n{tail[:2000]}\n"
+                f"Dataset Validation & Audit: FAIL (exit {returncode}).\n"
+                f"{tail[:2000]}\n"
             )
             self.update_ai_button_states()
             return
@@ -2107,13 +2153,16 @@ class TelerobotLauncher(ctk.CTk):
             )
         except json.JSONDecodeError as error:
             self.deep_progress_label.configure(text="Motion Quality Audit: invalid report")
-            self.log_ai(f"Motion Quality Audit: report parse error: {error}\n")
+            self._pending_quick_validation_summary = None
+            self.log_ai(f"Dataset Validation & Audit: FAIL — invalid report: {error}\n")
             self.update_ai_button_states()
             return
 
         flagged = report.get("episodes_requiring_review", [])
         finite_failures = report.get("finite_failures", 0)
-        self.log_ai(summarize_motion_audit(report))
+        quick_summary = self._pending_quick_validation_summary or {}
+        self._pending_quick_validation_summary = None
+        self.log_ai(summarize_dataset_validation(quick_summary, report))
         if finite_failures:
             self.deep_progress_label.configure(
                 text=f"Motion Quality Audit: FAIL — {finite_failures} finite failure(s)"
@@ -2783,6 +2832,7 @@ class TelerobotLauncher(ctk.CTk):
             self.ckpt_status_label.configure(
                 text="Checkpoint Status: Not a valid checkpoint", text_color="red"
             )
+        self._checkpoint_last_inspected = wsl_ckpt
         self.update_ai_button_states()
         if self._ckpt_valid:
             self.inspect_checkpoint()

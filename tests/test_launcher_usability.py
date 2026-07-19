@@ -24,6 +24,27 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_combined_dataset_validation_has_one_result_header(self):
+        quick = {
+            "passed": True,
+            "episodes_total": 50,
+            "total_frames": 30669,
+            "fps": 30,
+            "action_dim": 6,
+            "state_dim": 6,
+            "cameras": [{"key": "right_wrist"}, {"key": "overhead"}],
+        }
+        audit = {
+            "finite_failures": 0,
+            "episodes_requiring_review": [3, 32],
+        }
+
+        summary = launcher_module.summarize_dataset_validation(quick, audit)
+
+        self.assertEqual(summary.count("Dataset Validation & Audit:"), 1)
+        self.assertIn("Dataset Validation & Audit: PASS", summary)
+        self.assertIn("Review flags: 3, 32", summary)
+
     def _quick_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._validate_thread = Mock()
@@ -325,6 +346,24 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app.inspect_checkpoint.assert_called_once_with()
         self.assertTrue(app._ckpt_valid)
+
+    def test_typed_checkpoint_path_is_inspected_after_debounce(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        checkpoint = "/home/pavlo/train/run/checkpoints/050000"
+        app.ckpt_path_var = Mock()
+        app.ckpt_path_var.get.return_value = checkpoint
+        app._checkpoint_inspection_after_id = None
+        app._checkpoint_last_inspected = None
+        app._invalidate_gripper_safety_context = Mock()
+        app.inspect_checkpoint_basic = Mock()
+        app.after = Mock(return_value="timer-id")
+
+        app._on_checkpoint_path_changed()
+        callback = app.after.call_args.args[1]
+        callback()
+
+        app.inspect_checkpoint_basic.assert_called_once_with()
+        self.assertEqual(app._checkpoint_inspection_after_id, None)
 
     def test_compatibility_reads_checkpoint_and_dataset_through_wsl(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

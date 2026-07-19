@@ -1,4 +1,6 @@
+import json
 import sys
+import threading
 import types
 import unittest
 from importlib import import_module
@@ -24,6 +26,41 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_manual_step_only_advances_sequence_after_verified_step(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.stdin = Mock()
+        app._ai_process_lock = threading.RLock()
+        app._manual_step_process = proc
+        app._manual_step_ready = True
+        app._manual_step_pending = None
+        app._supervised_step_executing = False
+        app._manual_step_continue_sequence = False
+        app._manual_step_last_verified_at = None
+        app._update_training_progress_display = Mock()
+        app.update_ai_button_states = Mock()
+
+        with patch.object(launcher_module.time, "monotonic", return_value=1000.0):
+            app._request_manual_step_inference((1, "backend"))
+        first = json.loads(proc.stdin.write.call_args_list[-1].args[0])
+        self.assertTrue(first["reset_policy"])
+
+        app._manual_step_pending = None
+        app._manual_step_continue_sequence = True
+        app._manual_step_last_verified_at = 990.0
+        with patch.object(launcher_module.time, "monotonic", return_value=1000.0):
+            app._request_manual_step_inference((2, "backend"))
+        second = json.loads(proc.stdin.write.call_args_list[-1].args[0])
+        self.assertFalse(second["reset_policy"])
+
+        app._manual_step_pending = None
+        app._manual_step_last_verified_at = 900.0
+        with patch.object(launcher_module.time, "monotonic", return_value=1000.0):
+            app._request_manual_step_inference((3, "backend"))
+        expired = json.loads(proc.stdin.write.call_args_list[-1].args[0])
+        self.assertTrue(expired["reset_policy"])
+
     def test_manual_step_proposal_has_a_practical_but_bounded_review_window(self):
         prepared_at = 1000.0
 

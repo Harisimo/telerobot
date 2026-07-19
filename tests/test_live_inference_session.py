@@ -19,24 +19,28 @@ SPEC.loader.exec_module(MODULE)
 class LiveInferenceSessionTests(unittest.TestCase):
     def test_persistent_session_runs_one_fresh_inference_per_request(self):
         requests = io.StringIO(
-            json.dumps({"type": "infer", "request_id": "one"})
+            json.dumps(
+                {"type": "infer", "request_id": "one", "reset_policy": True}
+            )
             + "\n"
-            + json.dumps({"type": "infer", "request_id": "two"})
+            + json.dumps(
+                {"type": "infer", "request_id": "two", "reset_policy": False}
+            )
             + "\n"
             + json.dumps({"type": "quit"})
             + "\n"
         )
         calls = []
 
-        def infer_once():
-            calls.append(len(calls))
+        def infer_once(reset_policy):
+            calls.append(reset_policy)
             return {"passed": True, "motor_commands_sent": 0}
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             MODULE.run_persistent_session(infer_once, requests)
 
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [True, False])
         text = output.getvalue()
         self.assertIn("__MANUAL_STEP_SESSION_READY__", text)
         self.assertIn('"manual_request_id": "one"', text)
@@ -48,7 +52,7 @@ class LiveInferenceSessionTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             MODULE.run_persistent_session(
-                lambda: self.fail("inference must not run"), requests
+                lambda _reset: self.fail("inference must not run"), requests
             )
 
         self.assertIn("Invalid manual-step request", output.getvalue())

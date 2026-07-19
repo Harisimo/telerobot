@@ -151,7 +151,7 @@ def load_runtime(args):
     }
 
 
-def run_one_inference(runtime):
+def run_one_inference(runtime, reset_policy=True):
     import base64
     import traceback
 
@@ -236,7 +236,7 @@ def run_one_inference(runtime):
     print("[progress] Running fresh inference...", flush=True)
     try:
         policy = runtime["policy"]
-        if hasattr(policy, "reset"):
+        if reset_policy and hasattr(policy, "reset"):
             policy.reset()
         with torch.no_grad():
             processed = runtime["preprocessor"](policy_obs)
@@ -301,12 +301,13 @@ def run_persistent_session(infer_once, input_stream=None):
                 return
             if (
                 not isinstance(request, dict)
-                or set(request) != {"type", "request_id"}
+                or set(request) != {"type", "request_id", "reset_policy"}
                 or request.get("type") != "infer"
                 or not isinstance(request.get("request_id"), str)
+                or not isinstance(request.get("reset_policy"), bool)
             ):
                 raise ValueError("Invalid manual-step request")
-            result = infer_once()
+            result = infer_once(request["reset_policy"])
             result["manual_request_id"] = request["request_id"]
         except Exception as exc:
             result = {
@@ -339,7 +340,11 @@ def main():
         )
         raise SystemExit(1)
     if args.persistent:
-        run_persistent_session(lambda: run_one_inference(runtime))
+        run_persistent_session(
+            lambda reset_policy: run_one_inference(
+                runtime, reset_policy=reset_policy
+            )
+        )
         return
     result = run_one_inference(runtime)
     emit_live_result(result)

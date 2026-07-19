@@ -67,6 +67,7 @@ TRAINING_PRESETS = {
     "Extended Training: 100,000 steps": 100_000,
 }
 MANUAL_STEP_PROPOSAL_TTL_SECONDS = 120.0
+MANUAL_STEP_SEQUENCE_TTL_SECONDS = 30.0
 
 
 def manual_step_proposal_is_fresh(prepared_at, now=None):
@@ -208,6 +209,8 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_step_session_context = None
         self._manual_step_ready = False
         self._manual_step_pending = None
+        self._manual_step_continue_sequence = False
+        self._manual_step_last_verified_at = None
         self._reset_executing = False
         self._reset_preview_data = None
         self._backend_session_id = None
@@ -3770,6 +3773,8 @@ class TelerobotLauncher(ctk.CTk):
             self._manual_step_session_context = stable_context
             self._manual_step_ready = False
             self._manual_step_pending = None
+            self._manual_step_continue_sequence = False
+            self._manual_step_last_verified_at = None
         self._register_ai_process("manual step session", proc)
         self._update_training_progress_display("Manual Step: loading checkpoint once...")
         self.update_ai_button_states()
@@ -3820,7 +3825,7 @@ class TelerobotLauncher(ctk.CTk):
                     if pending is not None:
                         self.after(
                             0,
-                            lambda d=data, c=pending["context"]: self._show_live_print_result(
+                            lambda d=data, c=pending["context"]: self._show_manual_step_result(
                                 d, c
                             ),
                         )
@@ -3851,7 +3856,20 @@ class TelerobotLauncher(ctk.CTk):
                     self._manual_step_session_context = None
                     self._manual_step_ready = False
                     self._manual_step_pending = None
+                    self._manual_step_continue_sequence = False
+                    self._manual_step_last_verified_at = None
             self.after(0, self.update_ai_button_states)
+
+    def _show_manual_step_result(self, data, live_context):
+        """Display a proposal and reset the chunk if it cannot be executed."""
+        self._show_live_print_result(data, live_context)
+        if self._supervised_step_prepared is None:
+            self._reset_manual_step_sequence()
+
+    def _reset_manual_step_sequence(self):
+        """Make the next manual inference start a fresh policy action chunk."""
+        self._manual_step_continue_sequence = False
+        self._manual_step_last_verified_at = None
 
     def _request_manual_step_inference(self, live_context=None):
         live_context = live_context or self._current_gripper_safety_context()
@@ -3866,10 +3884,27 @@ class TelerobotLauncher(ctk.CTk):
             ):
                 return
             request_id = secrets.token_hex(16)
+            now = time.monotonic()
+            continue_sequence = bool(
+                self._manual_step_continue_sequence
+                and self._manual_step_last_verified_at is not None
+                and now - self._manual_step_last_verified_at
+                <= MANUAL_STEP_SEQUENCE_TTL_SECONDS
+            )
+            if not continue_sequence:
+                self._manual_step_continue_sequence = False
+                self._manual_step_last_verified_at = None
             self._manual_step_pending = {"id": request_id, "context": live_context}
             try:
                 proc.stdin.write(
-                    json.dumps({"type": "infer", "request_id": request_id}) + "\n"
+                    json.dumps(
+                        {
+                            "type": "infer",
+                            "request_id": request_id,
+                            "reset_policy": not continue_sequence,
+                        }
+                    )
+                    + "\n"
                 )
                 proc.stdin.flush()
             except Exception:
@@ -3884,6 +3919,8 @@ class TelerobotLauncher(ctk.CTk):
             self._manual_step_session_context = None
             self._manual_step_ready = False
             self._manual_step_pending = None
+            self._manual_step_continue_sequence = False
+            self._manual_step_last_verified_at = None
             self._supervised_step_prepared = None
             return
         with self._ai_process_lock:
@@ -3892,6 +3929,8 @@ class TelerobotLauncher(ctk.CTk):
             self._manual_step_session_context = None
             self._manual_step_ready = False
             self._manual_step_pending = None
+            self._manual_step_continue_sequence = False
+            self._manual_step_last_verified_at = None
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -3933,6 +3972,7 @@ class TelerobotLauncher(ctk.CTk):
             return
         if not manual_step_proposal_is_fresh(prepared["prepared_at"]):
             self._supervised_step_prepared = None
+            self._reset_manual_step_sequence()
             self.log_ai(
                 "Manual Step: proposal expired; refreshing from current state...\n"
             )
@@ -3941,6 +3981,7 @@ class TelerobotLauncher(ctk.CTk):
             return
         if prepared["context"] != self._current_gripper_safety_context():
             self._supervised_step_prepared = None
+            self._reset_manual_step_sequence()
             self.log_ai("Supervised Step: context changed - prepare again.\n")
             self.update_ai_button_states()
             return
@@ -3978,6 +4019,7 @@ class TelerobotLauncher(ctk.CTk):
 
         def on_cancel():
             self._supervised_step_prepared = None
+            self._reset_manual_step_sequence()
             dialog.destroy()
             self.log_ai("Supervised Step: cancelled — 0 commands sent\n")
             self.update_ai_button_states()
@@ -3989,6 +4031,7 @@ class TelerobotLauncher(ctk.CTk):
                 return
             if not manual_step_proposal_is_fresh(confirmed["prepared_at"]):
                 dialog.destroy()
+                self._reset_manual_step_sequence()
                 self.log_ai(
                     "Manual Step: confirmation expired; refreshing from current state...\n"
                 )
@@ -3997,6 +4040,7 @@ class TelerobotLauncher(ctk.CTk):
                 return
             if confirmed["context"] != self._current_gripper_safety_context():
                 dialog.destroy()
+                self._reset_manual_step_sequence()
                 self.log_ai("Supervised Step: context changed - prepare again.\n")
                 self.update_ai_button_states()
                 return
@@ -4026,6 +4070,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _execute_supervised_step_command(self, prepared):
         """Dispatch one signed request, then verify its exact acknowledgement."""
+        continue_sequence = False
         try:
             if prepared["context"] != self._current_gripper_safety_context():
                 raise RuntimeError("Policy or backend context changed before execution")
@@ -4107,6 +4152,8 @@ class TelerobotLauncher(ctk.CTk):
                 raise RuntimeError("Verified after-state is incomplete or invalid")
             rows = []
             safe = True
+            moved_joints = 0
+            tracking_joints = 0
             for index, (key, joint) in enumerate(zip(GRIPPER_JOINT_ORDER, joints)):
                 before = float(joint["observed_state"])
                 target = float(joint["final_target"])
@@ -4115,23 +4162,45 @@ class TelerobotLauncher(ctk.CTk):
                 error = actual - target
                 movement_limit = 1.5 if index < 5 else 2.5
                 tracking_limit = 1.5 if index < 5 else 3.0
+                display_tracking_tolerance = 0.25 if index < 5 else 0.5
                 safe = safe and abs(moved) <= movement_limit and abs(error) <= tracking_limit
+                moved_joints += int(abs(moved) >= 0.05)
+                tracking_joints += int(abs(error) <= display_tracking_tolerance)
                 rows.append(
                     f"  {key}: before={before:.4f}, target={target:.4f}, "
                     f"after={actual:.4f}, moved={moved:+.4f}, error={error:+.4f}"
                 )
+            with self._ai_process_lock:
+                manual_proc = self._manual_step_process
+                manual_session_alive = bool(
+                    manual_proc is not None
+                    and manual_proc.poll() is None
+                    and self._manual_step_ready
+                )
+            continue_sequence = safe and manual_session_alive
             self.after(
                 0,
-                lambda r=rows, p=safe: self.log_ai(
-                    f"Supervised Step: {'PASS' if p else 'FAIL'}\n"
+                lambda r=rows,
+                p=safe,
+                m=moved_joints,
+                t=tracking_joints,
+                c=continue_sequence: self.log_ai(
+                    f"Supervised Step Safety: {'PASS' if p else 'FAIL'}\n"
                     + "\n".join(r)
+                    + f"\n  Observed movement: {m}/6 joints"
+                    + f"\n  Within target tolerance: {t}/6 joints"
                     + "\n  Commands sent: exactly 1\n"
+                    + (
+                        "  Policy sequence: ready for next confirmed timestep\n"
+                        if c
+                        else "  Policy sequence: next preparation starts fresh\n"
+                    )
                 ),
             )
             self.after(
                 0,
                 lambda p=safe: self._update_training_progress_display(
-                    f"Supervised Step: {'PASS' if p else 'FAIL'} — 1 command"
+                    f"Supervised Step Safety: {'PASS' if p else 'FAIL'} — 1 command"
                 ),
             )
         except subprocess.TimeoutExpired:
@@ -4147,6 +4216,11 @@ class TelerobotLauncher(ctk.CTk):
                 lambda e=str(exc): self.log_ai(f"Supervised Step: error — {e}\n"),
             )
         finally:
+            with self._ai_process_lock:
+                self._manual_step_continue_sequence = continue_sequence
+                self._manual_step_last_verified_at = (
+                    time.monotonic() if continue_sequence else None
+                )
             self._supervised_step_executing = False
             self._supervised_step_prepared = None
             self.after(0, self._invalidate_gripper_safety_context)

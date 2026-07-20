@@ -45,7 +45,7 @@ CONFIG_PATH = ROOT_DIR / "config.yaml"
 RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 RUNTIME_DIR = ROOT_DIR / "_runtime"
 RUNTIME_DIR.mkdir(exist_ok=True)
-WSL_VENV_PATH = os.environ.get("TELEROBOT_WSL_VENV", "~/telerobot-venv-0.6")
+WSL_VENV_PATH = "/home/pavlo/telerobot-venv-0.6"
 GRIPPER_JOINT_ORDER = (
     "shoulder_pan.pos",
     "shoulder_lift.pos",
@@ -7584,7 +7584,7 @@ class TelerobotLauncher(ctk.CTk):
             f"source {WSL_VENV_PATH}/bin/activate && PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && "
             f"export TELEROBOT_PORT={self.detected_port} && "
             f"export TELEROBOT_ACTION_SECRET_FILE='{wsl_action_secret_path}' && "
-            f'telerobot {dummy_flag}"'
+            f'{WSL_VENV_PATH}/bin/python -u -m telerobot.cli {dummy_flag}"'
         )
 
         try:

@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import math
 import secrets
+import shlex
 import uuid
 from collections import defaultdict
 from pathlib import Path
@@ -5759,26 +5760,27 @@ class TelerobotLauncher(ctk.CTk):
         def _run():
             import subprocess as _sp
 
+            project_wsl = self._to_wsl_path(str(ROOT_DIR))
+            train_bin = f"{WSL_VENV_PATH}/bin/lerobot-train"
             cmd = [
                 "wsl",
                 "bash",
                 "-c",
-                f"source ~/telerobot-venv-0.6/bin/activate && "
-                f"cd /mnt/c/Users/pavlo/Desktop/telerobot-fork && "
-                f"mkdir -p {log_dir} && "
-                f"python /home/pavlo/telerobot-venv-0.6/lib/python3.12/site-packages/lerobot/scripts/lerobot_train.py "
+                f"set -o pipefail; cd {shlex.quote(project_wsl)} && "
+                f"mkdir -p {shlex.quote(log_dir)} && "
+                f"{shlex.quote(train_bin)} "
                 f"--policy.type={policy_type} "
                 f"--policy.push_to_hub=false "
-                f"--dataset.root={ds_path} "
+                f"--dataset.root={shlex.quote(ds_path)} "
                 f"--dataset.repo_id=telerobot_training "
-                f"--output_dir={output_dir} "
+                f"--output_dir={shlex.quote(output_dir)} "
                 f"--wandb.enable=false "
                 f"--batch_size={batch_size} "
                 f"--steps={steps} "
                 f"--save_freq={min(steps, 1000)} "
                 f"--log_freq=100 "
-                f"--eval_freq=0 "
-                f"2>&1 | tee {log_path}",
+                f"--env_eval_freq=0 "
+                f"2>&1 | tee {shlex.quote(log_path)}",
             ]
             try:
                 if self._train_run_id != train_run_id or self._train_stop_requested:

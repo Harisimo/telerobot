@@ -143,7 +143,9 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
             robot_type=robot.name,
             features=dataset_features,
             use_videos=True,
-            rgb_encoder=RGBEncoderConfig(vcodec=VCODEC),
+            # NVENC may otherwise choose B-frames that are incompatible with
+            # LeRobot's short default GOP (g=2), causing avcodec_open2 to fail.
+            rgb_encoder=RGBEncoderConfig(vcodec=VCODEC, extra_options={"bf": 0}),
             streaming_encoding=True,
         )
         log_message(logger, f"📁 Dataset recording enabled: {cfg.dataset.repo_id}")

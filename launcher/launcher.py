@@ -222,7 +222,6 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_step_pending = None
         self._manual_step_continue_sequence = False
         self._manual_step_last_verified_at = None
-        self._chunk_preview_process = None
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -1603,16 +1602,6 @@ class TelerobotLauncher(ctk.CTk):
             command=self.test_offline,
         )
         self.btn_test_offline.pack(side="left")
-        self.btn_preview_chunk = ctk.CTkButton(
-            checkpoint_tools,
-            text="Preview 60 Live Actions",
-            width=180,
-            state="disabled",
-            command=self.preview_action_chunk,
-        )
-        # Retained internally for compatibility with existing sessions, but no
-        # longer exposed as a separate prerequisite in the normal workflow.
-
         self.btn_move_dataset_pose = ctk.CTkButton(
             right,
             text="Move Robot to Dataset-Derived Starting Pose",
@@ -1634,7 +1623,7 @@ class TelerobotLauncher(ctk.CTk):
         pr.pack(fill="x", pady=5)
         self.btn_live_print = ctk.CTkButton(
             pr,
-            text="Live Print-Only Test",
+            text="Live Preview — No Motion",
             fg_color="#2a6e6e",
             state="disabled",
             command=self.live_print_test,
@@ -3725,16 +3714,16 @@ class TelerobotLauncher(ctk.CTk):
             or self.server_process is None
             or self.server_process.poll() is not None
         ):
-            self.log_ai("Live Print-Only: backend must be running first.\n")
+            self.log_ai("Live Preview: backend must be running first.\n")
             return
         ckpt = self.ckpt_path_var.get()
         if not ckpt or not getattr(self, "_ckpt_valid", False):
             return
         compatible, reason, cam_map = self._check_offline_compatibility()
         if not compatible:
-            self.log_ai(f"Live Print-Only: incompatible — {reason}\n")
+            self.log_ai(f"Live Preview: incompatible — {reason}\n")
             return
-        self._update_training_progress_display("Live Print-Only: capturing state...")
+        self._update_training_progress_display("Live Preview: capturing state...")
         self.btn_live_print.configure(state="disabled")
         import threading as _thr
 
@@ -3745,140 +3734,6 @@ class TelerobotLauncher(ctk.CTk):
             daemon=True,
         )
         thr.start()
-
-    def preview_action_chunk(self):
-        """Preview a bounded live policy sequence without motor authorization."""
-        if self._chunk_preview_process is not None:
-            return
-        self._stop_manual_step_session(announce=False)
-        self._invalidate_gripper_safety_context()
-        if (
-            self._backend_session_id is None
-            or self.server_process is None
-            or self.server_process.poll() is not None
-        ):
-            self.log_ai("Action Chunk Preview: backend must be running first.\n")
-            return
-        if not self.ckpt_path_var.get() or not getattr(self, "_ckpt_valid", False):
-            return
-        compatible, reason, cam_map = self._check_offline_compatibility()
-        if not compatible:
-            self.log_ai(f"Action Chunk Preview: incompatible — {reason}\n")
-            return
-        self._chunk_preview_process = "starting"
-        self.btn_preview_chunk.configure(state="disabled")
-        self._update_training_progress_display("Previewing 60 actions — zero motion...")
-        threading.Thread(
-            target=self._run_action_chunk_preview,
-            args=(self.ckpt_path_var.get(), cam_map),
-            daemon=True,
-        ).start()
-
-    def _run_action_chunk_preview(self, ckpt_path, cam_map):
-        try:
-            if self._shutdown_in_progress:
-                return
-            project_root = Path(__file__).resolve().parent.parent
-            argv = [
-                "wsl.exe",
-                "/home/pavlo/telerobot-venv-0.6/bin/python",
-                "-u",
-                self._to_wsl_path(str(project_root / "scripts" / "run_live_inference.py")),
-                self._to_wsl_path(ckpt_path),
-                self._to_wsl_path(self.dataset_path_var.get()),
-                "--envelope-report",
-                self._to_wsl_path(
-                    str(self.runtime_dir / "offline_policy_diagnostics.json")
-                ),
-                "--start-pose-json",
-                self._start_pose_json(),
-                "--cam-map",
-                json.dumps(cam_map or {}),
-                "--camera-mode",
-                (
-                    "windows_bridge"
-                    if self.camera_bridge_var.get()
-                    else "direct_wsl"
-                ),
-                "--preview-steps",
-                "60",
-            ]
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            self._register_ai_process("action chunk preview", proc)
-            self._chunk_preview_process = proc
-            if self._shutdown_in_progress:
-                self._terminate_process_tree(proc)
-                return
-
-            def progress(line):
-                stripped = line.strip()
-                if stripped.startswith("[progress] Previewing action"):
-                    message = stripped.replace("[progress] ", "")
-                    self.after(
-                        0,
-                        lambda m=message: self._update_training_progress_display(m),
-                    )
-
-            stdout, stderr = self._collect_ai_process_output(proc, 240, progress)
-            start = stdout.find("__LIVE_JSON_START__")
-            end = stdout.find("__LIVE_JSON_END__")
-            if proc.returncode != 0 or start == -1 or end == -1:
-                error = stderr.strip() or "Action preview returned no valid result"
-                raise RuntimeError(error[-500:])
-            data = json.loads(stdout[start + len("__LIVE_JSON_START__") : end])
-            if not data.get("passed") or not data.get("preview_only"):
-                raise RuntimeError(data.get("error", "Action preview failed"))
-            first = data.get("first_actionable_step")
-            rejected = int(data.get("rejected_coordinates", 0))
-            lines = [
-                (
-                    "Action Chunk Preview (zero-motion): PASS"
-                    if rejected == 0
-                    else "Action Chunk Preview (zero-motion): REVIEW"
-                ),
-                f"  Actions previewed: {data.get('steps', 0)}",
-                (
-                    f"  First actionable safe step: {first}"
-                    if first is not None
-                    else "  First actionable safe step: none"
-                ),
-                f"  Envelope corrections / rejections: "
-                f"{data.get('corrected_coordinates', 0)} / {rejected}",
-            ]
-            for joint in data.get("joints", []):
-                safe_delta = joint.get("max_safe_delta_from_state")
-                safe_text = "n/a" if safe_delta is None else f"{safe_delta:.3f}"
-                first_joint = joint.get("first_actionable_step")
-                lines.append(
-                    f"  {joint.get('joint')}: raw=[{joint.get('raw_min'):.3f}, "
-                    f"{joint.get('raw_max'):.3f}] max safe delta={safe_text} "
-                    f"first actionable={first_joint if first_joint is not None else 'none'}"
-                )
-            self.after(0, lambda text="\n".join(lines): self.log_ai(text + "\n"))
-            self.after(
-                0,
-                lambda: self._update_training_progress_display(
-                    "Action Chunk Preview complete — zero motion"
-                ),
-            )
-        except subprocess.TimeoutExpired:
-            self.after(0, lambda: self.log_ai("Action Chunk Preview: timed out.\n"))
-        except Exception as exc:
-            self.after(
-                0,
-                lambda e=str(exc): self.log_ai(f"Action Chunk Preview: FAIL — {e}\n"),
-            )
-        finally:
-            self._chunk_preview_process = None
-            self.after(0, self.update_ai_button_states)
 
     def _register_ai_process(self, label, process):
         """Track a non-backend child so E-STOP/close can terminate it."""
@@ -3923,7 +3778,6 @@ class TelerobotLauncher(ctk.CTk):
         """Kill only the known Linux-side worker for a tracked launcher task."""
         patterns = {
             "live print": "[r]un_live_inference.py",
-            "action chunk preview": "[r]un_live_inference.py",
             "manual step session": "[r]un_live_inference.py",
             "reset helper": "[_]request_server_reset.py",
             "dataset pose helper": "[_]request_dataset_pose.py",
@@ -4070,7 +3924,7 @@ class TelerobotLauncher(ctk.CTk):
                 self.after(
                     0,
                     lambda: self.log_ai(
-                        f"Live Print-Only: FAIL (exit {proc.returncode})\n"
+                        f"Live Preview: FAIL (exit {proc.returncode})\n"
                         f"Command: {' '.join(argv)}\n"
                         f"Error: {err[:500]}\n"
                     ),
@@ -4078,7 +3932,7 @@ class TelerobotLauncher(ctk.CTk):
                 self.after(
                     0,
                     lambda: self._update_training_progress_display(
-                        "Live Print-Only: FAIL"
+                        "Live Preview: FAIL"
                     ),
                 )
                 self.after(0, lambda: self.btn_live_print.configure(state="normal"))
@@ -4092,13 +3946,13 @@ class TelerobotLauncher(ctk.CTk):
                 self.after(
                     0,
                     lambda: self.log_ai(
-                        f"Live Print-Only: no JSON result. Last 20 lines:\n{last[:1000]}\n"
+                        f"Live Preview: no JSON result. Last 20 lines:\n{last[:1000]}\n"
                     ),
                 )
                 self.after(
                     0,
                     lambda: self._update_training_progress_display(
-                        "Live Print-Only: no result"
+                        "Live Preview: no result"
                     ),
                 )
                 self.after(0, lambda: self.btn_live_print.configure(state="normal"))
@@ -4112,10 +3966,10 @@ class TelerobotLauncher(ctk.CTk):
             )
 
         except subprocess.TimeoutExpired:
-            self.after(0, lambda: self.log_ai("Live Print-Only: timed out\n"))
+            self.after(0, lambda: self.log_ai("Live Preview: timed out\n"))
             self.after(0, lambda: self.btn_live_print.configure(state="normal"))
         except Exception as e:
-            self.after(0, lambda: self.log_ai(f"Live Print-Only error: {str(e)}\n"))
+            self.after(0, lambda: self.log_ai(f"Live Preview error: {str(e)}\n"))
             self.after(0, lambda: self.btn_live_print.configure(state="normal"))
 
     def _show_live_print_result(self, data, live_context):
@@ -4133,9 +3987,16 @@ class TelerobotLauncher(ctk.CTk):
         source_label = (
             "Manual Step Preparation"
             if data.get("manual_request_id")
-            else "Live Print-Only Shadow"
+            else "Live Preview — No Motion"
         )
         lines = [f"{source_label}: {status}"]
+        pipeline = data.get("inference_pipeline", {})
+        if pipeline:
+            action_steps = pipeline.get("policy_action_steps", "?")
+            lines.append(
+                "  LeRobot pipeline: saved processors → select_action "
+                f"(policy queue: {action_steps} step(s))"
+            )
         start_pose = data.get("start_pose_check", {})
         if start_pose:
             lines.append(
@@ -4767,7 +4628,7 @@ class TelerobotLauncher(ctk.CTk):
             not getattr(self, "_live_print_passed", False)
             or self._live_print_context != current_context
         ):
-            self.log_ai("Gripper-Only: Live Print-Only must pass first.\n")
+            self.log_ai("Gripper-Only: Live Preview must pass first.\n")
             return
         try:
             max_delta = self._validated_gripper_delta(self.gripper_delta_var.get())
@@ -5550,7 +5411,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_stop_training.configure(
             state="normal" if train_running else "disabled"
         )
-        # Live Print-Only: valid checkpoint + compatible dataset
+        # Live Preview: valid checkpoint + compatible dataset
         ckpt_valid = getattr(self, "_ckpt_valid", False)
         live_ok = ckpt_valid and ds_valid
         self.btn_live_print.configure(state="normal" if live_ok else "disabled")
@@ -5586,15 +5447,6 @@ class TelerobotLauncher(ctk.CTk):
                     and backend_ok
                     and pose_available
                     and not self._dataset_pose_executing
-                    else "disabled"
-                )
-            )
-        if hasattr(self, "btn_preview_chunk"):
-            preview_running = self._chunk_preview_process is not None
-            self.btn_preview_chunk.configure(
-                state=(
-                    "normal"
-                    if live_ok and backend_ok and not preview_running
                     else "disabled"
                 )
             )

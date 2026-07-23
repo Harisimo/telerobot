@@ -26,34 +26,29 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
-    def test_policy_deadman_press_starts_and_release_stops(self):
+    def test_policy_toggle_starts_when_idle(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app.btn_start_policy = Mock()
-        app.btn_start_policy.cget.return_value = "normal"
-        app._policy_hold_active = False
+        app._ai_process_lock = threading.RLock()
+        app._policy_process = None
         app.start_policy_rollout = Mock()
         app._stop_policy_rollout = Mock()
 
-        app._policy_hold_pressed()
+        app._toggle_policy_rollout()
 
-        self.assertTrue(app._policy_hold_active)
         app.start_policy_rollout.assert_called_once_with()
+        app._stop_policy_rollout.assert_not_called()
 
-        app._policy_hold_released()
-
-        self.assertFalse(app._policy_hold_active)
-        app._stop_policy_rollout.assert_called_once_with(announce=True)
-
-    def test_disabled_policy_deadman_cannot_start(self):
+    def test_policy_toggle_stops_when_running(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app.btn_start_policy = Mock()
-        app.btn_start_policy.cget.return_value = "disabled"
-        app._policy_hold_active = False
+        app._ai_process_lock = threading.RLock()
+        app._policy_process = Mock()
+        app._policy_process.poll.return_value = None
         app.start_policy_rollout = Mock()
+        app._stop_policy_rollout = Mock()
 
-        app._policy_hold_pressed()
+        app._toggle_policy_rollout()
 
-        self.assertFalse(app._policy_hold_active)
+        app._stop_policy_rollout.assert_called_once_with(announce=True)
         app.start_policy_rollout.assert_not_called()
 
     def test_manual_step_only_advances_sequence_after_verified_step(self):

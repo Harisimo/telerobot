@@ -46,6 +46,8 @@ CONFIG_PATH = ROOT_DIR / "config.yaml"
 RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 RUNTIME_DIR = ROOT_DIR / "_runtime"
 RUNTIME_DIR.mkdir(exist_ok=True)
+TRAINING_RUN_LINKS_PATH = RUNTIME_DIR / "training_run_links.json"
+CAMERA_ROLES_PATH = RUNTIME_DIR / "camera_roles.json"
 WSL_VENV_PATH = "/home/pavlo/telerobot-venv-0.6"
 GRIPPER_JOINT_ORDER = (
     "shoulder_pan.pos",
@@ -120,11 +122,6 @@ def summarize_dataset_validation(quick_summary, audit_report):
     """Combine automatic metadata and motion checks into one result."""
     cameras = quick_summary.get("cameras", [])
     camera_names = ", ".join(camera.get("key", "?") for camera in cameras)
-    flagged = audit_report.get("episodes_requiring_review", [])
-    flagged_by_reason = defaultdict(list)
-    for episode in audit_report.get("episodes", []):
-        for flag in episode.get("flags", []):
-            flagged_by_reason[flag].append(episode.get("episode"))
     finite_failures = audit_report.get("finite_failures", 0)
     passed = bool(quick_summary.get("passed")) and finite_failures == 0
     lines = [
@@ -138,21 +135,7 @@ def summarize_dataset_validation(quick_summary, audit_report):
         ),
         f"   Cameras: {camera_names or 'none'}",
         f"   Finite failures: {finite_failures}",
-        (
-            "   Review flags: " + ", ".join(str(value) for value in flagged)
-            if flagged
-            else "   Review flags: none"
-        ),
     ]
-    for reason, label in (
-        ("arm_boundary_heavy", "Boundary-heavy episodes"),
-        ("large_action_state_gap", "Action/state-gap episodes"),
-    ):
-        episodes = flagged_by_reason.get(reason, [])
-        if episodes:
-            lines.append(
-                f"   {label}: {', '.join(str(value) for value in episodes)}"
-            )
     start_pose = audit_report.get("inference_start_pose") or {}
     names = start_pose.get("joint_names") or []
     target = start_pose.get("target") or []
@@ -1063,11 +1046,12 @@ class TelerobotLauncher(ctk.CTk):
             text="RETURN TO SERVER START POSE",
             fg_color="#8a5000",
             hover_color="#6a3d00",
+            width=220,
             height=50,
             command=self.return_to_server_start_pose,
             state="disabled",
         )
-        self.btn_return_start.pack(side="left", fill="x", expand=True, padx=5)
+        self.btn_return_start.pack(side="left", padx=5)
 
         self.btn_estop = ctk.CTkButton(
             action_frame,
@@ -1397,7 +1381,7 @@ class TelerobotLauncher(ctk.CTk):
             font=("", 16, "bold"),
         ).pack(anchor="w", padx=12, pady=(10, 5))
 
-        self.enable_dataset_var = ctk.BooleanVar(value=False)
+        self.enable_dataset_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
             recording_frame,
             text="Enable Dataset Recording",
@@ -1573,7 +1557,9 @@ class TelerobotLauncher(ctk.CTk):
             anchor="w", pady=(10, 5)
         )
 
-        ctk.CTkLabel(right, text="Checkpoint Path:", font=("", 11)).pack(anchor="w")
+        ctk.CTkLabel(
+            right, text="Trained Run / Checkpoint:", font=("", 11)
+        ).pack(anchor="w")
         self.ckpt_path_var = ctk.StringVar(value="")
         ckpt_path_frame = ctk.CTkFrame(right, fg_color="transparent")
         ckpt_path_frame.pack(fill="x", pady=2)
@@ -1585,7 +1571,7 @@ class TelerobotLauncher(ctk.CTk):
         ).pack(side="left", padx=(0, 5))
         ctk.CTkButton(
             ckpt_path_frame,
-            text="Browse",
+            text="Browse Run",
             width=70,
             command=self.browse_checkpoint_path,
         ).pack(side="left")
@@ -2434,7 +2420,6 @@ class TelerobotLauncher(ctk.CTk):
             text="Dataset start pose: ready", text_color="gray"
         )
 
-        flagged = report.get("episodes_requiring_review", [])
         finite_failures = report.get("finite_failures", 0)
         quick_summary = self._pending_quick_validation_summary or {}
         self._pending_quick_validation_summary = None
@@ -2449,12 +2434,10 @@ class TelerobotLauncher(ctk.CTk):
             )
             self._dataset_validation_state = "invalid"
         else:
-            self.deep_progress_label.configure(
-                text=f"Motion Quality Audit: COMPLETE — {len(flagged)} episode(s) to review"
-            )
+            self.deep_progress_label.configure(text="Motion Quality Audit: COMPLETE")
             if self._dataset_validation_state == "valid":
                 self.ds_status_label.configure(
-                    text=f"Dataset Status: Valid — audit flagged {len(flagged)} for review",
+                    text="Dataset Status: Valid",
                     text_color="#3a8e8e",
                 )
         self.update_ai_button_states()
@@ -3109,6 +3092,8 @@ class TelerobotLauncher(ctk.CTk):
                 text="Checkpoint Status: Not a valid checkpoint", text_color="red"
             )
         self._checkpoint_last_inspected = wsl_ckpt
+        if self._ckpt_valid:
+            self._restore_dataset_for_checkpoint(wsl_ckpt)
         self.update_ai_button_states()
         if self._ckpt_valid:
             self.inspect_checkpoint()
@@ -5827,6 +5812,7 @@ class TelerobotLauncher(ctk.CTk):
         def _run():
             import subprocess as _sp
 
+            training_tail = []
             project_wsl = self._to_wsl_path(str(ROOT_DIR))
             train_bin = f"{WSL_VENV_PATH}/bin/lerobot-train"
             cmd = [
@@ -5883,6 +5869,8 @@ class TelerobotLauncher(ctk.CTk):
                         for line in raw_line.replace("\r", "\n").split("\n"):
                             if not line.strip():
                                 continue
+                            training_tail.append(line.strip())
+                            del training_tail[:-30]
                             try:
                                 self.terminal.after(0, self._parse_train_line, line)
                             except Exception:
@@ -5939,10 +5927,17 @@ class TelerobotLauncher(ctk.CTk):
                         self._actual_output_dir, self._train_step
                     )
                     if checkpoint_path:
+                        self._remember_training_run(
+                            checkpoint_path,
+                            ds_raw,
+                            policy=policy_type,
+                            step=self._train_step,
+                            output_dir=self._actual_output_dir,
+                        )
                         self.after(
                             0,
-                            lambda path=checkpoint_path: self._select_checkpoint_path(
-                                path
+                            lambda path=checkpoint_path, dataset=ds_raw: self._select_checkpoint_path(
+                                path, dataset
                             ),
                         )
             else:
@@ -5951,6 +5946,22 @@ class TelerobotLauncher(ctk.CTk):
                     f"{self._train_total}{loss_s}"
                 )
                 self._finalize_training_progress(final_text, output_path=None)
+                useful_tail = [
+                    line
+                    for line in training_tail
+                    if not re.search(r"\b\d+%\|", line)
+                ][-12:]
+                details = (
+                    "Training Failure Details\n"
+                    f"  Exit code: {proc.returncode}\n"
+                    f"  Full log: {log_path}\n"
+                    + (
+                        "  Last output:\n    " + "\n    ".join(useful_tail) + "\n"
+                        if useful_tail
+                        else "  No additional process output was captured.\n"
+                    )
+                )
+                self.after(0, lambda text=details: self.log_ai(text))
 
             self.after(0, self.update_ai_button_states)
             if success:
@@ -6189,8 +6200,45 @@ class TelerobotLauncher(ctk.CTk):
             return resolved
         return None
 
-    def _select_checkpoint_path(self, checkpoint_path):
-        """Select and inspect a checkpoint on the UI thread."""
+    def _load_training_run_links(self):
+        try:
+            data = json.loads(TRAINING_RUN_LINKS_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return {}
+
+    def _remember_training_run(self, checkpoint_path, dataset_path, **metadata):
+        """Persist the local dataset associated with one trained checkpoint."""
+        key = str(checkpoint_path).replace("\\", "/").rstrip("/")
+        if not key or not dataset_path:
+            return
+        with self._ai_process_lock:
+            links = self._load_training_run_links()
+            links[key] = {
+                "dataset_path": str(dataset_path),
+                **metadata,
+            }
+            temporary = TRAINING_RUN_LINKS_PATH.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(links, indent=2, sort_keys=True), encoding="utf-8"
+            )
+            temporary.replace(TRAINING_RUN_LINKS_PATH)
+
+    def _restore_dataset_for_checkpoint(self, checkpoint_path):
+        key = str(checkpoint_path).replace("\\", "/").rstrip("/")
+        linked = self._load_training_run_links().get(key, {})
+        dataset_path = linked.get("dataset_path")
+        if not isinstance(dataset_path, str) or not Path(dataset_path).is_dir():
+            return False
+        if self.dataset_path_var.get().strip() != dataset_path:
+            self.dataset_path_var.set(dataset_path)
+            self.log_ai("Trained Run: associated dataset selected automatically.\n")
+        return True
+
+    def _select_checkpoint_path(self, checkpoint_path, dataset_path=None):
+        """Select a trained run and its associated dataset on the UI thread."""
+        if dataset_path and Path(dataset_path).is_dir():
+            self.dataset_path_var.set(dataset_path)
         self.ckpt_path_var.set(checkpoint_path)
         self.inspect_checkpoint_basic()
 

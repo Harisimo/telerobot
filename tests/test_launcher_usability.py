@@ -1,5 +1,6 @@
 import json
 import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -119,9 +120,31 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         self.assertEqual(summary.count("Dataset Validation & Audit:"), 1)
         self.assertIn("Dataset Validation & Audit: PASS", summary)
-        self.assertIn("Review flags: 3, 32", summary)
-        self.assertIn("Boundary-heavy episodes: 32", summary)
-        self.assertIn("Action/state-gap episodes: 3", summary)
+        self.assertNotIn("Review flags", summary)
+        self.assertNotIn("Boundary-heavy episodes", summary)
+        self.assertNotIn("Action/state-gap episodes", summary)
+
+    def test_trained_run_restores_its_associated_dataset(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._ai_process_lock = threading.RLock()
+        app.dataset_path_var = Mock()
+        app.dataset_path_var.get.return_value = ""
+        app.log_ai = Mock()
+        checkpoint = "/home/pavlo/train/run/checkpoints/050000"
+
+        with tempfile.TemporaryDirectory() as parent:
+            dataset = Path(parent) / "dataset"
+            dataset.mkdir()
+            registry = Path(parent) / "training_run_links.json"
+            with patch.object(launcher_module, "TRAINING_RUN_LINKS_PATH", registry):
+                app._remember_training_run(
+                    checkpoint, str(dataset), policy="act", step=50000
+                )
+                restored = app._restore_dataset_for_checkpoint(checkpoint)
+
+        self.assertTrue(restored)
+        app.dataset_path_var.set.assert_called_once_with(str(dataset))
+        app.log_ai.assert_called_once()
 
     def _quick_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

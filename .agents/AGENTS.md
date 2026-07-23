@@ -7,10 +7,12 @@ fail closed whenever command authorization or process state is uncertain.
 
 - Never access robot hardware or send motor commands unless the user explicitly
   requests a supervised hardware test.
-- Autonomous or continuous full-arm AI policy execution remains blocked. The
-  only permitted full-arm path is one explicitly confirmed supervised step,
-  capped to 1 degree per arm joint and 2 gripper units, signed, expiring,
-  single-use, fresh-state checked, interlocked, and after-state verified.
+- Autonomous full-arm policy execution is permitted only when explicitly
+  started by the user from the Training & AI UI. It must run through the
+  backend-owned robot and camera connections, remain mutually exclusive with
+  VR teleoperation, recording, reset, and other motor operations, and stop on
+  Stop Policy, E-STOP, disconnect, camera failure, inference failure, or an
+  invalid/non-finite action. Do not add an unattended auto-start path.
 - Gripper-Only execution must remain exactly one explicitly confirmed, clamped
   command. It must contain exactly six `.pos` keys, hold all five arm joints at
   freshly read positions, and preserve finite-value, drift, acknowledgement,
@@ -79,9 +81,10 @@ fail closed whenever command authorization or process state is uncertain.
 - Unauthorized WebSocket motor actions are blocked.
 - Gripper authorization is signed, expiring, non-replayable, context-bound, and
   acknowledged with after-state drift checks.
-- Supervised full-arm execution is limited to one freshly prepared, explicitly
-  confirmed command; arbitrary `send_action` and autonomous rollout remain
-  blocked.
+- Arbitrary WebSocket `send_action` remains blocked. Supervised one-step
+  execution retains its signed single-use protocol; autonomous rollout must
+  use a separate backend-owned control path with explicit start/stop and the
+  VR/AI motor-dispatch interlock.
 - Desktop reset may only invoke the existing controller soft reset toward the
   pose captured at server startup. It must preview the exact target, block
   during recording or another motor operation, and require signed, expiring,

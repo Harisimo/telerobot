@@ -222,6 +222,8 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_step_pending = None
         self._manual_step_continue_sequence = False
         self._manual_step_last_verified_at = None
+        self._policy_process = None
+        self._policy_stop_requested = False
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -290,6 +292,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_checkpoint_path_changed(self, *_args):
         """Invalidate motion context and inspect a settled checkpoint path."""
+        self._stop_policy_rollout(announce=False)
         self._stop_manual_step_session(announce=False)
         self._invalidate_gripper_safety_context()
         self._ckpt_valid = False
@@ -319,6 +322,7 @@ class TelerobotLauncher(ctk.CTk):
         self.inspect_checkpoint_basic()
 
     def _on_policy_runtime_context_changed(self, *_args):
+        self._stop_policy_rollout(announce=False)
         self._stop_manual_step_session(announce=False)
         self._invalidate_gripper_safety_context()
 
@@ -1628,7 +1632,6 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.live_print_test,
         )
-        self.btn_live_print.pack(side="left", padx=2)
         self.btn_gripper_only = ctk.CTkButton(
             pr,
             text="Gripper-Only Test",
@@ -1643,7 +1646,6 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.supervised_single_step,
         )
-        self.btn_supervised_step.pack(side="left", padx=2)
         self.btn_manual_step_stop = ctk.CTkButton(
             pr,
             text="Stop Manual Mode",
@@ -1651,16 +1653,34 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self._stop_manual_step_session,
         )
-        self.btn_manual_step_stop.pack(side="left", padx=2)
+        self.btn_start_policy = ctk.CTkButton(
+            pr,
+            text="Start Autonomous Policy",
+            fg_color="#9b3d19",
+            state="disabled",
+            command=self.start_policy_rollout,
+        )
+        self.btn_start_policy.pack(side="left", padx=2)
+        self.btn_stop_policy = ctk.CTkButton(
+            pr,
+            text="Stop Policy",
+            width=120,
+            state="disabled",
+            command=self._stop_policy_rollout,
+        )
+        self.btn_stop_policy.pack(side="left", padx=2)
 
         ctk.CTkLabel(
             right,
-            text="Live Preview is zero-motion. Supervised Step confirms one timestep.",
+            text="Uses the saved LeRobot processors and policy action queue.",
             font=("", 10),
             text_color="gray",
         ).pack(anchor="w")
         ctk.CTkLabel(
-            right, text="No autonomous rollout.", font=("", 10), text_color="gray"
+            right,
+            text="Stop Policy or E-STOP halts autonomous control.",
+            font=("", 10),
+            text_color="gray",
         ).pack(anchor="w")
 
         # The gripper delta is intentionally no longer user-adjustable. Preserve
@@ -3681,7 +3701,7 @@ class TelerobotLauncher(ctk.CTk):
                 lambda e=max(errors): self.log_ai(
                     "Dataset Start Pose: VERIFIED\n"
                     f"  Maximum target error: {e:.4f}\n"
-                    "  Ready for supervised inference.\n"
+                    "  Ready for policy rollout.\n"
                 ),
             )
             self.after(
@@ -3736,6 +3756,181 @@ class TelerobotLauncher(ctk.CTk):
         )
         thr.start()
 
+    def _policy_pose_is_verified(self):
+        try:
+            target = self._dataset_pose_target()
+            digest = self._dataset_pose_digest(target)
+        except Exception:
+            return False
+        return self._dataset_pose_verified_context == (
+            self._backend_session_id,
+            self.dataset_path_var.get().strip(),
+            digest,
+        )
+
+    def start_policy_rollout(self):
+        """Start one explicit native LeRobot policy session."""
+        from tkinter import messagebox
+
+        with self._ai_process_lock:
+            running = (
+                self._policy_process is not None
+                and self._policy_process.poll() is None
+            )
+        if running:
+            return
+        if (
+            self._backend_session_id is None
+            or self.server_process is None
+            or self.server_process.poll() is not None
+            or not self._action_secret
+        ):
+            self.log_ai("Policy Rollout: backend must be running first.\n")
+            return
+        compatible, reason, cam_map = self._check_offline_compatibility()
+        if not compatible:
+            self.log_ai(f"Policy Rollout: incompatible — {reason}\n")
+            return
+        if not self._policy_pose_is_verified():
+            self.log_ai(
+                "Policy Rollout: move the robot to the Dataset-Derived Starting Pose first.\n"
+            )
+            return
+        confirmed = messagebox.askyesno(
+            "Start Autonomous Policy",
+            "Start continuous full-arm autonomous movement?\n\n"
+            "The saved LeRobot processors and policy action queue will be used "
+            "without the custom dataset envelope or 1° single-step cap.\n\n"
+            "Keep the workspace clear and remain ready to press Stop Policy or E-STOP.",
+            default="no",
+        )
+        if not confirmed:
+            self.log_ai("Policy Rollout: cancelled.\n")
+            return
+
+        checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())
+        project_root = Path(__file__).resolve().parent.parent
+        script = self._to_wsl_path(
+            str(project_root / "scripts" / "run_policy_rollout.py")
+        )
+        audit = getattr(self, "_latest_motion_audit_report", None) or {}
+        fps = audit.get("dataset", {}).get("fps", 30)
+        if (
+            isinstance(fps, bool)
+            or not isinstance(fps, (int, float))
+            or not math.isfinite(float(fps))
+            or not 1 <= float(fps) <= 60
+        ):
+            fps = 30
+        argv = [
+            "wsl.exe",
+            f"{WSL_VENV_PATH}/bin/python",
+            "-u",
+            script,
+            checkpoint,
+            "--cam-map",
+            json.dumps(cam_map or {}),
+            "--fps",
+            str(float(fps)),
+        ]
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._register_ai_process("policy rollout", proc)
+            with self._ai_process_lock:
+                self._policy_process = proc
+                self._policy_stop_requested = False
+            proc.stdin.write(
+                json.dumps({"action_secret": self._action_secret}) + "\n"
+            )
+            proc.stdin.close()
+        except Exception as exc:
+            if "proc" in locals():
+                self._terminate_process_tree(proc)
+            with self._ai_process_lock:
+                self._policy_process = None
+            self.log_ai(f"Policy Rollout: failed to start — {exc}\n")
+            self.update_ai_button_states()
+            return
+
+        self.log_ai(
+            "Policy Rollout: starting native LeRobot control...\n"
+            "  Custom dataset envelope: OFF\n"
+            "  One-degree single-step cap: OFF\n"
+            f"  Control rate: {float(fps):g} Hz\n"
+        )
+        self._update_training_progress_display("Policy Rollout: starting...")
+        self.update_ai_button_states()
+        threading.Thread(
+            target=self._policy_rollout_worker, args=(proc,), daemon=True
+        ).start()
+
+    def _policy_rollout_worker(self, proc):
+        try:
+            if proc.stdout is not None:
+                for line in iter(proc.stdout.readline, ""):
+                    if not line:
+                        break
+                    self.after(0, lambda text=line: self.log_ai(text))
+            returncode = proc.wait()
+            with self._ai_process_lock:
+                requested = self._policy_stop_requested
+            status = (
+                "Policy Rollout: stopped by user."
+                if requested
+                else (
+                    "Policy Rollout: stopped."
+                    if returncode == 0
+                    else f"Policy Rollout: failed (exit {returncode})."
+                )
+            )
+            self.after(0, lambda message=status: self.log_ai(message + "\n"))
+            self.after(
+                0,
+                lambda message=status: self._update_training_progress_display(message),
+            )
+        except Exception as exc:
+            self.after(
+                0,
+                lambda message=str(exc): self.log_ai(
+                    f"Policy Rollout: process error — {message}\n"
+                ),
+            )
+        finally:
+            self._unregister_ai_process(proc)
+            with self._ai_process_lock:
+                if self._policy_process is proc:
+                    self._policy_process = None
+                self._policy_stop_requested = False
+            self.after(0, self.update_ai_button_states)
+
+    def _stop_policy_rollout(self, announce=True):
+        if not hasattr(self, "_ai_process_lock"):
+            return
+        with self._ai_process_lock:
+            proc = self._policy_process
+            if proc is None or proc.poll() is not None:
+                self._policy_process = None
+                if announce:
+                    self.log_ai("Policy Rollout: not running.\n")
+                return
+            self._policy_stop_requested = True
+        if announce:
+            self.log_ai("Policy Rollout: stopping...\n")
+        if hasattr(self, "btn_stop_policy"):
+            self.btn_stop_policy.configure(state="disabled")
+        threading.Thread(
+            target=self._terminate_process_tree, args=(proc,), daemon=True
+        ).start()
+
     def _register_ai_process(self, label, process):
         """Track a non-backend child so E-STOP/close can terminate it."""
         with self._ai_process_lock:
@@ -3780,6 +3975,7 @@ class TelerobotLauncher(ctk.CTk):
         patterns = {
             "live print": "[r]un_live_inference.py",
             "manual step session": "[r]un_live_inference.py",
+            "policy rollout": "[r]un_policy_rollout.py",
             "reset helper": "[_]request_server_reset.py",
             "dataset pose helper": "[_]request_dataset_pose.py",
             "offline test": "[r]un_offline_inference.py",
@@ -5431,6 +5627,10 @@ class TelerobotLauncher(ctk.CTk):
             and self.server_process is not None
             and self.server_process.poll() is None
         )
+        policy_running = (
+            getattr(self, "_policy_process", None) is not None
+            and self._policy_process.poll() is None
+        )
         if hasattr(self, "btn_move_dataset_pose"):
             start_pose = (
                 (getattr(self, "_latest_motion_audit_report", None) or {}).get(
@@ -5448,8 +5648,24 @@ class TelerobotLauncher(ctk.CTk):
                     and backend_ok
                     and pose_available
                     and not self._dataset_pose_executing
+                    and not policy_running
                     else "disabled"
                 )
+            )
+        if hasattr(self, "btn_start_policy"):
+            self.btn_start_policy.configure(
+                state=(
+                    "normal"
+                    if live_ok
+                    and backend_ok
+                    and self._policy_pose_is_verified()
+                    and not policy_running
+                    else "disabled"
+                )
+            )
+        if hasattr(self, "btn_stop_policy"):
+            self.btn_stop_policy.configure(
+                state="normal" if policy_running else "disabled"
             )
         step_ready = (
             step is not None

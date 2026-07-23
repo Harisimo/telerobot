@@ -51,6 +51,9 @@ RESET_REQUEST_KEYS = {
 }
 DATASET_POSE_PREVIEW_KEYS = {"type", "target_state", "dataset_digest"}
 DATASET_POSE_REQUEST_KEYS = RESET_REQUEST_KEYS | {"dataset_digest"}
+POLICY_START_KEYS = {"type", "session_id", "issued_at", "signature"}
+POLICY_ACTION_KEYS = {"type", "session_id", "sequence", "action", "signature"}
+POLICY_STOP_KEYS = {"type", "session_id", "sequence", "signature"}
 GRIPPER_REQUEST_TTL_SECONDS = 30.0
 GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 MAX_PREPARED_STATE_CHANGE = 1.0
@@ -140,6 +143,18 @@ def create_dataset_pose_signature(
     return hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()
 
 
+def create_policy_signature(secret, payload):
+    """Authenticate one exact autonomous-policy session message."""
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    canonical = json.dumps(
+        payload,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hmac.new(secret_bytes, canonical, hashlib.sha256).hexdigest()
+
+
 def get_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -204,6 +219,7 @@ class WebSocketServer:
         self._reset_active = False
         self._dataset_pose_callback = None
         self._dataset_pose_active = False
+        self._active_policy_session = None
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -314,7 +330,229 @@ class WebSocketServer:
                 or self._active_supervised_step_request is not None
                 or self._reset_active
                 or self._dataset_pose_active
+                or self._active_policy_session is not None
             )
+
+    def is_policy_active(self):
+        with self._robot_action_lock:
+            return self._active_policy_session is not None
+
+    @staticmethod
+    def _policy_error(code, message, session_id=None, commands=0):
+        response = {
+            "type": "policy_error",
+            "code": code,
+            "message": message,
+            "motor_commands_sent": commands,
+        }
+        if session_id is not None:
+            response["session_id"] = session_id
+        return response
+
+    def _release_policy_session_locked(self, websocket=None):
+        active = self._active_policy_session
+        if active is None or (
+            websocket is not None and active.get("owner") is not websocket
+        ):
+            return False
+        self._active_policy_session = None
+        # Never resume teleoperation from the last pose packet seen before policy mode.
+        self.last_observation = None
+        return True
+
+    def _start_policy_session(self, data, websocket):
+        if not self._action_secret:
+            return self._policy_error(
+                "policy_protocol_disabled", "Policy execution is not enabled"
+            )
+        if set(data) != POLICY_START_KEYS:
+            return self._policy_error(
+                "invalid_policy_start", "Policy start has missing or unexpected fields"
+            )
+        session_id = data.get("session_id")
+        issued_at = data.get("issued_at")
+        signature = data.get("signature")
+        if (
+            not isinstance(session_id, str)
+            or not REQUEST_ID_PATTERN.fullmatch(session_id)
+            or isinstance(issued_at, bool)
+            or not isinstance(issued_at, (int, float))
+            or not math.isfinite(float(issued_at))
+            or not isinstance(signature, str)
+        ):
+            return self._policy_error(
+                "invalid_policy_start", "Policy start fields are invalid", session_id
+            )
+        payload = {
+            "issued_at": float(issued_at),
+            "session_id": session_id,
+            "type": "start_policy",
+        }
+        expected = create_policy_signature(self._action_secret, payload)
+        if not hmac.compare_digest(expected, signature):
+            return self._policy_error(
+                "policy_start_unauthorized", "Policy start signature is invalid", session_id
+            )
+        now = self._clock()
+        if (
+            float(issued_at) < now - GRIPPER_REQUEST_TTL_SECONDS
+            or float(issued_at) > now + GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS
+        ):
+            return self._policy_error(
+                "policy_start_expired", "Policy start authorization expired", session_id
+            )
+        if self.get_dataset_state().get("recording"):
+            return self._policy_error(
+                "policy_blocked_while_recording",
+                "Save or discard the active episode before starting policy control",
+                session_id,
+            )
+        with self._robot_action_lock:
+            self._expire_gripper_interlock_locked(now)
+            self._expire_supervised_step_interlock_locked(now)
+            if self.is_gripper_interlock_active():
+                return self._policy_error(
+                    "motor_interlock_active",
+                    "Another motor operation is active",
+                    session_id,
+                )
+            if self.robot is None:
+                return self._policy_error(
+                    "robot_not_connected", "Robot not connected", session_id
+                )
+            self._active_policy_session = {
+                "session_id": session_id,
+                "owner": websocket,
+                "next_sequence": 0,
+                "started_at": now,
+            }
+            self.last_observation = None
+        return {
+            "type": "policy_started",
+            "status": "ok",
+            "session_id": session_id,
+            "motor_commands_sent": 0,
+        }
+
+    def _execute_policy_action(self, data, websocket):
+        if set(data) != POLICY_ACTION_KEYS:
+            return self._policy_error(
+                "invalid_policy_action", "Policy action has missing or unexpected fields"
+            )
+        session_id = data.get("session_id")
+        sequence = data.get("sequence")
+        signature = data.get("signature")
+        action = self._finite_target_action(data.get("action"))
+        with self._robot_action_lock:
+            active = self._active_policy_session
+            if (
+                active is None
+                or active.get("owner") is not websocket
+                or active.get("session_id") != session_id
+            ):
+                return self._policy_error(
+                    "policy_session_mismatch",
+                    "No matching active policy session",
+                    session_id,
+                )
+            if (
+                isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or sequence != active["next_sequence"]
+                or action is None
+                or not isinstance(signature, str)
+            ):
+                self._release_policy_session_locked(websocket)
+                return self._policy_error(
+                    "invalid_policy_action",
+                    "Policy action, sequence, or joint values are invalid; policy stopped",
+                    session_id,
+                )
+            payload = {
+                "action": action,
+                "sequence": sequence,
+                "session_id": session_id,
+                "type": "policy_action",
+            }
+            expected = create_policy_signature(self._action_secret, payload)
+            if not hmac.compare_digest(expected, signature):
+                self._release_policy_session_locked(websocket)
+                return self._policy_error(
+                    "policy_action_unauthorized",
+                    "Policy action signature is invalid; policy stopped",
+                    session_id,
+                )
+            if self.get_dataset_state().get("recording"):
+                self._release_policy_session_locked(websocket)
+                return self._policy_error(
+                    "policy_blocked_while_recording",
+                    "Recording became active; policy stopped",
+                    session_id,
+                )
+            # Consume the sequence before dispatch. A lost acknowledgement must
+            # never cause an automatic retry of an action with unknown outcome.
+            active["next_sequence"] += 1
+            try:
+                self.robot.send_action(action)
+            except Exception:
+                self._release_policy_session_locked(websocket)
+                return self._policy_error(
+                    "policy_action_result_unknown",
+                    "Motor result is unknown; policy stopped",
+                    session_id,
+                    commands="unknown",
+                )
+        return {
+            "type": "policy_action_sent",
+            "status": "ok",
+            "session_id": session_id,
+            "sequence": sequence,
+            "motor_commands_sent": 1,
+        }
+
+    def _stop_policy_session(self, data, websocket):
+        if set(data) != POLICY_STOP_KEYS:
+            return self._policy_error(
+                "invalid_policy_stop", "Policy stop has missing or unexpected fields"
+            )
+        session_id = data.get("session_id")
+        sequence = data.get("sequence")
+        signature = data.get("signature")
+        with self._robot_action_lock:
+            active = self._active_policy_session
+            if (
+                active is None
+                or active.get("owner") is not websocket
+                or active.get("session_id") != session_id
+            ):
+                return self._policy_error(
+                    "policy_session_mismatch",
+                    "No matching active policy session",
+                    session_id,
+                )
+            payload = {
+                "sequence": sequence,
+                "session_id": session_id,
+                "type": "stop_policy",
+            }
+            expected = create_policy_signature(self._action_secret, payload)
+            if (
+                isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or sequence != active["next_sequence"]
+                or not isinstance(signature, str)
+                or not hmac.compare_digest(expected, signature)
+            ):
+                return self._policy_error(
+                    "invalid_policy_stop", "Policy stop authorization is invalid", session_id
+                )
+            self._release_policy_session_locked(websocket)
+        return {
+            "type": "policy_stopped",
+            "status": "ok",
+            "session_id": session_id,
+            "motor_commands_sent": 0,
+        }
 
     def _dataset_pose_preview(self, data):
         if self.robot is None or self._dataset_pose_callback is None:
@@ -1217,6 +1455,24 @@ class WebSocketServer:
                     await websocket.send(json.dumps(self._dataset_pose_preview(data)))
                     continue
 
+                if isinstance(data, dict) and data.get("type") == "start_policy":
+                    await websocket.send(
+                        json.dumps(self._start_policy_session(data, websocket))
+                    )
+                    continue
+
+                if isinstance(data, dict) and data.get("type") == "policy_action":
+                    await websocket.send(
+                        json.dumps(self._execute_policy_action(data, websocket))
+                    )
+                    continue
+
+                if isinstance(data, dict) and data.get("type") == "stop_policy":
+                    await websocket.send(
+                        json.dumps(self._stop_policy_session(data, websocket))
+                    )
+                    continue
+
                 # Arbitrary motor execution remains disabled. The narrow command
                 # protocols below own their authentication and safety interlocks.
                 # Never forward an arbitrary WebSocket payload to the robot.
@@ -1333,6 +1589,10 @@ class WebSocketServer:
             print(f"⚠️ Connection closed with error: {e}")
         except Exception as e:
             print(f"❌ Unexpected error in handler: {e}")
+
+        finally:
+            with self._robot_action_lock:
+                self._release_policy_session_locked(websocket)
 
     async def start_websocket_server(self):
         protocol = "wss" if self.ssl_context else "ws"

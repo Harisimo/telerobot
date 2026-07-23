@@ -14,6 +14,7 @@ create_gripper_signature = websocket_server.create_gripper_signature
 create_supervised_step_signature = websocket_server.create_supervised_step_signature
 create_reset_signature = websocket_server.create_reset_signature
 create_dataset_pose_signature = websocket_server.create_dataset_pose_signature
+create_policy_signature = websocket_server.create_policy_signature
 
 ACTION_SECRET = "a" * 64
 
@@ -142,6 +143,13 @@ def signed_dataset_pose_request(
     return request
 
 
+def signed_policy_message(payload):
+    return {
+        **payload,
+        "signature": create_policy_signature(ACTION_SECRET, payload),
+    }
+
+
 class FakeRobot:
     def __init__(self, observation=None, send_error=False):
         self.actions = []
@@ -178,6 +186,111 @@ class FakeWebSocket:
 
 
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_policy_session_dispatches_native_action_and_stops(self):
+        action = {
+            key: float(index + 1) for index, key in enumerate(JOINT_ORDER)
+        }
+        start = signed_policy_message(
+            {
+                "type": "start_policy",
+                "session_id": "a" * 32,
+                "issued_at": 1000.0,
+            }
+        )
+        command = signed_policy_message(
+            {
+                "type": "policy_action",
+                "session_id": "a" * 32,
+                "sequence": 0,
+                "action": action,
+            }
+        )
+        stop = signed_policy_message(
+            {
+                "type": "stop_policy",
+                "session_id": "a" * 32,
+                "sequence": 1,
+            }
+        )
+        robot = FakeRobot(dict(zip(JOINT_ORDER, [0.0] * 6)))
+        websocket = FakeWebSocket(
+            [json.dumps(start), json.dumps(command), json.dumps(stop)]
+        )
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [action])
+        self.assertEqual(
+            [response["type"] for response in websocket.responses],
+            ["policy_started", "policy_action_sent", "policy_stopped"],
+        )
+        self.assertFalse(server.is_policy_active())
+
+    async def test_policy_requires_signature_and_is_blocked_while_recording(self):
+        unsigned = {
+            "type": "start_policy",
+            "session_id": "b" * 32,
+            "issued_at": 1000.0,
+            "signature": "invalid",
+        }
+        recording = signed_policy_message(
+            {
+                "type": "start_policy",
+                "session_id": "c" * 32,
+                "issued_at": 1000.0,
+            }
+        )
+        robot = FakeRobot(dict(zip(JOINT_ORDER, [0.0] * 6)))
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+        server.set_dataset_state(configured=True, recording=True, finalized=False)
+        websocket = FakeWebSocket([json.dumps(unsigned), json.dumps(recording)])
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(
+            websocket.responses[0]["code"], "policy_start_unauthorized"
+        )
+        self.assertEqual(
+            websocket.responses[1]["code"], "policy_blocked_while_recording"
+        )
+
+    async def test_policy_sequence_or_shape_failure_stops_without_dispatch(self):
+        start = signed_policy_message(
+            {
+                "type": "start_policy",
+                "session_id": "d" * 32,
+                "issued_at": 1000.0,
+            }
+        )
+        invalid = signed_policy_message(
+            {
+                "type": "policy_action",
+                "session_id": "d" * 32,
+                "sequence": 1,
+                "action": {"gripper.pos": 1.0},
+            }
+        )
+        robot = FakeRobot(dict(zip(JOINT_ORDER, [0.0] * 6)))
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET
+        )
+        server._clock = lambda: 1000.0
+        websocket = FakeWebSocket([json.dumps(start), json.dumps(invalid)])
+
+        await server.on_observation_received(websocket)
+
+        self.assertEqual(robot.actions, [])
+        self.assertEqual(websocket.responses[1]["code"], "invalid_policy_action")
+        self.assertFalse(server.is_policy_active())
+
     async def test_dataset_pose_is_signed_single_use_and_verified(self):
         prepared = [0.0] * 6
         target = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]

@@ -1297,6 +1297,11 @@ def main():
                             log_message(
                                 logger, "Ignored repeated/reset-cooldown reset action."
                             )
+                elif action_str == "start_episode" and teleop_device.is_policy_active():
+                    log_message(
+                        logger,
+                        "Start Episode ignored: stop autonomous policy control first.",
+                    )
                 elif action_str == "start_episode" and dataset is None:
                     log_message(logger, "Start Episode ignored: no dataset is configured.")
                 elif action_str == "start_episode" and finalized_dataset:

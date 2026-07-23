@@ -3640,6 +3640,8 @@ class TelerobotLauncher(ctk.CTk):
                 "gripper, to the dataset-derived starting pose.\n\n"
             )
             + "Clear the workspace and remove anything held by the gripper.\n"
+            + "If the robot is already at the appropriate pose, the check "
+            "completes without unnecessary movement.\n\n"
             + (
                 "This notice appears only before the first inference movement "
                 "in this program session."

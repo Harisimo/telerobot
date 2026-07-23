@@ -63,7 +63,7 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app.toggle_server()
 
-        app.stop_server.assert_called_once_with(emergency=False)
+        app.stop_server.assert_called_once_with()
         app.launch_server.assert_not_called()
 
     def test_policy_start_automatically_requests_dataset_pose(self):
@@ -185,6 +185,8 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.dataset_path_var = Mock()
         app.dataset_path_var.get.return_value = ""
         app.log_ai = Mock()
+        app.after = Mock()
+        app.validate_selected_dataset = Mock()
         checkpoint = "/home/pavlo/train/run/checkpoints/050000"
 
         with tempfile.TemporaryDirectory() as parent:
@@ -200,6 +202,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertTrue(restored)
         app.dataset_path_var.set.assert_called_once_with(str(dataset))
         app.log_ai.assert_called_once()
+        app.after.assert_called_once()
 
     def test_camera_roles_are_persisted_by_device_identity(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

@@ -228,12 +228,20 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_test_offline = None
         self._checkpoint_inspection_after_id = None
         self._checkpoint_last_inspected = None
+        self._restart_after_shutdown = False
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         # --- TABS ---
         self.tabs = ctk.CTkTabview(self)
         self.tabs.pack(fill="both", expand=True, padx=20, pady=(20, 10))
+        self.btn_restart_program = ctk.CTkButton(
+            self,
+            text="Restart Program",
+            width=120,
+            command=self.restart_program,
+        )
+        self.btn_restart_program.place(relx=1.0, x=-28, y=24, anchor="ne")
 
         self.tab_control = self.tabs.add("Control Center")
         self.tab_training = self.tabs.add("Training & AI")
@@ -578,7 +586,8 @@ class TelerobotLauncher(ctk.CTk):
             fg_color="green",
             hover_color="darkgreen",
         )
-        self.btn_estop.configure(state="disabled")
+        if hasattr(self, "btn_estop"):
+            self.btn_estop.configure(state="disabled")
         if hasattr(self, "btn_return_start"):
             self.btn_return_start.configure(state="disabled")
         self.server_process = None
@@ -1022,14 +1031,6 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkButton(
             health_buttons,
-            text="Refresh UI State",
-            height=36,
-            width=140,
-            command=self.refresh_ui_state,
-        ).pack(side="left", padx=8, pady=4)
-
-        ctk.CTkButton(
-            health_buttons,
             text="Manage Camera Roles",
             height=36,
             width=170,
@@ -1077,24 +1078,43 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_return_start.pack(side="left", padx=5)
 
-        self.btn_estop = ctk.CTkButton(
-            action_frame,
-            text="E-STOP",
-            fg_color="red",
-            hover_color="darkred",
-            height=50,
-            command=self.stop_server,
-            state="disabled",
-        )
-        self.btn_estop.pack(side="right", fill="x", expand=True, padx=5)
-
         # System Log (pinned at bottom of Control Center)
-        log_frame = ctk.CTkFrame(self.tab_control, fg_color="transparent")
-        log_frame.pack(side="bottom", fill="x", padx=20, pady=(0, 10))
-        ctk.CTkLabel(log_frame, text="System Log").pack(anchor="w")
-        self.terminal = ctk.CTkTextbox(log_frame, height=270, font=("Consolas", 12))
+        self.control_log_container = ctk.CTkFrame(
+            self.tab_control, fg_color="transparent"
+        )
+        self.control_log_container.pack(side="bottom", fill="x", padx=20, pady=(0, 10))
+        control_log_header = ctk.CTkFrame(
+            self.control_log_container, fg_color="transparent"
+        )
+        control_log_header.pack(fill="x")
+        ctk.CTkLabel(control_log_header, text="System Log").pack(side="left")
+        self.btn_control_log_toggle = ctk.CTkButton(
+            control_log_header,
+            text="Hide System Log",
+            width=100,
+            command=self._toggle_control_log,
+        )
+        self.btn_control_log_toggle.pack(side="right")
+        self.control_log_body = ctk.CTkFrame(
+            self.control_log_container, fg_color="transparent"
+        )
+        self.control_log_body.pack(fill="x")
+        self.terminal = ctk.CTkTextbox(
+            self.control_log_body, height=270, font=("Consolas", 12)
+        )
         self.terminal.pack(fill="x")
+        self._control_log_visible = True
         self.log_to_terminal("System Ready.\n")
+
+    def _toggle_control_log(self):
+        if self._control_log_visible:
+            self.control_log_body.pack_forget()
+            self.btn_control_log_toggle.configure(text="Show System Log")
+            self._control_log_visible = False
+        else:
+            self.control_log_body.pack(fill="x")
+            self.btn_control_log_toggle.configure(text="Hide System Log")
+            self._control_log_visible = True
 
     def toggle_motion(self):
         self.show_motion = not self.show_motion
@@ -1476,7 +1496,7 @@ class TelerobotLauncher(ctk.CTk):
             font=("", 10),
             text_color="gray",
         )
-        self.deep_progress_label.pack(anchor="w", padx=12, pady=(0, 2))
+        # Internal progress target only; routine motion-audit text stays out of the UI.
 
         # Dataset Summary
         ctk.CTkLabel(
@@ -1671,19 +1691,6 @@ class TelerobotLauncher(ctk.CTk):
             command=self._toggle_policy_rollout,
         )
         self.btn_start_policy.pack(side="left", padx=2)
-
-        ctk.CTkLabel(
-            right,
-            text="Uses the saved LeRobot processors and policy action queue.",
-            font=("", 10),
-            text_color="gray",
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            right,
-            text="The same button stops a running policy. E-STOP remains available.",
-            font=("", 10),
-            text_color="gray",
-        ).pack(anchor="w")
 
         # The gripper delta is intentionally no longer user-adjustable. Preserve
         # the existing fail-closed validation and fixed 10-unit safety limit.
@@ -3058,6 +3065,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         if folder:
             wsl_folder = self._to_wsl_path(folder)
+            self._checkpoint_last_inspected = None
             self.ckpt_path_var.set(wsl_folder)
             self.inspect_checkpoint_basic()
 
@@ -6323,13 +6331,27 @@ class TelerobotLauncher(ctk.CTk):
         if not hasattr(self, "dataset_path_var"):
             return False
         key = str(checkpoint_path).replace("\\", "/").rstrip("/")
-        linked = self._load_training_run_links().get(key, {})
+        links = self._load_training_run_links()
+        linked = links.get(key, {})
+        if not linked and key.endswith("/last"):
+            try:
+                resolved = subprocess.run(
+                    ["wsl.exe", "readlink", "-f", key],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ).stdout.strip()
+                linked = links.get(resolved.replace("\\", "/").rstrip("/"), {})
+            except Exception:
+                linked = {}
         dataset_path = linked.get("dataset_path")
         if not isinstance(dataset_path, str) or not Path(dataset_path).is_dir():
             return False
         if self.dataset_path_var.get().strip() != dataset_path:
             self.dataset_path_var.set(dataset_path)
             self.log_ai("Trained Run: associated dataset selected automatically.\n")
+            self.after(0, self.validate_selected_dataset)
         return True
 
     def _remember_current_compatible_run(self):
@@ -6515,7 +6537,8 @@ class TelerobotLauncher(ctk.CTk):
                 self.stop_camera_bridge()
             except Exception:
                 pass
-            self.btn_estop.configure(state="disabled")
+            if hasattr(self, "btn_estop"):
+                self.btn_estop.configure(state="disabled")
             if hasattr(self, "btn_return_start"):
                 self.btn_return_start.configure(state="disabled")
             self.btn_launch.configure(
@@ -6910,16 +6933,37 @@ class TelerobotLauncher(ctk.CTk):
         self.log_to_terminal("\n>> Starting Server...\n")
         self.warn_if_firewall_rules_missing()
         self.btn_launch.configure(state="disabled", text="RUNNING...")
-        self.btn_estop.configure(state="normal")
+        if hasattr(self, "btn_estop"):
+            self.btn_estop.configure(state="normal")
         self.btn_return_start.configure(state="disabled")
 
     def toggle_server(self):
         """Use the normal server button as a Launch/Stop state toggle."""
         process = self.server_process
         if process is not None and process.poll() is None:
-            self.stop_server(emergency=False)
+            self.stop_server()
         else:
             self.launch_server()
+
+    def restart_program(self):
+        """Restart the Windows launcher, safely stopping the backend first."""
+        self._restart_after_shutdown = True
+        process = self.server_process
+        if process is not None and process.poll() is None:
+            self.log_to_terminal("\n>> Restarting Program...\n")
+            self._request_shutdown(close_after=False)
+        else:
+            self._restart_launcher_process()
+
+    def _restart_launcher_process(self):
+        try:
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve())],
+                cwd=str(ROOT_DIR),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        finally:
+            self.destroy()
 
     def scan_windows_usb_devices(self):
         """Return raw output from `usbipd list`."""
@@ -8015,7 +8059,7 @@ class TelerobotLauncher(ctk.CTk):
         if not self.enable_dataset_var.get():
             return True
 
-        from tkinter import messagebox, simpledialog
+        from tkinter import messagebox
 
         requested = self.dataset_name_var.get().strip()
         if not requested:
@@ -8066,12 +8110,7 @@ class TelerobotLauncher(ctk.CTk):
             return True
 
         suggestion = next_available_recording_name(CONFIG_PATH, repo_id, safe_name)
-        requested_new = simpledialog.askstring(
-            "New dataset name",
-            "Enter a name for the new dataset:",
-            initialvalue=suggestion,
-            parent=self,
-        )
+        requested_new = self._ask_new_dataset_name(suggestion)
         if requested_new is None:
             return False
         requested_new = requested_new.strip()
@@ -8091,6 +8130,47 @@ class TelerobotLauncher(ctk.CTk):
         self.dataset_name_var.set(new_name)
         self.log_to_terminal(f"New dataset selected: {new_name}\n")
         return True
+
+    def _ask_new_dataset_name(self, suggestion):
+        """Show a readable launcher-styled dataset-name prompt."""
+        result = {"value": None}
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("New Dataset")
+        dialog.geometry("560x220")
+        dialog.minsize(520, 200)
+        dialog.transient(self)
+        dialog.grab_set()
+        ctk.CTkLabel(
+            dialog,
+            text="Enter a name for the new dataset:",
+            font=("", 16, "bold"),
+        ).pack(anchor="w", padx=24, pady=(24, 10))
+        entry = ctk.CTkEntry(dialog, width=500, height=38)
+        entry.pack(fill="x", padx=24)
+        entry.insert(0, suggestion)
+        entry.select_range(0, "end")
+        entry.focus_set()
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(fill="x", padx=24, pady=22)
+
+        def finish(value=None):
+            result["value"] = value
+            dialog.destroy()
+
+        ctk.CTkButton(
+            buttons, text="Cancel", width=110, command=finish
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            buttons,
+            text="Create Dataset",
+            width=150,
+            command=lambda: finish(entry.get()),
+        ).pack(side="right")
+        dialog.bind("<Return>", lambda _event: finish(entry.get()))
+        dialog.bind("<Escape>", lambda _event: finish())
+        dialog.protocol("WM_DELETE_WINDOW", finish)
+        self.wait_window(dialog)
+        return result["value"]
 
     def _safe_shutdown_stage(self, errors, label, callback):
         """Run one cleanup stage without allowing it to skip later stages."""
@@ -8160,6 +8240,10 @@ class TelerobotLauncher(ctk.CTk):
             errors, "shutdown status log", lambda: self.log_to_terminal(message)
         )
 
+        if getattr(self, "_restart_after_shutdown", False):
+            self._restart_after_shutdown = False
+            self._restart_launcher_process()
+            return
         if self._close_after_shutdown:
             self._safe_shutdown_stage(errors, "launcher destroy", self.destroy)
             return
@@ -8176,7 +8260,11 @@ class TelerobotLauncher(ctk.CTk):
         self._safe_shutdown_stage(
             errors,
             "E-STOP button reset",
-            lambda: self.btn_estop.configure(state="disabled"),
+            lambda: (
+                self.btn_estop.configure(state="disabled")
+                if hasattr(self, "btn_estop")
+                else None
+            ),
         )
         if hasattr(self, "btn_return_start"):
             self._safe_shutdown_stage(
@@ -8214,7 +8302,11 @@ class TelerobotLauncher(ctk.CTk):
         self._safe_shutdown_stage(
             errors,
             "E-STOP button disable",
-            lambda: self.btn_estop.configure(state="disabled"),
+            lambda: (
+                self.btn_estop.configure(state="disabled")
+                if hasattr(self, "btn_estop")
+                else None
+            ),
         )
         if hasattr(self, "btn_return_start"):
             self._safe_shutdown_stage(
@@ -8240,11 +8332,8 @@ class TelerobotLauncher(ctk.CTk):
         except Exception:
             self._shutdown_worker(process, errors)
 
-    def stop_server(self, emergency=True):
-        if emergency:
-            self.log_to_terminal("\n>> [E-STOP] INSTANTLY KILLING SERVER...\n")
-        else:
-            self.log_to_terminal("\n>> Stopping Server...\n")
+    def stop_server(self):
+        self.log_to_terminal("\n>> Stopping Server immediately...\n")
         self._request_shutdown(close_after=False)
 
     def on_closing(self):

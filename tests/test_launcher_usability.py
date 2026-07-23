@@ -146,6 +146,60 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.dataset_path_var.set.assert_called_once_with(str(dataset))
         app.log_ai.assert_called_once()
 
+    def test_camera_roles_are_persisted_by_device_identity(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        assignments = [
+            {
+                "vidpid": "1234:5678",
+                "usb_name": "USB Camera",
+                "busid": "6-1",
+                "role": "right_wrist",
+            }
+        ]
+        with tempfile.TemporaryDirectory() as parent:
+            registry = Path(parent) / "camera_roles.json"
+            with patch.object(launcher_module, "CAMERA_ROLES_PATH", registry):
+                app._save_camera_roles(assignments)
+                roles = app._load_camera_roles()
+
+        self.assertEqual(
+            roles[app._camera_role_key(assignments[0])], "right_wrist"
+        )
+
+    def test_saved_camera_roles_skip_assignment_prompt(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        cameras = [
+            {
+                "vidpid": "1234:5678",
+                "usb_name": "Wrist Camera",
+                "busid": "6-1",
+            },
+            {
+                "vidpid": "8765:4321",
+                "usb_name": "Overhead Camera",
+                "busid": "6-3",
+            },
+        ]
+        app.build_windows_camera_candidates = Mock(return_value=cameras)
+        app._load_camera_roles = Mock(
+            return_value={
+                app._camera_role_key(cameras[0]): "right_wrist",
+                app._camera_role_key(cameras[1]): "overhead",
+            }
+        )
+        app.prompt_camera_assignment_before_attach = Mock()
+        app.log_to_terminal = Mock()
+
+        app.prepare_camera_role_selection("usbipd output")
+
+        app.prompt_camera_assignment_before_attach.assert_not_called()
+        self.assertEqual(
+            [item["role"] for item in app.pending_camera_roles],
+            ["right_wrist", "overhead"],
+        )
+
     def _quick_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._validate_thread = Mock()

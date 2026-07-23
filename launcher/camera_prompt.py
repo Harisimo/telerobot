@@ -110,7 +110,12 @@ def prompt_camera_assignment_window(parent, camera_candidates):
             anchor="w",
         ).pack(side="left", padx=(0, 10))
 
-        default_role = default_roles[i] if i < len(default_roles) else "disabled"
+        saved_role = cam.get("saved_role")
+        default_role = (
+            saved_role
+            if saved_role in role_values
+            else (default_roles[i] if i < len(default_roles) else "disabled")
+        )
         var = ctk.StringVar(value=default_role)
         role_vars.append(var)
         previous_roles.append(default_role)
@@ -179,6 +184,7 @@ def prompt_camera_assignment_window(parent, camera_candidates):
             {
                 "role": role,
                 "busid": cam.get("busid"),
+                "vidpid": cam.get("vidpid", ""),
                 "usb_name": cam.get("usb_name", ""),
             }
         )

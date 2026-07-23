@@ -790,6 +790,18 @@ class TelerobotLauncher(ctk.CTk):
             variable=self.camera_bridge_var,
             command=self.update_bridge_controls_visibility,
         ).pack(side="left", padx=(0, 12))
+        ctk.CTkButton(
+            bridge_row_frame,
+            text="Manage Camera Roles",
+            width=150,
+            command=self.manage_camera_roles,
+        ).pack(side="left", padx=(0, 12))
+        ctk.CTkButton(
+            bridge_row_frame,
+            text="Refresh UI State",
+            width=130,
+            command=self.refresh_ui_state,
+        ).pack(side="left", padx=(0, 12))
 
         # Hidden bridge camera index default. Role is assigned through the normal camera role popup.
         self.camera_bridge_index_var = ctk.StringVar(value="0")
@@ -6609,6 +6621,43 @@ class TelerobotLauncher(ctk.CTk):
         """Clean duplicated/cluttered camera names from usbipd/V4L2 output."""
         return clean_camera_friendly_name(name)
 
+    @staticmethod
+    def _camera_role_key(camera):
+        return "|".join(
+            [
+                str(camera.get("vidpid", "")).strip().lower(),
+                str(camera.get("usb_name", "")).strip().lower(),
+                str(camera.get("busid", "")).strip().lower(),
+            ]
+        )
+
+    def _load_camera_roles(self):
+        try:
+            data = json.loads(CAMERA_ROLES_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_camera_roles(self, assignments):
+        roles = self._load_camera_roles()
+        for camera in assignments:
+            key = self._camera_role_key(camera)
+            role = camera.get("role")
+            if key and role in {
+                "disabled",
+                "right_wrist",
+                "left_wrist",
+                "workspace",
+                "side",
+                "overhead",
+            }:
+                roles[key] = role
+        temporary = CAMERA_ROLES_PATH.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(roles, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        temporary.replace(CAMERA_ROLES_PATH)
+
     def build_windows_camera_candidates(self, usbipd_out):
         """Build camera candidate list from Windows usbipd output before WSL attach."""
         return build_windows_camera_candidates(usbipd_out, self.is_usbipd_busid)
@@ -6619,6 +6668,7 @@ class TelerobotLauncher(ctk.CTk):
 
         self.pending_camera_roles = pending_roles
         self.camera_roles_prompted_before_attach = True
+        self._save_camera_roles(pending_roles)
 
         self.log_to_terminal(
             "✨ Camera role assignment selected. Cameras will attach after this step.\n"
@@ -6777,12 +6827,72 @@ class TelerobotLauncher(ctk.CTk):
         if not camera_candidates:
             return
 
-        self.prompt_camera_assignment_before_attach(camera_candidates)
+        saved_roles = self._load_camera_roles()
+        for camera in camera_candidates:
+            camera["saved_role"] = saved_roles.get(self._camera_role_key(camera))
+        restored = [
+            {
+                "role": camera.get("saved_role"),
+                "busid": camera.get("busid"),
+                "vidpid": camera.get("vidpid", ""),
+                "usb_name": camera.get("usb_name", ""),
+            }
+            for camera in camera_candidates
+        ]
+        roles = [item.get("role") for item in restored]
+        reusable = (
+            all(role is not None for role in roles)
+            and any(role != "disabled" for role in roles)
+            and len([role for role in roles if role != "disabled"])
+            == len(set(role for role in roles if role != "disabled"))
+        )
+        if reusable:
+            self.pending_camera_roles = restored
+            self.camera_roles_prompted_before_attach = True
+            self.log_to_terminal("✨ Saved camera roles applied.\n")
+        else:
+            self.prompt_camera_assignment_before_attach(camera_candidates)
         self.last_camera_buses = [
             cam.get("busid")
             for cam in getattr(self, "pending_camera_roles", [])
             if cam.get("busid") and cam.get("role") != "disabled"
         ]
+
+    def manage_camera_roles(self):
+        """Allow explicit role changes while the backend is stopped."""
+        if self.server_process is not None and self.server_process.poll() is None:
+            self.log_to_terminal(
+                "Stop the server before changing persistent camera roles.\n"
+            )
+            return
+        usbipd_out = self.scan_windows_usb_devices()
+        candidates = self.build_windows_camera_candidates(usbipd_out)
+        if not candidates:
+            self.log_to_terminal("No Windows cameras were detected.\n")
+            return
+        saved_roles = self._load_camera_roles()
+        for camera in candidates:
+            camera["saved_role"] = saved_roles.get(self._camera_role_key(camera))
+        self.prompt_camera_assignment_before_attach(candidates)
+        self.last_camera_buses = [
+            item.get("busid")
+            for item in self.pending_camera_roles
+            if item.get("busid") and item.get("role") != "disabled"
+        ]
+
+    def refresh_ui_state(self):
+        """Refresh derived launcher state without restarting active processes."""
+        self._update_reset_button_state()
+        checkpoint = self.ckpt_path_var.get().strip()
+        if checkpoint:
+            self.inspect_checkpoint_basic()
+        dataset = self.dataset_path_var.get().strip()
+        if dataset and not (
+            self._validate_thread is not None and self._validate_thread.is_alive()
+        ):
+            self.validate_selected_dataset()
+        self.update_ai_button_states()
+        self.log_to_terminal("UI state refreshed.\n")
 
     def setup_robot_arm(self, usbipd_out):
         """Attach the robot arm to WSL and detect its serial port."""

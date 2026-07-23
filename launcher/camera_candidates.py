@@ -43,6 +43,7 @@ def build_windows_camera_candidates(usbipd_out, is_usbipd_busid):
                     {
                         "name": "wrist",
                         "busid": busid,
+                        "vidpid": parts[1] if len(parts) > 1 else "",
                         "usb_name": friendly,
                     }
                 )

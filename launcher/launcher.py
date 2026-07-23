@@ -182,6 +182,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_deep_validate = None
         self._deep_process = None
         self._deep_cancel = False
+        self._deep_validation_active = False
         self.btn_deep_cancel = None
         self._motion_audit_process = None
         self._pending_quick_validation_summary = None
@@ -1484,7 +1485,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_deep_validate = ctk.CTkButton(
             deep_validation_frame,
             text="Run Deep Validation",
-            command=self.deep_validate_dataset,
+            command=self._toggle_deep_validation,
         )
         self.btn_deep_validate.pack(side="left", padx=(0, 5))
         self.btn_deep_cancel = ctk.CTkButton(
@@ -1494,7 +1495,7 @@ class TelerobotLauncher(ctk.CTk):
             command=self.cancel_deep_validation,
             state="disabled",
         )
-        self.btn_deep_cancel.pack(side="left")
+        # Retained internally for compatibility; the primary button now toggles.
         self.deep_progress_label = ctk.CTkLabel(
             selection_frame,
             text="",
@@ -2216,13 +2217,19 @@ class TelerobotLauncher(ctk.CTk):
         """Called on UI thread when validation times out."""
         self._validate_thread = None
         self._deep_cancel = False
+        self._deep_validation_active = False
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
         if hasattr(self, "btn_deep_cancel"):
             self.btn_deep_cancel.configure(state="disabled")
         self.btn_validate_dataset.configure(state="normal")
         if hasattr(self, "btn_deep_validate"):
-            self.btn_deep_validate.configure(state="normal")
+            self.btn_deep_validate.configure(
+                text="Run Deep Validation",
+                state="normal",
+                fg_color="#3B8ED0",
+                hover_color="#36719F",
+            )
         self.log_ai("❌ Validate: timed out\n")
         self.ds_status_label.configure(
             text="Dataset Status: Validation timed out", text_color="red"
@@ -2234,13 +2241,19 @@ class TelerobotLauncher(ctk.CTk):
         """Called on UI thread when validation raises an exception."""
         self._validate_thread = None
         self._deep_cancel = False
+        self._deep_validation_active = False
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
         if hasattr(self, "btn_deep_cancel"):
             self.btn_deep_cancel.configure(state="disabled")
         self.btn_validate_dataset.configure(state="normal")
         if hasattr(self, "btn_deep_validate"):
-            self.btn_deep_validate.configure(state="normal")
+            self.btn_deep_validate.configure(
+                text="Run Deep Validation",
+                state="normal",
+                fg_color="#3B8ED0",
+                hover_color="#36719F",
+            )
         self.log_ai(f"❌ Validate: exception: {error_msg}\n")
         self.ds_status_label.configure(
             text=f"Dataset Status: Error - {error_msg[:40]}", text_color="red"
@@ -2516,8 +2529,13 @@ class TelerobotLauncher(ctk.CTk):
         self.ds_status_label.configure(
             text="Dataset Status: Deep validating...", text_color="gray"
         )
-        self.btn_deep_validate.configure(state="disabled")
-        self.btn_deep_cancel.configure(state="normal")
+        self._deep_validation_active = True
+        self.btn_deep_validate.configure(
+            text="Cancel Validation",
+            state="normal",
+            fg_color="#d32f2f",
+            hover_color="#a51f1f",
+        )
         self.btn_validate_dataset.configure(state="disabled")
         self.update_ai_button_states()
         self._validate_thread = threading.Thread(
@@ -2526,6 +2544,12 @@ class TelerobotLauncher(ctk.CTk):
             daemon=True,
         )
         self._validate_thread.start()
+
+    def _toggle_deep_validation(self):
+        if getattr(self, "_deep_validation_active", False):
+            self.cancel_deep_validation()
+        else:
+            self.deep_validate_dataset()
 
     def _run_deep_validation_thread(self, ds_path):
         """Run full validate_dataset.py with live output streaming via Popen.
@@ -2854,9 +2878,15 @@ class TelerobotLauncher(ctk.CTk):
         self._validate_thread = None
         self._deep_process = None
         self._deep_cancel = False
+        self._deep_validation_active = False
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
-        self.btn_deep_validate.configure(state="normal")
+        self.btn_deep_validate.configure(
+            text="Run Deep Validation",
+            state="normal",
+            fg_color="#3B8ED0",
+            hover_color="#36719F",
+        )
         self.btn_validate_dataset.configure(state="normal")
         self.ds_status_label.configure(
             text="Dataset Status: Deep validation cancelled", text_color="gray"
@@ -2866,7 +2896,7 @@ class TelerobotLauncher(ctk.CTk):
     def cancel_deep_validation(self):
         """Cancel running deep validation."""
         self._deep_cancel = True
-        self.btn_deep_cancel.configure(state="disabled")
+        self.btn_deep_validate.configure(text="Cancelling...", state="disabled")
         self.log_ai("🔬 Deep Validate: cancelling...\n")
 
     def _on_deep_validate_complete(
@@ -2875,7 +2905,13 @@ class TelerobotLauncher(ctk.CTk):
         """Handle deep validation result on UI thread."""
         self._validate_thread = None
         self._deep_cancel = False
-        self.btn_deep_validate.configure(state="normal")
+        self._deep_validation_active = False
+        self.btn_deep_validate.configure(
+            text="Run Deep Validation",
+            state="normal",
+            fg_color="#3B8ED0",
+            hover_color="#36719F",
+        )
         self.btn_deep_cancel.configure(state="disabled")
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
@@ -5927,11 +5963,17 @@ class TelerobotLauncher(ctk.CTk):
             getattr(self, "_policy_process", None) is not None
             and self._policy_process.poll() is None
         )
+        inference_busy = (
+            policy_running
+            or getattr(self, "_policy_start_after_backend", False)
+            or getattr(self, "_policy_start_after_pose", False)
+            or getattr(self, "_dataset_pose_executing", False)
+        )
         if backend_ok:
             stop_server_button.configure(
-                state="disabled" if policy_running else "normal",
-                fg_color="#555555" if policy_running else "#b52a2a",
-                hover_color="#555555" if policy_running else "#8f2020",
+                state="disabled" if inference_busy else "normal",
+                fg_color="#555555" if inference_busy else "#b52a2a",
+                hover_color="#555555" if inference_busy else "#8f2020",
             )
 
     def _toggle_training(self):

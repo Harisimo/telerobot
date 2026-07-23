@@ -260,7 +260,7 @@ class TelerobotLauncher(ctk.CTk):
         self._train_loss = None
         self._train_sps = None
         if hasattr(self, "train_progress_label") and self.train_progress_label:
-            self.train_progress_label.configure(text="Training idle", text_color="gray")
+            self.train_progress_label.configure(text="", text_color="gray")
 
         self._ensure_datasets_folders()
 
@@ -1573,7 +1573,7 @@ class TelerobotLauncher(ctk.CTk):
             text="Train Policy",
             fg_color="#3a8e8e",
             state="disabled",
-            command=self.start_training,
+            command=self._toggle_training,
         )
         self.btn_train_policy.pack(side="left", padx=2)
         self.btn_stop_training = ctk.CTkButton(
@@ -1583,7 +1583,7 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.stop_training,
         )
-        self.btn_stop_training.pack(side="left", padx=2)
+        # Retained internally for compatibility; the primary button now toggles.
         self.btn_open_output = ctk.CTkButton(
             tr,
             text="Open Output Folder",
@@ -1593,7 +1593,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_open_output.pack(side="left", padx=2)
 
         self.train_progress_label = ctk.CTkLabel(
-            right, text="Training idle", font=("", 11), text_color="gray"
+            right, text="", font=("", 11), text_color="gray"
         )
         self.train_progress_label.pack(anchor="w", pady=2)
 
@@ -1617,24 +1617,24 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.trained_run_menu.pack(anchor="w", pady=(2, 6))
 
-        ctk.CTkLabel(
-            right, text="Checkpoint Path:", font=("", 11)
-        ).pack(anchor="w")
         self.ckpt_path_var = ctk.StringVar(value="")
-        ckpt_path_frame = ctk.CTkFrame(right, fg_color="transparent")
-        ckpt_path_frame.pack(fill="x", pady=2)
-        ctk.CTkEntry(
-            ckpt_path_frame,
-            textvariable=self.ckpt_path_var,
-            width=230,
-            placeholder_text="/home/.../checkpoints/005000",
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            ckpt_path_frame,
-            text="Browse Run",
-            width=70,
+        self.btn_manual_run_search = ctk.CTkButton(
+            right,
+            text="Manually Search Run",
+            width=180,
             command=self.browse_checkpoint_path,
-        ).pack(side="left")
+        )
+        self.btn_manual_run_search.pack(anchor="w", pady=(0, 4))
+        self.ckpt_path_frame = ctk.CTkFrame(right, fg_color="transparent")
+        ctk.CTkLabel(
+            self.ckpt_path_frame, text="Checkpoint Path:", font=("", 11)
+        ).pack(anchor="w")
+        ctk.CTkEntry(
+            self.ckpt_path_frame,
+            textvariable=self.ckpt_path_var,
+            width=320,
+            placeholder_text="/home/.../checkpoints/005000",
+        ).pack(anchor="w")
         self.ckpt_status_label = ctk.CTkLabel(
             right,
             text="Checkpoint Status: Not selected",
@@ -3078,6 +3078,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         if folder:
             wsl_folder = self._to_wsl_path(folder)
+            self.ckpt_path_frame.pack(fill="x", pady=(0, 4))
             self._checkpoint_last_inspected = None
             self.ckpt_path_var.set(wsl_folder)
             self.inspect_checkpoint_basic()
@@ -5699,9 +5700,10 @@ class TelerobotLauncher(ctk.CTk):
         )
 
         self.btn_train_policy.configure(
-            state="disabled"
-            if train_running
-            else ("normal" if ds_valid else "disabled")
+            text="Stop Training" if train_running else "Train Policy",
+            fg_color="#d32f2f" if train_running else "#3a8e8e",
+            hover_color="#a51f1f" if train_running else "#2f7474",
+            state="normal" if train_running or ds_valid else "disabled",
         )
         self.btn_stop_training.configure(
             state="normal" if train_running else "disabled"
@@ -5845,6 +5847,18 @@ class TelerobotLauncher(ctk.CTk):
                     self.btn_open_output.configure(state="disabled")
             except Exception:
                 self.btn_open_output.configure(state="disabled")
+
+    def _toggle_training(self):
+        process = getattr(self, "_train_process", None)
+        running = process == "starting" or (
+            process is not None
+            and hasattr(process, "poll")
+            and process.poll() is None
+        )
+        if running:
+            self.stop_training()
+        else:
+            self.start_training()
 
     def start_training(self):
         if getattr(self, "_dataset_validation_state", "not_validated") != "valid":

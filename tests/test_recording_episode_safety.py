@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from telerobot.cli import (
     _close_episode_before_reset,
@@ -7,6 +7,7 @@ from telerobot.cli import (
     _move_controller_to_dataset_pose,
     _reset_request_allowed,
 )
+from telerobot.controller.controller import SingleController
 from telerobot.dataset import discard_active_episode
 
 
@@ -40,6 +41,28 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_soft_reset_stops_when_one_joint_stalls(self):
+        controller = object.__new__(SingleController)
+        controller.initial_obs = {"arm.pos": 10.0, "gripper.pos": 0.0}
+        controller._build_processors = Mock()
+        controller.robot = Mock()
+        controller.robot.get_observation.side_effect = [
+            {"arm.pos": 0.0, "gripper.pos": 10.0},
+            {"arm.pos": 1.0, "gripper.pos": 10.0},
+            {"arm.pos": 2.0, "gripper.pos": 10.0},
+            {"arm.pos": 3.0, "gripper.pos": 10.0},
+        ]
+
+        with patch("telerobot.controller.controller.time.sleep"):
+            controller.soft_reset(
+                duration_s=0.0,
+                steps=10,
+                stall_window=3,
+            )
+
+        self.assertEqual(controller.robot.send_action.call_count, 3)
+        controller._build_processors.assert_called_once_with()
+
     def test_dataset_pose_move_restores_teleop_reset_target(self):
         class Controller:
             def __init__(self):

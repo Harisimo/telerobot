@@ -49,9 +49,7 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app._toggle_policy_rollout()
 
-        app._stop_policy_rollout.assert_called_once_with(
-            announce=True, return_to_pose=True
-        )
+        app._stop_policy_rollout.assert_called_once_with(announce=True)
         app.start_policy_rollout.assert_not_called()
 
     def test_server_toggle_uses_normal_stop_when_running(self):
@@ -104,7 +102,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.save_config.assert_called_once_with()
         app.start_policy_rollout.assert_called_once_with()
 
-    def test_user_stopped_policy_returns_to_dataset_pose(self):
+    def test_user_stopped_policy_does_not_return_to_dataset_pose(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         proc = Mock()
         proc.stdout = None
@@ -112,7 +110,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._ai_process_lock = threading.RLock()
         app._policy_process = proc
         app._policy_stop_requested = True
-        app._policy_return_pose_after_stop = True
+        app._policy_return_pose_after_stop = False
         app._unregister_ai_process = Mock()
         app.log_ai = Mock()
         app._update_training_progress_display = Mock()
@@ -122,7 +120,7 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app._policy_rollout_worker(proc)
 
-        app.move_to_dataset_start_pose.assert_called_once_with(auto_confirm=True)
+        app.move_to_dataset_start_pose.assert_not_called()
 
     def test_manual_step_only_advances_sequence_after_verified_step(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

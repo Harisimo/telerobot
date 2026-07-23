@@ -3901,7 +3901,7 @@ class TelerobotLauncher(ctk.CTk):
                 and self._policy_process.poll() is None
             )
         if running:
-            self._stop_policy_rollout(announce=True, return_to_pose=True)
+            self._stop_policy_rollout(announce=True)
         else:
             self.start_policy_rollout()
 
@@ -4059,7 +4059,11 @@ class TelerobotLauncher(ctk.CTk):
             with self._ai_process_lock:
                 requested = self._policy_stop_requested
             status = (
-                "Policy Rollout: stopped by user."
+                (
+                    "Policy Rollout: stopped by user.\n"
+                    "  Robot left at its current pose; clear the gripper before "
+                    "starting another movement."
+                )
                 if requested
                 else (
                     "Policy Rollout: stopped."

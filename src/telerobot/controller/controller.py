@@ -231,7 +231,14 @@ class SingleController(Controller):
 
         sleep_s = max(duration_s / max(steps, 1), 0.02)
         last_obs = start_obs
-        low_progress_count = 0
+        # Monitor each materially moving joint independently. An aggregate
+        # movement check lets five moving joints hide one stalled gripper.
+        stall_error_threshold = max(remaining_error_threshold, 0.25)
+        stall_counts = {
+            key: 0
+            for key in keys
+            if abs(float(target_obs[key]) - float(start_obs[key])) >= 0.5
+        }
 
         for i in range(1, steps + 1):
             alpha = i / steps
@@ -247,17 +254,23 @@ class SingleController(Controller):
                 break
 
             remaining_error = _distance(current_obs, target_obs, keys)
-            progress = _distance(current_obs, last_obs, keys)
+            stalled_key = None
+            for key in stall_counts:
+                key_error = abs(float(current_obs[key]) - float(target_obs[key]))
+                key_progress = abs(float(current_obs[key]) - float(last_obs[key]))
+                if key_error > stall_error_threshold and key_progress < min_progress:
+                    stall_counts[key] += 1
+                else:
+                    stall_counts[key] = 0
+                if stall_counts[key] >= stall_window:
+                    stalled_key = key
+                    break
 
-            # If we are still far from target but the arm barely moves for
-            # several cycles, assume something may be resisting/blocking motion.
-            if remaining_error > remaining_error_threshold and progress < min_progress:
-                low_progress_count += 1
-            else:
-                low_progress_count = 0
-
-            if low_progress_count >= stall_window:
-                print("Soft reset stopped early: movement appears stalled or resisted.")
+            if stalled_key is not None:
+                print(
+                    "Soft reset stopped early: "
+                    f"{stalled_key} appears stalled or resisted."
+                )
                 break
 
             if remaining_error <= remaining_error_threshold:
@@ -367,7 +380,12 @@ class BiController(Controller):
 
         sleep_s = max(duration_s / max(steps, 1), 0.02)
         last_obs = start_obs
-        low_progress_count = 0
+        stall_error_threshold = max(remaining_error_threshold, 0.25)
+        stall_counts = {
+            key: 0
+            for key in keys
+            if abs(float(target_obs[key]) - float(start_obs[key])) >= 0.5
+        }
 
         for i in range(1, steps + 1):
             alpha = i / steps
@@ -383,15 +401,23 @@ class BiController(Controller):
                 break
 
             remaining_error = _distance(current_obs, target_obs, keys)
-            progress = _distance(current_obs, last_obs, keys)
+            stalled_key = None
+            for key in stall_counts:
+                key_error = abs(float(current_obs[key]) - float(target_obs[key]))
+                key_progress = abs(float(current_obs[key]) - float(last_obs[key]))
+                if key_error > stall_error_threshold and key_progress < min_progress:
+                    stall_counts[key] += 1
+                else:
+                    stall_counts[key] = 0
+                if stall_counts[key] >= stall_window:
+                    stalled_key = key
+                    break
 
-            if remaining_error > remaining_error_threshold and progress < min_progress:
-                low_progress_count += 1
-            else:
-                low_progress_count = 0
-
-            if low_progress_count >= stall_window:
-                print("Soft reset stopped early: movement appears stalled or resisted.")
+            if stalled_key is not None:
+                print(
+                    "Soft reset stopped early: "
+                    f"{stalled_key} appears stalled or resisted."
+                )
                 break
 
             if remaining_error <= remaining_error_threshold:

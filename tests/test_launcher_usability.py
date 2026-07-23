@@ -204,6 +204,34 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.log_ai.assert_called_once()
         app.after.assert_called_once()
 
+    def test_trained_run_list_is_filtered_by_dataset(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        with tempfile.TemporaryDirectory() as parent:
+            registry = Path(parent) / "training_run_links.json"
+            registry.write_text(
+                json.dumps(
+                    {
+                        "/train/run_a/checkpoints/005000": {
+                            "dataset_path": "C:/datasets/a",
+                            "policy": "act",
+                            "step": 5000,
+                        },
+                        "/train/run_b/checkpoints/010000": {
+                            "dataset_path": "C:/datasets/b",
+                            "policy": "diffusion",
+                            "step": 10000,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(launcher_module, "TRAINING_RUN_LINKS_PATH", registry):
+                runs = app._trained_runs_for_dataset("C:\\datasets\\a")
+
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0][1], "/train/run_a/checkpoints/005000")
+        self.assertIn("ACT", runs[0][0])
+
     def test_camera_roles_are_persisted_by_device_identity(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         assignments = [

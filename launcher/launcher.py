@@ -324,6 +324,7 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_start_after_pose = False
         self._latest_motion_audit_report = None
         self._dataset_pose_verified_context = None
+        self._refresh_trained_run_choices()
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: not prepared", text_color="gray"
@@ -1601,8 +1602,23 @@ class TelerobotLauncher(ctk.CTk):
             anchor="w", pady=(10, 5)
         )
 
+        ctk.CTkLabel(right, text="Available Trained Runs:", font=("", 11)).pack(
+            anchor="w"
+        )
+        self.trained_run_var = ctk.StringVar(value="Select a dataset first")
+        self._trained_run_choices = {}
+        self.trained_run_menu = ctk.CTkOptionMenu(
+            right,
+            variable=self.trained_run_var,
+            values=["Select a dataset first"],
+            width=320,
+            state="disabled",
+            command=self._select_trained_run,
+        )
+        self.trained_run_menu.pack(anchor="w", pady=(2, 6))
+
         ctk.CTkLabel(
-            right, text="Trained Run / Checkpoint:", font=("", 11)
+            right, text="Checkpoint Path:", font=("", 11)
         ).pack(anchor="w")
         self.ckpt_path_var = ctk.StringVar(value="")
         ckpt_path_frame = ctk.CTkFrame(right, fg_color="transparent")
@@ -6307,6 +6323,76 @@ class TelerobotLauncher(ctk.CTk):
         except (FileNotFoundError, OSError, json.JSONDecodeError):
             return {}
 
+    @staticmethod
+    def _local_path_key(path):
+        return str(path or "").replace("\\", "/").rstrip("/").casefold()
+
+    def _trained_runs_for_dataset(self, dataset_path):
+        """Return registered checkpoints associated with one local dataset."""
+        dataset_key = self._local_path_key(dataset_path)
+        if not dataset_key:
+            return []
+        matches = []
+        for checkpoint, metadata in self._load_training_run_links().items():
+            if not isinstance(metadata, dict):
+                continue
+            if self._local_path_key(metadata.get("dataset_path")) != dataset_key:
+                continue
+            checkpoint = str(checkpoint).replace("\\", "/").rstrip("/")
+            parts = checkpoint.split("/")
+            checkpoint_name = parts[-1]
+            if len(parts) >= 3 and parts[-2] == "checkpoints":
+                run_name = parts[-3]
+            else:
+                run_name = parts[-2] if len(parts) >= 2 else "run"
+            policy = str(metadata.get("policy") or "").upper()
+            step = metadata.get("step")
+            details = [value for value in (policy, f"step {step}" if step else "") if value]
+            label = f"{run_name} / {checkpoint_name}"
+            if details:
+                label += f" — {', '.join(details)}"
+            matches.append((label, checkpoint, int(step or 0)))
+        return sorted(matches, key=lambda item: (item[2], item[0]), reverse=True)
+
+    def _refresh_trained_run_choices(self):
+        menu = getattr(self, "trained_run_menu", None)
+        if menu is None:
+            return
+        runs = self._trained_runs_for_dataset(self.dataset_path_var.get().strip())
+        choices = {}
+        for label, checkpoint, _step in runs:
+            unique_label = label
+            suffix = 2
+            while unique_label in choices:
+                unique_label = f"{label} ({suffix})"
+                suffix += 1
+            choices[unique_label] = checkpoint
+        self._trained_run_choices = choices
+        if not choices:
+            text = (
+                "No trained runs remembered"
+                if self.dataset_path_var.get().strip()
+                else "Select a dataset first"
+            )
+            self.trained_run_var.set(text)
+            menu.configure(values=[text], state="disabled")
+            return
+        current = self._to_wsl_path(self.ckpt_path_var.get().strip()).rstrip("/")
+        selected = next(
+            (label for label, checkpoint in choices.items() if checkpoint == current),
+            next(iter(choices)),
+        )
+        self.trained_run_var.set(selected)
+        menu.configure(values=list(choices), state="normal")
+
+    def _select_trained_run(self, label):
+        checkpoint = self._trained_run_choices.get(label)
+        if not checkpoint:
+            return
+        self._checkpoint_last_inspected = None
+        self.ckpt_path_var.set(checkpoint)
+        self.inspect_checkpoint_basic()
+
     def _remember_training_run(self, checkpoint_path, dataset_path, **metadata):
         """Persist the local dataset associated with one trained checkpoint."""
         key = str(checkpoint_path).replace("\\", "/").rstrip("/")
@@ -6323,6 +6409,8 @@ class TelerobotLauncher(ctk.CTk):
                 json.dumps(links, indent=2, sort_keys=True), encoding="utf-8"
             )
             temporary.replace(TRAINING_RUN_LINKS_PATH)
+        if hasattr(self, "trained_run_menu"):
+            self.after(0, self._refresh_trained_run_choices)
 
     def _restore_dataset_for_checkpoint(self, checkpoint_path):
         if not hasattr(self, "dataset_path_var"):

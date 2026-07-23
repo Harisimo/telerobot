@@ -3105,7 +3105,23 @@ class TelerobotLauncher(ctk.CTk):
             )
         self._checkpoint_last_inspected = wsl_ckpt
         if self._ckpt_valid:
-            self._restore_dataset_for_checkpoint(wsl_ckpt)
+            restored = self._restore_dataset_for_checkpoint(wsl_ckpt)
+            dataset_var = getattr(self, "dataset_path_var", None)
+            current_dataset = dataset_var.get().strip() if dataset_var else ""
+            if (
+                not restored
+                and current_dataset
+                and Path(current_dataset).is_dir()
+                and self._dataset_validation_state == "valid"
+            ):
+                compatible, _reason, _camera_map = self._check_offline_compatibility()
+                if compatible:
+                    self._remember_training_run(
+                        wsl_ckpt, current_dataset, source="confirmed_existing_pair"
+                    )
+                    self.log_ai(
+                        "Trained Run: current compatible dataset association remembered.\n"
+                    )
         self.update_ai_button_states()
         if self._ckpt_valid:
             self.inspect_checkpoint()
@@ -6237,6 +6253,8 @@ class TelerobotLauncher(ctk.CTk):
             temporary.replace(TRAINING_RUN_LINKS_PATH)
 
     def _restore_dataset_for_checkpoint(self, checkpoint_path):
+        if not hasattr(self, "dataset_path_var"):
+            return False
         key = str(checkpoint_path).replace("\\", "/").rstrip("/")
         linked = self._load_training_run_links().get(key, {})
         dataset_path = linked.get("dataset_path")

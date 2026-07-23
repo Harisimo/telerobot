@@ -211,6 +211,7 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_return_pose_after_stop = False
         self._policy_start_after_backend = False
         self._inference_launch_recording_value = None
+        self._policy_stop_server_visible = False
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -1707,6 +1708,13 @@ class TelerobotLauncher(ctk.CTk):
             command=self._toggle_policy_rollout,
         )
         self.btn_start_policy.pack(side="left", padx=2)
+        self.btn_policy_stop_server = ctk.CTkButton(
+            pr,
+            text="Stop Server",
+            fg_color="#b52a2a",
+            hover_color="#8f2020",
+            command=self.stop_server,
+        )
 
         # The gripper delta is intentionally no longer user-adjustable. Preserve
         # the existing fail-closed validation and fixed 10-unit safety limit.
@@ -3990,6 +3998,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_backend_ready(self):
         self._update_reset_button_state()
+        self._update_policy_server_button_visibility()
         if not self._policy_start_after_backend:
             return
         self._policy_start_after_backend = False
@@ -5817,6 +5826,7 @@ class TelerobotLauncher(ctk.CTk):
                 fg_color="#b52a2a" if policy_running else "#2a6e6e",
                 state="normal" if policy_ready or policy_running else "disabled",
             )
+        self._update_policy_server_button_visibility()
         step_ready = (
             step is not None
             and not getattr(self, "_supervised_step_executing", False)
@@ -5896,6 +5906,23 @@ class TelerobotLauncher(ctk.CTk):
                     self.btn_open_output.configure(state="disabled")
             except Exception:
                 self.btn_open_output.configure(state="disabled")
+
+    def _update_policy_server_button_visibility(self):
+        stop_server_button = getattr(self, "btn_policy_stop_server", None)
+        if stop_server_button is None:
+            return
+        backend_ok = (
+            self._backend_session_id is not None
+            and self.server_process is not None
+            and self.server_process.poll() is None
+        )
+        visible = getattr(self, "_policy_stop_server_visible", False)
+        if backend_ok and not visible:
+            stop_server_button.pack(side="left", padx=2)
+            self._policy_stop_server_visible = True
+        elif not backend_ok and visible:
+            stop_server_button.pack_forget()
+            self._policy_stop_server_visible = False
 
     def _toggle_training(self):
         process = getattr(self, "_train_process", None)
@@ -6443,10 +6470,15 @@ class TelerobotLauncher(ctk.CTk):
         current = self._to_wsl_path(self.ckpt_path_var.get().strip()).rstrip("/")
         selected = next(
             (label for label, checkpoint in choices.items() if checkpoint == current),
-            next(iter(choices)),
+            None,
         )
+        should_load = selected is None
+        if selected is None:
+            selected = next(iter(choices))
         self.trained_run_var.set(selected)
         menu.configure(values=list(choices), state="normal")
+        if should_load:
+            self.after(0, lambda value=selected: self._select_trained_run(value))
 
     def _select_trained_run(self, label):
         checkpoint = self._trained_run_choices.get(label)
@@ -6706,6 +6738,7 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal(
                 f">> Backend exited {detail}. Camera Bridge stopped.\n"
             )
+            self._update_policy_server_button_visibility()
 
     def ensure_usbipd_buses_shared(self, buses, label):
         """Ensure one or more USB devices are shared with usbipd."""
@@ -8445,6 +8478,7 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
         self.server_process = None
+        self.after(0, self._update_policy_server_button_visibility)
         if process is not None:
             self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
         self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)

@@ -93,6 +93,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._inference_launch_recording_value = True
         app.enable_dataset_var = Mock()
         app._update_reset_button_state = Mock()
+        app._update_policy_server_button_visibility = Mock()
         app.save_config = Mock()
         app.log_ai = Mock()
         app.start_policy_rollout = Mock()

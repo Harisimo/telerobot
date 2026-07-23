@@ -1657,13 +1657,14 @@ class TelerobotLauncher(ctk.CTk):
         # Legacy diagnostic retained internally, but removed from the normal workflow.
         self.btn_move_dataset_pose = ctk.CTkButton(
             right,
-            text="Move Robot to Dataset-Derived Starting Pose",
-            width=360,
+            text="Move to Dataset Start Pose",
+            width=180,
             fg_color="#8a5000",
             state="disabled",
             command=self.move_to_dataset_start_pose,
         )
-        # Starting autonomous inference now performs this transition automatically.
+        # This remains available as a deliberate manual recovery/repositioning
+        # action; autonomous inference also performs it before every start.
         self.dataset_pose_status_label = ctk.CTkLabel(
             right,
             text="Dataset start pose: not prepared",
@@ -1709,6 +1710,7 @@ class TelerobotLauncher(ctk.CTk):
             command=self._toggle_policy_rollout,
         )
         self.btn_start_policy.pack(side="left", padx=2)
+        self.btn_move_dataset_pose.pack(side="left", padx=2)
         self.btn_policy_stop_server = ctk.CTkButton(
             pr,
             text="Stop Server",

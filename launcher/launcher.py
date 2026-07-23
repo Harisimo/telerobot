@@ -1628,6 +1628,7 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.live_print_test,
         )
+        self.btn_live_print.pack(side="left", padx=2)
         self.btn_gripper_only = ctk.CTkButton(
             pr,
             text="Gripper-Only Test",
@@ -1654,7 +1655,7 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(
             right,
-            text="Checks the dataset-derived starting pose, then confirms one timestep.",
+            text="Live Preview is zero-motion. Supervised Step confirms one timestep.",
             font=("", 10),
             text_color="gray",
         ).pack(anchor="w")

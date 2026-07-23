@@ -185,6 +185,7 @@ class WebSocketServer:
         camera_readers=None,
         action_secret=None,
         action_lock=None,
+        local_only=False,
     ):
         self.connected = False
         self.last_observation = None
@@ -197,6 +198,8 @@ class WebSocketServer:
         }
         self.robot = robot
         self.camera_readers = camera_readers if camera_readers is not None else {}
+        self._configured_local_only = bool(local_only)
+        self.local_only = self._configured_local_only
         self._action_secret = (
             action_secret.encode("utf-8")
             if isinstance(action_secret, str)
@@ -220,6 +223,7 @@ class WebSocketServer:
         self._dataset_pose_callback = None
         self._dataset_pose_active = False
         self._active_policy_session = None
+        self.local_only = self._configured_local_only
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -356,6 +360,7 @@ class WebSocketServer:
         ):
             return False
         self._active_policy_session = None
+        self.local_only = self._configured_local_only
         # Never resume teleoperation from the last pose packet seen before policy mode.
         self.last_observation = None
         return True
@@ -426,6 +431,7 @@ class WebSocketServer:
                 "next_sequence": 0,
                 "started_at": now,
             }
+            self.local_only = True
             self.last_observation = None
         return {
             "type": "policy_started",
@@ -1379,8 +1385,23 @@ class WebSocketServer:
         }
 
     async def on_observation_received(self, websocket):
+        def remote_is_allowed():
+            remote = getattr(websocket, "remote_address", None)
+            host = remote[0] if isinstance(remote, tuple) and remote else None
+            return not self.local_only or host in {"127.0.0.1", "::1", "localhost"}
+
+        if not remote_is_allowed():
+            await websocket.close(
+                code=1008, reason="Remote control disabled during inference"
+            )
+            return
         try:
             async for message in websocket:
+                if not remote_is_allowed():
+                    await websocket.close(
+                        code=1008, reason="Remote control disabled during inference"
+                    )
+                    return
                 data = json.loads(message)
 
                 # Handle get_observation requests from TeLeRobot inference clients
@@ -1638,6 +1659,7 @@ def setup_websocket_server(
     camera_readers=None,
     action_secret=None,
     action_lock=None,
+    local_only=False,
 ) -> WebSocketServer:
     teleop_device = WebSocketServer(
         cert_file=cert_file,
@@ -1646,6 +1668,7 @@ def setup_websocket_server(
         camera_readers=camera_readers,
         action_secret=action_secret,
         action_lock=action_lock,
+        local_only=local_only,
     )
     teleop_device.connect()
     return teleop_device

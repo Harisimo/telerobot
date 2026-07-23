@@ -93,12 +93,14 @@ class WebXRServer:
         return web.json_response({"status": "ok", "cameras": list(self.camera_tracks.keys())})
 
     def __init__(self, host: str = "0.0.0.0", port: int = 8765, ssl_context=None,
-                 dataset_configured: bool = False, action_secret: str | None = None):
+                 dataset_configured: bool = False, action_secret: str | None = None,
+                 inference_only: bool = False):
         self.host = host
         self.port = port
         self.ssl_context = ssl_context
         self.dataset_configured = dataset_configured
         self.action_secret = action_secret
+        self.inference_only = bool(inference_only)
         self.app = web.Application()
         self.pcs: set = set()
         self.camera_tracks: Dict[str, CameraStreamTrack] = {}
@@ -277,6 +279,11 @@ class WebXRServer:
     async def start_server(self):
         @web.middleware
         async def logging_middleware(request, handler):
+            if self.inference_only and request.remote not in {"127.0.0.1", "::1"}:
+                return web.Response(
+                    status=503,
+                    text="WebXR is disabled while autonomous inference is active.",
+                )
             start_time = time.time()
             try:
                 if request.path != "/api/control-terminal":
@@ -330,7 +337,8 @@ def create_ssl_context(cert_file: str, key_file: str):
 
 def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=None,
                         dataset_configured: bool = False,
-                        action_secret: str | None = None) -> WebXRServer:
+                        action_secret: str | None = None,
+                        inference_only: bool = False) -> WebXRServer:
     ssl_context = None
     
     if use_https and cert_file and key_file:
@@ -346,6 +354,7 @@ def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=
         ssl_context=ssl_context,
         dataset_configured=dataset_configured,
         action_secret=action_secret,
+        inference_only=inference_only,
     )
     
     for camera_name in camera_names:
@@ -356,7 +365,8 @@ def create_webxr_server(camera_names, use_https=False, cert_file=None, key_file=
 def setup_webxr_server(robot, logger, dataset_configured: bool = False,
                       cert_file: str = "ssl_cert/server.crt",
                       key_file: str = "ssl_cert/server.key",
-                      action_secret: str | None = None):
+                      action_secret: str | None = None,
+                      inference_only: bool = False):
     use_https = True
 
     camera_server = create_webxr_server(
@@ -366,6 +376,7 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
         key_file=key_file,
         dataset_configured=dataset_configured,
         action_secret=action_secret,
+        inference_only=inference_only,
     )
 
     server_thread = threading.Thread(target=camera_server.run_in_thread, daemon=True)
@@ -373,7 +384,9 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
 
     local_ip = get_local_ip()
 
-    if use_https:
+    if inference_only:
+        log_message(logger, "🔒 Inference-only backend: remote WebXR access disabled")
+    elif use_https:
         log_message(logger, "🔒 HTTPS WebXR server started")
         log_message(logger, f"🌐 Access address: https://{local_ip}:8765")
     else:

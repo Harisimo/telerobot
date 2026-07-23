@@ -823,6 +823,7 @@ def main():
     # (after arm/camera setup) and will be visible to the server via the shared
     # reference, since get_observation reads camera_readers lazily at request time.
     url_camera_readers = {}
+    inference_only = os.getenv("TELEROBOT_INFERENCE_ONLY", "0") == "1"
 
     camera_server = setup_webxr_server(
         duo_robot,
@@ -831,6 +832,7 @@ def main():
         cert_file=SSL_CERT_FILE,
         key_file=SSL_KEY_FILE,
         action_secret=action_secret,
+        inference_only=inference_only,
     )
     # Shared with the WebSocket gripper protocol so VR/reset dispatch cannot
     # overlap the one confirmed command or its after-state verification.
@@ -842,6 +844,7 @@ def main():
         camera_readers=url_camera_readers,
         action_secret=action_secret,
         action_lock=robot_action_lock,
+        local_only=inference_only,
     )
 
     controller = build_controller(duo_robot, cfg)
@@ -1119,6 +1122,9 @@ def main():
 
     try:
         while True:
+            camera_server.inference_only = (
+                inference_only or teleop_device.is_policy_active()
+            )
             t0 = time.perf_counter()
             t_control = t_rerun = t_dataset = None
 

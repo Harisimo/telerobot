@@ -5923,6 +5923,16 @@ class TelerobotLauncher(ctk.CTk):
         elif not backend_ok and visible:
             stop_server_button.pack_forget()
             self._policy_stop_server_visible = False
+        policy_running = (
+            getattr(self, "_policy_process", None) is not None
+            and self._policy_process.poll() is None
+        )
+        if backend_ok:
+            stop_server_button.configure(
+                state="disabled" if policy_running else "normal",
+                fg_color="#555555" if policy_running else "#b52a2a",
+                hover_color="#555555" if policy_running else "#8f2020",
+            )
 
     def _toggle_training(self):
         process = getattr(self, "_train_process", None)
@@ -8136,6 +8146,7 @@ class TelerobotLauncher(ctk.CTk):
         dummy_flag = "--dummy" if self.dummy_var.get() else ""
         debug_flag = "1" if self.debug_logs_var.get() else "0"
         mock_camera_flag = "1" if self.no_cameras_var.get() else "0"
+        inference_only_flag = "1" if self._policy_start_after_backend else "0"
 
         self._invalidate_gripper_safety_context()
         self._backend_session_id = uuid.uuid4().hex
@@ -8153,6 +8164,7 @@ class TelerobotLauncher(ctk.CTk):
         cmd = (
             f"wsl -- bash -c \"cd '{wsl_path}' && export PYTHONUNBUFFERED=1 && "
             f"export TELEROBOT_DEBUG={debug_flag} && export TELEROBOT_MOCK_CAMERAS={mock_camera_flag} && "
+            f"export TELEROBOT_INFERENCE_ONLY={inference_only_flag} && "
             f"source {WSL_VENV_PATH}/bin/activate && PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && "
             f"export TELEROBOT_PORT={self.detected_port} && "
             f"export TELEROBOT_ACTION_SECRET_FILE='{wsl_action_secret_path}' && "

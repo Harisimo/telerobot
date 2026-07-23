@@ -1627,15 +1627,13 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.ckpt_status_label.pack(anchor="w", pady=(5, 0))
 
-        checkpoint_tools = ctk.CTkFrame(right, fg_color="transparent")
-        checkpoint_tools.pack(fill="x", pady=(5, 0))
         self.btn_test_offline = ctk.CTkButton(
-            checkpoint_tools,
+            right,
             text="Deep Policy Check",
             width=190,
             command=self.test_offline,
         )
-        self.btn_test_offline.pack(side="left")
+        # Legacy diagnostic retained internally, but removed from the normal workflow.
         self.btn_move_dataset_pose = ctk.CTkButton(
             right,
             text="Move Robot to Dataset-Derived Starting Pose",
@@ -1644,14 +1642,13 @@ class TelerobotLauncher(ctk.CTk):
             state="disabled",
             command=self.move_to_dataset_start_pose,
         )
-        self.btn_move_dataset_pose.pack(anchor="w", pady=(8, 2))
+        # Starting autonomous inference now performs this transition automatically.
         self.dataset_pose_status_label = ctk.CTkLabel(
             right,
             text="Dataset start pose: not prepared",
             font=("", 10),
             text_color="gray",
         )
-        self.dataset_pose_status_label.pack(anchor="w")
 
         pr = ctk.CTkFrame(right, fg_color="transparent")
         pr.pack(fill="x", pady=5)

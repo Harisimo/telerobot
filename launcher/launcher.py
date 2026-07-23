@@ -209,6 +209,8 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_stop_requested = False
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
+        self._policy_start_after_backend = False
+        self._inference_launch_recording_value = None
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -576,6 +578,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def abort_launch(self, message):
         """Abort server launch cleanly and restore launcher buttons."""
+        self._cancel_pending_policy_launch()
         self._invalidate_gripper_safety_context()
         self._clear_action_secret()
         self._backend_session_id = None
@@ -3873,7 +3876,7 @@ class TelerobotLauncher(ctk.CTk):
             or self.server_process.poll() is not None
             or not self._action_secret
         ):
-            self.log_ai("Policy Rollout: backend must be running first.\n")
+            self._offer_inference_server_start()
             return
         compatible, reason, cam_map = self._check_offline_compatibility()
         if not compatible:
@@ -3952,6 +3955,53 @@ class TelerobotLauncher(ctk.CTk):
         threading.Thread(
             target=self._policy_rollout_worker, args=(proc,), daemon=True
         ).start()
+
+    def _offer_inference_server_start(self):
+        if self._policy_start_after_backend:
+            return
+        from tkinter import messagebox
+
+        confirmed = messagebox.askyesno(
+            "Start inference server?",
+            "Autonomous inference needs the robot and camera backend.\n\n"
+            "Start the server now in inference mode?\n"
+            "Dataset recording will be disabled for this server session.",
+            default="no",
+        )
+        if not confirmed:
+            return
+        self._policy_start_after_backend = True
+        self._inference_launch_recording_value = self.enable_dataset_var.get()
+        self.enable_dataset_var.set(False)
+        self.log_ai(
+            "Policy Rollout: starting backend in inference mode "
+            "(recording disabled)...\n"
+        )
+        self.launch_server()
+        if self.server_process is None:
+            self._cancel_pending_policy_launch()
+
+    def _cancel_pending_policy_launch(self):
+        self._policy_start_after_backend = False
+        previous = getattr(self, "_inference_launch_recording_value", None)
+        self._inference_launch_recording_value = None
+        if previous is not None and hasattr(self, "enable_dataset_var"):
+            self.enable_dataset_var.set(previous)
+
+    def _on_backend_ready(self):
+        self._update_reset_button_state()
+        if not self._policy_start_after_backend:
+            return
+        self._policy_start_after_backend = False
+        previous = self._inference_launch_recording_value
+        self._inference_launch_recording_value = None
+        if previous is not None:
+            self.enable_dataset_var.set(previous)
+            # The running backend already loaded recording=False. Restore the
+            # user's preference for the next ordinary server launch.
+            self.save_config()
+        self.log_ai("Policy Rollout: backend ready; continuing automatically.\n")
+        self.start_policy_rollout()
 
     def _policy_rollout_worker(self, proc):
         try:
@@ -5755,7 +5805,6 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "btn_start_policy"):
             policy_ready = (
                 live_ok
-                and backend_ok
                 and pose_available
                 and not self._dataset_pose_executing
             )
@@ -6609,7 +6658,7 @@ class TelerobotLauncher(ctk.CTk):
             if line:
                 self.terminal.after(0, self.log_to_terminal, line)
                 if "Starting teleop loop" in line:
-                    self.after(0, self._update_reset_button_state)
+                    self.after(0, self._on_backend_ready)
         process.stdout.close()
         try:
             process.wait(timeout=1)
@@ -6627,6 +6676,7 @@ class TelerobotLauncher(ctk.CTk):
         self._dataset_pose_executing = False
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
+        self._cancel_pending_policy_launch()
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: backend stopped", text_color="gray"
@@ -8380,6 +8430,7 @@ class TelerobotLauncher(ctk.CTk):
             self._shutdown_in_progress = True
         errors = []
         process = self.server_process
+        self._cancel_pending_policy_launch()
 
         self._safe_shutdown_stage(
             errors, "AI safety invalidation", self._invalidate_gripper_safety_context

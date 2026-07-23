@@ -87,6 +87,22 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertTrue(app._policy_start_after_pose)
         app.move_to_dataset_start_pose.assert_called_once_with(auto_confirm=True)
 
+    def test_backend_ready_continues_pending_policy_launch(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._policy_start_after_backend = True
+        app._inference_launch_recording_value = True
+        app.enable_dataset_var = Mock()
+        app._update_reset_button_state = Mock()
+        app.save_config = Mock()
+        app.log_ai = Mock()
+        app.start_policy_rollout = Mock()
+
+        app._on_backend_ready()
+
+        app.enable_dataset_var.set.assert_called_once_with(True)
+        app.save_config.assert_called_once_with()
+        app.start_policy_rollout.assert_called_once_with()
+
     def test_user_stopped_policy_returns_to_dataset_pose(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         proc = Mock()

@@ -63,6 +63,29 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(controller.robot.send_action.call_count, 3)
         controller._build_processors.assert_called_once_with()
 
+    def test_soft_reset_ignores_sub_degree_joint_deadband(self):
+        controller = object.__new__(SingleController)
+        controller.initial_obs = {"arm.pos": 10.0, "fine.pos": 0.9}
+        controller._build_processors = Mock()
+        controller.robot = Mock()
+        controller.robot.get_observation.side_effect = [
+            {"arm.pos": 0.0, "fine.pos": 0.0},
+            *[
+                {"arm.pos": float(step), "fine.pos": 0.0}
+                for step in range(1, 11)
+            ],
+        ]
+
+        with patch("telerobot.controller.controller.time.sleep"):
+            controller.soft_reset(
+                duration_s=0.0,
+                steps=10,
+                stall_window=3,
+            )
+
+        self.assertEqual(controller.robot.send_action.call_count, 10)
+        controller._build_processors.assert_called_once_with()
+
     def test_dataset_pose_move_restores_teleop_reset_target(self):
         class Controller:
             def __init__(self):

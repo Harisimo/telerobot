@@ -233,11 +233,12 @@ class SingleController(Controller):
         last_obs = start_obs
         # Monitor each materially moving joint independently. An aggregate
         # movement check lets five moving joints hide one stalled gripper.
-        stall_error_threshold = max(remaining_error_threshold, 0.25)
+        stall_tracking_error_threshold = 1.0
         stall_counts = {
             key: 0
             for key in keys
-            if abs(float(target_obs[key]) - float(start_obs[key])) >= 0.5
+            if abs(float(target_obs[key]) - float(start_obs[key]))
+            >= stall_tracking_error_threshold
         }
 
         for i in range(1, steps + 1):
@@ -256,9 +257,12 @@ class SingleController(Controller):
             remaining_error = _distance(current_obs, target_obs, keys)
             stalled_key = None
             for key in stall_counts:
-                key_error = abs(float(current_obs[key]) - float(target_obs[key]))
+                tracking_error = abs(float(current_obs[key]) - float(action[key]))
                 key_progress = abs(float(current_obs[key]) - float(last_obs[key]))
-                if key_error > stall_error_threshold and key_progress < min_progress:
+                if (
+                    tracking_error >= stall_tracking_error_threshold
+                    and key_progress < min_progress
+                ):
                     stall_counts[key] += 1
                 else:
                     stall_counts[key] = 0
@@ -380,11 +384,12 @@ class BiController(Controller):
 
         sleep_s = max(duration_s / max(steps, 1), 0.02)
         last_obs = start_obs
-        stall_error_threshold = max(remaining_error_threshold, 0.25)
+        stall_tracking_error_threshold = 1.0
         stall_counts = {
             key: 0
             for key in keys
-            if abs(float(target_obs[key]) - float(start_obs[key])) >= 0.5
+            if abs(float(target_obs[key]) - float(start_obs[key]))
+            >= stall_tracking_error_threshold
         }
 
         for i in range(1, steps + 1):
@@ -403,9 +408,12 @@ class BiController(Controller):
             remaining_error = _distance(current_obs, target_obs, keys)
             stalled_key = None
             for key in stall_counts:
-                key_error = abs(float(current_obs[key]) - float(target_obs[key]))
+                tracking_error = abs(float(current_obs[key]) - float(action[key]))
                 key_progress = abs(float(current_obs[key]) - float(last_obs[key]))
-                if key_error > stall_error_threshold and key_progress < min_progress:
+                if (
+                    tracking_error >= stall_tracking_error_threshold
+                    and key_progress < min_progress
+                ):
                     stall_counts[key] += 1
                 else:
                     stall_counts[key] = 0

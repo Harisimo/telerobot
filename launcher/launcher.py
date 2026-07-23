@@ -3852,7 +3852,7 @@ class TelerobotLauncher(ctk.CTk):
             self.after(0, self.update_ai_button_states)
             if verified and self._policy_start_after_pose:
                 self._policy_start_after_pose = False
-                self.after(0, self.start_policy_rollout)
+                self.after(0, lambda: self.start_policy_rollout(pose_prepared=True))
 
     def live_print_test(self):
         self._invalidate_gripper_safety_context()
@@ -3905,7 +3905,7 @@ class TelerobotLauncher(ctk.CTk):
         else:
             self.start_policy_rollout()
 
-    def start_policy_rollout(self):
+    def start_policy_rollout(self, pose_prepared=False):
         """Start one explicit native LeRobot policy session."""
         with self._ai_process_lock:
             running = (
@@ -3926,13 +3926,18 @@ class TelerobotLauncher(ctk.CTk):
         if not compatible:
             self.log_ai(f"Policy Rollout: incompatible — {reason}\n")
             return
-        if not self._policy_pose_is_verified():
+        if not pose_prepared:
             self.log_ai(
                 "Policy Rollout: moving to the Dataset-Derived Starting Pose first.\n"
             )
             self._policy_start_after_pose = True
             if not self.move_to_dataset_start_pose(auto_confirm=True):
                 self._policy_start_after_pose = False
+            return
+        if not self._policy_pose_is_verified():
+            self.log_ai(
+                "Policy Rollout: start-pose verification was lost; launch cancelled.\n"
+            )
             return
 
         checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())

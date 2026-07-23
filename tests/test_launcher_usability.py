@@ -64,7 +64,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.stop_server.assert_called_once_with()
         app.launch_server.assert_not_called()
 
-    def test_policy_start_automatically_requests_dataset_pose(self):
+    def test_policy_start_always_requests_dataset_pose(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._ai_process_lock = threading.RLock()
         app._policy_process = None
@@ -76,7 +76,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._check_offline_compatibility = Mock(
             return_value=(True, "Compatible", None)
         )
-        app._policy_pose_is_verified = Mock(return_value=False)
+        app._policy_pose_is_verified = Mock(return_value=True)
         app.move_to_dataset_start_pose = Mock(return_value=True)
         app.log_ai = Mock()
 

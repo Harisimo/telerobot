@@ -26,6 +26,36 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_policy_deadman_press_starts_and_release_stops(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.btn_start_policy = Mock()
+        app.btn_start_policy.cget.return_value = "normal"
+        app._policy_hold_active = False
+        app.start_policy_rollout = Mock()
+        app._stop_policy_rollout = Mock()
+
+        app._policy_hold_pressed()
+
+        self.assertTrue(app._policy_hold_active)
+        app.start_policy_rollout.assert_called_once_with()
+
+        app._policy_hold_released()
+
+        self.assertFalse(app._policy_hold_active)
+        app._stop_policy_rollout.assert_called_once_with(announce=True)
+
+    def test_disabled_policy_deadman_cannot_start(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.btn_start_policy = Mock()
+        app.btn_start_policy.cget.return_value = "disabled"
+        app._policy_hold_active = False
+        app.start_policy_rollout = Mock()
+
+        app._policy_hold_pressed()
+
+        self.assertFalse(app._policy_hold_active)
+        app.start_policy_rollout.assert_not_called()
+
     def test_manual_step_only_advances_sequence_after_verified_step(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         proc = Mock()

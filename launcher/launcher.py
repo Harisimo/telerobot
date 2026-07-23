@@ -224,6 +224,7 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_step_last_verified_at = None
         self._policy_process = None
         self._policy_stop_requested = False
+        self._policy_hold_active = False
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -1655,12 +1656,14 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.btn_start_policy = ctk.CTkButton(
             pr,
-            text="Start Autonomous Policy",
+            text="Hold to Run Policy",
             fg_color="#9b3d19",
             state="disabled",
-            command=self.start_policy_rollout,
         )
         self.btn_start_policy.pack(side="left", padx=2)
+        self.btn_start_policy.bind("<ButtonPress-1>", self._policy_hold_pressed)
+        self.btn_start_policy.bind("<Leave>", self._policy_hold_released)
+        self.bind_all("<ButtonRelease-1>", self._policy_hold_released, add="+")
         self.btn_stop_policy = ctk.CTkButton(
             pr,
             text="Stop Policy",
@@ -1678,7 +1681,7 @@ class TelerobotLauncher(ctk.CTk):
         ).pack(anchor="w")
         ctk.CTkLabel(
             right,
-            text="Stop Policy or E-STOP halts autonomous control.",
+            text="Release the hold button, use Stop Policy, or E-STOP to halt control.",
             font=("", 10),
             text_color="gray",
         ).pack(anchor="w")
@@ -3768,10 +3771,24 @@ class TelerobotLauncher(ctk.CTk):
             digest,
         )
 
-    def start_policy_rollout(self):
-        """Start one explicit native LeRobot policy session."""
-        from tkinter import messagebox
+    def _policy_hold_pressed(self, _event=None):
+        if self.btn_start_policy.cget("state") != "normal":
+            return
+        if self._policy_hold_active:
+            return
+        self._policy_hold_active = True
+        self.start_policy_rollout()
 
+    def _policy_hold_released(self, _event=None):
+        if not getattr(self, "_policy_hold_active", False):
+            return
+        self._policy_hold_active = False
+        self._stop_policy_rollout(announce=True)
+
+    def start_policy_rollout(self):
+        """Start one native LeRobot policy session while the hold control is down."""
+        if not self._policy_hold_active:
+            return
         with self._ai_process_lock:
             running = (
                 self._policy_process is not None
@@ -3786,26 +3803,18 @@ class TelerobotLauncher(ctk.CTk):
             or not self._action_secret
         ):
             self.log_ai("Policy Rollout: backend must be running first.\n")
+            self._policy_hold_active = False
             return
         compatible, reason, cam_map = self._check_offline_compatibility()
         if not compatible:
             self.log_ai(f"Policy Rollout: incompatible — {reason}\n")
+            self._policy_hold_active = False
             return
         if not self._policy_pose_is_verified():
             self.log_ai(
                 "Policy Rollout: move the robot to the Dataset-Derived Starting Pose first.\n"
             )
-            return
-        confirmed = messagebox.askyesno(
-            "Start Autonomous Policy",
-            "Start continuous full-arm autonomous movement?\n\n"
-            "The saved LeRobot processors and policy action queue will be used "
-            "without the custom dataset envelope or 1° single-step cap.\n\n"
-            "Keep the workspace clear and remain ready to press Stop Policy or E-STOP.",
-            default="no",
-        )
-        if not confirmed:
-            self.log_ai("Policy Rollout: cancelled.\n")
+            self._policy_hold_active = False
             return
 
         checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())
@@ -3857,6 +3866,7 @@ class TelerobotLauncher(ctk.CTk):
                 self._terminate_process_tree(proc)
             with self._ai_process_lock:
                 self._policy_process = None
+            self._policy_hold_active = False
             self.log_ai(f"Policy Rollout: failed to start — {exc}\n")
             self.update_ai_button_states()
             return
@@ -3910,11 +3920,13 @@ class TelerobotLauncher(ctk.CTk):
                 if self._policy_process is proc:
                     self._policy_process = None
                 self._policy_stop_requested = False
+            self._policy_hold_active = False
             self.after(0, self.update_ai_button_states)
 
     def _stop_policy_rollout(self, announce=True):
         if not hasattr(self, "_ai_process_lock"):
             return
+        self._policy_hold_active = False
         with self._ai_process_lock:
             proc = self._policy_process
             if proc is None or proc.poll() is not None:
@@ -3927,6 +3939,12 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai("Policy Rollout: stopping...\n")
         if hasattr(self, "btn_stop_policy"):
             self.btn_stop_policy.configure(state="disabled")
+        try:
+            # Drop the policy WebSocket immediately; the backend releases the
+            # motor interlock on disconnect. Bounded tree cleanup follows.
+            proc.terminate()
+        except Exception:
+            pass
         threading.Thread(
             target=self._terminate_process_tree, args=(proc,), daemon=True
         ).start()
@@ -5653,15 +5671,18 @@ class TelerobotLauncher(ctk.CTk):
                 )
             )
         if hasattr(self, "btn_start_policy"):
+            policy_ready = (
+                live_ok
+                and backend_ok
+                and self._policy_pose_is_verified()
+            )
             self.btn_start_policy.configure(
-                state=(
-                    "normal"
-                    if live_ok
-                    and backend_ok
-                    and self._policy_pose_is_verified()
-                    and not policy_running
-                    else "disabled"
-                )
+                text=(
+                    "Release to Stop Policy"
+                    if policy_running
+                    else "Hold to Run Policy"
+                ),
+                state="normal" if policy_ready or policy_running else "disabled",
             )
         if hasattr(self, "btn_stop_policy"):
             self.btn_stop_policy.configure(

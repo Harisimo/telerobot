@@ -49,8 +49,63 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app._toggle_policy_rollout()
 
-        app._stop_policy_rollout.assert_called_once_with(announce=True)
+        app._stop_policy_rollout.assert_called_once_with(
+            announce=True, return_to_pose=True
+        )
         app.start_policy_rollout.assert_not_called()
+
+    def test_server_toggle_uses_normal_stop_when_running(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.server_process = Mock()
+        app.server_process.poll.return_value = None
+        app.stop_server = Mock()
+        app.launch_server = Mock()
+
+        app.toggle_server()
+
+        app.stop_server.assert_called_once_with(emergency=False)
+        app.launch_server.assert_not_called()
+
+    def test_policy_start_automatically_requests_dataset_pose(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._ai_process_lock = threading.RLock()
+        app._policy_process = None
+        app._policy_start_after_pose = False
+        app._backend_session_id = "session"
+        app._action_secret = "secret"
+        app.server_process = Mock()
+        app.server_process.poll.return_value = None
+        app._check_offline_compatibility = Mock(
+            return_value=(True, "Compatible", None)
+        )
+        app._policy_pose_is_verified = Mock(return_value=False)
+        app.move_to_dataset_start_pose = Mock(return_value=True)
+        app.log_ai = Mock()
+
+        app.start_policy_rollout()
+
+        self.assertTrue(app._policy_start_after_pose)
+        app.move_to_dataset_start_pose.assert_called_once_with(auto_confirm=True)
+
+    def test_user_stopped_policy_returns_to_dataset_pose(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        proc = Mock()
+        proc.stdout = None
+        proc.wait.return_value = 0
+        app._ai_process_lock = threading.RLock()
+        app._policy_process = proc
+        app._policy_stop_requested = True
+        app._policy_return_pose_after_stop = True
+        app._unregister_ai_process = Mock()
+        app.log_ai = Mock()
+        app._update_training_progress_display = Mock()
+        app.update_ai_button_states = Mock()
+        app.move_to_dataset_start_pose = Mock()
+        app.after = lambda _delay, callback: callback()
+
+        app._policy_rollout_worker(proc)
+
+        app.move_to_dataset_start_pose.assert_called_once_with(auto_confirm=True)
 
     def test_manual_step_only_advances_sequence_after_verified_step(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

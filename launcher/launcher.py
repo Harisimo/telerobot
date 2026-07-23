@@ -207,6 +207,8 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_step_last_verified_at = None
         self._policy_process = None
         self._policy_stop_requested = False
+        self._policy_start_after_pose = False
+        self._policy_return_pose_after_stop = False
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -311,6 +313,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_dataset_runtime_context_changed(self, *_args):
         self._on_policy_runtime_context_changed()
+        self._policy_start_after_pose = False
         self._latest_motion_audit_report = None
         self._dataset_pose_verified_context = None
         if hasattr(self, "dataset_pose_status_label"):
@@ -569,7 +572,12 @@ class TelerobotLauncher(ctk.CTk):
         self._backend_session_id = None
         self.stop_wsl_keepalive()
         self.log_to_terminal(message + "\n")
-        self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
+        self.btn_launch.configure(
+            state="normal",
+            text="LAUNCH SERVER",
+            fg_color="green",
+            hover_color="darkgreen",
+        )
         self.btn_estop.configure(state="disabled")
         if hasattr(self, "btn_return_start"):
             self.btn_return_start.configure(state="disabled")
@@ -789,18 +797,6 @@ class TelerobotLauncher(ctk.CTk):
             text="Use Windows Camera Bridge",
             variable=self.camera_bridge_var,
             command=self.update_bridge_controls_visibility,
-        ).pack(side="left", padx=(0, 12))
-        ctk.CTkButton(
-            bridge_row_frame,
-            text="Manage Camera Roles",
-            width=150,
-            command=self.manage_camera_roles,
-        ).pack(side="left", padx=(0, 12))
-        ctk.CTkButton(
-            bridge_row_frame,
-            text="Refresh UI State",
-            width=130,
-            command=self.refresh_ui_state,
         ).pack(side="left", padx=(0, 12))
 
         # Hidden bridge camera index default. Role is assigned through the normal camera role popup.
@@ -1026,6 +1022,22 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkButton(
             health_buttons,
+            text="Refresh UI State",
+            height=36,
+            width=140,
+            command=self.refresh_ui_state,
+        ).pack(side="left", padx=8, pady=4)
+
+        ctk.CTkButton(
+            health_buttons,
+            text="Manage Camera Roles",
+            height=36,
+            width=170,
+            command=self.manage_camera_roles,
+        ).pack(side="left", padx=8, pady=4)
+
+        ctk.CTkButton(
+            health_buttons,
             text="Repair Current Folder Install",
             height=36,
             width=220,
@@ -1049,7 +1061,7 @@ class TelerobotLauncher(ctk.CTk):
             fg_color="green",
             hover_color="darkgreen",
             height=50,
-            command=self.launch_server,
+            command=self.toggle_server,
         )
         self.btn_launch.pack(side="left", fill="x", expand=True, padx=5)
 
@@ -2452,6 +2464,7 @@ class TelerobotLauncher(ctk.CTk):
                     text="Dataset Status: Valid",
                     text_color="#3a8e8e",
                 )
+                self._remember_current_compatible_run()
         self.update_ai_button_states()
 
     def deep_validate_dataset(self):
@@ -3493,25 +3506,25 @@ class TelerobotLauncher(ctk.CTk):
             raise RuntimeError("Dataset-pose helper returned no structured result")
         return json.loads(output[start + len("__DATASET_POSE_JSON_START__") : end])
 
-    def move_to_dataset_start_pose(self):
+    def move_to_dataset_start_pose(self, auto_confirm=False):
         if self._dataset_pose_executing:
-            return
+            return False
         if (
             self._backend_session_id is None
             or self.server_process is None
             or self.server_process.poll() is not None
         ):
             self.log_ai("Dataset start pose: backend must be running first.\n")
-            return
+            return False
         if self._dataset_validation_state != "valid":
             self.log_ai("Dataset start pose: select and validate a dataset first.\n")
-            return
+            return False
         try:
             target = self._dataset_pose_target()
             digest = self._dataset_pose_digest(target)
         except ValueError as exc:
             self.log_ai(f"Dataset start pose: {exc}.\n")
-            return
+            return False
         self._stop_manual_step_session(announce=False)
         self._invalidate_gripper_safety_context()
         self._dataset_pose_executing = True
@@ -3523,11 +3536,12 @@ class TelerobotLauncher(ctk.CTk):
         self.update_ai_button_states()
         threading.Thread(
             target=self._prepare_dataset_pose_transition,
-            args=(target, digest),
+            args=(target, digest, auto_confirm),
             daemon=True,
         ).start()
+        return True
 
-    def _prepare_dataset_pose_transition(self, target, digest):
+    def _prepare_dataset_pose_transition(self, target, digest, auto_confirm=False):
         try:
             proc = subprocess.Popen(
                 self._dataset_pose_helper_argv(target, digest, preview=True),
@@ -3554,10 +3568,14 @@ class TelerobotLauncher(ctk.CTk):
                 "dataset_path": self.dataset_path_var.get().strip(),
                 "prepared_at": time.monotonic(),
             }
-            self.after(0, self._show_dataset_pose_dialog)
+            if auto_confirm:
+                self.after(0, self._execute_dataset_pose_preview)
+            else:
+                self.after(0, self._show_dataset_pose_dialog)
         except Exception as exc:
             self._dataset_pose_executing = False
             self._dataset_pose_preview_data = None
+            self._policy_start_after_pose = False
             self.after(
                 0,
                 lambda e=str(exc): self.log_ai(
@@ -3571,6 +3589,34 @@ class TelerobotLauncher(ctk.CTk):
                 ),
             )
             self.after(0, self.update_ai_button_states)
+
+    def _execute_dataset_pose_preview(self):
+        """Execute a fresh dataset-pose preview without a second prompt."""
+        confirmed = self._dataset_pose_preview_data
+        self._dataset_pose_preview_data = None
+        if confirmed is None:
+            self._dataset_pose_executing = False
+            self._policy_start_after_pose = False
+            self.update_ai_button_states()
+            return
+        context_changed = (
+            confirmed["backend_session_id"] != self._backend_session_id
+            or confirmed["dataset_path"] != self.dataset_path_var.get().strip()
+        )
+        if time.monotonic() - confirmed["prepared_at"] > 30.0 or context_changed:
+            self._dataset_pose_executing = False
+            self._policy_start_after_pose = False
+            self.log_ai("Dataset start pose: preview expired or context changed.\n")
+            self.update_ai_button_states()
+            return
+        self.dataset_pose_status_label.configure(
+            text="Dataset start pose: moving...", text_color="#d98c00"
+        )
+        threading.Thread(
+            target=self._execute_dataset_pose_transition,
+            args=(confirmed,),
+            daemon=True,
+        ).start()
 
     def _show_dataset_pose_dialog(self):
         preview = self._dataset_pose_preview_data
@@ -3612,6 +3658,7 @@ class TelerobotLauncher(ctk.CTk):
         def cancel():
             self._dataset_pose_preview_data = None
             self._dataset_pose_executing = False
+            self._policy_start_after_pose = False
             dialog.destroy()
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: cancelled", text_color="gray"
@@ -3658,6 +3705,7 @@ class TelerobotLauncher(ctk.CTk):
         dialog.protocol("WM_DELETE_WINDOW", cancel)
 
     def _execute_dataset_pose_transition(self, preview):
+        verified = False
         try:
             request = json.dumps(
                 self._create_signed_dataset_pose_request(preview), allow_nan=False
@@ -3717,6 +3765,7 @@ class TelerobotLauncher(ctk.CTk):
             )
         except Exception as exc:
             self._dataset_pose_verified_context = None
+            self._policy_start_after_pose = False
             self.after(
                 0,
                 lambda e=str(exc): self.log_ai(f"Dataset start pose: failed — {e}\n"),
@@ -3732,6 +3781,9 @@ class TelerobotLauncher(ctk.CTk):
             self._dataset_pose_preview_data = None
             self.after(0, self._invalidate_gripper_safety_context)
             self.after(0, self.update_ai_button_states)
+            if verified and self._policy_start_after_pose:
+                self._policy_start_after_pose = False
+                self.after(0, self.start_policy_rollout)
 
     def live_print_test(self):
         self._invalidate_gripper_safety_context()
@@ -3780,7 +3832,7 @@ class TelerobotLauncher(ctk.CTk):
                 and self._policy_process.poll() is None
             )
         if running:
-            self._stop_policy_rollout(announce=True)
+            self._stop_policy_rollout(announce=True, return_to_pose=True)
         else:
             self.start_policy_rollout()
 
@@ -3807,8 +3859,11 @@ class TelerobotLauncher(ctk.CTk):
             return
         if not self._policy_pose_is_verified():
             self.log_ai(
-                "Policy Rollout: move the robot to the Dataset-Derived Starting Pose first.\n"
+                "Policy Rollout: moving to the Dataset-Derived Starting Pose first.\n"
             )
+            self._policy_start_after_pose = True
+            if not self.move_to_dataset_start_pose(auto_confirm=True):
+                self._policy_start_after_pose = False
             return
 
         checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())
@@ -3912,10 +3967,20 @@ class TelerobotLauncher(ctk.CTk):
             with self._ai_process_lock:
                 if self._policy_process is proc:
                     self._policy_process = None
+                return_to_pose = (
+                    self._policy_stop_requested
+                    and self._policy_return_pose_after_stop
+                )
                 self._policy_stop_requested = False
+                self._policy_return_pose_after_stop = False
             self.after(0, self.update_ai_button_states)
+            if return_to_pose:
+                self.after(
+                    0,
+                    lambda: self.move_to_dataset_start_pose(auto_confirm=True),
+                )
 
-    def _stop_policy_rollout(self, announce=True):
+    def _stop_policy_rollout(self, announce=True, return_to_pose=False):
         if not hasattr(self, "_ai_process_lock"):
             return
         with self._ai_process_lock:
@@ -3926,6 +3991,7 @@ class TelerobotLauncher(ctk.CTk):
                     self.log_ai("Policy Rollout: not running.\n")
                 return
             self._policy_stop_requested = True
+            self._policy_return_pose_after_stop = bool(return_to_pose)
         if announce:
             self.log_ai("Policy Rollout: stopping...\n")
         if hasattr(self, "btn_start_policy"):
@@ -5642,16 +5708,16 @@ class TelerobotLauncher(ctk.CTk):
             getattr(self, "_policy_process", None) is not None
             and self._policy_process.poll() is None
         )
-        if hasattr(self, "btn_move_dataset_pose"):
-            start_pose = (
-                (getattr(self, "_latest_motion_audit_report", None) or {}).get(
-                    "inference_start_pose"
-                )
-                or {}
+        start_pose = (
+            (getattr(self, "_latest_motion_audit_report", None) or {}).get(
+                "inference_start_pose"
             )
-            pose_available = isinstance(start_pose.get("target"), list) and len(
-                start_pose["target"]
-            ) == 6
+            or {}
+        )
+        pose_available = isinstance(start_pose.get("target"), list) and len(
+            start_pose["target"]
+        ) == 6
+        if hasattr(self, "btn_move_dataset_pose"):
             self.btn_move_dataset_pose.configure(
                 state=(
                     "normal"
@@ -5667,7 +5733,8 @@ class TelerobotLauncher(ctk.CTk):
             policy_ready = (
                 live_ok
                 and backend_ok
-                and self._policy_pose_is_verified()
+                and pose_available
+                and not self._dataset_pose_executing
             )
             self.btn_start_policy.configure(
                 text=(
@@ -6265,6 +6332,25 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai("Trained Run: associated dataset selected automatically.\n")
         return True
 
+    def _remember_current_compatible_run(self):
+        """Remember a user-confirmed checkpoint/dataset pair after validation."""
+        if not getattr(self, "_ckpt_valid", False):
+            return False
+        checkpoint = self.ckpt_path_var.get().strip()
+        dataset = self.dataset_path_var.get().strip()
+        if not checkpoint or not dataset or not Path(dataset).is_dir():
+            return False
+        compatible, _reason, _camera_map = self._check_offline_compatibility()
+        if not compatible:
+            return False
+        checkpoint = self._to_wsl_path(checkpoint).replace("\\", "/").rstrip("/")
+        if checkpoint.endswith("/pretrained_model"):
+            checkpoint = checkpoint.rsplit("/", 1)[0]
+        self._remember_training_run(
+            checkpoint, dataset, source="confirmed_existing_pair"
+        )
+        return True
+
     def _select_checkpoint_path(self, checkpoint_path, dataset_path=None):
         """Select a trained run and its associated dataset on the UI thread."""
         if dataset_path and Path(dataset_path).is_dir():
@@ -6418,6 +6504,8 @@ class TelerobotLauncher(ctk.CTk):
         self._clear_action_secret()
         self._backend_session_id = None
         self._dataset_pose_executing = False
+        self._policy_start_after_pose = False
+        self._policy_return_pose_after_stop = False
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: backend stopped", text_color="gray"
@@ -6430,7 +6518,12 @@ class TelerobotLauncher(ctk.CTk):
             self.btn_estop.configure(state="disabled")
             if hasattr(self, "btn_return_start"):
                 self.btn_return_start.configure(state="disabled")
-            self.btn_launch.configure(state="normal", text="LAUNCH SERVER")
+            self.btn_launch.configure(
+                state="normal",
+                text="LAUNCH SERVER",
+                fg_color="green",
+                hover_color="darkgreen",
+            )
             returncode = process.poll()
             if returncode == 0:
                 detail = "normally (code 0)"
@@ -6819,6 +6912,14 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_launch.configure(state="disabled", text="RUNNING...")
         self.btn_estop.configure(state="normal")
         self.btn_return_start.configure(state="disabled")
+
+    def toggle_server(self):
+        """Use the normal server button as a Launch/Stop state toggle."""
+        process = self.server_process
+        if process is not None and process.poll() is None:
+            self.stop_server(emergency=False)
+        else:
+            self.launch_server()
 
     def scan_windows_usb_devices(self):
         """Return raw output from `usbipd list`."""
@@ -7848,6 +7949,13 @@ class TelerobotLauncher(ctk.CTk):
             self._backend_session_id = None
             raise
 
+        self.btn_launch.configure(
+            state="normal",
+            text="STOP SERVER",
+            fg_color="#b52a2a",
+            hover_color="#8f2020",
+        )
+
         # The real server process now keeps WSL alive; stop the temporary USB attach keepalive.
         self.stop_wsl_keepalive()
 
@@ -7907,7 +8015,7 @@ class TelerobotLauncher(ctk.CTk):
         if not self.enable_dataset_var.get():
             return True
 
-        from tkinter import messagebox
+        from tkinter import messagebox, simpledialog
 
         requested = self.dataset_name_var.get().strip()
         if not requested:
@@ -7947,7 +8055,7 @@ class TelerobotLauncher(ctk.CTk):
             "Dataset already exists",
             f"A dataset named '{safe_name}' already exists.\n\n"
             "Yes: resume recording into it\n"
-            "No: create a new numbered dataset\n"
+            "No: choose a name for a new dataset\n"
             "Cancel: do not start the server",
             default="cancel",
         )
@@ -7957,7 +8065,29 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal(f"Dataset recording will resume: {safe_name}\n")
             return True
 
-        new_name = next_available_recording_name(CONFIG_PATH, repo_id, safe_name)
+        suggestion = next_available_recording_name(CONFIG_PATH, repo_id, safe_name)
+        requested_new = simpledialog.askstring(
+            "New dataset name",
+            "Enter a name for the new dataset:",
+            initialvalue=suggestion,
+            parent=self,
+        )
+        if requested_new is None:
+            return False
+        requested_new = requested_new.strip()
+        if not requested_new:
+            messagebox.showerror(
+                "Dataset name required", "Enter a non-empty dataset name."
+            )
+            return False
+        new_name = recording_dataset_dirname(requested_new)
+        new_root = recording_dataset_root(CONFIG_PATH, repo_id, new_name)
+        if new_root.exists():
+            messagebox.showerror(
+                "Dataset already exists",
+                f"A dataset named '{new_name}' already exists. Choose another name.",
+            )
+            return False
         self.dataset_name_var.set(new_name)
         self.log_to_terminal(f"New dataset selected: {new_name}\n")
         return True
@@ -8036,7 +8166,12 @@ class TelerobotLauncher(ctk.CTk):
         self._safe_shutdown_stage(
             errors,
             "Launch button restore",
-            lambda: self.btn_launch.configure(state="normal", text="LAUNCH SERVER"),
+            lambda: self.btn_launch.configure(
+                state="normal",
+                text="LAUNCH SERVER",
+                fg_color="green",
+                hover_color="darkgreen",
+            ),
         )
         self._safe_shutdown_stage(
             errors,
@@ -8069,6 +8204,8 @@ class TelerobotLauncher(ctk.CTk):
                 self._train_process = None
         self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
         self._backend_session_id = None
+        self._policy_start_after_pose = False
+        self._policy_return_pose_after_stop = False
         self.server_process = None
         if process is not None:
             self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
@@ -8103,8 +8240,11 @@ class TelerobotLauncher(ctk.CTk):
         except Exception:
             self._shutdown_worker(process, errors)
 
-    def stop_server(self):
-        self.log_to_terminal("\n>> [E-STOP] INSTANTLY KILLING SERVER...\n")
+    def stop_server(self, emergency=True):
+        if emergency:
+            self.log_to_terminal("\n>> [E-STOP] INSTANTLY KILLING SERVER...\n")
+        else:
+            self.log_to_terminal("\n>> Stopping Server...\n")
         self._request_shutdown(close_after=False)
 
     def on_closing(self):

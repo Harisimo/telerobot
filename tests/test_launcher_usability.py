@@ -1,4 +1,5 @@
 import json
+import io
 import sys
 import tempfile
 import threading
@@ -20,6 +21,7 @@ fake_ctk.set_default_color_theme = lambda *_args: None
 sys.modules.setdefault("customtkinter", fake_ctk)
 fake_tkinter = types.ModuleType("tkinter")
 fake_tkinter.filedialog = types.SimpleNamespace()
+fake_tkinter.messagebox = types.SimpleNamespace()
 sys.modules.setdefault("tkinter", fake_tkinter)
 
 launcher_module = import_module("launcher")
@@ -77,6 +79,7 @@ class LauncherUsabilityTests(unittest.TestCase):
             return_value=(True, "Compatible", None)
         )
         app._policy_pose_is_verified = Mock(return_value=True)
+        app._confirm_dataset_pose_notice = Mock(return_value=True)
         app.move_to_dataset_start_pose = Mock(return_value=True)
         app.log_ai = Mock()
 
@@ -84,6 +87,27 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         self.assertTrue(app._policy_start_after_pose)
         app.move_to_dataset_start_pose.assert_called_once_with(auto_confirm=True)
+
+    def test_manual_notice_does_not_suppress_later_inference_notice(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._manual_pose_notice_acknowledged = False
+        app._inference_pose_notice_acknowledged = False
+        fake_tkinter.messagebox.askokcancel = Mock(return_value=True)
+
+        self.assertTrue(app._confirm_dataset_pose_notice("manual"))
+        self.assertFalse(app._inference_pose_notice_acknowledged)
+        self.assertTrue(app._confirm_dataset_pose_notice("policy"))
+        self.assertEqual(fake_tkinter.messagebox.askokcancel.call_count, 2)
+
+    def test_inference_notice_suppresses_later_manual_notice(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._manual_pose_notice_acknowledged = False
+        app._inference_pose_notice_acknowledged = False
+        fake_tkinter.messagebox.askokcancel = Mock(return_value=True)
+
+        self.assertTrue(app._confirm_dataset_pose_notice("policy"))
+        self.assertTrue(app._confirm_dataset_pose_notice("manual"))
+        fake_tkinter.messagebox.askokcancel.assert_called_once()
 
     def test_backend_ready_continues_pending_policy_launch(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -121,6 +145,31 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._policy_rollout_worker(proc)
 
         app.move_to_dataset_start_pose.assert_not_called()
+
+    def test_policy_action_counts_use_mutable_progress_line(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        proc = Mock()
+        proc.stdout = io.StringIO(
+            "Policy Rollout: 30 actions sent\nPolicy detail\n"
+        )
+        proc.wait.return_value = 0
+        app._ai_process_lock = threading.RLock()
+        app._policy_process = proc
+        app._policy_stop_requested = False
+        app._policy_return_pose_after_stop = False
+        app._unregister_ai_process = Mock()
+        app._update_policy_progress_display = Mock()
+        app._finalize_policy_progress = Mock()
+        app.log_ai = Mock()
+        app.update_ai_button_states = Mock()
+        app.after = lambda _delay, callback: callback()
+
+        app._policy_rollout_worker(proc)
+
+        app._update_policy_progress_display.assert_called_once_with(
+            "Policy Rollout: 30 actions sent"
+        )
+        app.log_ai.assert_called_once_with("Policy detail\n")
 
     def test_manual_step_only_advances_sequence_after_verified_step(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

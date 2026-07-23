@@ -213,6 +213,9 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_start_after_backend = False
         self._inference_launch_recording_value = None
         self._policy_stop_server_visible = False
+        self._inference_pose_notice_acknowledged = False
+        self._manual_pose_notice_acknowledged = False
+        self._policy_progress_active = False
         self._reset_executing = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
@@ -1661,7 +1664,7 @@ class TelerobotLauncher(ctk.CTk):
             width=180,
             fg_color="#8a5000",
             state="disabled",
-            command=self.move_to_dataset_start_pose,
+            command=self._move_to_dataset_start_pose_manually,
         )
         # This remains available as a deliberate manual recovery/repositioning
         # action; autonomous inference also performs it before every start.
@@ -1829,6 +1832,40 @@ class TelerobotLauncher(ctk.CTk):
                 self._append_ai_progress_line()
                 self.ai_log_textbox.see("end")
                 self.ai_log_textbox.configure(state="disabled")
+
+        self.after(0, _do)
+
+    def _update_policy_progress_display(self, text):
+        """Replace the current rollout counter instead of appending log lines."""
+        def _do():
+            if not getattr(self, "_policy_progress_active", False):
+                return
+            if hasattr(self, "train_progress_label") and self.train_progress_label:
+                self.train_progress_label.configure(text=text, text_color="white")
+            if getattr(self, "ai_log_textbox", None):
+                self.ai_log_textbox.configure(state="normal")
+                self._remove_ai_progress_line()
+                self._ai_training_progress_text = text
+                self._append_ai_progress_line()
+                self.ai_log_textbox.see("end")
+                self.ai_log_textbox.configure(state="disabled")
+
+        self.after(0, _do)
+
+    def _finalize_policy_progress(self, text):
+        """Remove mutable rollout progress and append one final status."""
+        self._policy_progress_active = False
+
+        def _do():
+            if getattr(self, "ai_log_textbox", None):
+                self.ai_log_textbox.configure(state="normal")
+                self._remove_ai_progress_line()
+                self._ai_training_progress_text = ""
+                self.ai_log_textbox.insert("end", text + "\n")
+                self.ai_log_textbox.see("end")
+                self.ai_log_textbox.configure(state="disabled")
+            if hasattr(self, "train_progress_label") and self.train_progress_label:
+                self.train_progress_label.configure(text=text, text_color="white")
 
         self.after(0, _do)
 
@@ -3577,6 +3614,54 @@ class TelerobotLauncher(ctk.CTk):
             raise RuntimeError("Dataset-pose helper returned no structured result")
         return json.loads(output[start + len("__DATASET_POSE_JSON_START__") : end])
 
+    def _confirm_dataset_pose_notice(self, source):
+        """Show each session's automatic/manual movement notice only as needed."""
+        inference_seen = getattr(
+            self, "_inference_pose_notice_acknowledged", False
+        )
+        manual_seen = getattr(self, "_manual_pose_notice_acknowledged", False)
+        if source == "policy" and inference_seen:
+            return True
+        if source == "manual" and (inference_seen or manual_seen):
+            return True
+
+        from tkinter import messagebox
+
+        automatic = source == "policy"
+        confirmed = messagebox.askokcancel(
+            "Dataset Start Pose Movement",
+            (
+                "Before autonomous inference begins, the robot will slowly move "
+                "all six joints, including the gripper, to the dataset-derived "
+                "starting pose.\n\n"
+                if automatic
+                else
+                "The robot will slowly move all six joints, including the "
+                "gripper, to the dataset-derived starting pose.\n\n"
+            )
+            + "Clear the workspace and remove anything held by the gripper.\n"
+            + (
+                "This notice appears only before the first inference movement "
+                "in this program session."
+                if automatic
+                else "Press Cancel if the robot or workspace is not ready."
+            ),
+            default="cancel",
+            parent=self,
+        )
+        if not confirmed:
+            return False
+        if automatic:
+            self._inference_pose_notice_acknowledged = True
+        else:
+            self._manual_pose_notice_acknowledged = True
+        return True
+
+    def _move_to_dataset_start_pose_manually(self):
+        if not self._confirm_dataset_pose_notice("manual"):
+            return False
+        return self.move_to_dataset_start_pose(auto_confirm=True)
+
     def move_to_dataset_start_pose(self, auto_confirm=False):
         if self._dataset_pose_executing:
             return False
@@ -3929,6 +4014,9 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai(f"Policy Rollout: incompatible — {reason}\n")
             return
         if not pose_prepared:
+            if not self._confirm_dataset_pose_notice("policy"):
+                self.log_ai("Policy Rollout: cancelled before start-pose movement.\n")
+                return
             self.log_ai(
                 "Policy Rollout: moving to the Dataset-Derived Starting Pose first.\n"
             )
@@ -3995,13 +4083,14 @@ class TelerobotLauncher(ctk.CTk):
             self.update_ai_button_states()
             return
 
+        self._policy_progress_active = True
         self.log_ai(
             "Policy Rollout: starting native LeRobot control...\n"
             "  Custom dataset envelope: OFF\n"
             "  One-degree single-step cap: OFF\n"
             f"  Control rate: {float(fps):g} Hz\n"
         )
-        self._update_training_progress_display("Policy Rollout: starting...")
+        self._update_policy_progress_display("Policy Rollout: starting...")
         self.update_ai_button_states()
         threading.Thread(
             target=self._policy_rollout_worker, args=(proc,), daemon=True
@@ -4061,7 +4150,13 @@ class TelerobotLauncher(ctk.CTk):
                 for line in iter(proc.stdout.readline, ""):
                     if not line:
                         break
-                    self.after(0, lambda text=line: self.log_ai(text))
+                    stripped = line.strip()
+                    if re.fullmatch(
+                        r"Policy Rollout: \d+ actions sent", stripped
+                    ):
+                        self._update_policy_progress_display(stripped)
+                    else:
+                        self.after(0, lambda text=line: self.log_ai(text))
             returncode = proc.wait()
             with self._ai_process_lock:
                 requested = self._policy_stop_requested
@@ -4078,12 +4173,10 @@ class TelerobotLauncher(ctk.CTk):
                     else f"Policy Rollout: failed (exit {returncode})."
                 )
             )
-            self.after(0, lambda message=status: self.log_ai(message + "\n"))
-            self.after(
-                0,
-                lambda message=status: self._update_training_progress_display(message),
-            )
+            self._finalize_policy_progress(status)
         except Exception as exc:
+            self._policy_progress_active = False
+            self._ai_training_progress_text = ""
             self.after(
                 0,
                 lambda message=str(exc): self.log_ai(

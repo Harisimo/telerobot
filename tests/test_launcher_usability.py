@@ -462,6 +462,36 @@ class LauncherUsabilityTests(unittest.TestCase):
                 "ACT (Recommended)", "Custom shell text"
             )
 
+    def test_training_batch_choice_and_checkpoint_frequency(self):
+        self.assertEqual(
+            launcher_module.resolve_training_configuration(
+                "ACT (Recommended)", "Extended Training: 100,000 steps", "16"
+            ),
+            ("act", 100_000, 16),
+        )
+        with self.assertRaises(ValueError):
+            launcher_module.resolve_training_configuration(
+                "ACT (Recommended)", "Extended Training: 100,000 steps", "64"
+            )
+        fresh = launcher_module.build_lerobot_training_arguments(
+            "act", "/data/set", "/output/run", 16, 100_000
+        )
+        resumed = launcher_module.build_lerobot_training_arguments(
+            "act",
+            "/data/set",
+            "/output/resumed",
+            8,
+            100_000,
+            resume_config_path="/checkpoint/pretrained_model/resume.json",
+        )
+        self.assertIn("--save_freq=5000", fresh)
+        self.assertIn("--policy.type=act", fresh)
+        self.assertIn("--resume=true", resumed)
+        self.assertIn(
+            "--config_path=/checkpoint/pretrained_model/resume.json", resumed
+        )
+        self.assertNotIn("--policy.type=act", resumed)
+
     def test_webxr_mirror_receives_only_visible_control_log_lines(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.terminal = Mock()

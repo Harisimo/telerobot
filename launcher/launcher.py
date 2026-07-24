@@ -63,6 +63,7 @@ TRAINING_POLICIES = {
     "ACT (Recommended)": {"type": "act", "batch_size": 8},
     "Diffusion": {"type": "diffusion", "batch_size": 2},
 }
+TRAINING_BATCH_SIZES = ("2", "4", "8", "16", "32")
 TRAINING_PRESETS = {
     "Quick Test: 200 steps": 200,
     "Short Run: 5,000 steps": 5_000,
@@ -148,14 +149,59 @@ def summarize_dataset_validation(quick_summary, audit_report):
     return "\n".join(lines) + "\n"
 
 
-def resolve_training_configuration(policy_label, preset_label):
+def resolve_training_configuration(policy_label, preset_label, batch_size_text=None):
     """Resolve reviewed UI choices into safe LeRobot command values."""
     if policy_label not in TRAINING_POLICIES:
         raise ValueError(f"Unsupported policy: {policy_label}")
     if preset_label not in TRAINING_PRESETS:
         raise ValueError(f"Unsupported training preset: {preset_label}")
     policy = TRAINING_POLICIES[policy_label]
-    return policy["type"], TRAINING_PRESETS[preset_label], policy["batch_size"]
+    batch_size_text = (
+        str(policy["batch_size"]) if batch_size_text is None else str(batch_size_text)
+    )
+    if batch_size_text not in TRAINING_BATCH_SIZES:
+        raise ValueError(f"Unsupported batch size: {batch_size_text}")
+    return policy["type"], TRAINING_PRESETS[preset_label], int(batch_size_text)
+
+
+def build_lerobot_training_arguments(
+    policy_type,
+    dataset_path,
+    output_dir,
+    batch_size,
+    steps,
+    resume_config_path=None,
+):
+    """Build fresh or native-resume LeRobot arguments without invoking training."""
+    arguments = []
+    if resume_config_path:
+        arguments.extend(
+            [
+                f"--config_path={resume_config_path}",
+                "--resume=true",
+            ]
+        )
+    else:
+        arguments.extend(
+            [
+                f"--policy.type={policy_type}",
+                "--policy.push_to_hub=false",
+                f"--dataset.root={dataset_path}",
+                "--dataset.repo_id=telerobot_training",
+            ]
+        )
+    arguments.extend(
+        [
+            f"--output_dir={output_dir}",
+            "--wandb.enable=false",
+            f"--batch_size={batch_size}",
+            f"--steps={steps}",
+            f"--save_freq={min(steps, 5_000)}",
+            "--log_freq=100",
+            "--env_eval_freq=0",
+        ]
+    )
+    return arguments
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -1553,12 +1599,24 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(right, text="Policy:", font=("", 11)).pack(anchor="w")
         self.train_policy_var = ctk.StringVar(value="ACT (Recommended)")
-        ctk.CTkOptionMenu(
+        self.train_policy_menu = ctk.CTkOptionMenu(
             right,
             values=list(TRAINING_POLICIES),
             variable=self.train_policy_var,
             width=200,
-        ).pack(anchor="w", pady=2)
+            command=self._on_training_policy_changed,
+        )
+        self.train_policy_menu.pack(anchor="w", pady=2)
+
+        ctk.CTkLabel(right, text="Batch Size:", font=("", 11)).pack(anchor="w")
+        self.train_batch_var = ctk.StringVar(value="8")
+        self.train_batch_menu = ctk.CTkOptionMenu(
+            right,
+            values=list(TRAINING_BATCH_SIZES),
+            variable=self.train_batch_var,
+            width=200,
+        )
+        self.train_batch_menu.pack(anchor="w", pady=2)
 
         ctk.CTkLabel(right, text="Preset:", font=("", 11)).pack(anchor="w")
         self.train_preset_var = ctk.StringVar(value="Quick Test: 200 steps")
@@ -1568,6 +1626,18 @@ class TelerobotLauncher(ctk.CTk):
             variable=self.train_preset_var,
             width=200,
         ).pack(anchor="w", pady=2)
+        self.train_resume_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            right,
+            text="Resume Selected Checkpoint",
+            variable=self.train_resume_var,
+        ).pack(anchor="w", pady=(4, 2))
+        ctk.CTkLabel(
+            right,
+            text="Preset is the final total step; checkpoints save every 5,000 steps.",
+            font=("", 10),
+            text_color="gray",
+        ).pack(anchor="w", pady=(0, 2))
         ctk.CTkLabel(right, text="Output Name:", font=("", 11)).pack(anchor="w")
         self.train_output_var = ctk.StringVar(value="telerobot_training_run")
         ctk.CTkEntry(right, textvariable=self.train_output_var, width=280).pack(
@@ -6094,6 +6164,46 @@ class TelerobotLauncher(ctk.CTk):
         else:
             self.start_training()
 
+    def _on_training_policy_changed(self, policy_label):
+        """Select the reviewed default batch size for the chosen policy."""
+        policy = TRAINING_POLICIES.get(policy_label)
+        if policy and hasattr(self, "train_batch_var"):
+            self.train_batch_var.set(str(policy["batch_size"]))
+
+    def _inspect_training_resume_checkpoint(self, checkpoint, prepare=False):
+        """Run the no-hardware checkpoint resume inspector in WSL."""
+        project_wsl = self._to_wsl_path(str(ROOT_DIR))
+        script_path = f"{project_wsl}/scripts/prepare_training_resume.py"
+        command = [
+            "wsl.exe",
+            f"{WSL_VENV_PATH}/bin/python",
+            script_path,
+            "--checkpoint",
+            checkpoint,
+        ]
+        if prepare:
+            command.append("--prepare")
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            ),
+        )
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        try:
+            report = json.loads(lines[-1]) if lines else {}
+        except json.JSONDecodeError:
+            report = {}
+        if result.returncode != 0 or not report.get("resumable"):
+            detail = report.get("error") or result.stderr.strip() or "unknown error"
+            raise ValueError(f"Selected checkpoint cannot resume: {detail}")
+        return report
+
     def start_training(self):
         if getattr(self, "_dataset_validation_state", "not_validated") != "valid":
             self.train_progress_label.configure(
@@ -6110,13 +6220,76 @@ class TelerobotLauncher(ctk.CTk):
 
         try:
             policy_type, steps, batch_size = resolve_training_configuration(
-                self.train_policy_var.get(), self.train_preset_var.get()
+                self.train_policy_var.get(),
+                self.train_preset_var.get(),
+                self.train_batch_var.get(),
             )
         except ValueError as error:
             self.train_progress_label.configure(
                 text=f"Training: {error}", text_color="red"
             )
             return
+
+        ds_raw = self.dataset_path_var.get()
+        ds_path = self._to_wsl_path(ds_raw)
+        if not ds_path:
+            self.train_progress_label.configure(
+                text="Training: no dataset selected", text_color="red"
+            )
+            return
+
+        resume_requested = bool(self.train_resume_var.get())
+        resume_step = 0
+        resume_config_path = None
+        if resume_requested:
+            checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())
+            if not checkpoint:
+                self.train_progress_label.configure(
+                    text="Training: select a checkpoint to resume", text_color="red"
+                )
+                return
+            try:
+                resume_report = self._inspect_training_resume_checkpoint(checkpoint)
+                resume_step = int(resume_report["step"])
+                saved_policy = str(resume_report["policy_type"]).lower()
+                saved_dataset = str(resume_report["dataset_root"]).rstrip("/")
+                if saved_policy != policy_type:
+                    raise ValueError(
+                        f"checkpoint policy is {saved_policy.upper()}, not "
+                        f"{policy_type.upper()}"
+                    )
+                if saved_dataset != ds_path.rstrip("/"):
+                    raise ValueError(
+                        "selected dataset does not match the checkpoint training dataset"
+                    )
+                if steps <= resume_step:
+                    raise ValueError(
+                        f"preset must be above checkpoint step {resume_step:,}"
+                    )
+                saved_batch = int(resume_report["batch_size"])
+                if batch_size != saved_batch:
+                    confirmed = messagebox.askyesno(
+                        "Resume with a different batch size?",
+                        (
+                            f"This checkpoint used batch size {saved_batch}, but "
+                            f"{batch_size} is selected.\n\n"
+                            "LeRobot can continue, but the resumed run will not be "
+                            "sample-for-sample identical. Continue?"
+                        ),
+                    )
+                    if not confirmed:
+                        return
+                resume_report = self._inspect_training_resume_checkpoint(
+                    checkpoint, prepare=True
+                )
+                resume_config_path = resume_report["resume_config_path"]
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+                self.train_progress_label.configure(
+                    text=f"Training: resume unavailable ({error})",
+                    text_color="red",
+                )
+                self.log_ai(f"Training Resume: BLOCKED — {error}\n")
+                return
 
         output_name = self.train_output_var.get().strip()
         if not output_name:
@@ -6144,27 +6317,28 @@ class TelerobotLauncher(ctk.CTk):
 
         log_path = f"{log_dir}/{output_name}.log"
 
-        # Build dataset root path
-        ds_raw = self.dataset_path_var.get()
-        ds_path = self._to_wsl_path(ds_raw)
-        if not ds_path:
-            self.train_progress_label.configure(
-                text="Training: no dataset selected", text_color="red"
-            )
-            return
-
         self.train_progress_label.configure(
-            text=f"Training: starting {policy_type.upper()} ({steps} steps)...",
+            text=(
+                f"Training: resuming {policy_type.upper()} "
+                f"({resume_step:,} → {steps:,})..."
+                if resume_requested
+                else f"Training: starting {policy_type.upper()} ({steps} steps)..."
+            ),
             text_color="white",
         )
         self._training_finalized = False
         self._train_stop_requested = False
-        self._train_step = 0
+        self._train_step = resume_step
         self._train_total = steps
         self._train_loss = None
         self._train_sps = None
-        text = f"Preparing training — 0 / {steps} — Loss: waiting..."
+        text = f"Preparing training — {resume_step} / {steps} — Loss: waiting..."
         self._update_training_progress_display(text)
+        if resume_requested:
+            self.log_ai(
+                f"Training Resume: READY — {resume_step:,} → {steps:,}, "
+                f"{policy_type.upper()}, batch {batch_size}; saving every 5,000 steps.\n"
+            )
         # Mark as starting (sentinel) so Stop is enabled immediately
         self._train_process = "starting"
         train_run_id = uuid.uuid4().hex
@@ -6179,24 +6353,24 @@ class TelerobotLauncher(ctk.CTk):
             training_tail = []
             project_wsl = self._to_wsl_path(str(ROOT_DIR))
             train_bin = f"{WSL_VENV_PATH}/bin/lerobot-train"
+            train_arguments = build_lerobot_training_arguments(
+                policy_type,
+                ds_path,
+                output_dir,
+                batch_size,
+                steps,
+                resume_config_path=resume_config_path,
+            )
+            quoted_arguments = " ".join(
+                shlex.quote(argument) for argument in train_arguments
+            )
             cmd = [
                 "wsl",
                 "bash",
                 "-c",
                 f"set -o pipefail; cd {shlex.quote(project_wsl)} && "
                 f"mkdir -p {shlex.quote(log_dir)} && "
-                f"{shlex.quote(train_bin)} "
-                f"--policy.type={policy_type} "
-                f"--policy.push_to_hub=false "
-                f"--dataset.root={shlex.quote(ds_path)} "
-                f"--dataset.repo_id=telerobot_training "
-                f"--output_dir={shlex.quote(output_dir)} "
-                f"--wandb.enable=false "
-                f"--batch_size={batch_size} "
-                f"--steps={steps} "
-                f"--save_freq={min(steps, 1000)} "
-                f"--log_freq=100 "
-                f"--env_eval_freq=0 "
+                f"{shlex.quote(train_bin)} {quoted_arguments} "
                 f"2>&1 | tee {shlex.quote(log_path)}",
             ]
             try:

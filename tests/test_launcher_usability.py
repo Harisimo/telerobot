@@ -126,6 +126,28 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.save_config.assert_called_once_with()
         app.start_policy_rollout.assert_called_once_with()
 
+    def test_inference_camera_choice_configures_backend_before_launch(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._policy_start_after_backend = False
+        app._inference_launch_recording_value = None
+        app.camera_bridge_var = Mock()
+        app.enable_dataset_var = Mock()
+        app.enable_dataset_var.get.return_value = True
+        app.log_ai = Mock()
+        app.launch_server = Mock()
+        app.server_process = Mock()
+
+        app._start_inference_backend_with_camera_mode(True)
+
+        app.camera_bridge_var.set.assert_called_once_with(True)
+        app.enable_dataset_var.set.assert_called_once_with(False)
+        self.assertTrue(app._policy_start_after_backend)
+        self.assertTrue(app._inference_launch_recording_value)
+        app.launch_server.assert_called_once_with()
+        self.assertIn(
+            "Windows Camera Bridge", app.log_ai.call_args.args[0]
+        )
+
     def test_user_stopped_policy_does_not_return_to_dataset_pose(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         proc = Mock()
@@ -633,6 +655,25 @@ class LauncherUsabilityTests(unittest.TestCase):
             )
 
         self.assertEqual(checkpoint, resolved)
+
+    def test_completed_checkpoint_selection_refreshes_visible_run_choice(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        checkpoint = "/home/pavlo/train/run/checkpoints/100000"
+        app.dataset_path_var = Mock()
+        app.dataset_path_var.get.return_value = "C:/datasets/example"
+        app.ckpt_path_var = Mock()
+        app.inspect_checkpoint_basic = Mock()
+        app._refresh_trained_run_choices = Mock()
+        app._checkpoint_last_inspected = "old"
+
+        with patch.object(launcher_module.Path, "is_dir", return_value=True):
+            app._select_checkpoint_path(checkpoint, "C:/datasets/example")
+
+        app.dataset_path_var.set.assert_not_called()
+        app.ckpt_path_var.set.assert_called_once_with(checkpoint)
+        self.assertIsNone(app._checkpoint_last_inspected)
+        app.inspect_checkpoint_basic.assert_called_once_with()
+        app._refresh_trained_run_choices.assert_called_once_with()
 
     def test_checkpoint_inspection_reads_wsl_path_without_windows_conversion(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

@@ -282,6 +282,7 @@ class TelerobotLauncher(ctk.CTk):
         self._checkpoint_inspection_after_id = None
         self._checkpoint_last_inspected = None
         self._restart_after_shutdown = False
+        self._inference_camera_dialog = None
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -4169,24 +4170,85 @@ class TelerobotLauncher(ctk.CTk):
         ).start()
 
     def _offer_inference_server_start(self):
+        if self._policy_start_after_backend or self._inference_camera_dialog is not None:
+            return
+
+        dialog = ctk.CTkToplevel(self)
+        self._inference_camera_dialog = dialog
+        dialog.title("Choose Inference Camera Mode")
+        dialog.geometry("560x275")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+
+        ctk.CTkLabel(
+            dialog,
+            text="Start the inference backend",
+            font=("", 17, "bold"),
+        ).pack(pady=(24, 8))
+        ctk.CTkLabel(
+            dialog,
+            text=(
+                "Choose how the selected cameras should be connected.\n"
+                "Dataset recording will be disabled for this server session."
+            ),
+            wraplength=500,
+            justify="center",
+        ).pack(padx=24, pady=(0, 18))
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(pady=4)
+
+        def close_dialog():
+            active = self._inference_camera_dialog
+            self._inference_camera_dialog = None
+            if active is not None:
+                try:
+                    active.grab_release()
+                except Exception:
+                    pass
+                active.destroy()
+
+        def choose_mode(use_bridge):
+            close_dialog()
+            self._start_inference_backend_with_camera_mode(use_bridge)
+
+        ctk.CTkButton(
+            buttons,
+            text="Windows Camera Bridge",
+            width=210,
+            command=lambda: choose_mode(True),
+        ).pack(side="left", padx=6)
+        ctk.CTkButton(
+            buttons,
+            text="Direct WSL Cameras",
+            width=210,
+            command=lambda: choose_mode(False),
+        ).pack(side="left", padx=6)
+        ctk.CTkButton(
+            dialog,
+            text="Cancel",
+            width=130,
+            fg_color="#555555",
+            hover_color="#444444",
+            command=close_dialog,
+        ).pack(pady=(14, 12))
+        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
+        dialog.after(50, dialog.focus_force)
+
+    def _start_inference_backend_with_camera_mode(self, use_bridge):
+        """Start an inference-only backend using the explicitly chosen camera path."""
         if self._policy_start_after_backend:
             return
-        from tkinter import messagebox
-
-        confirmed = messagebox.askyesno(
-            "Start inference server?",
-            "Autonomous inference needs the robot and camera backend.\n\n"
-            "Start the server now in inference mode?\n"
-            "Dataset recording will be disabled for this server session.",
-            default="no",
+        self.camera_bridge_var.set(bool(use_bridge))
+        mode_name = (
+            "Windows Camera Bridge" if use_bridge else "Direct WSL Cameras"
         )
-        if not confirmed:
-            return
         self._policy_start_after_backend = True
         self._inference_launch_recording_value = self.enable_dataset_var.get()
         self.enable_dataset_var.set(False)
         self.log_ai(
-            "Policy Rollout: starting backend in inference mode "
+            f"Policy Rollout: starting backend in inference mode using {mode_name} "
             "(recording disabled)...\n"
         )
         self.launch_server()
@@ -6887,10 +6949,18 @@ class TelerobotLauncher(ctk.CTk):
 
     def _select_checkpoint_path(self, checkpoint_path, dataset_path=None):
         """Select a trained run and its associated dataset on the UI thread."""
-        if dataset_path and Path(dataset_path).is_dir():
+        if (
+            dataset_path
+            and Path(dataset_path).is_dir()
+            and self.dataset_path_var.get().strip() != dataset_path
+        ):
             self.dataset_path_var.set(dataset_path)
+        self._checkpoint_last_inspected = None
         self.ckpt_path_var.set(checkpoint_path)
         self.inspect_checkpoint_basic()
+        # Keep the visible trained-run dropdown synchronized with the concrete
+        # checkpoint selected after training completion.
+        self._refresh_trained_run_choices()
 
     def _to_wsl_path(self, path):
         """Convert a Windows path to a WSL path.

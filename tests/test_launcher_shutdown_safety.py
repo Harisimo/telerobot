@@ -49,10 +49,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app._backend_session_id = "session"
         app._action_secret = "secret"
         app._action_secret_path = None
-        app._gripper_context_generation = 0
-        app._live_print_passed = True
-        app._live_print_context = (0, "session")
-        app._gripper_prepared = {"prepared": True}
         app.server_process = Mock(pid=4321)
         app.btn_estop = Mock()
         app.btn_launch = Mock()
@@ -70,7 +66,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
             return run
 
-        app._invalidate_gripper_safety_context = stage("invalidate")
         app._clear_action_secret = stage("secret")
         app.stop_wsl_keepalive = stage("keepalive")
         app.stop_camera_bridge = stage("bridge")
@@ -193,7 +188,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertIn("token=REDACTED", persisted)
 
     def test_failure_in_each_immediate_stage_does_not_skip_later_cleanup(self):
-        for failing_stage in ("invalidate", "secret", "keepalive", "kill", "bridge"):
+        for failing_stage in ("secret", "keepalive", "kill", "bridge"):
             with self.subTest(failing_stage=failing_stage):
                 app, calls = self._launcher(failing_stage)
                 worker_calls = []

@@ -236,21 +236,6 @@ class WebSocketServer:
             [raw_observation.get(key) for key in JOINT_ORDER]
         )
 
-    @staticmethod
-    def _gripper_error(code, message, request_id=None):
-        response = {
-            "type": "error",
-            "code": code,
-            "message": message,
-            "motor_commands_sent": 0,
-        }
-        if request_id is not None:
-            response["request_id"] = request_id
-        return response
-
-
-
-
     def is_policy_active(self):
         with self._robot_action_lock:
             return self._active_policy_session is not None

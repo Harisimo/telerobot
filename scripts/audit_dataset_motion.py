@@ -33,10 +33,6 @@ def percentile(values: list[float], quantile: float) -> float | None:
     return clean[lower] * (1.0 - weight) + clean[upper] * weight
 
 
-def longest_frozen_run(values: list[list[float]], tolerance: float = 1e-6) -> int:
-    return _longest_frozen_segment(values, tolerance)[1]
-
-
 def _longest_frozen_segment(
     values: list[list[float]], tolerance: float = 1e-6
 ) -> tuple[int, int]:

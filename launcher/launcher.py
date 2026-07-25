@@ -303,10 +303,6 @@ class TelerobotLauncher(ctk.CTk):
                 text="Dataset start pose: not prepared", text_color="gray"
             )
 
-    def _start_pose_json(self):
-        report = getattr(self, "_latest_motion_audit_report", None) or {}
-        return json.dumps(report.get("inference_start_pose") or {}, allow_nan=False)
-
     def _dataset_pose_target(self):
         start_pose = (getattr(self, "_latest_motion_audit_report", None) or {}).get(
             "inference_start_pose"

@@ -1665,13 +1665,6 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.ckpt_status_label.pack(anchor="w", pady=(5, 0))
 
-        self.btn_test_offline = ctk.CTkButton(
-            right,
-            text="Deep Policy Check",
-            width=190,
-            command=self.test_offline,
-        )
-        # Legacy diagnostic retained internally, but removed from the normal workflow.
         self.btn_move_dataset_pose = ctk.CTkButton(
             right,
             text="Move to Dataset Start Pose",
@@ -1691,34 +1684,6 @@ class TelerobotLauncher(ctk.CTk):
 
         pr = ctk.CTkFrame(right, fg_color="transparent")
         pr.pack(fill="x", pady=5)
-        self.btn_live_print = ctk.CTkButton(
-            pr,
-            text="Live Preview — No Motion",
-            fg_color="#2a6e6e",
-            state="disabled",
-            command=self.live_print_test,
-        )
-        self.btn_gripper_only = ctk.CTkButton(
-            pr,
-            text="Gripper-Only Test",
-            fg_color="#8a5000",
-            state="disabled",
-            command=self.gripper_only_test,
-        )
-        self.btn_supervised_step = ctk.CTkButton(
-            pr,
-            text="Run One Supervised Step",
-            fg_color="#9b3d19",
-            state="disabled",
-            command=self.supervised_single_step,
-        )
-        self.btn_manual_step_stop = ctk.CTkButton(
-            pr,
-            text="Stop Manual Mode",
-            width=120,
-            state="disabled",
-            command=self._stop_manual_step_session,
-        )
         self.btn_start_policy = ctk.CTkButton(
             pr,
             text="Start Autonomous Policy",
@@ -1735,10 +1700,6 @@ class TelerobotLauncher(ctk.CTk):
             hover_color="#8f2020",
             command=self.stop_server,
         )
-
-        # The gripper delta is intentionally no longer user-adjustable. Preserve
-        # the existing fail-closed validation and fixed 10-unit safety limit.
-        self.gripper_delta_var = ctk.StringVar(value="10")
 
         # --- Dedicated AI log (local to Training tab) ---
         self.ai_log_container = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -5976,20 +5937,8 @@ class TelerobotLauncher(ctk.CTk):
             hover_color="#a51f1f" if train_running else "#2f7474",
             state="normal" if train_running or ds_valid else "disabled",
         )
-        # Live Preview: valid checkpoint + compatible dataset
         ckpt_valid = getattr(self, "_ckpt_valid", False)
         live_ok = ckpt_valid and ds_valid
-        self.btn_live_print.configure(state="normal" if live_ok else "disabled")
-        # Gripper-Only: requires Live Print pass in current session
-        gripper_ok = (
-            getattr(self, "_live_print_passed", False)
-            and self._live_print_context == self._current_gripper_safety_context()
-            and self._backend_session_id is not None
-            and self.server_process is not None
-            and self.server_process.poll() is None
-        )
-        self.btn_gripper_only.configure(state="normal" if gripper_ok else "disabled")
-        step = getattr(self, "_supervised_step_prepared", None)
         backend_ok = (
             self._backend_session_id is not None
             and self.server_process is not None
@@ -6036,58 +5985,6 @@ class TelerobotLauncher(ctk.CTk):
                 state="normal" if policy_ready or policy_running else "disabled",
             )
         self._update_policy_server_button_visibility()
-        step_ready = (
-            step is not None
-            and not getattr(self, "_supervised_step_executing", False)
-            and step.get("context") == self._current_gripper_safety_context()
-            and manual_step_proposal_is_fresh(step.get("prepared_at", 0))
-            and backend_ok
-        )
-        session_loading = (
-            self._manual_step_process is not None
-            and self._manual_step_process.poll() is None
-            and not self._manual_step_ready
-        )
-        pending = self._manual_step_pending is not None
-        if getattr(self, "_supervised_step_executing", False):
-            step_text = "Step In Progress..."
-        elif step_ready:
-            step_text = "Review & Send Step"
-        elif session_loading:
-            step_text = "Loading Manual Mode..."
-        elif pending:
-            step_text = "Running Inference..."
-        else:
-            step_text = "Run One Supervised Step"
-        step_available = bool(
-            step_ready
-            or (
-                ckpt_valid
-                and ds_valid
-                and backend_ok
-                and not session_loading
-                and not pending
-                and not getattr(self, "_supervised_step_executing", False)
-            )
-        )
-        self.btn_supervised_step.configure(
-            text=step_text,
-            state="normal" if step_available else "disabled",
-        )
-        manual_running = (
-            self._manual_step_process is not None
-            and self._manual_step_process.poll() is None
-        )
-        if hasattr(self, "btn_manual_step_stop"):
-            self.btn_manual_step_stop.configure(
-                state="normal" if manual_running else "disabled"
-            )
-
-        # Offline diagnostics button
-        if hasattr(self, "btn_test_offline"):
-            self.btn_test_offline.configure(
-                state="normal" if ckpt_valid and ds_valid else "disabled"
-            )
         # Disable Validate during validation run
         validating = (
             self._validate_thread is not None and self._validate_thread.is_alive()

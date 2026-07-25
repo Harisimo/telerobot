@@ -171,6 +171,8 @@ class FakeWebSocket:
     def __init__(self, messages):
         self._messages = iter(messages)
         self.responses = []
+        self.remote_address = ("127.0.0.1", 12345)
+        self.close_calls = []
 
     def __aiter__(self):
         return self
@@ -183,6 +185,9 @@ class FakeWebSocket:
 
     async def send(self, message):
         self.responses.append(json.loads(message))
+
+    async def close(self, **kwargs):
+        self.close_calls.append(kwargs)
 
 
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):

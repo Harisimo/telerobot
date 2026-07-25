@@ -19,10 +19,10 @@ fake_ctk.CTk = object
 fake_ctk.set_appearance_mode = lambda *_args: None
 fake_ctk.set_default_color_theme = lambda *_args: None
 sys.modules.setdefault("customtkinter", fake_ctk)
-fake_tkinter = types.ModuleType("tkinter")
-fake_tkinter.filedialog = types.SimpleNamespace()
+fake_tkinter = sys.modules.setdefault("tkinter", types.ModuleType("tkinter"))
+if not hasattr(fake_tkinter, "filedialog"):
+    fake_tkinter.filedialog = types.SimpleNamespace()
 fake_tkinter.messagebox = types.SimpleNamespace()
-sys.modules.setdefault("tkinter", fake_tkinter)
 
 launcher_module = import_module("launcher")
 log_filters = import_module("log_filters")

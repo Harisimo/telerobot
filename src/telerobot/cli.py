@@ -982,11 +982,10 @@ def main():
         if args.dummy:
             return
         with robot_action_lock:
-            if not teleop_device.is_gripper_interlock_active():
-                if hasattr(controller, "soft_reset"):
-                    controller.soft_reset()
-                else:
-                    controller.reset()
+            if hasattr(controller, "soft_reset"):
+                controller.soft_reset()
+            else:
+                controller.reset()
 
     # Real-arm bridge mode: URL cameras were removed from duo_robot.cameras so LeRobot
     # keeps the arm connected. Open them here with TeLeRobot's low-latency URL reader.
@@ -1293,11 +1292,10 @@ def main():
                             log_message(logger, "🔄 Reset action accepted.")
                         if not args.dummy:
                             with robot_action_lock:
-                                if not teleop_device.is_gripper_interlock_active():
-                                    if hasattr(controller, "soft_reset"):
-                                        controller.soft_reset()
-                                    else:
-                                        controller.reset()
+                                if hasattr(controller, "soft_reset"):
+                                    controller.soft_reset()
+                                else:
+                                    controller.reset()
                     else:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -1386,10 +1384,7 @@ def main():
                     if not args.dummy:
                         try:
                             with robot_action_lock:
-                                if teleop_device.is_gripper_interlock_active():
-                                    result = None
-                                else:
-                                    result = controller.process_vr_observation(vr_obs)
+                                result = controller.process_vr_observation(vr_obs)
                         except (ConnectionError, TimeoutError) as error:
                             robot_io_failures += 1
                             if robot_io_failures == 1:

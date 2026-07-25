@@ -4111,14 +4111,9 @@ class TelerobotLauncher(ctk.CTk):
     def _terminate_wsl_ai_process(self, label):
         """Kill only the known Linux-side worker for a tracked launcher task."""
         patterns = {
-            "live print": "[r]un_live_inference.py",
-            "manual step session": "[r]un_live_inference.py",
             "policy rollout": "[r]un_policy_rollout.py",
             "reset helper": "[_]request_server_reset.py",
             "dataset pose helper": "[_]request_dataset_pose.py",
-            "offline test": "[r]un_offline_inference.py",
-            "gripper preparation": "[r]un_gripper_test.py",
-            "gripper execution": "[_]send_gripper_command.py",
             "training": "[l]erobot_train.py",
         }
         pattern = patterns.get(label)

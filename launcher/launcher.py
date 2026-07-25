@@ -16,7 +16,6 @@ import math
 import secrets
 import shlex
 import uuid
-from collections import defaultdict
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -78,45 +77,6 @@ def manual_step_proposal_is_fresh(prepared_at, now=None):
     """Return whether a UI proposal is still recent enough to review."""
     current = time.monotonic() if now is None else now
     return current - prepared_at <= MANUAL_STEP_PROPOSAL_TTL_SECONDS
-
-
-def summarize_motion_audit(report):
-    """Build a concise user-facing summary from a motion audit report."""
-    dataset = report.get("dataset", {})
-    flagged_by_reason = defaultdict(list)
-    informational_counts = defaultdict(int)
-    for episode in report.get("episodes", []):
-        episode_index = episode.get("episode")
-        for flag in episode.get("flags", []):
-            flagged_by_reason[flag].append(episode_index)
-        for flag in episode.get("informational_flags", []):
-            informational_counts[flag] += 1
-
-    flagged = report.get("episodes_requiring_review", [])
-    lines = [
-        "Motion Quality Audit: COMPLETE",
-        f"   Episodes: {dataset.get('episodes', '?')}   Frames: {dataset.get('frames', '?')}",
-        f"   Finite failures: {report.get('finite_failures', '?')}",
-        (
-            "   Episodes to review: " + ", ".join(str(value) for value in flagged)
-            if flagged
-            else "   Episodes to review: none"
-        ),
-    ]
-    readable_names = {
-        "large_action_state_gap": "Large action/state gap",
-        "arm_boundary_heavy": "Arm boundary-heavy",
-    }
-    for reason, episodes in sorted(flagged_by_reason.items()):
-        label = readable_names.get(reason, reason.replace("_", " ").title())
-        lines.append(f"   {label}: {', '.join(str(value) for value in episodes)}")
-    if informational_counts:
-        details = ", ".join(
-            f"{name.replace('_', ' ')} in {count} episode(s)"
-            for name, count in sorted(informational_counts.items())
-        )
-        lines.append(f"   Informational only: {details}")
-    return "\n".join(lines) + "\n"
 
 
 def summarize_dataset_validation(quick_summary, audit_report):
@@ -229,7 +189,6 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_process = None
         self._deep_cancel = False
         self._deep_validation_active = False
-        self.btn_deep_cancel = None
         self._motion_audit_process = None
         self._pending_quick_validation_summary = None
         self._latest_motion_audit_report = None
@@ -1538,14 +1497,6 @@ class TelerobotLauncher(ctk.CTk):
             command=self._toggle_deep_validation,
         )
         self.btn_deep_validate.pack(side="left", padx=(0, 5))
-        self.btn_deep_cancel = ctk.CTkButton(
-            deep_validation_frame,
-            text="Cancel",
-            width=80,
-            command=self.cancel_deep_validation,
-            state="disabled",
-        )
-        # Retained internally for compatibility; the primary button now toggles.
         self.deep_progress_label = ctk.CTkLabel(
             selection_frame,
             text="",
@@ -1655,14 +1606,6 @@ class TelerobotLauncher(ctk.CTk):
             command=self._toggle_training,
         )
         self.btn_train_policy.pack(side="left", padx=2)
-        self.btn_stop_training = ctk.CTkButton(
-            tr,
-            text="Stop Training",
-            fg_color="#d32f2f",
-            state="disabled",
-            command=self.stop_training,
-        )
-        # Retained internally for compatibility; the primary button now toggles.
         self.btn_open_output = ctk.CTkButton(
             tr,
             text="Open Output Folder",
@@ -2330,8 +2273,6 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_validation_active = False
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
-        if hasattr(self, "btn_deep_cancel"):
-            self.btn_deep_cancel.configure(state="disabled")
         self.btn_validate_dataset.configure(state="normal")
         if hasattr(self, "btn_deep_validate"):
             self.btn_deep_validate.configure(
@@ -2354,8 +2295,6 @@ class TelerobotLauncher(ctk.CTk):
         self._deep_validation_active = False
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
-        if hasattr(self, "btn_deep_cancel"):
-            self.btn_deep_cancel.configure(state="disabled")
         self.btn_validate_dataset.configure(state="normal")
         if hasattr(self, "btn_deep_validate"):
             self.btn_deep_validate.configure(
@@ -3022,7 +2961,6 @@ class TelerobotLauncher(ctk.CTk):
             fg_color="#3B8ED0",
             hover_color="#36719F",
         )
-        self.btn_deep_cancel.configure(state="disabled")
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text="")
 
@@ -6038,9 +5976,6 @@ class TelerobotLauncher(ctk.CTk):
             hover_color="#a51f1f" if train_running else "#2f7474",
             state="normal" if train_running or ds_valid else "disabled",
         )
-        self.btn_stop_training.configure(
-            state="normal" if train_running else "disabled"
-        )
         # Live Preview: valid checkpoint + compatible dataset
         ckpt_valid = getattr(self, "_ckpt_valid", False)
         live_ok = ckpt_valid and ds_valid
@@ -6707,41 +6642,6 @@ class TelerobotLauncher(ctk.CTk):
             )
         except Exception as e:
             self.log_ai(f"⚠️ Could not open training output: {e}\n")
-
-    def open_training_logs(self):
-        """Open the training logs folder via WSL explorer."""
-        wsl_path = "/home/pavlo/telerobot_outputs/train/logs"
-        self.log_ai(f"📂 Opening training logs via WSL: {wsl_path}\n")
-        try:
-            subprocess.run(
-                ["wsl.exe", "bash", "-lc", f'cd "{wsl_path}" && explorer.exe .'],
-                timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW
-                if sys.platform == "win32"
-                else 0,
-            )
-        except Exception as e:
-            self.log_ai(f"⚠️ Could not open logs: {e}\n")
-
-    def _to_windows_path(self, path):
-        """Convert a WSL path like /home/pavlo/... to a Windows-accessible path.
-        Uses wsl wslpath -w for WSL paths. Returns path as-is for Windows paths."""
-        if not path:
-            return path
-        if path.startswith("/"):
-            # WSL path — convert via wslpath
-            try:
-                result = subprocess.run(
-                    ["wsl", "wslpath", "-w", path],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except Exception:
-                pass
-        return path
 
     def _checkpoint_files_exist(self, checkpoint_path):
         """Return whether a WSL checkpoint contains its required policy files."""
@@ -7626,20 +7526,6 @@ class TelerobotLauncher(ctk.CTk):
             for item in self.pending_camera_roles
             if item.get("busid") and item.get("role") != "disabled"
         ]
-
-    def refresh_ui_state(self):
-        """Refresh derived launcher state without restarting active processes."""
-        self._update_reset_button_state()
-        checkpoint = self.ckpt_path_var.get().strip()
-        if checkpoint:
-            self.inspect_checkpoint_basic()
-        dataset = self.dataset_path_var.get().strip()
-        if dataset and not (
-            self._validate_thread is not None and self._validate_thread.is_alive()
-        ):
-            self.validate_selected_dataset()
-        self.update_ai_button_states()
-        self.log_to_terminal("UI state refreshed.\n")
 
     def setup_robot_arm(self, usbipd_out):
         """Attach the robot arm to WSL and detect its serial port."""

@@ -57,14 +57,19 @@ GRIPPER_JOINT_ORDER = (
     "gripper.pos",
 )
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
-BRIDGE_RESOLUTIONS = ("640x480", "960x720", "1280x960")
-CAMERA_MODE_WSL = "WSL Direct (Recommended)"
-CAMERA_MODE_BRIDGE = "Windows Bridge (Compatibility)"
 BRIDGE_JPEG_QUALITY = 50
+WINDOWS_CAMERA_CAPTURE_FPS = 60
 TRAINING_POLICIES = {
     "ACT (Recommended)": {"type": "act", "batch_size": 8},
     "Diffusion": {"type": "diffusion", "batch_size": 2},
 }
+
+
+def windows_camera_source_ready(info, required_fps=30):
+    """Require measured native capture headroom before launching the backend."""
+    frames = int(info.get("frames", 0) or 0)
+    source_fps = float(info.get("capture_fps", 0.0) or 0.0)
+    return bool(info.get("ok") or frames > 0) and source_fps >= float(required_fps)
 TRAINING_BATCH_SIZES = ("2", "4", "8", "16", "32")
 TRAINING_PRESETS = {
     "Quick Test: 200 steps": 200,
@@ -586,7 +591,7 @@ class TelerobotLauncher(ctk.CTk):
             self.camera_bridge_last_quality = bridge_quality
 
             for cam in getattr(self, "detected_cameras", []) or []:
-                if cam.get("usb_name") == "Windows Camera Bridge":
+                if cam.get("usb_name") == "Windows Native Camera Service":
                     cam["width"] = bridge_width
                     cam["height"] = bridge_height
                     cam["fps"] = bridge_fps
@@ -600,10 +605,8 @@ class TelerobotLauncher(ctk.CTk):
             )
 
     def update_bridge_controls_visibility(self):
-        """Synchronize the internal compatibility flag with the camera mode menu."""
-        mode_var = getattr(self, "camera_mode_var", None)
-        if mode_var is not None:
-            self.camera_bridge_var.set(mode_var.get() == CAMERA_MODE_BRIDGE)
+        """Keep the Windows launcher on its single native camera backend."""
+        self.camera_bridge_var.set(True)
 
     def build_control_center(self):
         self.top_wrap = ctk.CTkScrollableFrame(self.tab_control, fg_color="transparent")
@@ -637,54 +640,23 @@ class TelerobotLauncher(ctk.CTk):
             toggles_frame, text="Debug Logs", variable=self.debug_logs_var
         ).pack(anchor="w", padx=10, pady=(5, 10))
 
-        self.camera_bridge_var = ctk.BooleanVar(value=False)
-        self.camera_mode_var = ctk.StringVar(value=CAMERA_MODE_WSL)
+        self.camera_bridge_var = ctk.BooleanVar(value=True)
 
         bridge_row_frame = ctk.CTkFrame(toggles_frame, fg_color="transparent")
         bridge_row_frame.pack(fill="x", padx=10, pady=(5, 5))
 
         ctk.CTkLabel(
             bridge_row_frame,
-            text="Camera Mode:",
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkOptionMenu(
-            bridge_row_frame,
-            variable=self.camera_mode_var,
-            values=[CAMERA_MODE_WSL, CAMERA_MODE_BRIDGE],
-            width=245,
-            command=lambda _choice: self.update_bridge_controls_visibility(),
+            text="Windows Native Cameras: 640x480 @ 30 FPS",
         ).pack(side="left", padx=(0, 18))
 
         # Hidden bridge camera index default. Role is assigned through the normal camera role popup.
         self.camera_bridge_index_var = ctk.StringVar(value="0")
 
-        self.bridge_options_frame = ctk.CTkFrame(
-            bridge_row_frame, fg_color="transparent"
-        )
-
-        ctk.CTkLabel(self.bridge_options_frame, text="Resolution:").pack(side="left")
         self.camera_bridge_resolution_var = ctk.StringVar(
             value=DEFAULT_BRIDGE_RESOLUTION
         )
-        ctk.CTkOptionMenu(
-            self.bridge_options_frame,
-            variable=self.camera_bridge_resolution_var,
-            values=list(BRIDGE_RESOLUTIONS),
-            width=120,
-        ).pack(side="left", padx=5)
-
-        ctk.CTkLabel(self.bridge_options_frame, text="Camera FPS:").pack(
-            side="left", padx=(8, 0)
-        )
         self.camera_bridge_fps_var = ctk.StringVar(value="30")
-        ctk.CTkOptionMenu(
-            self.bridge_options_frame,
-            variable=self.camera_bridge_fps_var,
-            values=["15", "20", "30", "60"],
-            width=75,
-        ).pack(side="left", padx=5)
-
-        self.bridge_options_frame.pack(side="left", fill="x", expand=False)
         self.update_bridge_controls_visibility()
 
         # Control precision collapsible panel.
@@ -3580,87 +3552,18 @@ class TelerobotLauncher(ctk.CTk):
     def _offer_inference_server_start(self):
         if self._policy_start_after_backend or self._inference_camera_dialog is not None:
             return
-
-        dialog = ctk.CTkToplevel(self)
-        self._inference_camera_dialog = dialog
-        dialog.title("Choose Inference Camera Mode")
-        dialog.geometry("560x275")
-        dialog.resizable(False, False)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        ctk.CTkLabel(
-            dialog,
-            text="Start the inference backend",
-            font=("", 17, "bold"),
-        ).pack(pady=(24, 8))
-        ctk.CTkLabel(
-            dialog,
-            text=(
-                "Choose how the selected cameras should be connected.\n"
-                "Dataset recording will be disabled for this server session."
-            ),
-            wraplength=500,
-            justify="center",
-        ).pack(padx=24, pady=(0, 18))
-
-        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
-        buttons.pack(pady=4)
-
-        def close_dialog():
-            active = self._inference_camera_dialog
-            self._inference_camera_dialog = None
-            if active is not None:
-                try:
-                    active.grab_release()
-                except Exception:
-                    pass
-                active.destroy()
-
-        def choose_mode(use_bridge):
-            close_dialog()
-            self._start_inference_backend_with_camera_mode(use_bridge)
-
-        ctk.CTkButton(
-            buttons,
-            text="Windows Camera Bridge",
-            width=210,
-            command=lambda: choose_mode(True),
-        ).pack(side="left", padx=6)
-        ctk.CTkButton(
-            buttons,
-            text="Direct WSL Cameras",
-            width=210,
-            command=lambda: choose_mode(False),
-        ).pack(side="left", padx=6)
-        ctk.CTkButton(
-            dialog,
-            text="Cancel",
-            width=130,
-            fg_color="#555555",
-            hover_color="#444444",
-            command=close_dialog,
-        ).pack(pady=(14, 12))
-        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
-        dialog.after(50, dialog.focus_force)
+        self._start_inference_backend_with_camera_mode(True)
 
     def _start_inference_backend_with_camera_mode(self, use_bridge):
-        """Start an inference-only backend using the explicitly chosen camera path."""
+        """Start inference using the single Windows-native camera service."""
         if self._policy_start_after_backend:
             return
-        self.camera_bridge_var.set(bool(use_bridge))
-        if hasattr(self, "camera_mode_var"):
-            self.camera_mode_var.set(
-                CAMERA_MODE_BRIDGE if use_bridge else CAMERA_MODE_WSL
-            )
-        mode_name = (
-            "Windows Camera Bridge" if use_bridge else "Direct WSL Cameras"
-        )
+        self.camera_bridge_var.set(True)
         self._policy_start_after_backend = True
         self._inference_launch_recording_value = self.enable_dataset_var.get()
         self.enable_dataset_var.set(False)
         self.log_ai(
-            f"Policy Rollout: starting backend in inference mode using {mode_name} "
+            "Policy Rollout: starting backend with Windows Native Cameras "
             "(recording disabled)...\n"
         )
         self.launch_server()
@@ -5018,7 +4921,7 @@ class TelerobotLauncher(ctk.CTk):
             else:
                 detail = f"unexpectedly (code {returncode})"
             self.log_to_terminal(
-                f">> Backend exited {detail}. Camera Bridge stopped.\n"
+                f">> Backend exited {detail}. Windows camera service stopped.\n"
             )
             self._update_policy_server_button_visibility()
 
@@ -5620,7 +5523,7 @@ class TelerobotLauncher(ctk.CTk):
             pass
 
         if stopped_any:
-            self.log_to_terminal(">> Windows Camera Bridge stopped.\n")
+            self.log_to_terminal(">> Windows Native Camera Service stopped.\n")
 
     def _redact_camera_tokens(self, text):
         """Remove live Bridge credentials from persisted or displayed text."""
@@ -5656,7 +5559,7 @@ class TelerobotLauncher(ctk.CTk):
             )
 
     def start_camera_bridges(self, role_indices):
-        """Start one Windows Camera Bridge process per selected camera role.
+        """Start one Windows-native camera service per selected camera role.
 
         Args:
             role_indices: List of (role_name, camera_index) tuples.
@@ -5718,10 +5621,12 @@ class TelerobotLauncher(ctk.CTk):
                 str(bridge_height),
                 "--fps",
                 str(bridge_fps),
+                "--capture-fps",
+                str(WINDOWS_CAMERA_CAPTURE_FPS),
                 "--jpeg-quality",
                 str(bridge_quality),
                 "--backend",
-                "auto",
+                "msmf",
             ]
             if latency_overlay:
                 cmd.append("--latency-overlay")
@@ -5762,10 +5667,17 @@ class TelerobotLauncher(ctk.CTk):
                         body = response.read().decode("utf-8", "replace")
                     info = json.loads(body)
                     frames = int(info.get("frames", 0) or 0)
-                    if info.get("ok") or frames > 0:
+                    source_fps = float(info.get("capture_fps", 0.0) or 0.0)
+                    if windows_camera_source_ready(info, bridge_fps):
                         started = True
                         break
-                    last_status = info.get("error") or "bridge warming up"
+                    if frames > 0:
+                        last_status = (
+                            f"camera source is {source_fps:.1f} FPS; "
+                            f"{bridge_fps} FPS required"
+                        )
+                    else:
+                        last_status = info.get("error") or "camera warming up"
                 except Exception as e:
                     last_status = f"{type(e).__name__}: {e}"
 
@@ -5783,7 +5695,7 @@ class TelerobotLauncher(ctk.CTk):
                 self.camera_bridge_tokens[role] = token
                 self.camera_bridge_ports[role] = port
                 successful[role] = video_url
-                self.log_to_terminal(f"  Bridge ready for '{role}' on port {port}.\n")
+                self.log_to_terminal(f"  Camera ready for '{role}' on port {port}.\n")
             else:
                 self.log_to_terminal(
                     f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): "
@@ -5801,12 +5713,6 @@ class TelerobotLauncher(ctk.CTk):
                     except Exception:
                         pass
 
-        if len(role_indices) >= 2:
-            self.log_to_terminal(
-                "  Multiple USB cameras can exceed USB controller bandwidth/resources. "
-                "If a camera fails, lower resolution/FPS or use different USB ports/controllers.\n"
-            )
-
         return successful
 
     def setup_physical_cameras(self, usbipd_out):
@@ -5820,13 +5726,13 @@ class TelerobotLauncher(ctk.CTk):
 
         if hasattr(self, "camera_bridge_var") and self.camera_bridge_var.get():
             self.log_to_terminal(
-                ">> Windows Camera Bridge Mode Active: bypassing WSL USB camera passthrough.\n"
+                ">> Windows Native Camera Service Active: cameras remain on Windows.\n"
             )
 
             camera_buses = self.get_enabled_camera_buses(usbipd_out)
             if camera_buses:
                 self.log_to_terminal(
-                    ">> Releasing selected cameras from WSL for Windows Camera Bridge...\n"
+                    ">> Preparing selected cameras for Windows-native capture...\n"
                 )
                 self.release_camera_buses_to_windows(camera_buses)
 
@@ -5839,7 +5745,7 @@ class TelerobotLauncher(ctk.CTk):
                 ]
                 if not enabled_with_indices:
                     self.abort_launch(
-                        "❌ No enabled camera role was selected for Windows Camera Bridge. Server launch aborted."
+                        "❌ No enabled camera role was selected for Windows-native capture. Server launch aborted."
                     )
                     return False
                 role_indices = [
@@ -5854,10 +5760,9 @@ class TelerobotLauncher(ctk.CTk):
             bridge_width = int(getattr(self, "camera_bridge_last_width", 640))
             bridge_height = int(getattr(self, "camera_bridge_last_height", 480))
             bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
-            bridge_quality = int(getattr(self, "camera_bridge_last_quality", 50))
             if not urls:
                 self.abort_launch(
-                    "❌ No Windows Camera Bridge processes became ready. Server launch aborted."
+                    "❌ Windows-native cameras did not sustain 30 FPS. Server launch aborted."
                 )
                 return False
 
@@ -5873,17 +5778,19 @@ class TelerobotLauncher(ctk.CTk):
                         "fourcc": "MJPG",
                         "warmup_s": 2,
                         "backend": "ANY",
-                        "usb_name": "Windows Camera Bridge",
+                        "usb_name": "Windows Native Camera Service",
                     }
                 )
 
             role_list = ", ".join(urls.keys())
             self.log_to_terminal(
-                f"✨ Cameras configured via Windows Camera Bridge: {role_list} "
-                f"({bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}).\n"
+                f"✨ Windows-native cameras ready: {role_list} "
+                f"({bridge_width}x{bridge_height}@{bridge_fps}).\n"
             )
             return True
 
+        # Retained for a future native-Linux launcher. Windows deliberately keeps
+        # cameras outside WSL; USBIP remains in use for the robot serial device.
         self.log_to_terminal(">> Setting up Cameras...\n")
 
         try:
@@ -6692,7 +6599,7 @@ class TelerobotLauncher(ctk.CTk):
                 + "\n"
             )
         else:
-            message = ">> Backend, Camera Bridge, and WSL shutdown confirmed.\n"
+            message = ">> Backend, Windows camera service, and WSL shutdown confirmed.\n"
         self._safe_shutdown_stage(
             errors, "shutdown status log", lambda: self.log_to_terminal(message)
         )

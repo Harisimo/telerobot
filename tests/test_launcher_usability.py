@@ -29,10 +29,20 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
-    def test_camera_mode_menu_selects_bridge_compatibility(self):
+    def test_windows_camera_requires_measured_30_fps_source(self):
+        self.assertFalse(
+            launcher_module.windows_camera_source_ready(
+                {"ok": True, "frames": 20, "capture_fps": 29.9}
+            )
+        )
+        self.assertTrue(
+            launcher_module.windows_camera_source_ready(
+                {"ok": True, "frames": 40, "capture_fps": 45.0}
+            )
+        )
+
+    def test_windows_camera_backend_is_always_enabled(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app.camera_mode_var = Mock()
-        app.camera_mode_var.get.return_value = launcher_module.CAMERA_MODE_BRIDGE
         app.camera_bridge_var = Mock()
 
         app.update_bridge_controls_visibility()
@@ -275,7 +285,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertTrue(app._inference_launch_recording_value)
         app.launch_server.assert_called_once_with()
         self.assertIn(
-            "Windows Camera Bridge", app.log_ai.call_args.args[0]
+            "Windows Native Cameras", app.log_ai.call_args.args[0]
         )
 
     def test_user_stopped_policy_does_not_return_to_dataset_pose(self):
@@ -596,14 +606,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual((width, height), (640, 480))
         self.assertEqual((fps, quality, overlay), (30, 50, False))
         self.assertEqual(launcher_module.DEFAULT_BRIDGE_RESOLUTION, "640x480")
-        self.assertIn("640x480", launcher_module.BRIDGE_RESOLUTIONS)
-        self.assertNotIn("1920x1440", launcher_module.BRIDGE_RESOLUTIONS)
-
-    def test_every_bridge_resolution_uses_four_by_three_ratio(self):
-        for resolution in launcher_module.BRIDGE_RESOLUTIONS:
-            with self.subTest(resolution=resolution):
-                width, height = (int(value) for value in resolution.split("x"))
-                self.assertEqual(width * 3, height * 4)
+        self.assertEqual(launcher_module.WINDOWS_CAMERA_CAPTURE_FPS, 60)
 
     def test_choose_dataset_starts_quick_validation_automatically(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

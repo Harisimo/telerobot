@@ -25,11 +25,22 @@ def consume_token_file(token_file):
 
 
 class CameraState:
-    def __init__(self, index, width, height, fps, jpeg_quality, backend="auto", latency_overlay=False):
+    def __init__(
+        self,
+        index,
+        width,
+        height,
+        fps,
+        jpeg_quality,
+        backend="auto",
+        latency_overlay=False,
+        capture_target_fps=None,
+    ):
         self.index = int(index)
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
+        self.capture_target_fps = int(capture_target_fps or fps)
         self.jpeg_quality = int(jpeg_quality)
         self.backend = str(backend or "auto").lower()
         self.latency_overlay = bool(latency_overlay)
@@ -68,7 +79,7 @@ class CameraState:
         # LeRobot's Windows ordering and enforce MJPG after those properties.
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        cap.set(cv2.CAP_PROP_FPS, self.fps)
+        cap.set(cv2.CAP_PROP_FPS, self.capture_target_fps)
         try:
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         except Exception:
@@ -102,14 +113,14 @@ class CameraState:
                     if self.actual_width != self.width or self.actual_height != self.height:
                         print(
                             f"[camera-bridge] Camera {self.index}: requested "
-                            f"{self.width}x{self.height}@{self.fps}, actual "
+                            f"{self.width}x{self.height}@{self.capture_target_fps}, actual "
                             f"{self.actual_width}x{self.actual_height}@{self.actual_fps:.1f}. "
                             f"Frames will be resized to requested resolution."
                         )
                     else:
                         print(
                             f"[camera-bridge] Camera {self.index}: "
-                            f"{self.width}x{self.height}@{self.fps} OK"
+                            f"{self.width}x{self.height}@{self.capture_target_fps} OK"
                         )
 
                     return cap
@@ -182,6 +193,8 @@ class CameraState:
                 time.sleep(0.25)
                 continue
 
+            publish_period = 1.0 / max(1, self.fps)
+            next_publish_at = time.perf_counter()
             while self.running:
                 with self.lock:
                     if local_version != self.config_version:
@@ -203,6 +216,15 @@ class CameraState:
                         )
                         self._capture_window_start = now
                         self._capture_window_count = 0
+
+                    # Capture with headroom, but only encode/publish the freshest
+                    # frame at the dataset rate. Advancing a deadline instead of
+                    # sleeping keeps 30 FPS output stable with a ~50 FPS source.
+                    if now < next_publish_at:
+                        continue
+                    next_publish_at += publish_period
+                    if next_publish_at < now - publish_period:
+                        next_publish_at = now + publish_period
 
                     with self.lock:
                         latency_overlay = bool(getattr(self, "latency_overlay", False))
@@ -368,6 +390,7 @@ def make_handler(state, token):
                         "width": state.width,
                         "height": state.height,
                         "fps_target": state.fps,
+                        "capture_fps_target": state.capture_target_fps,
                         "jpeg_quality": state.jpeg_quality,
                         "latency_overlay": state.latency_overlay,
                         "actual_width": actual_width,
@@ -447,6 +470,7 @@ def main():
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--capture-fps", type=int, default=60)
     parser.add_argument("--jpeg-quality", type=int, default=70)
     parser.add_argument("--backend", choices=["auto", "dshow", "msmf", "any"], default="auto")
     parser.add_argument("--latency-overlay", action="store_true")
@@ -462,6 +486,7 @@ def main():
         args.jpeg_quality,
         args.backend,
         args.latency_overlay,
+        args.capture_fps,
     )
     state.start()
 

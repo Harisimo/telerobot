@@ -70,7 +70,7 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
                 return True
 
             def set(self, prop, value):
-                self.settings.append(prop)
+                self.settings.append((prop, value))
                 return True
 
             def get(self, prop):
@@ -91,13 +91,15 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
                 return None
 
         capture = FakeCapture()
-        state = camera_bridge.CameraState(0, 640, 480, 30, 50)
+        state = camera_bridge.CameraState(
+            0, 640, 480, 30, 50, capture_target_fps=60
+        )
         with patch.object(camera_bridge.cv2, "VideoCapture", return_value=capture):
             self.assertIs(state._try_open_with_backend("TEST", 0), capture)
 
         relevant = [
             prop
-            for prop in capture.settings
+            for prop, _value in capture.settings
             if prop
             in {
                 camera_bridge.cv2.CAP_PROP_FRAME_WIDTH,
@@ -115,6 +117,7 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
                 camera_bridge.cv2.CAP_PROP_FOURCC,
             ],
         )
+        self.assertIn((camera_bridge.cv2.CAP_PROP_FPS, 60), capture.settings)
 
 
 if __name__ == "__main__":

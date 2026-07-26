@@ -259,10 +259,18 @@ def update_camera_fps_estimate(camera_stats: dict, camera_name: str, frame):
     stat["changes"] += 1
 
 
-def update_recording_camera_cadence(camera_stats: dict, camera_readers: dict) -> None:
+def update_recording_camera_cadence(
+    camera_stats: dict,
+    camera_readers: dict,
+    sampled_frame_ids: dict | None = None,
+) -> None:
     """Track whether each recorded camera sample came from a fresh source frame."""
     for camera_name, reader in camera_readers.items():
-        frame_id = reader.get_frame_id()
+        frame_id = (
+            sampled_frame_ids.get(camera_name)
+            if sampled_frame_ids is not None
+            else reader.get_frame_id()
+        )
         stat = camera_stats.setdefault(
             camera_name,
             {"samples": 0, "fresh": 0, "repeated": 0, "last_frame_id": None},
@@ -469,6 +477,13 @@ class _NativeMjpegReader:
             if self.latest_frame is None:
                 return None
             return self.latest_frame.copy()
+
+    def read_latest_with_id(self):
+        """Return one frame and its source id from the same lock snapshot."""
+        with self.lock:
+            if self.latest_frame is None:
+                return None, self.frame_id
+            return self.latest_frame.copy(), self.frame_id
 
     def get_frame_id(self):
         with self.lock:
@@ -842,6 +857,34 @@ class LatestUrlCameraReader:
             if self.latest_frame is None:
                 return None
             return self.latest_frame.copy()
+
+    def read_latest_with_id(self):
+        """Return one frame and its source id atomically."""
+        if self.disabled:
+            return None, self.get_frame_id()
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.read_latest_with_id()
+        with self.lock:
+            if self.latest_frame is None:
+                return None, self.frame_count
+            return self.latest_frame.copy(), self.frame_count
+
+    def read_fresh_after(self, previous_frame_id, timeout_s=0.02):
+        """Briefly wait for a frame newer than the last dataset sample."""
+        deadline = time.perf_counter() + max(0.0, float(timeout_s))
+        while True:
+            frame, frame_id = self.read_latest_with_id()
+            if (
+                frame is not None
+                and (
+                    previous_frame_id is None
+                    or frame_id != previous_frame_id
+                )
+            ):
+                return frame, frame_id
+            if time.perf_counter() >= deadline:
+                return frame, frame_id
+            time.sleep(0.001)
 
     def get_reader_fps(self):
         with self.lock:
@@ -1252,6 +1295,7 @@ def main():
     loop_count = 0
     camera_fps_stats = {}
     recording_camera_cadence = {}
+    recording_camera_frame_ids = {}
     last_reset_time = 0.0
     reset_action_active = False
     runtime_settings_mtime = None
@@ -1461,6 +1505,7 @@ def main():
                     )
                     recording = True
                     recording_camera_cadence.clear()
+                    recording_camera_frame_ids.clear()
                     _publish_dataset_state()
                     # Clear per-session diagnostics for the new episode
                     if hasattr(dataset, "_record_error_reported"):
@@ -1583,13 +1628,22 @@ def main():
 
                             if recording:
                                 obs_for_record = dict(obs)
+                                sampled_camera_frame_ids = {}
                                 for cam_name in list(
                                     bridge_url_cameras_for_manual_read
                                 ) + list(wsl_cameras_for_manual_read):
                                     if cam_name in url_camera_readers:
-                                        frame = url_camera_readers[
+                                        reader = url_camera_readers[cam_name]
+                                        frame, sampled_frame_id = reader.read_fresh_after(
+                                            recording_camera_frame_ids.get(cam_name),
+                                            timeout_s=0.02,
+                                        )
+                                        recording_camera_frame_ids[
                                             cam_name
-                                        ].read_latest()
+                                        ] = sampled_frame_id
+                                        sampled_camera_frame_ids[
+                                            cam_name
+                                        ] = sampled_frame_id
                                         if frame is not None:
                                             frame = cv2.cvtColor(
                                                 frame, cv2.COLOR_BGR2RGB
@@ -1654,6 +1708,7 @@ def main():
                                             )
                                             if name in url_camera_readers
                                         },
+                                        sampled_camera_frame_ids,
                                     )
                                 except Exception as e:
                                     if not getattr(

@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from telerobot.cli import (
+    LatestUrlCameraReader,
     _close_episode_before_reset,
     _finalize_request_allowed,
     _move_controller_to_dataset_pose,
@@ -89,6 +90,33 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
             "Camera cadence: right_wrist 22.5/30 fresh FPS "
             "(25.0% repeated, source 24.0 FPS)",
         )
+
+    def test_recording_cadence_uses_the_frame_id_actually_sampled(self):
+        reader = Mock()
+        reader.get_frame_id.return_value = 999
+        reader.get_source_capture_fps.return_value = 60.0
+        stats = {}
+
+        update_recording_camera_cadence(
+            stats,
+            {"right_wrist": reader},
+            {"right_wrist": 42},
+        )
+
+        self.assertEqual(stats["right_wrist"]["last_frame_id"], 42)
+        reader.get_frame_id.assert_not_called()
+
+    def test_recording_reader_waits_briefly_for_a_fresh_frame(self):
+        reader = object.__new__(LatestUrlCameraReader)
+        fresh_frame = object()
+        reader.read_latest_with_id = Mock(
+            side_effect=[(None, 7), (fresh_frame, 8)]
+        )
+
+        frame, frame_id = reader.read_fresh_after(7, timeout_s=0.02)
+
+        self.assertIs(frame, fresh_frame)
+        self.assertEqual(frame_id, 8)
 
     def test_soft_reset_stops_when_one_joint_stalls(self):
         controller = object.__new__(SingleController)

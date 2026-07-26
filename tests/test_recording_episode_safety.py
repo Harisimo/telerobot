@@ -6,6 +6,8 @@ from telerobot.cli import (
     _finalize_request_allowed,
     _move_controller_to_dataset_pose,
     _reset_request_allowed,
+    format_recording_camera_cadence,
+    update_recording_camera_cadence,
 )
 from telerobot.controller.controller import SingleController
 from telerobot.dataset import discard_active_episode
@@ -41,6 +43,21 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_recording_camera_cadence_reports_fresh_and_repeated_samples(self):
+        reader = Mock()
+        reader.get_frame_id.side_effect = [10, 10, 11, 12]
+        stats = {}
+
+        for _ in range(4):
+            update_recording_camera_cadence(stats, {"right_wrist": reader})
+
+        self.assertEqual(stats["right_wrist"]["fresh"], 3)
+        self.assertEqual(stats["right_wrist"]["repeated"], 1)
+        self.assertEqual(
+            format_recording_camera_cadence(stats, 30),
+            "Camera cadence: right_wrist 22.5/30 fresh FPS (25.0% repeated)",
+        )
+
     def test_soft_reset_stops_when_one_joint_stalls(self):
         controller = object.__new__(SingleController)
         controller.initial_obs = {"arm.pos": 10.0, "gripper.pos": 0.0}

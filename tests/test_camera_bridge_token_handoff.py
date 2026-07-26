@@ -1,5 +1,7 @@
 import importlib.util
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -27,6 +29,36 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid"):
             camera_bridge.consume_token_file(path)
         self.assertFalse(path.exists())
+
+    def test_stream_waits_for_a_new_camera_capture(self):
+        state = object.__new__(camera_bridge.CameraState)
+        state.lock = threading.Lock()
+        state.frame_available = threading.Condition(state.lock)
+        state.latest_jpeg = b"old"
+        state.latest_ok = True
+        state.running = True
+        state.frame_count = 4
+        state.error = ""
+        state.backend_name = "TEST"
+        state.actual_width = 640
+        state.actual_height = 480
+        state.actual_fps = 30.0
+        state.actual_fourcc = "MJPG"
+
+        def publish_new_frame():
+            time.sleep(0.02)
+            with state.frame_available:
+                state.latest_jpeg = b"new"
+                state.frame_count = 5
+                state.frame_available.notify_all()
+
+        publisher = threading.Thread(target=publish_new_frame)
+        publisher.start()
+        result = state.wait_for_frame(4, timeout=0.5)
+        publisher.join()
+
+        self.assertEqual(result[0], b"new")
+        self.assertEqual(result[2], 5)
 
 
 if __name__ == "__main__":

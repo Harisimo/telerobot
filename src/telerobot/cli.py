@@ -224,6 +224,40 @@ def update_camera_fps_estimate(camera_stats: dict, camera_name: str, frame):
     stat["changes"] += 1
 
 
+def update_recording_camera_cadence(camera_stats: dict, camera_readers: dict) -> None:
+    """Track whether each recorded camera sample came from a fresh source frame."""
+    for camera_name, reader in camera_readers.items():
+        frame_id = reader.get_frame_id()
+        stat = camera_stats.setdefault(
+            camera_name,
+            {"samples": 0, "fresh": 0, "repeated": 0, "last_frame_id": None},
+        )
+        stat["samples"] += 1
+        if stat["last_frame_id"] is None or frame_id != stat["last_frame_id"]:
+            stat["fresh"] += 1
+        else:
+            stat["repeated"] += 1
+        stat["last_frame_id"] = frame_id
+
+
+def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> str:
+    """Return one compact, evidence-based cadence summary for a saved episode."""
+    summaries = []
+    for camera_name, stat in camera_stats.items():
+        samples = int(stat.get("samples", 0))
+        if samples <= 0:
+            continue
+        fresh = int(stat.get("fresh", 0))
+        repeated = int(stat.get("repeated", 0))
+        fresh_fps = float(target_fps) * fresh / samples
+        repeated_pct = 100.0 * repeated / samples
+        summaries.append(
+            f"{camera_name} {fresh_fps:.1f}/{float(target_fps):g} fresh FPS "
+            f"({repeated_pct:.1f}% repeated)"
+        )
+    return "Camera cadence: " + ", ".join(summaries) if summaries else ""
+
+
 def precision_mode_to_runtime_scales(mode: str) -> tuple[float, float]:
     """Convert launcher workspace scale label into live position/rotation scales."""
     mode = (mode or "").lower()
@@ -716,6 +750,12 @@ class LatestUrlCameraReader:
         with self.lock:
             return float(self.reader_fps or 0.0)
 
+    def get_frame_id(self):
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.get_frame_id()
+        with self.lock:
+            return self.frame_count
+
     def release(self):
         self.running = False
         self.disabled = True
@@ -1111,6 +1151,7 @@ def main():
     )
     loop_count = 0
     camera_fps_stats = {}
+    recording_camera_cadence = {}
     last_reset_time = 0.0
     reset_action_active = False
     runtime_settings_mtime = None
@@ -1319,6 +1360,7 @@ def main():
                         f"🔴 Recording episode...",
                     )
                     recording = True
+                    recording_camera_cadence.clear()
                     _publish_dataset_state()
                     # Clear per-session diagnostics for the new episode
                     if hasattr(dataset, "_record_error_reported"):
@@ -1339,6 +1381,12 @@ def main():
                             f"Episode save failed; reset was not started: {type(e).__name__}: {e}",
                         )
                     else:
+                        cadence_summary = format_recording_camera_cadence(
+                            recording_camera_cadence, cfg.fps
+                        )
+                        if cadence_summary:
+                            log_message(logger, cadence_summary)
+                        recording_camera_cadence.clear()
                         recording = False
                         _publish_dataset_state()
                 elif action_str == "discard_episode" and recording:
@@ -1496,6 +1544,17 @@ def main():
                                         obs_for_record[cam_name] = frame
                                 try:
                                     record_step(dataset, cfg, obs_for_record, action)
+                                    update_recording_camera_cadence(
+                                        recording_camera_cadence,
+                                        {
+                                            name: url_camera_readers[name]
+                                            for name in (
+                                                list(bridge_url_cameras_for_manual_read)
+                                                + list(wsl_cameras_for_manual_read)
+                                            )
+                                            if name in url_camera_readers
+                                        },
+                                    )
                                 except Exception as e:
                                     if not getattr(
                                         dataset, "_record_error_reported", False

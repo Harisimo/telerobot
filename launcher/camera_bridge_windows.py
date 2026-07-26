@@ -35,6 +35,7 @@ class CameraState:
         self.latency_overlay = bool(latency_overlay)
 
         self.lock = threading.Lock()
+        self.frame_available = threading.Condition(self.lock)
         self.latest_jpeg = None
         self.latest_ok = False
         self.running = True
@@ -204,11 +205,12 @@ class CameraState:
                     )
 
                     if ok_jpg:
-                        with self.lock:
+                        with self.frame_available:
                             self.latest_jpeg = buf.tobytes()
                             self.latest_ok = True
                             self.frame_count += 1
                             self.error = ""
+                            self.frame_available.notify_all()
                 else:
                     with self.lock:
                         self.latest_ok = False
@@ -238,7 +240,6 @@ class CameraState:
 
             self.latest_jpeg = None
             self.latest_ok = False
-            self.frame_count = 0
             self.error = "Reconfiguring camera"
             self.actual_width = 0
             self.actual_height = 0
@@ -259,6 +260,25 @@ class CameraState:
 
     def snapshot(self):
         with self.lock:
+            return (
+                self.latest_jpeg,
+                self.latest_ok,
+                self.frame_count,
+                self.error,
+                self.backend_name,
+                self.actual_width,
+                self.actual_height,
+                self.actual_fps,
+                self.actual_fourcc,
+            )
+
+    def wait_for_frame(self, after_frame_count, timeout=1.0):
+        """Wait for a capture newer than ``after_frame_count``."""
+        with self.frame_available:
+            self.frame_available.wait_for(
+                lambda: not self.running or self.frame_count > after_frame_count,
+                timeout=timeout,
+            )
             return (
                 self.latest_jpeg,
                 self.latest_ok,
@@ -370,10 +390,15 @@ def make_handler(state, token):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
 
+                last_sent_frame = -1
                 while True:
-                    jpg, ok, _frames, _error, _backend, _actual_width, _actual_height, _actual_fps, _actual_fourcc = state.snapshot()
+                    jpg, ok, frames, _error, _backend, _actual_width, _actual_height, _actual_fps, _actual_fourcc = state.wait_for_frame(
+                        last_sent_frame
+                    )
+                    if not state.running:
+                        break
 
-                    if ok and jpg is not None:
+                    if ok and jpg is not None and frames > last_sent_frame:
                         try:
                             self.wfile.write(b"--frame\r\n")
                             self.wfile.write(b"Content-Type: image/jpeg\r\n")
@@ -384,8 +409,7 @@ def make_handler(state, token):
                             self.wfile.write(b"\r\n")
                         except Exception:
                             break
-
-                    time.sleep(1.0 / max(int(getattr(state, "fps", 30)), 1))
+                        last_sent_frame = frames
 
                 return
 
@@ -435,7 +459,9 @@ def main():
     try:
         server.serve_forever()
     finally:
-        state.running = False
+        with state.frame_available:
+            state.running = False
+            state.frame_available.notify_all()
         server.server_close()
 
 

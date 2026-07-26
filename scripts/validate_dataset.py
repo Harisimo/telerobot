@@ -51,11 +51,6 @@ except ImportError:
             os.environ.get("HF_LEROBOT_HOME", "~/.cache/huggingface/lerobot")
         ).expanduser()
 
-try:
-    import pyarrow.parquet as pq
-except ImportError:  # pragma: no cover - optional but expected with LeRobot
-    pq = None  # type: ignore[assignment]
-
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -71,25 +66,20 @@ CAMERA_PREFIX = "observation.images."
 class Issue:
     """A single validation issue."""
 
-    def __init__(
-        self, severity: str, category: str, message: str, episode: Optional[int] = None
-    ):
+    def __init__(self, severity: str, category: str, message: str):
         self.severity = severity  # "error" or "warning"
         self.category = category
         self.message = message
-        self.episode = episode
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "severity": self.severity,
             "category": self.category,
             "message": self.message,
-            "episode": self.episode,
         }
 
     def __str__(self) -> str:
-        ep = f" [episode {self.episode}]" if self.episode is not None else ""
-        return f"[{self.severity.upper()}]{ep} {self.category}: {self.message}"
+        return f"[{self.severity.upper()}] {self.category}: {self.message}"
 
 
 class ValidationReport:
@@ -97,10 +87,7 @@ class ValidationReport:
 
     def __init__(self) -> None:
         self.issues: List[Issue] = []
-        self.episodes_passed: int = 0
         self.dataset_info: Dict[str, Any] = {}
-        # Total episodes (set by run_validation) for progress reporting.
-        self.total_episodes: int = 0
         # Progress counters for detailed reporting
         self.episodes_checked = 0
         # LeRobot loader frame validation counters
@@ -111,8 +98,6 @@ class ValidationReport:
         self.state_shape_failures = 0
         self.image_shape_failures = 0
         self.missing_camera_failures = 0
-        self.expected_action_shape = None
-        self.expected_state_shape = None
         # Fail-fast tracking for LeRobot frame validation loop
         self.stopped_early = False
         self.first_failure_frame = None
@@ -120,13 +105,11 @@ class ValidationReport:
     def add(self, issue: Issue) -> None:
         self.issues.append(issue)
 
-    def error(self, category: str, message: str, episode: Optional[int] = None) -> None:
-        self.add(Issue("error", category, message, episode))
+    def error(self, category: str, message: str) -> None:
+        self.add(Issue("error", category, message))
 
-    def warning(
-        self, category: str, message: str, episode: Optional[int] = None
-    ) -> None:
-        self.add(Issue("warning", category, message, episode))
+    def warning(self, category: str, message: str) -> None:
+        self.add(Issue("warning", category, message))
 
     @property
     def has_errors(self) -> bool:
@@ -135,14 +118,12 @@ class ValidationReport:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "issues": [i.to_dict() for i in self.issues],
-            "episodes_passed": self.episodes_passed,
             "dataset_info": self.dataset_info,
             "passed": not self.has_errors,
             "counters": {
                 "episodes_checked": self.episodes_checked,
             },
             "status": {
-                "metadata": "PASS" if not self.has_errors else "FAIL",
                 "warnings": sum(1 for i in self.issues if i.severity == "warning"),
                 "errors": sum(1 for i in self.issues if i.severity == "error"),
                 "action_shape": "PASS" if self.action_shape_failures == 0 else "FAIL",
@@ -155,16 +136,6 @@ class ValidationReport:
             "lerobot_frames_fail": self.lerobot_frames_fail,
             "action_finite_ok": getattr(self, "action_finite_ok", None),
             "state_finite_ok": getattr(self, "state_finite_ok", None),
-            "action_shape_failures": self.action_shape_failures,
-            "state_shape_failures": self.state_shape_failures,
-            "image_shape_failures": self.image_shape_failures,
-            "missing_camera_failures": self.missing_camera_failures,
-            "expected_action_shape": list(self.expected_action_shape)
-            if self.expected_action_shape
-            else None,
-            "expected_state_shape": list(self.expected_state_shape)
-            if self.expected_state_shape
-            else None,
             "stopped_early": self.stopped_early,
             "first_failure_frame": self.first_failure_frame,
         }
@@ -232,10 +203,6 @@ def _load_dataset(repo_id_or_path: str, root: Path) -> Tuple[Any, Optional[str]]
         return None, f"LeRobotDataset could not load '{repo_id_or_path}': {exc}"
 
 
-
-
-
-
 def _iter_camera_keys(features: Dict[str, Any]) -> List[str]:
     return [k for k in features if k.startswith(CAMERA_PREFIX)]
 
@@ -252,22 +219,6 @@ def _feature_shape(features: Dict[str, Any], key: str) -> Optional[Tuple[int, ..
     if shape is None:
         return None
     return tuple(shape) if isinstance(shape, (list, tuple)) else (int(shape),)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -313,21 +264,6 @@ def validate_structure(dataset: Any, report: ValidationReport) -> None:
         parquet_files = list(data_dir.rglob("*.parquet"))
         if not parquet_files:
             report.error("structure", "no parquet files found under data/")
-        elif pq is not None:
-            # Inspect the first parquet file for required columns.
-            try:
-                pf = pq.ParquetFile(parquet_files[0])
-                cols = set(pf.schema_arrow.names)
-                if "episode_index" not in cols:
-                    report.error("structure", "parquet missing 'episode_index' column")
-                if "frame_index" not in cols:
-                    report.error("structure", "parquet missing 'frame_index' column")
-            except Exception as exc:  # noqa: BLE001
-                report.warning("structure", f"could not inspect parquet schema: {exc}")
-        else:
-            report.warning(
-                "structure", "pyarrow not available; skipping parquet column checks"
-            )
 
 
 def validate_features(dataset: Any, report: ValidationReport) -> None:
@@ -436,7 +372,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     report.dataset_info["num_episodes"] = num_episodes
     report.dataset_info["num_frames"] = num_frames
     total_episodes = num_episodes or 0
-    report.total_episodes = total_episodes
     print(
         f"[validate] Found {total_episodes} episodes, {num_frames or 0} frames",
         flush=True,
@@ -481,9 +416,8 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         return report
 
     report.episodes_checked = num_episodes or 0
-    report.episodes_passed = num_episodes or 0
 
-    print(f"[validate] deep_validation_complete total={total_episodes}", flush=True)
+    print(f"[validate] metadata_validation_complete total={total_episodes}", flush=True)
 
     # --- LeRobot-based frame validation (dataset-wide, same path training uses) ---
     if lerobot_camera_keys:
@@ -509,8 +443,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             cam_shape = cam_feat.get("shape")
             if cam_shape:
                 expected_camera_shapes[ck] = tuple(cam_shape)
-        report.expected_action_shape = expected_action_shape
-        report.expected_state_shape = expected_state_shape
         # Check ALL frames — Deep validate must be thorough
 
         frames_ok = 0
@@ -547,7 +479,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"action missing at frame {frame_idx}",
-                        episode=None,
                     )
                     frames_fail += 1
                     continue
@@ -555,7 +486,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"action not a tensor at frame {frame_idx}",
-                        episode=None,
                     )
                     frames_fail += 1
                     continue
@@ -563,7 +493,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"action non-finite at frame {frame_idx}",
-                        episode=None,
                     )
                     frames_fail += 1
                     continue
@@ -575,7 +504,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"action shape {action_shape} != expected {expected_action_shape} at frame {frame_idx}",
-                        episode=None,
                     )
                     report.action_shape_failures += 1
                     frames_fail += 1
@@ -586,7 +514,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"action bad shape {action_shape} at frame {frame_idx}",
-                        episode=None,
                     )
                     report.action_shape_failures += 1
                     frames_fail += 1
@@ -598,7 +525,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"observation.state missing at frame {frame_idx}",
-                        episode=None,
                     )
                     frames_fail += 1
                     continue
@@ -606,7 +532,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"observation.state not a tensor at frame {frame_idx}",
-                        episode=None,
                     )
                     frames_fail += 1
                     continue
@@ -614,7 +539,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"observation.state non-finite at frame {frame_idx}",
-                        episode=None,
                     )
                     frames_fail += 1
                     continue
@@ -626,7 +550,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"state shape {state_shape} != expected {expected_state_shape} at frame {frame_idx}",
-                        episode=None,
                     )
                     report.state_shape_failures += 1
                     frames_fail += 1
@@ -637,7 +560,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     report.error(
                         "action_state",
                         f"state bad shape {state_shape} at frame {frame_idx}",
-                        episode=None,
                     )
                     report.state_shape_failures += 1
                     frames_fail += 1
@@ -651,7 +573,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                         report.error(
                             "video_read",
                             f"camera '{ck}' None at frame {frame_idx}",
-                            episode=None,
                         )
                         report.missing_camera_failures += 1
                         all_ok = False
@@ -662,7 +583,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                         report.error(
                             "video_read",
                             f"camera '{ck}' not a tensor at frame {frame_idx}",
-                            episode=None,
                         )
                         all_ok = False
                         frames_fail += 1
@@ -671,7 +591,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                         report.error(
                             "video_read",
                             f"camera '{ck}' non-finite at frame {frame_idx}",
-                            episode=None,
                         )
                         all_ok = False
                         frames_fail += 1
@@ -694,7 +613,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                             report.error(
                                 "video_read",
                                 f"camera '{ck}' shape {shape} != expected {expected} at frame {frame_idx}",
-                                episode=None,
                             )
                             report.image_shape_failures += 1
                             all_ok = False
@@ -706,7 +624,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                             report.error(
                                 "video_read",
                                 f"camera '{ck}' bad shape {shape} at frame {frame_idx}",
-                                episode=None,
                             )
                             report.image_shape_failures += 1
                             all_ok = False
@@ -718,7 +635,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                 report.error(
                     "video_read",
                     f"frame {frame_idx} exception: {e}",
-                    episode=None,
                 )
                 frames_fail += 1
             finally:

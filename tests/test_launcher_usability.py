@@ -32,6 +32,7 @@ class LauncherUsabilityTests(unittest.TestCase):
     def _deep_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.btn_deep_validate = Mock()
+        app.btn_validate_dataset = Mock()
         app.deep_progress_label = Mock()
         app.ds_status_label = Mock()
         app.log_ai = Mock()
@@ -104,6 +105,18 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._on_validation_error.assert_called_once_with(
             "meta/info.json not found or unreadable: not found"
         )
+
+    def test_validation_exception_message_survives_deferred_ui_callback(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._to_wsl_path = Mock(side_effect=RuntimeError("conversion failed"))
+        callbacks = []
+        app.after = lambda _delay, callback: callbacks.append(callback)
+        app._on_validation_error = Mock()
+
+        app._run_validation_thread("C:/dataset")
+        callbacks[0]()
+
+        app._on_validation_error.assert_called_once_with("conversion failed")
 
     def test_deep_validation_log_persistence_is_centralized_and_optional(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -441,9 +454,7 @@ class LauncherUsabilityTests(unittest.TestCase):
             "fps": 30,
             "action_dim": 6,
             "state_dim": 6,
-            "action_names": [],
             "data_folder": True,
-            "videos_folder": True,
         }
 
         app._on_quick_validate_complete(summary, {}, "/mnt/c/datasets/selected")
@@ -463,9 +474,7 @@ class LauncherUsabilityTests(unittest.TestCase):
             "fps": 30,
             "action_dim": 6,
             "state_dim": 6,
-            "action_names": [],
             "data_folder": False,
-            "videos_folder": False,
         }
 
         app._on_quick_validate_complete(summary, {}, "/mnt/c/datasets/selected")

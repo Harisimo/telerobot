@@ -1873,7 +1873,6 @@ class TelerobotLauncher(ctk.CTk):
             # Extract action/state dims and camera keys
             action_dim = None
             state_dim = None
-            action_names = []
             cameras = []
 
             if features:
@@ -1883,8 +1882,6 @@ class TelerobotLauncher(ctk.CTk):
                     if action_feat.get("shape")
                     else None
                 )
-                action_names = action_feat.get("names", [])
-
                 state_feat = features.get("observation.state", {})
                 state_dim = (
                     state_feat.get("shape", [0])[0] if state_feat.get("shape") else None
@@ -1893,15 +1890,7 @@ class TelerobotLauncher(ctk.CTk):
                 for key in features:
                     if key.startswith("observation.images."):
                         cam_name = key.replace("observation.images.", "")
-                        cam_shape = features[key].get("shape", [])
-                        cam_info = features[key].get("info", {})
-                        cameras.append(
-                            {
-                                "key": cam_name,
-                                "shape": cam_shape,
-                                "fps": cam_info.get("video.fps", "?"),
-                            }
-                        )
+                        cameras.append({"key": cam_name})
 
             if action_dim is None:
                 issues.append("missing action.shape")
@@ -1918,7 +1907,6 @@ class TelerobotLauncher(ctk.CTk):
 
             # Step 3: Quick folder checks
             data_exists = False
-            videos_exist = False
             try:
                 check_data = subprocess.run(
                     ["wsl.exe", "test", "-d", f"{ds_path_wsl}/data"],
@@ -1931,39 +1919,21 @@ class TelerobotLauncher(ctk.CTk):
                 data_exists = check_data.returncode == 0
             except Exception:
                 pass
-            try:
-                check_vids = subprocess.run(
-                    ["wsl.exe", "test", "-d", f"{ds_path_wsl}/videos"],
-                    capture_output=True,
-                    timeout=10,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                    if sys.platform == "win32"
-                    else 0,
-                )
-                videos_exist = check_vids.returncode == 0
-            except Exception:
-                pass
 
             if not data_exists:
                 issues.append("data/ folder missing")
-            if not videos_exist:
-                # Not a hard failure — some datasets may not have videos
-                pass
 
             # Step 4: Build summary and report
             summary = {
                 "passed": len(issues) == 0,
                 "mode": "quick",
                 "episodes_total": total_episodes or 0,
-                "episodes_passed": total_episodes or 0,
                 "total_frames": total_frames or 0,
                 "fps": fps or 0,
                 "action_dim": action_dim or 0,
                 "state_dim": state_dim or 0,
-                "action_names": action_names,
                 "cameras": cameras,
                 "data_folder": data_exists,
-                "videos_folder": videos_exist,
                 "issues": issues,
             }
 
@@ -1974,12 +1944,32 @@ class TelerobotLauncher(ctk.CTk):
         except subprocess.TimeoutExpired:
             self.after(0, lambda: self._on_validation_timeout())
         except Exception as e:
-            self.after(0, lambda: self._on_validation_error(str(e)))
+            error_message = str(e)
+            self.after(
+                0,
+                lambda message=error_message: self._on_validation_error(message),
+            )
+
+    def _finish_validation_ui(self):
+        """Return quick/deep validation controls to their shared idle state."""
+        self._validate_thread = None
+        self._deep_process = None
+        self._deep_cancel = False
+        self._deep_validation_active = False
+        if hasattr(self, "deep_progress_label") and self.deep_progress_label:
+            self.deep_progress_label.configure(text="")
+        self.btn_validate_dataset.configure(state="normal")
+        if hasattr(self, "btn_deep_validate"):
+            self.btn_deep_validate.configure(
+                text="Run Deep Validation",
+                state="normal",
+                fg_color="#3B8ED0",
+                hover_color="#36719F",
+            )
 
     def _on_quick_validate_complete(self, summary, info, ds_path_wsl):
         """Handle quick validation result on UI thread."""
-        self._validate_thread = None
-        self.btn_validate_dataset.configure(state="normal")
+        self._finish_validation_ui()
 
         passed = summary["passed"]
         issues = summary.get("issues", [])
@@ -2021,19 +2011,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_validation_timeout(self):
         """Called on UI thread when validation times out."""
-        self._validate_thread = None
-        self._deep_cancel = False
-        self._deep_validation_active = False
-        if hasattr(self, "deep_progress_label") and self.deep_progress_label:
-            self.deep_progress_label.configure(text="")
-        self.btn_validate_dataset.configure(state="normal")
-        if hasattr(self, "btn_deep_validate"):
-            self.btn_deep_validate.configure(
-                text="Run Deep Validation",
-                state="normal",
-                fg_color="#3B8ED0",
-                hover_color="#36719F",
-            )
+        self._finish_validation_ui()
         self.log_ai("❌ Validate: timed out\n")
         self.ds_status_label.configure(
             text="Dataset Status: Validation timed out", text_color="red"
@@ -2043,19 +2021,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_validation_error(self, error_msg):
         """Called on UI thread when validation raises an exception."""
-        self._validate_thread = None
-        self._deep_cancel = False
-        self._deep_validation_active = False
-        if hasattr(self, "deep_progress_label") and self.deep_progress_label:
-            self.deep_progress_label.configure(text="")
-        self.btn_validate_dataset.configure(state="normal")
-        if hasattr(self, "btn_deep_validate"):
-            self.btn_deep_validate.configure(
-                text="Run Deep Validation",
-                state="normal",
-                fg_color="#3B8ED0",
-                hover_color="#36719F",
-            )
+        self._finish_validation_ui()
         self.log_ai(f"❌ Validate: exception: {error_msg}\n")
         self.ds_status_label.configure(
             text=f"Dataset Status: Error - {error_msg[:40]}", text_color="red"
@@ -2543,23 +2509,15 @@ class TelerobotLauncher(ctk.CTk):
             self.after(0, self._on_validation_timeout)
         except Exception as e:
             self._save_deep_validation_log(all_output)
-            self.after(0, lambda: self._on_validation_error(str(e)))
+            error_message = str(e)
+            self.after(
+                0,
+                lambda message=error_message: self._on_validation_error(message),
+            )
 
     def _on_deep_cancelled(self):
         """Handle user cancelling deep validation."""
-        self._validate_thread = None
-        self._deep_process = None
-        self._deep_cancel = False
-        self._deep_validation_active = False
-        if hasattr(self, "deep_progress_label") and self.deep_progress_label:
-            self.deep_progress_label.configure(text="")
-        self.btn_deep_validate.configure(
-            text="Run Deep Validation",
-            state="normal",
-            fg_color="#3B8ED0",
-            hover_color="#36719F",
-        )
-        self.btn_validate_dataset.configure(state="normal")
+        self._finish_validation_ui()
         self.ds_status_label.configure(
             text="Dataset Status: Deep validation cancelled", text_color="gray"
         )
@@ -2575,17 +2533,7 @@ class TelerobotLauncher(ctk.CTk):
         self, returncode, stdout_text, stderr_text, ds_path_wsl
     ):
         """Handle deep validation result on UI thread."""
-        self._validate_thread = None
-        self._deep_cancel = False
-        self._deep_validation_active = False
-        self.btn_deep_validate.configure(
-            text="Run Deep Validation",
-            state="normal",
-            fg_color="#3B8ED0",
-            hover_color="#36719F",
-        )
-        if hasattr(self, "deep_progress_label") and self.deep_progress_label:
-            self.deep_progress_label.configure(text="")
+        self._finish_validation_ui()
 
         if returncode == 0:
             self.log_ai("🔬 Deep Validate completed successfully.\n")

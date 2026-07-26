@@ -58,6 +58,9 @@ GRIPPER_JOINT_ORDER = (
 )
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_RESOLUTIONS = ("640x480", "960x720", "1280x960")
+CAMERA_MODE_WSL = "WSL Direct (Recommended)"
+CAMERA_MODE_BRIDGE = "Windows Bridge (Compatibility)"
+BRIDGE_JPEG_QUALITY = 50
 TRAINING_POLICIES = {
     "ACT (Recommended)": {"type": "act", "batch_size": 8},
     "Diffusion": {"type": "diffusion", "batch_size": 2},
@@ -508,22 +511,8 @@ class TelerobotLauncher(ctk.CTk):
             bridge_fps = 30
         bridge_fps = max(1, min(60, bridge_fps))
 
-        quality_text = (
-            self.camera_bridge_quality_var.get()
-            if hasattr(self, "camera_bridge_quality_var")
-            else "50"
-        )
-        try:
-            bridge_quality = int(quality_text)
-        except Exception:
-            bridge_quality = 50
-        bridge_quality = max(10, min(95, bridge_quality))
-
-        latency_overlay = (
-            self.camera_bridge_latency_overlay_var.get()
-            if hasattr(self, "camera_bridge_latency_overlay_var")
-            else False
-        )
+        bridge_quality = BRIDGE_JPEG_QUALITY
+        latency_overlay = False
 
         return bridge_width, bridge_height, bridge_fps, bridge_quality, latency_overlay
 
@@ -611,15 +600,10 @@ class TelerobotLauncher(ctk.CTk):
             )
 
     def update_bridge_controls_visibility(self):
-        """Show bridge tuning controls only when Windows Camera Bridge is enabled."""
-        frame = getattr(self, "bridge_options_frame", None)
-        if frame is None:
-            return
-
-        if self.camera_bridge_var.get():
-            frame.pack(side="left", fill="x", expand=False)
-        else:
-            frame.pack_forget()
+        """Synchronize the internal compatibility flag with the camera mode menu."""
+        mode_var = getattr(self, "camera_mode_var", None)
+        if mode_var is not None:
+            self.camera_bridge_var.set(mode_var.get() == CAMERA_MODE_BRIDGE)
 
     def build_control_center(self):
         self.top_wrap = ctk.CTkScrollableFrame(self.tab_control, fg_color="transparent")
@@ -647,16 +631,22 @@ class TelerobotLauncher(ctk.CTk):
         ).pack(anchor="w", padx=10, pady=(5, 5))
 
         self.camera_bridge_var = ctk.BooleanVar(value=False)
+        self.camera_mode_var = ctk.StringVar(value=CAMERA_MODE_WSL)
 
         bridge_row_frame = ctk.CTkFrame(toggles_frame, fg_color="transparent")
         bridge_row_frame.pack(fill="x", padx=10, pady=(5, 5))
 
-        ctk.CTkCheckBox(
+        ctk.CTkLabel(
             bridge_row_frame,
-            text="Use Windows Camera Bridge",
-            variable=self.camera_bridge_var,
-            command=self.update_bridge_controls_visibility,
-        ).pack(side="left", padx=(0, 12))
+            text="Camera Mode:",
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkOptionMenu(
+            bridge_row_frame,
+            variable=self.camera_mode_var,
+            values=[CAMERA_MODE_WSL, CAMERA_MODE_BRIDGE],
+            width=245,
+            command=lambda _choice: self.update_bridge_controls_visibility(),
+        ).pack(side="left", padx=(0, 18))
 
         # Hidden bridge camera index default. Role is assigned through the normal camera role popup.
         self.camera_bridge_index_var = ctk.StringVar(value="0")
@@ -665,7 +655,7 @@ class TelerobotLauncher(ctk.CTk):
             bridge_row_frame, fg_color="transparent"
         )
 
-        ctk.CTkLabel(self.bridge_options_frame, text="Res:").pack(side="left")
+        ctk.CTkLabel(self.bridge_options_frame, text="Resolution:").pack(side="left")
         self.camera_bridge_resolution_var = ctk.StringVar(
             value=DEFAULT_BRIDGE_RESOLUTION
         )
@@ -676,7 +666,7 @@ class TelerobotLauncher(ctk.CTk):
             width=120,
         ).pack(side="left", padx=5)
 
-        ctk.CTkLabel(self.bridge_options_frame, text="FPS:").pack(
+        ctk.CTkLabel(self.bridge_options_frame, text="Recording FPS:").pack(
             side="left", padx=(8, 0)
         )
         self.camera_bridge_fps_var = ctk.StringVar(value="30")
@@ -687,30 +677,7 @@ class TelerobotLauncher(ctk.CTk):
             width=75,
         ).pack(side="left", padx=5)
 
-        ctk.CTkLabel(self.bridge_options_frame, text="JPEG:").pack(
-            side="left", padx=(8, 0)
-        )
-        self.camera_bridge_quality_var = ctk.StringVar(value="50")
-        ctk.CTkEntry(
-            self.bridge_options_frame,
-            textvariable=self.camera_bridge_quality_var,
-            width=55,
-        ).pack(side="left", padx=5)
-
-        self.camera_bridge_latency_overlay_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            self.bridge_options_frame,
-            text="Latency Overlay",
-            variable=self.camera_bridge_latency_overlay_var,
-        ).pack(side="left", padx=(8, 0))
-
-        ctk.CTkButton(
-            self.bridge_options_frame,
-            text="Apply",
-            width=70,
-            command=self.apply_bridge_settings_live,
-        ).pack(side="left", padx=(8, 0))
-
+        self.bridge_options_frame.pack(side="left", fill="x", expand=False)
         self.update_bridge_controls_visibility()
 
         self.mock_cameras_var = ctk.BooleanVar(value=False)
@@ -3682,6 +3649,10 @@ class TelerobotLauncher(ctk.CTk):
         if self._policy_start_after_backend:
             return
         self.camera_bridge_var.set(bool(use_bridge))
+        if hasattr(self, "camera_mode_var"):
+            self.camera_mode_var.set(
+                CAMERA_MODE_BRIDGE if use_bridge else CAMERA_MODE_WSL
+            )
         mode_name = (
             "Windows Camera Bridge" if use_bridge else "Direct WSL Cameras"
         )
@@ -5129,6 +5100,9 @@ class TelerobotLauncher(ctk.CTk):
                 break
 
             name = camera_names[len(cameras)]
+            selected_width, selected_height, _recording_fps, _quality, _overlay = (
+                self.get_bridge_ui_settings()
+            )
 
             cameras.append(
                 {
@@ -5137,8 +5111,8 @@ class TelerobotLauncher(ctk.CTk):
                     "video_index": index,
                     "device": dev,
                     "usb_name": usb_name,
-                    "width": 640,
-                    "height": 480,
+                    "width": selected_width,
+                    "height": selected_height,
                     "fps": cam_fps,
                     "fourcc": "MJPG",
                     "warmup_s": 15,

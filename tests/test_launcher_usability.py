@@ -29,6 +29,16 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_camera_mode_menu_selects_bridge_compatibility(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.camera_mode_var = Mock()
+        app.camera_mode_var.get.return_value = launcher_module.CAMERA_MODE_BRIDGE
+        app.camera_bridge_var = Mock()
+
+        app.update_bridge_controls_visibility()
+
+        app.camera_bridge_var.set.assert_called_once_with(True)
+
     def _deep_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.btn_deep_validate = Mock()

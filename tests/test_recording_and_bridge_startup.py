@@ -40,6 +40,17 @@ def recording_app(repo_id, dataset_name="telerobot_data"):
 
 
 class RecordingConfigTests(unittest.TestCase):
+    def test_selected_recording_fps_controls_dataset_loop(self):
+        app = recording_app("my_org/telerobot_data")
+        app.camera_bridge_fps_var = Var("20")
+
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
+            config_path = Path(temp_dir) / "config.yaml"
+            config_writer.save_launcher_config(app, config_path)
+            content = config_path.read_text(encoding="utf-8")
+
+        self.assertIn("robot:\n  id: single_arm\n  fps: 20\n", content)
+
     def test_recording_uses_new_safe_child_below_recorded_category(self):
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"

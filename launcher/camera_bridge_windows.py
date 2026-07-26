@@ -193,8 +193,6 @@ class CameraState:
                 time.sleep(0.25)
                 continue
 
-            publish_period = 1.0 / max(1, self.fps)
-            next_publish_at = time.perf_counter()
             while self.running:
                 with self.lock:
                     if local_version != self.config_version:
@@ -216,15 +214,6 @@ class CameraState:
                         )
                         self._capture_window_start = now
                         self._capture_window_count = 0
-
-                    # Capture with headroom, but only encode/publish the freshest
-                    # frame at the dataset rate. Advancing a deadline instead of
-                    # sleeping keeps 30 FPS output stable with a ~50 FPS source.
-                    if now < next_publish_at:
-                        continue
-                    next_publish_at += publish_period
-                    if next_publish_at < now - publish_period:
-                        next_publish_at = now + publish_period
 
                     with self.lock:
                         latency_overlay = bool(getattr(self, "latency_overlay", False))

@@ -1,9 +1,10 @@
+import argparse
 import importlib.util
 import io
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -57,6 +58,57 @@ class ValidateDatasetTests(unittest.TestCase):
         parser = MODULE.build_arg_parser()
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parser.parse_args(["dataset", "--video-samples", "5"])
+
+    def test_multiple_camera_errors_count_as_one_failed_frame(self):
+        import torch
+
+        class FakeDataset:
+            num_episodes = 1
+            num_frames = 2
+            features = {
+                "action": {"shape": [2]},
+                "observation.state": {"shape": [2]},
+                "observation.images.overhead": {"shape": [3, 2, 2]},
+                "observation.images.wrist": {"shape": [3, 2, 2]},
+            }
+
+            def __init__(self, root):
+                self.root = root
+
+            def __getitem__(self, index):
+                frame = {
+                    "action": torch.zeros(2),
+                    "observation.state": torch.zeros(2),
+                    "observation.images.overhead": torch.zeros(3, 2, 2),
+                    "observation.images.wrist": torch.zeros(3, 2, 2),
+                }
+                if index == 1:
+                    frame["observation.images.overhead"][0, 0, 0] = float("nan")
+                    frame["observation.images.wrist"] = None
+                return frame
+
+        with tempfile.TemporaryDirectory() as root:
+            dataset = FakeDataset(root)
+            args = argparse.Namespace(
+                dataset=root,
+                root=None,
+                expected_cameras=None,
+                json=True,
+            )
+            with mock.patch.object(MODULE, "_load_dataset", return_value=(dataset, None)):
+                with redirect_stdout(io.StringIO()):
+                    report = MODULE.run_validation(args)
+
+        self.assertEqual(report.lerobot_frames_ok, 1)
+        self.assertEqual(report.lerobot_frames_fail, 1)
+        self.assertTrue(report.action_finite_ok)
+        self.assertTrue(report.state_finite_ok)
+        frame_errors = [
+            issue
+            for issue in report.issues
+            if issue.category == "video_read" and "frame 1" in issue.message
+        ]
+        self.assertEqual(len(frame_errors), 2)
 
 
 if __name__ == "__main__":

@@ -538,6 +538,8 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
 
         frames_ok = 0
         frames_fail = 0
+        frames_checked = 0
+        failed_frames = set()
         max_failures = 10  # Fail-fast: stop after this many frame failures
         first_failure_frame = None
         first_failure_error = ""
@@ -550,13 +552,14 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         for frame_idx in range(0, total_frames, step):
             if frame_idx % progress_interval == 0:
                 print(
-                    f"[progress] stage=lerobot_frames checked={frames_ok + frames_fail} total={total_frames}",
+                    f"[progress] stage=lerobot_frames checked={frames_checked} total={total_frames}",
                     flush=True,
                 )
             # Fail-fast: stop if we've seen too many failures
-            if frames_fail >= max_failures:
+            if len(failed_frames) >= max_failures:
                 stopped_early = True
                 break
+            issue_count_before = len(report.issues)
             try:
                 sample = dataset[int(frame_idx)]
                 import torch
@@ -734,11 +737,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                             continue
                 if all_ok:
                     frames_ok += 1
-                else:
-                    # Track first failure (best-effort; continue-based failures
-                    # in action/state checks are already logged via report.error)
-                    if first_failure_frame is None:
-                        first_failure_frame = frame_idx
             except Exception as e:
                 report.error(
                     "video_read",
@@ -746,23 +744,39 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                     episode=None,
                 )
                 frames_fail += 1
+            finally:
+                frames_checked += 1
+                if len(report.issues) > issue_count_before:
+                    failed_frames.add(frame_idx)
+                    if first_failure_frame is None:
+                        first_failure_frame = frame_idx
+                        first_failure_error = report.issues[issue_count_before].message
 
+        frames_fail = len(failed_frames)
+        frames_ok = frames_checked - frames_fail
         # Final progress line
         print(
-            f"[progress] stage=lerobot_frames checked={frames_ok + frames_fail} total={total_frames}",
+            f"[progress] stage=lerobot_frames checked={frames_checked} total={total_frames}",
             flush=True,
         )
         if stopped_early:
             print(
                 f"[validate] lerobot_fail_fast stopped_after={frames_fail}_failures "
-                f"first_failure_frame={first_failure_frame} checked={frames_ok + frames_fail} "
+                f"first_failure_frame={first_failure_frame} checked={frames_checked} "
                 f"first_error={first_failure_error[:200] if first_failure_error else 'unknown'}",
                 flush=True,
             )
 
-        # Derive action/state status from main loop results
-        action_finite_ok = frames_fail == 0
-        state_finite_ok = frames_fail == 0
+        action_finite_ok = not any(
+            issue.category == "action_state"
+            and issue.message.startswith("action ")
+            for issue in report.issues
+        )
+        state_finite_ok = not any(
+            issue.category == "action_state"
+            and issue.message.startswith(("observation.state ", "state "))
+            for issue in report.issues
+        )
 
         # Track counters
         if not hasattr(report, "lerobot_frames_ok"):
@@ -774,7 +788,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         report.action_finite_ok = action_finite_ok
         report.state_finite_ok = state_finite_ok
 
-        checked = frames_ok + frames_fail
+        checked = frames_checked
         status = (
             "FAIL_FAST"
             if stopped_early

@@ -29,6 +29,19 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_deep_validation_log_persistence_is_centralized_and_optional(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._raw_log_path = "/tmp/deep-validation.log"
+
+        with patch.object(launcher_module.subprocess, "run") as run:
+            app._save_deep_validation_log(["first", "second"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["input"], "first\nsecond")
+
+            run.reset_mock()
+            app._save_deep_validation_log([])
+            run.assert_not_called()
+
     def test_policy_toggle_starts_when_idle(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._ai_process_lock = threading.RLock()

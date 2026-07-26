@@ -2396,6 +2396,23 @@ class TelerobotLauncher(ctk.CTk):
         else:
             self.deep_validate_dataset()
 
+    def _save_deep_validation_log(self, output_lines):
+        """Persist captured validator output when a raw log path is available."""
+        if not self._raw_log_path or not output_lines:
+            return
+        try:
+            subprocess.run(
+                ["wsl.exe", "bash", "-lc", f"cat > {self._raw_log_path}"],
+                input="\n".join(output_lines),
+                text=True,
+                timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW
+                if sys.platform == "win32"
+                else 0,
+            )
+        except Exception:
+            pass
+
     def _run_deep_validation_thread(self, ds_path):
         """Run full validate_dataset.py with live output streaming via Popen.
         Reads stdout line by line, sends to UI. 1800s timeout. Supports cancel."""
@@ -2470,30 +2487,7 @@ class TelerobotLauncher(ctk.CTk):
                 if getattr(self, "_deep_cancel", False):
                     self._deep_process.kill()
                     reader.join(timeout=2)
-                    # Save raw output to log file
-                    if (
-                        hasattr(self, "_raw_log_path")
-                        and self._raw_log_path
-                        and all_output
-                    ):
-                        try:
-                            raw_text = "\n".join(all_output)
-                            subprocess.run(
-                                [
-                                    "wsl.exe",
-                                    "bash",
-                                    "-lc",
-                                    f"cat > {self._raw_log_path}",
-                                ],
-                                input=raw_text,
-                                text=True,
-                                timeout=30,
-                                creationflags=subprocess.CREATE_NO_WINDOW
-                                if sys.platform == "win32"
-                                else 0,
-                            )
-                        except Exception:
-                            pass
+                    self._save_deep_validation_log(all_output)
                     self.after(
                         0,
                         lambda: self._log_thread_msg(
@@ -2507,30 +2501,7 @@ class TelerobotLauncher(ctk.CTk):
                 if time.monotonic() - overall_start > 1800:
                     self._deep_process.kill()
                     reader.join(timeout=2)
-                    # Save raw output to log file
-                    if (
-                        hasattr(self, "_raw_log_path")
-                        and self._raw_log_path
-                        and all_output
-                    ):
-                        try:
-                            raw_text = "\n".join(all_output)
-                            subprocess.run(
-                                [
-                                    "wsl.exe",
-                                    "bash",
-                                    "-lc",
-                                    f"cat > {self._raw_log_path}",
-                                ],
-                                input=raw_text,
-                                text=True,
-                                timeout=30,
-                                creationflags=subprocess.CREATE_NO_WINDOW
-                                if sys.platform == "win32"
-                                else 0,
-                            )
-                        except Exception:
-                            pass
+                    self._save_deep_validation_log(all_output)
                     self.after(
                         0,
                         lambda: self._log_thread_msg(
@@ -2653,21 +2624,7 @@ class TelerobotLauncher(ctk.CTk):
             self._deep_process.wait(timeout=10)
             returncode = self._deep_process.returncode
 
-            # Save raw output to log file
-            if hasattr(self, "_raw_log_path") and self._raw_log_path and all_output:
-                try:
-                    raw_text = "\n".join(all_output)
-                    subprocess.run(
-                        ["wsl.exe", "bash", "-lc", f"cat > {self._raw_log_path}"],
-                        input=raw_text,
-                        text=True,
-                        timeout=30,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                        if sys.platform == "win32"
-                        else 0,
-                    )
-                except Exception:
-                    pass
+            self._save_deep_validation_log(all_output)
 
             self.after(
                 0,
@@ -2678,21 +2635,7 @@ class TelerobotLauncher(ctk.CTk):
         except subprocess.TimeoutExpired:
             if self._deep_process:
                 self._deep_process.kill()
-            # Save raw output to log file
-            if hasattr(self, "_raw_log_path") and self._raw_log_path and all_output:
-                try:
-                    raw_text = "\n".join(all_output)
-                    subprocess.run(
-                        ["wsl.exe", "bash", "-lc", f"cat > {self._raw_log_path}"],
-                        input=raw_text,
-                        text=True,
-                        timeout=30,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                        if sys.platform == "win32"
-                        else 0,
-                    )
-                except Exception:
-                    pass
+            self._save_deep_validation_log(all_output)
             self.after(
                 0,
                 lambda: self._log_thread_msg(
@@ -2701,21 +2644,7 @@ class TelerobotLauncher(ctk.CTk):
             )
             self.after(0, self._on_validation_timeout)
         except Exception as e:
-            # Save raw output to log file
-            if hasattr(self, "_raw_log_path") and self._raw_log_path and all_output:
-                try:
-                    raw_text = "\n".join(all_output)
-                    subprocess.run(
-                        ["wsl.exe", "bash", "-lc", f"cat > {self._raw_log_path}"],
-                        input=raw_text,
-                        text=True,
-                        timeout=30,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                        if sys.platform == "win32"
-                        else 0,
-                    )
-                except Exception:
-                    pass
+            self._save_deep_validation_log(all_output)
             self.after(0, lambda: self._on_validation_error(str(e)))
 
     def _on_deep_cancelled(self):

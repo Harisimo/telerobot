@@ -2543,51 +2543,21 @@ class TelerobotLauncher(ctk.CTk):
 
                         # Route [progress] lines to the progress label, not the log
                         if data.startswith("[progress]"):
-                            # Parse: [progress] episode=5 total=64 stage=video_check
                             parsed = {}
                             for part in data[len("[progress]") :].strip().split():
                                 if "=" in part:
                                     k, v = part.split("=", 1)
                                     parsed[k] = v
-                            ep = parsed.get("episode", "?")
-                            total = parsed.get("total", "?")
-                            stage = parsed.get("stage", "?")
-                            result = parsed.get("result", "")
-
-                            if stage == "start":
-                                label_text = f"Deep Validate: Episode {ep} / {total}"
-                            elif stage == "video_check":
-                                label_text = f"Deep Validate: Episode {ep} / {total} — checking videos"
-                            elif stage == "done":
-                                if result == "av1_skipped":
-                                    label_text = f"Deep Validate: Episode {ep} / {total} — videos skipped (AV1)"
-                                else:
-                                    label_text = (
-                                        f"Deep Validate: Episode {ep} / {total} — done"
-                                    )
-                            elif stage == "video_done":
-                                if result == "skipped_av1":
-                                    label_text = f"Deep Validate: Episode {ep} / {total} — videos skipped (AV1)"
-                                else:
-                                    label_text = f"Deep Validate: Episode {ep} / {total} — videos OK"
-                            elif stage == "lerobot_frames":
+                            if parsed.get("stage") == "lerobot_frames":
                                 checked = parsed.get("checked", "?")
-                                ltotal = parsed.get("total", "?")
+                                total = parsed.get("total", "?")
                                 label_text = (
-                                    f"Deep Validate: frame {checked} / {ltotal}"
+                                    f"Deep Validate: frame {checked} / {total}"
                                 )
-                            else:
-                                # Generic fallback
-                                ep_display = parsed.get("episode", "")
-                                total_display = parsed.get("total", "")
-                                if ep_display and total_display:
-                                    label_text = f"Deep Validate: {stage} {ep_display} / {total_display}"
-                                else:
-                                    label_text = f"Deep Validate: {stage}"
-
-                            self.after(
-                                0, lambda t=label_text: self._update_progress_label(t)
-                            )
+                                self.after(
+                                    0,
+                                    lambda t=label_text: self._update_progress_label(t),
+                                )
                         else:
                             stripped = data.strip()
                             # Buffer JSON between markers — don't log
@@ -2735,9 +2705,6 @@ class TelerobotLauncher(ctk.CTk):
 
         if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
             json_text = stdout_text[start_idx + len(start_marker) : end_idx].strip()
-        else:
-            # No markers — try parsing entire stdout as fallback
-            json_text = stdout_text.strip()
 
         if not json_text:
             self.log_ai("⚠️ Deep Validate: no JSON report found in output\n")
@@ -2780,32 +2747,12 @@ class TelerobotLauncher(ctk.CTk):
 
         # Build clean summary
         checked = lerobot_ok + lerobot_fail
-        # Extract total_frames from correct JSON paths
-        total_frames = "?"
         ds_info = data.get("dataset_info", {})
-        if isinstance(ds_info, dict):
-            total_frames = ds_info.get("num_frames") or ds_info.get("info", {}).get(
-                "total_frames"
-            )
-        if total_frames is None or total_frames == "?":
-            total_frames = data.get("total_frames")
-        if total_frames is None or total_frames == "?":
-            # Last resort: parse from progress lines
-            for line in stdout_text.splitlines():
-                if "lerobot_frame_validation_done" in line and "total=" in line:
-                    import re
-
-                    m = re.search(r"total=(\d+)", line)
-                    if m:
-                        total_frames = int(m.group(1))
-                        break
-        if total_frames is None:
-            total_frames = "?"
-        episodes = counters.get("episodes_checked", data.get("episodes_total", "?"))
-        warnings = status.get(
-            "warnings",
-            len(data.get("warnings_list", [])) if "warnings_list" in data else "?",
+        total_frames = (
+            ds_info.get("num_frames", "?") if isinstance(ds_info, dict) else "?"
         )
+        episodes = counters.get("episodes_checked", "?")
+        warnings = status.get("warnings", 0)
         errors = status.get("errors", len(data.get("issues", [])))
 
         self.log_ai(
@@ -2820,33 +2767,21 @@ class TelerobotLauncher(ctk.CTk):
             f"   State shape:    {status.get('state_shape', 'N/A')}\n"
             f"   Image shapes:   {status.get('image_shapes', 'N/A')}\n"
             f"   Missing cameras:{status.get('missing_cameras', 0)}\n"
-            f"   Video read path: {'LeRobotDataset' if lerobot_used else 'cv2/PyAV fallback'}\n"
+            f"   Native frame loading: {'PASS' if lerobot_used else 'FAIL'}\n"
             f"   Errors: {errors}   Warnings: {warnings}\n"
         )
 
         # Update status and progress label
-        is_complete = (
-            isinstance(total_frames, int) and checked == total_frames
-        ) or checked > 0
-        if passed and lerobot_fail == 0:
-            if (
-                is_complete
-                and isinstance(total_frames, int)
-                and checked == total_frames
-            ):
-                self.ds_status_label.configure(
-                    text="Dataset Status: Valid (deep)", text_color="#3a8e8e"
+        is_complete = isinstance(total_frames, int) and checked == total_frames
+        if passed and lerobot_fail == 0 and lerobot_used and is_complete:
+            self.ds_status_label.configure(
+                text="Dataset Status: Valid (deep)", text_color="#3a8e8e"
+            )
+            if hasattr(self, "deep_progress_label") and self.deep_progress_label:
+                self.deep_progress_label.configure(
+                    text=f"Deep Validate: PASS — {checked} / {total_frames} frames checked"
                 )
-                if hasattr(self, "deep_progress_label") and self.deep_progress_label:
-                    self.deep_progress_label.configure(
-                        text=f"Deep Validate: PASS — {checked} / {total_frames} frames checked"
-                    )
-                self._dataset_validation_state = "valid"
-            else:
-                self.ds_status_label.configure(
-                    text="Dataset Status: Valid (deep)", text_color="#3a8e8e"
-                )
-                self._dataset_validation_state = "valid"
+            self._dataset_validation_state = "valid"
         else:
             self.ds_status_label.configure(
                 text="Dataset Status: Deep validation found issues", text_color="red"

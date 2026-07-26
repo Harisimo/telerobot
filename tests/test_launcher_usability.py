@@ -29,6 +29,68 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def _deep_validation_app(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.btn_deep_validate = Mock()
+        app.deep_progress_label = Mock()
+        app.ds_status_label = Mock()
+        app.log_ai = Mock()
+        app.update_ai_button_states = Mock()
+        app._display_dataset_summary = Mock()
+        return app
+
+    def test_deep_validation_accepts_complete_native_report(self):
+        app = self._deep_validation_app()
+        report = {
+            "passed": True,
+            "dataset_info": {"num_frames": 2},
+            "counters": {"episodes_checked": 1},
+            "status": {"warnings": 0, "errors": 0},
+            "lerobot_loader_used": True,
+            "lerobot_frames_ok": 2,
+            "lerobot_frames_fail": 0,
+            "action_finite_ok": True,
+            "state_finite_ok": True,
+        }
+        output = (
+            "__VALIDATION_JSON_START__\n"
+            + json.dumps(report)
+            + "\n__VALIDATION_JSON_END__"
+        )
+
+        app._on_deep_validate_complete(0, output, "", "/dataset")
+
+        self.assertEqual(app._dataset_validation_state, "valid")
+        app.ds_status_label.configure.assert_called_with(
+            text="Dataset Status: Valid (deep)", text_color="#3a8e8e"
+        )
+
+    def test_deep_validation_rejects_incomplete_native_report(self):
+        app = self._deep_validation_app()
+        report = {
+            "passed": True,
+            "dataset_info": {"num_frames": 2},
+            "counters": {"episodes_checked": 1},
+            "status": {"warnings": 0, "errors": 0},
+            "lerobot_loader_used": True,
+            "lerobot_frames_ok": 1,
+            "lerobot_frames_fail": 0,
+            "action_finite_ok": True,
+            "state_finite_ok": True,
+        }
+        output = (
+            "__VALIDATION_JSON_START__\n"
+            + json.dumps(report)
+            + "\n__VALIDATION_JSON_END__"
+        )
+
+        app._on_deep_validate_complete(0, output, "", "/dataset")
+
+        self.assertEqual(app._dataset_validation_state, "invalid")
+        app.ds_status_label.configure.assert_called_with(
+            text="Dataset Status: Deep validation found issues", text_color="red"
+        )
+
     def test_deep_validation_log_persistence_is_centralized_and_optional(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._raw_log_path = "/tmp/deep-validation.log"

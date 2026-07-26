@@ -673,7 +673,7 @@ class TelerobotLauncher(ctk.CTk):
             width=120,
         ).pack(side="left", padx=5)
 
-        ctk.CTkLabel(self.bridge_options_frame, text="Recording FPS:").pack(
+        ctk.CTkLabel(self.bridge_options_frame, text="Camera FPS:").pack(
             side="left", padx=(8, 0)
         )
         self.camera_bridge_fps_var = ctk.StringVar(value="30")

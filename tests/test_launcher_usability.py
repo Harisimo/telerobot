@@ -36,7 +36,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.ds_status_label = Mock()
         app.log_ai = Mock()
         app.update_ai_button_states = Mock()
-        app._display_dataset_summary = Mock()
+        app._display_deep_dataset_summary = Mock()
         return app
 
     def test_deep_validation_accepts_complete_native_report(self):
@@ -89,6 +89,20 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual(app._dataset_validation_state, "invalid")
         app.ds_status_label.configure.assert_called_with(
             text="Dataset Status: Deep validation found issues", text_color="red"
+        )
+
+    def test_quick_validation_read_error_uses_shared_error_handler(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._to_wsl_path = Mock(return_value="/dataset")
+        app.after = lambda _delay, callback: callback()
+        app._on_validation_error = Mock()
+        result = SimpleNamespace(returncode=1, stdout="", stderr="not found")
+
+        with patch.object(launcher_module.subprocess, "run", return_value=result):
+            app._run_validation_thread("C:/dataset")
+
+        app._on_validation_error.assert_called_once_with(
+            "meta/info.json not found or unreadable: not found"
         )
 
     def test_deep_validation_log_persistence_is_centralized_and_optional(self):

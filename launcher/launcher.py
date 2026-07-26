@@ -1836,25 +1836,23 @@ class TelerobotLauncher(ctk.CTk):
             )
 
             if result.returncode != 0:
+                error_message = (
+                    "meta/info.json not found or unreadable: "
+                    f"{result.stderr.strip()}"
+                )
                 self.after(
                     0,
-                    lambda: self._on_validation_complete(
-                        -1,
-                        "",
-                        f"meta/info.json not found or unreadable: {result.stderr.strip()}",
-                        ds_path_wsl,
-                    ),
+                    lambda message=error_message: self._on_validation_error(message),
                 )
                 return
 
             try:
                 info = json.loads(result.stdout)
             except json.JSONDecodeError as je:
+                error_message = f"meta/info.json invalid JSON: {je}"
                 self.after(
                     0,
-                    lambda: self._on_validation_complete(
-                        -2, "", f"meta/info.json invalid JSON: {je}", ds_path_wsl
-                    ),
+                    lambda message=error_message: self._on_validation_error(message),
                 )
                 return
 
@@ -1978,47 +1976,6 @@ class TelerobotLauncher(ctk.CTk):
         except Exception as e:
             self.after(0, lambda: self._on_validation_error(str(e)))
 
-    def _on_validation_complete(
-        self, returncode, stdout_text, stderr_text, ds_path_wsl
-    ):
-        """Called on UI thread after validation finishes."""
-        self._validate_thread = None
-        self.btn_validate_dataset.configure(state="normal")
-
-        if returncode == 0:
-            self.log_ai("🔍 Quick Validate completed successfully.\n")
-        else:
-            self.log_ai(f"🔍 Quick Validate failed (exit {returncode}).\n")
-        if stdout_text:
-            self.log_ai(
-                f"📤 stdout ({len(stdout_text)} chars):\n{stdout_text[:2000]}\n"
-            )
-        else:
-            self.log_ai(f"📤 stdout: (empty)\n")
-        if stderr_text:
-            self.log_ai(f"⚠️ stderr:\n{stderr_text[:2000]}\n")
-
-        if returncode == 0 and stdout_text:
-            try:
-                data = json.loads(stdout_text)
-                self._display_dataset_summary(data)
-                self.ds_status_label.configure(
-                    text="Dataset Status: Valid", text_color="#3a8e8e"
-                )
-                self._dataset_validation_state = "valid"
-            except json.JSONDecodeError as je:
-                self.log_ai(f"❌ Validate: JSON parse error: {je}\n")
-                self.ds_status_label.configure(
-                    text="Dataset Status: Invalid JSON output", text_color="red"
-                )
-                self._dataset_validation_state = "invalid"
-        else:
-            self.ds_status_label.configure(
-                text=f"Dataset Status: Failed (exit {returncode})", text_color="red"
-            )
-            self._dataset_validation_state = "invalid"
-        self.update_ai_button_states()
-
     def _on_quick_validate_complete(self, summary, info, ds_path_wsl):
         """Handle quick validation result on UI thread."""
         self._validate_thread = None
@@ -2115,72 +2072,43 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "deep_progress_label") and self.deep_progress_label:
             self.deep_progress_label.configure(text=text)
 
-    def _display_dataset_summary(self, data):
-        """Update the Dataset Summary label from validation result (quick or deep)."""
+    def _display_deep_dataset_summary(self, data):
+        """Update Dataset Summary from the current native deep-validation report."""
         lines = []
+        ds_info = data.get("dataset_info", {})
+        metadata = ds_info.get("info", {})
 
-        # Extract dataset info (nested in dataset_info for deep validation)
-        ds_info = data.get("dataset_info", data)
-
-        # Episodes
-        episodes = (
-            ds_info.get("num_episodes")
-            or ds_info.get("info", {}).get("total_episodes")
-            or data.get("episodes_passed")
-            or data.get("episodes_total")
-        )
+        episodes = ds_info.get("num_episodes")
         if episodes is not None:
             lines.append(f"Episodes: {episodes}")
 
-        # Frames
-        frames = (
-            ds_info.get("num_frames")
-            or ds_info.get("info", {}).get("total_frames")
-            or data.get("total_frames")
-        )
+        frames = ds_info.get("num_frames")
         if frames is not None:
             lines.append(f"Frames: {frames}")
 
-        # FPS
-        fps = ds_info.get("info", {}).get("fps") or data.get("fps")
+        fps = metadata.get("fps")
         if fps is not None:
             lines.append(f"FPS: {fps}")
 
-        # Action dim
         action_shape = ds_info.get("features", {}).get("action", {}).get("shape")
-        action_dim = (
-            action_shape[0]
-            if action_shape and len(action_shape) > 0
-            else data.get("action_dim")
-        )
-        if action_dim is not None:
-            lines.append(f"Action dim: {action_dim}")
+        if action_shape:
+            lines.append(f"Action dim: {action_shape[0]}")
 
-        # State dim
         state_shape = (
             ds_info.get("features", {}).get("observation.state", {}).get("shape")
         )
-        state_dim = (
-            state_shape[0]
-            if state_shape and len(state_shape) > 0
-            else data.get("state_dim")
-        )
-        if state_dim is not None:
-            lines.append(f"State dim: {state_dim}")
+        if state_shape:
+            lines.append(f"State dim: {state_shape[0]}")
 
-        # Cameras
-        features = ds_info.get("features", data.get("features", {}))
+        features = ds_info.get("features", {})
         cameras = [
             k.replace("observation.images.", "")
             for k in features
             if k.startswith("observation.images.")
         ]
-        if not cameras:
-            cameras = [c.get("key", "") for c in data.get("cameras", [])]
         if cameras:
             lines.append(f"Cameras: {', '.join(cameras)}")
 
-        # Status
         passed = data.get("passed")
         status_text = "PASS" if passed else "FAIL" if passed is False else "N/A"
         lines.append(f"Status: {status_text}")
@@ -2788,8 +2716,7 @@ class TelerobotLauncher(ctk.CTk):
             )
             self._dataset_validation_state = "invalid"
 
-        # Also show the old dataset summary if available
-        self._display_dataset_summary(data)
+        self._display_deep_dataset_summary(data)
 
         self.update_ai_button_states()
 

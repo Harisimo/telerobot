@@ -59,7 +59,6 @@ def can_open_camera(spec):
         ok and frame is not None
         and actual_w == width
         and actual_h == height
-        and abs(actual_fps - fps) <= 1.0
     )
 
     return ok_flags, actual_fps

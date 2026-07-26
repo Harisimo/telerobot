@@ -5199,16 +5199,19 @@ class TelerobotLauncher(ctk.CTk):
             if line.startswith("FAIL\t"):
                 parts = line.split("\t")
                 if len(parts) >= 3:
-                    failed.append((parts[1], parts[2]))
+                    detail = parts[3] if len(parts) >= 4 else ""
+                    failed.append((parts[1], parts[2], detail))
 
         if res.returncode == 0 and not failed:
             return True
 
         if failed:
             self.log_to_terminal("❌ Camera validation failed just before launch:\n")
-            for name, index in failed:
+            for name, index, detail in failed:
+                detail_suffix = f" {detail}" if detail else ""
                 self.log_to_terminal(
-                    f"   - {name}: OpenCV could not reopen index {index}\n"
+                    f"   - {name}: index {index} did not produce the requested frame."
+                    f"{detail_suffix}\n"
                 )
         else:
             err = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()

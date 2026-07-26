@@ -98,16 +98,11 @@ class ValidationReport:
     def __init__(self) -> None:
         self.issues: List[Issue] = []
         self.episodes_passed: int = 0
-        self.episodes_failed: int = 0
-        self.episodes_skipped: int = 0
         self.dataset_info: Dict[str, Any] = {}
-        self.total_frames: int = 0
-        self.features: dict = {}
         # Total episodes (set by run_validation) for progress reporting.
         self.total_episodes: int = 0
         # Progress counters for detailed reporting
         self.episodes_checked = 0
-        self.parquet_files_checked = 0
         # LeRobot loader frame validation counters
         self.lerobot_frames_ok: int = 0
         self.lerobot_frames_fail: int = 0
@@ -118,7 +113,6 @@ class ValidationReport:
         self.missing_camera_failures = 0
         self.expected_action_shape = None
         self.expected_state_shape = None
-        self.expected_camera_shapes = {}
         # Fail-fast tracking for LeRobot frame validation loop
         self.stopped_early = False
         self.first_failure_frame = None
@@ -134,10 +128,6 @@ class ValidationReport:
     ) -> None:
         self.add(Issue("warning", category, message, episode))
 
-    def info(self, message: str) -> None:
-        """Print an informational message (not tracked as an issue)."""
-        print(f"[info] {message}", flush=True)
-
     @property
     def has_errors(self) -> bool:
         return any(i.severity == "error" for i in self.issues)
@@ -146,13 +136,10 @@ class ValidationReport:
         return {
             "issues": [i.to_dict() for i in self.issues],
             "episodes_passed": self.episodes_passed,
-            "episodes_failed": self.episodes_failed,
-            "episodes_skipped": self.episodes_skipped,
             "dataset_info": self.dataset_info,
             "passed": not self.has_errors,
             "counters": {
                 "episodes_checked": self.episodes_checked,
-                "parquet_files_checked": self.parquet_files_checked,
             },
             "status": {
                 "metadata": "PASS" if not self.has_errors else "FAIL",
@@ -204,17 +191,12 @@ def _load_dataset(repo_id_or_path: str, root: Path) -> Tuple[Any, Optional[str]]
 
     Uses the same native LeRobotDataset loader as training.
     """
-    import os
-
     # --- Resolve dataset path ---
     if _is_local_path(repo_id_or_path):
         dataset_path = Path(repo_id_or_path).expanduser().resolve()
         if not dataset_path.exists():
             return None, f"Dataset path does not exist: {dataset_path}"
         repo_id = dataset_path.name
-        parent_root = dataset_path.parent
-        # Also check lerobot_home/local pattern
-        lerobot_home = Path.home() / ".cache" / "huggingface" / "lerobot"
     elif "/" not in repo_id_or_path:
         # Bare name: check standard LeRobot local cache
         lerobot_home = root or Path.home() / ".cache" / "huggingface" / "lerobot"
@@ -488,7 +470,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
 
     # Determine camera keys from features.
     features = getattr(dataset, "features", {}) or {}
-    report.features = features
     camera_keys = _iter_camera_keys(features)
     expected_cameras = parse_expected_cameras(args.expected_cameras)
 
@@ -499,14 +480,13 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         )
         return report
 
-    if has_lerobot_loader:
-        report.episodes_checked = num_episodes or 0
-        report.episodes_passed = num_episodes or 0
+    report.episodes_checked = num_episodes or 0
+    report.episodes_passed = num_episodes or 0
 
     print(f"[validate] deep_validation_complete total={total_episodes}", flush=True)
 
     # --- LeRobot-based frame validation (dataset-wide, same path training uses) ---
-    if has_lerobot_loader and lerobot_camera_keys:
+    if lerobot_camera_keys:
         print(
             f"[validate] lerobot_frame_validation_start total_frames={dataset.num_frames}",
             flush=True,
@@ -531,10 +511,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
                 expected_camera_shapes[ck] = tuple(cam_shape)
         report.expected_action_shape = expected_action_shape
         report.expected_state_shape = expected_state_shape
-        report.expected_camera_shapes = expected_camera_shapes
         # Check ALL frames — Deep validate must be thorough
-        sample_count = total_frames  # Not sampling — every frame
-        step = 1  # Check every frame
 
         frames_ok = 0
         frames_fail = 0
@@ -549,7 +526,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         if progress_interval > 100:
             progress_interval = 100
 
-        for frame_idx in range(0, total_frames, step):
+        for frame_idx in range(total_frames):
             if frame_idx % progress_interval == 0:
                 print(
                     f"[progress] stage=lerobot_frames checked={frames_checked} total={total_frames}",
@@ -778,10 +755,6 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             for issue in report.issues
         )
 
-        # Track counters
-        if not hasattr(report, "lerobot_frames_ok"):
-            report.lerobot_frames_ok = 0
-            report.lerobot_frames_fail = 0
         report.lerobot_frames_ok = frames_ok
         report.lerobot_frames_fail = frames_fail
         report.lerobot_loader_used = True

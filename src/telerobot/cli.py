@@ -342,6 +342,14 @@ def read_bridge_snapshot(source):
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+def _read_mjpeg_chunk(response, size=8192):
+    """Read a small available MJPEG chunk without waiting for a large buffer."""
+    read1 = getattr(response, "read1", None)
+    if callable(read1):
+        return read1(size)
+    return response.read(size)
+
+
 class _NativeMjpegReader:
     """Non-blocking MJPEG reader using urllib + cv2.imdecode. No FFmpeg, no 30s timeouts."""
 
@@ -365,7 +373,10 @@ class _NativeMjpegReader:
                 resp = urllib.request.urlopen(self.url, timeout=self.timeout)
                 buffer = b""
                 while self.running:
-                    chunk = resp.read(65536)
+                    # Large blocking reads batch multiple JPEGs before publishing
+                    # them, making a 30 FPS bridge appear close to 15 FPS. Small
+                    # read1() chunks preserve the source frame arrival cadence.
+                    chunk = _read_mjpeg_chunk(resp)
                     if not chunk:
                         break
                     buffer += chunk

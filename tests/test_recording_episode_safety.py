@@ -5,6 +5,7 @@ from telerobot.cli import (
     _close_episode_before_reset,
     _finalize_request_allowed,
     _move_controller_to_dataset_pose,
+    _read_mjpeg_chunk,
     _reset_request_allowed,
     format_recording_camera_cadence,
     update_recording_camera_cadence,
@@ -43,6 +44,14 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_mjpeg_reader_prefers_small_nonblocking_chunks(self):
+        response = Mock()
+        response.read1.return_value = b"jpeg"
+
+        self.assertEqual(_read_mjpeg_chunk(response), b"jpeg")
+        response.read1.assert_called_once_with(8192)
+        response.read.assert_not_called()
+
     def test_recording_camera_cadence_reports_fresh_and_repeated_samples(self):
         reader = Mock()
         reader.get_frame_id.side_effect = [10, 10, 11, 12]

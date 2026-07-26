@@ -45,6 +45,9 @@ class CameraState:
         self.actual_width = 0
         self.actual_height = 0
         self.actual_fps = 0.0
+        self.capture_fps = 0.0
+        self._capture_window_start = time.perf_counter()
+        self._capture_window_count = 0
         self.actual_fourcc = ""
         self.config_version = 0
 
@@ -189,6 +192,19 @@ class CameraState:
                 ok, frame = cap.read()
 
                 if ok and frame is not None:
+                    now = time.perf_counter()
+                    self._capture_window_count += 1
+                    capture_elapsed = now - self._capture_window_start
+                    if capture_elapsed >= 1.0:
+                        measured_fps = self._capture_window_count / capture_elapsed
+                        self.capture_fps = (
+                            measured_fps
+                            if self.capture_fps <= 0
+                            else self.capture_fps * 0.8 + measured_fps * 0.2
+                        )
+                        self._capture_window_start = now
+                        self._capture_window_count = 0
+
                     with self.lock:
                         latency_overlay = bool(getattr(self, "latency_overlay", False))
 
@@ -244,6 +260,9 @@ class CameraState:
             self.actual_width = 0
             self.actual_height = 0
             self.actual_fps = 0.0
+            self.capture_fps = 0.0
+            self._capture_window_start = time.perf_counter()
+            self._capture_window_count = 0
             self.actual_fourcc = ""
             self.config_version += 1
 
@@ -355,6 +374,7 @@ def make_handler(state, token):
                         "actual_width": actual_width,
                         "actual_height": actual_height,
                         "actual_fps": actual_fps,
+                        "capture_fps": state.capture_fps,
                         "actual_fourcc": actual_fourcc,
                     }
                 ).encode("utf-8")

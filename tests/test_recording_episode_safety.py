@@ -7,6 +7,7 @@ from telerobot.cli import (
     _move_controller_to_dataset_pose,
     _read_mjpeg_chunk,
     _reset_request_allowed,
+    bridge_health_url,
     format_recording_camera_cadence,
     update_recording_camera_cadence,
 )
@@ -44,6 +45,12 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_bridge_health_url_preserves_camera_token(self):
+        self.assertEqual(
+            bridge_health_url("http://127.0.0.1:8766/video.mjpg?token=secret"),
+            "http://127.0.0.1:8766/health?token=secret",
+        )
+
     def test_mjpeg_reader_prefers_small_nonblocking_chunks(self):
         response = Mock()
         response.read1.return_value = b"jpeg"
@@ -55,6 +62,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
     def test_recording_camera_cadence_reports_fresh_and_repeated_samples(self):
         reader = Mock()
         reader.get_frame_id.side_effect = [10, 10, 11, 12]
+        reader.get_source_capture_fps.return_value = 24.0
         stats = {}
 
         for _ in range(4):
@@ -64,7 +72,8 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(stats["right_wrist"]["repeated"], 1)
         self.assertEqual(
             format_recording_camera_cadence(stats, 30),
-            "Camera cadence: right_wrist 22.5/30 fresh FPS (25.0% repeated)",
+            "Camera cadence: right_wrist 22.5/30 fresh FPS "
+            "(25.0% repeated, source 24.0 FPS)",
         )
 
     def test_soft_reset_stops_when_one_joint_stalls(self):

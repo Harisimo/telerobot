@@ -238,6 +238,10 @@ def update_recording_camera_cadence(camera_stats: dict, camera_readers: dict) ->
         else:
             stat["repeated"] += 1
         stat["last_frame_id"] = frame_id
+        source_fps = reader.get_source_capture_fps()
+        if source_fps > 0:
+            stat["source_fps_sum"] = stat.get("source_fps_sum", 0.0) + source_fps
+            stat["source_fps_samples"] = stat.get("source_fps_samples", 0) + 1
 
 
 def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> str:
@@ -251,9 +255,14 @@ def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> st
         repeated = int(stat.get("repeated", 0))
         fresh_fps = float(target_fps) * fresh / samples
         repeated_pct = 100.0 * repeated / samples
+        source_samples = int(stat.get("source_fps_samples", 0))
+        source_note = ""
+        if source_samples > 0:
+            source_fps = float(stat.get("source_fps_sum", 0.0)) / source_samples
+            source_note = f", source {source_fps:.1f} FPS"
         summaries.append(
             f"{camera_name} {fresh_fps:.1f}/{float(target_fps):g} fresh FPS "
-            f"({repeated_pct:.1f}% repeated)"
+            f"({repeated_pct:.1f}% repeated{source_note})"
         )
     return "Camera cadence: " + ", ".join(summaries) if summaries else ""
 
@@ -327,6 +336,13 @@ def bridge_snapshot_url(source):
     if not is_url_camera_source(source):
         return source
     return source.replace("/video.mjpg?", "/snapshot.jpg?")
+
+
+def bridge_health_url(source):
+    """Convert a Bridge MJPEG URL to its authenticated health endpoint."""
+    if not is_url_camera_source(source):
+        return source
+    return source.replace("/video.mjpg?", "/health?")
 
 
 def read_bridge_snapshot(source):
@@ -463,6 +479,8 @@ class LatestUrlCameraReader:
         self._last_native_frame_id = -1
         self.disabled = False
         self._reader = None
+        self.source_capture_fps = 0.0
+        self._health_thread = None
         # Use continuous MJPEG reader by default.
         # Snapshot polling was tested and caused much lower FPS due to per-frame HTTP overhead.
         self.mode = "mjpeg"
@@ -516,6 +534,29 @@ class LatestUrlCameraReader:
 
         if self.running:
             self.thread.start()
+            if (
+                self._reader is not None
+                and is_url_camera_source(self.source)
+                and "/video.mjpg?" in self.source
+            ):
+                self._health_thread = threading.Thread(
+                    target=self._bridge_health_loop, daemon=True
+                )
+                self._health_thread.start()
+
+    def _bridge_health_loop(self):
+        import json
+        import urllib.request
+
+        url = bridge_health_url(self.source)
+        while self.running and not self.disabled:
+            try:
+                with urllib.request.urlopen(url, timeout=0.5) as response:
+                    info = json.loads(response.read().decode("utf-8", "replace"))
+                self.source_capture_fps = float(info.get("capture_fps", 0.0) or 0.0)
+            except Exception:
+                pass
+            time.sleep(2.0)
 
     def _record_frame(self, frame):
         now = time.perf_counter()
@@ -766,6 +807,9 @@ class LatestUrlCameraReader:
             return self._reader.get_frame_id()
         with self.lock:
             return self.frame_count
+
+    def get_source_capture_fps(self):
+        return float(self.source_capture_fps or 0.0)
 
     def release(self):
         self.running = False

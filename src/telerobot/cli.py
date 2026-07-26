@@ -4,6 +4,7 @@ import sys
 import builtins
 import logging
 import os
+import subprocess
 import time
 import threading
 import urllib.request
@@ -27,6 +28,40 @@ from telerobot.dataset import (
 )
 from telerobot.logger import get_logger, log_message, maybe_log_loop_timing
 from telerobot.server import setup_webxr_server, setup_websocket_server
+
+
+def configure_v4l2_stream(source, width, height, fps, fourcc) -> bool:
+    """Request one deterministic Linux UVC profile before OpenCV opens it."""
+    if os.name != "posix" or width is None or height is None or fps is None:
+        return False
+
+    if isinstance(source, int):
+        device = f"/dev/video{source}"
+    elif str(source).startswith("/dev/video"):
+        device = str(source)
+    else:
+        return False
+
+    pixel_format = str(fourcc or "MJPG")
+    try:
+        result = subprocess.run(
+            [
+                "v4l2-ctl",
+                f"--device={device}",
+                (
+                    f"--set-fmt-video=width={int(width)},height={int(height)},"
+                    f"pixelformat={pixel_format}"
+                ),
+                f"--set-parm={int(fps)}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def _reset_request_allowed(
@@ -513,6 +548,9 @@ class LatestUrlCameraReader:
                 open_deadline = time.time() + 10.0
 
                 while time.time() < open_deadline:
+                    configure_v4l2_stream(
+                        source, width, height, fps, fourcc
+                    )
                     cap = cv2.VideoCapture(source)
                     self._configure_capture(cap)
 
@@ -662,6 +700,13 @@ class LatestUrlCameraReader:
                 self.cap.release()
             except Exception:
                 pass
+        configure_v4l2_stream(
+            self.source,
+            self._cam_width,
+            self._cam_height,
+            self._cam_fps,
+            self._cam_fourcc,
+        )
         cap = cv2.VideoCapture(self.source)
         if not cap.isOpened():
             try:

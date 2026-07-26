@@ -8,6 +8,7 @@ from telerobot.cli import (
     _read_mjpeg_chunk,
     _reset_request_allowed,
     bridge_health_url,
+    configure_v4l2_stream,
     format_recording_camera_cadence,
     update_recording_camera_cadence,
 )
@@ -58,6 +59,19 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(_read_mjpeg_chunk(response), b"jpeg")
         response.read1.assert_called_once_with(8192)
         response.read.assert_not_called()
+
+    @patch("telerobot.cli.subprocess.run")
+    def test_wsl_camera_profile_is_selected_before_opencv(self, run):
+        run.return_value.returncode = 0
+
+        self.assertTrue(configure_v4l2_stream(2, 640, 480, 30, "MJPG"))
+
+        command = run.call_args.args[0]
+        self.assertIn("--device=/dev/video2", command)
+        self.assertIn(
+            "--set-fmt-video=width=640,height=480,pixelformat=MJPG", command
+        )
+        self.assertIn("--set-parm=30", command)
 
     def test_recording_camera_cadence_reports_fresh_and_repeated_samples(self):
         reader = Mock()

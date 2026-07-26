@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).parents[1] / "launcher" / "camera_bridge_windows.py"
@@ -59,6 +60,61 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
 
         self.assertEqual(result[0], b"new")
         self.assertEqual(result[2], 5)
+
+    def test_windows_capture_enforces_mjpg_after_size_and_fps(self):
+        class FakeCapture:
+            def __init__(self):
+                self.settings = []
+
+            def isOpened(self):
+                return True
+
+            def set(self, prop, value):
+                self.settings.append(prop)
+                return True
+
+            def get(self, prop):
+                values = {
+                    camera_bridge.cv2.CAP_PROP_FRAME_WIDTH: 640,
+                    camera_bridge.cv2.CAP_PROP_FRAME_HEIGHT: 480,
+                    camera_bridge.cv2.CAP_PROP_FPS: 30,
+                    camera_bridge.cv2.CAP_PROP_FOURCC: camera_bridge.cv2.VideoWriter_fourcc(
+                        *"MJPG"
+                    ),
+                }
+                return values.get(prop, 0)
+
+            def read(self):
+                return True, object()
+
+            def release(self):
+                return None
+
+        capture = FakeCapture()
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50)
+        with patch.object(camera_bridge.cv2, "VideoCapture", return_value=capture):
+            self.assertIs(state._try_open_with_backend("TEST", 0), capture)
+
+        relevant = [
+            prop
+            for prop in capture.settings
+            if prop
+            in {
+                camera_bridge.cv2.CAP_PROP_FRAME_WIDTH,
+                camera_bridge.cv2.CAP_PROP_FRAME_HEIGHT,
+                camera_bridge.cv2.CAP_PROP_FPS,
+                camera_bridge.cv2.CAP_PROP_FOURCC,
+            }
+        ]
+        self.assertEqual(
+            relevant,
+            [
+                camera_bridge.cv2.CAP_PROP_FRAME_WIDTH,
+                camera_bridge.cv2.CAP_PROP_FRAME_HEIGHT,
+                camera_bridge.cv2.CAP_PROP_FPS,
+                camera_bridge.cv2.CAP_PROP_FOURCC,
+            ],
+        )
 
 
 if __name__ == "__main__":

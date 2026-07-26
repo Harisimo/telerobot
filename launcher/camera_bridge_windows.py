@@ -64,16 +64,15 @@ class CameraState:
                 pass
             return None
 
-        # Prefer MJPG capture from the camera when available.
-        # This can improve USB/backend throughput versus raw YUYV modes.
+        # DirectShow can silently replace FOURCC when size/FPS changes. Match
+        # LeRobot's Windows ordering and enforce MJPG after those properties.
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        cap.set(cv2.CAP_PROP_FPS, self.fps)
         try:
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         except Exception:
             pass
-
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        cap.set(cv2.CAP_PROP_FPS, self.fps)
 
         try:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)

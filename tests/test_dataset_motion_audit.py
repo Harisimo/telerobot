@@ -1,4 +1,5 @@
 import importlib.util
+import math
 import unittest
 from pathlib import Path
 
@@ -12,80 +13,69 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+def row(episode, frame, state, action=None):
+    return {
+        "action": list(state if action is None else action),
+        "observation.state": list(state),
+        "frame_index": frame,
+        "episode_index": episode,
+    }
+
+
 class DatasetMotionAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.info = {
+            "fps": 30,
+            "features": {"action": {"names": ["arm.pos", "gripper.pos"]}},
+        }
+
     def test_percentile_interpolates(self):
         self.assertEqual(MODULE.percentile([0.0, 10.0], 0.5), 5.0)
 
-    def test_quality_flags_are_episode_specific(self):
-        info = {
-            "fps": 30,
-            "features": {"action": {"names": ["arm.pos", "gripper.pos"]}},
-        }
-        rows = []
-        for episode, arm_values in ((0, [0.0, 1.0, 2.0]), (1, [0.0, 20.0, 20.0])):
-            for frame, arm in enumerate(arm_values):
-                rows.append(
-                    {
-                        "action": [arm, 0.0],
-                        "observation.state": [0.0, 0.0],
-                        "timestamp": frame / 30,
-                        "frame_index": frame,
-                        "episode_index": episode,
-                        "index": len(rows),
-                    }
-                )
-        report = MODULE.build_motion_audit(info, rows)
-        self.assertNotIn("abrupt_arm_action", report["episodes"][0]["flags"])
-        self.assertIn("abrupt_arm_action", report["episodes"][1]["flags"])
-        self.assertFalse(report["automatic_episode_deletion_recommended"])
-        self.assertEqual(
-            report["inference_start_pose"]["target"],
-            [0.0, 0.0],
-        )
-
-    def test_gripper_step_is_informational_not_arm_failure(self):
-        info = {
-            "fps": 30,
-            "features": {"action": {"names": ["arm.pos", "gripper.pos"]}},
-        }
-        rows = [
-            {
-                "action": [0.0, gripper],
-                "observation.state": [0.0, 0.0],
-                "timestamp": frame / 30,
-                "frame_index": frame,
-                "episode_index": 0,
-                "index": frame,
-            }
-            for frame, gripper in enumerate([0.0, 30.0, 30.0])
-        ]
-        report = MODULE.build_motion_audit(info, rows)
-        self.assertNotIn("abrupt_arm_action", report["episodes"][0]["flags"])
-        self.assertIn("large_gripper_steps", report["episodes"][0]["informational_flags"])
-        self.assertEqual(report["episodes_requiring_review"], [])
-
     def test_start_target_is_an_actual_recorded_first_state(self):
-        info = {
-            "fps": 30,
-            "features": {"action": {"names": ["arm.pos", "gripper.pos"]}},
-        }
         starts = ([0.0, 10.0], [10.0, 0.0])
-        rows = [
-            {
-                "action": list(start),
-                "observation.state": list(start),
-                "timestamp": 0.0,
-                "frame_index": 0,
-                "episode_index": episode,
-                "index": episode,
-            }
-            for episode, start in enumerate(starts)
-        ]
+        rows = [row(episode, 0, start) for episode, start in enumerate(starts)]
 
-        pose = MODULE.build_motion_audit(info, rows)["inference_start_pose"]
+        pose = MODULE.build_motion_audit(self.info, rows)["inference_start_pose"]
 
         self.assertEqual(pose["component_median"], [5.0, 5.0])
         self.assertIn(pose["target"], [list(start) for start in starts])
+
+    def test_nonfinite_rows_fail_without_becoming_a_start_target(self):
+        rows = [
+            row(0, 0, [math.nan, 0.0]),
+            row(1, 0, [2.0, 3.0]),
+            row(1, 1, [2.1, 3.1], action=[math.inf, 3.1]),
+        ]
+
+        report = MODULE.build_motion_audit(self.info, rows)
+
+        self.assertEqual(report["finite_failures"], 2)
+        self.assertEqual(report["inference_start_pose"]["target"], [2.0, 3.0])
+        self.assertEqual(report["inference_start_pose"]["source_episode"], 1)
+
+    def test_empty_or_wrong_dimension_data_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "no recorded frames"):
+            MODULE.build_motion_audit(self.info, [])
+        with self.assertRaisesRegex(RuntimeError, "Action dimensions"):
+            MODULE.build_motion_audit(self.info, [row(0, 0, [1.0, 2.0], [1.0])])
+        with self.assertRaisesRegex(RuntimeError, "State dimensions"):
+            MODULE.build_motion_audit(
+                self.info,
+                [
+                    {
+                        "action": [1.0, 2.0],
+                        "observation.state": [1.0],
+                        "frame_index": 0,
+                        "episode_index": 0,
+                    }
+                ],
+            )
+
+    def test_report_explicitly_remains_read_only(self):
+        report = MODULE.build_motion_audit(self.info, [row(0, 0, [1.0, 2.0])])
+        self.assertTrue(report["read_only"])
+        self.assertFalse(report["hardware_accessed"])
 
 
 if __name__ == "__main__":

@@ -630,6 +630,13 @@ class TelerobotLauncher(ctk.CTk):
             variable=self.no_cameras_var,
         ).pack(anchor="w", padx=10, pady=(5, 5))
 
+        self.mock_cameras_var = ctk.BooleanVar(value=False)
+
+        self.debug_logs_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            toggles_frame, text="Debug Logs", variable=self.debug_logs_var
+        ).pack(anchor="w", padx=10, pady=(5, 10))
+
         self.camera_bridge_var = ctk.BooleanVar(value=False)
         self.camera_mode_var = ctk.StringVar(value=CAMERA_MODE_WSL)
 
@@ -679,13 +686,6 @@ class TelerobotLauncher(ctk.CTk):
 
         self.bridge_options_frame.pack(side="left", fill="x", expand=False)
         self.update_bridge_controls_visibility()
-
-        self.mock_cameras_var = ctk.BooleanVar(value=False)
-
-        self.debug_logs_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            toggles_frame, text="Debug Logs", variable=self.debug_logs_var
-        ).pack(anchor="w", padx=10, pady=(5, 10))
 
         # Control precision collapsible panel.
         self.show_motion = False

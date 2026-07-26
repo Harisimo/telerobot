@@ -5100,7 +5100,7 @@ class TelerobotLauncher(ctk.CTk):
                 break
 
             name = camera_names[len(cameras)]
-            selected_width, selected_height, _recording_fps, _quality, _overlay = (
+            selected_width, selected_height, selected_camera_fps, _quality, _overlay = (
                 self.get_bridge_ui_settings()
             )
 
@@ -5113,7 +5113,7 @@ class TelerobotLauncher(ctk.CTk):
                     "usb_name": usb_name,
                     "width": selected_width,
                     "height": selected_height,
-                    "fps": cam_fps,
+                    "fps": selected_camera_fps,
                     "fourcc": "MJPG",
                     "warmup_s": 15,
                     "backend": "V4L2",

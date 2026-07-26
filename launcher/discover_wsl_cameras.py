@@ -36,10 +36,10 @@ def opencv_can_open(index):
         cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
 
         if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             cap.set(cv2.CAP_PROP_FPS, 30)
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 
             ok, frame = cap.read()
             actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)

@@ -39,6 +39,24 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app.camera_bridge_var.set.assert_called_once_with(True)
 
+    @patch.object(launcher_module.subprocess, "run")
+    def test_wsl_camera_uses_selected_fps_not_advertised_maximum(self, run):
+        run.return_value = SimpleNamespace(
+            stdout="CAMERA\t/dev/video0\t0\tIntegrated Camera\t60\n",
+            stderr="",
+            returncode=0,
+        )
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.log_to_terminal = Mock()
+        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50, False))
+
+        with patch.object(
+            launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+        ):
+            cameras = app.discover_wsl_cameras()
+
+        self.assertEqual(cameras[0]["fps"], 30)
+
     def _deep_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.btn_deep_validate = Mock()

@@ -578,14 +578,14 @@ class LatestUrlCameraReader:
             self._last_frame_time = now
 
     def _configure_capture(self, cap):
+        if self._cam_fourcc is not None:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._cam_fourcc))
         if self._cam_width is not None:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._cam_width)
         if self._cam_height is not None:
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._cam_height)
         if self._cam_fps is not None:
             cap.set(cv2.CAP_PROP_FPS, self._cam_fps)
-        if self._cam_fourcc is not None:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._cam_fourcc))
 
     def _loop(self):
         while self.running and not self.disabled:

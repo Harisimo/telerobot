@@ -44,10 +44,10 @@ def can_open_camera(spec):
     if not cap.isOpened():
         return False, 0.0
 
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, fps)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
 
     ok, frame = cap.read()
     actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)

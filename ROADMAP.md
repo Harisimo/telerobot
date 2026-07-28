@@ -31,7 +31,14 @@ The current program includes:
 
 ## Phase 1 — Finish Code Cleanup and Modularization
 
-Status: in progress.
+Status: structural checkpoint complete; stateful launcher ownership is retained deliberately.
+
+Phase 1 extracted deterministic helpers into focused modules for dataset
+validation, training configuration/runtime/run links, policy preparation,
+process primitives, and camera/USB identity. Tkinter workflow ownership,
+hardware authorization, process lifecycle, shutdown ordering, and Windows
+camera/USB orchestration remain in the launcher because their safety boundaries
+are shared and stateful.
 
 ### 1. Dataset validation module
 
@@ -206,4 +213,3 @@ For each checkpoint:
 5. One isolated commit is created.
 6. Work proceeds automatically unless hardware testing or a meaningful product
    decision requires user input.
-

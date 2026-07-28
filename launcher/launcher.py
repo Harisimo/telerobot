@@ -38,6 +38,13 @@ from config_writer import (
     recording_dataset_dirname,
     recording_dataset_root,
 )
+from training_configuration import (
+    TRAINING_BATCH_SIZES,
+    TRAINING_POLICIES,
+    TRAINING_PRESETS,
+    build_lerobot_training_arguments,
+    resolve_training_configuration,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -60,10 +67,6 @@ GRIPPER_JOINT_ORDER = (
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_JPEG_QUALITY = 50
 WINDOWS_CAMERA_CAPTURE_FPS = 60
-TRAINING_POLICIES = {
-    "ACT (Recommended)": {"type": "act", "batch_size": 8},
-    "Diffusion": {"type": "diffusion", "batch_size": 2},
-}
 
 
 def windows_camera_source_ready(info, required_fps=30):
@@ -71,15 +74,6 @@ def windows_camera_source_ready(info, required_fps=30):
     frames = int(info.get("frames", 0) or 0)
     source_fps = float(info.get("capture_fps", 0.0) or 0.0)
     return bool(info.get("ok") or frames > 0) and source_fps >= float(required_fps)
-TRAINING_BATCH_SIZES = ("2", "4", "8", "16", "32")
-TRAINING_PRESETS = {
-    "Quick Test: 200 steps": 200,
-    "Short Run: 5,000 steps": 5_000,
-    "Full Training: 50,000 steps": 50_000,
-    "Extended Training: 100,000 steps": 100_000,
-}
-
-
 
 
 def summarize_dataset_validation(quick_summary, audit_report):
@@ -111,60 +105,6 @@ def summarize_dataset_validation(quick_summary, audit_report):
         lines.append(f"   Dataset-Derived Starting Pose: {pose}")
     return "\n".join(lines) + "\n"
 
-
-def resolve_training_configuration(policy_label, preset_label, batch_size_text=None):
-    """Resolve reviewed UI choices into safe LeRobot command values."""
-    if policy_label not in TRAINING_POLICIES:
-        raise ValueError(f"Unsupported policy: {policy_label}")
-    if preset_label not in TRAINING_PRESETS:
-        raise ValueError(f"Unsupported training preset: {preset_label}")
-    policy = TRAINING_POLICIES[policy_label]
-    batch_size_text = (
-        str(policy["batch_size"]) if batch_size_text is None else str(batch_size_text)
-    )
-    if batch_size_text not in TRAINING_BATCH_SIZES:
-        raise ValueError(f"Unsupported batch size: {batch_size_text}")
-    return policy["type"], TRAINING_PRESETS[preset_label], int(batch_size_text)
-
-
-def build_lerobot_training_arguments(
-    policy_type,
-    dataset_path,
-    output_dir,
-    batch_size,
-    steps,
-    resume_config_path=None,
-):
-    """Build fresh or native-resume LeRobot arguments without invoking training."""
-    arguments = []
-    if resume_config_path:
-        arguments.extend(
-            [
-                f"--config_path={resume_config_path}",
-                "--resume=true",
-            ]
-        )
-    else:
-        arguments.extend(
-            [
-                f"--policy.type={policy_type}",
-                "--policy.push_to_hub=false",
-                f"--dataset.root={dataset_path}",
-                "--dataset.repo_id=telerobot_training",
-            ]
-        )
-    arguments.extend(
-        [
-            f"--output_dir={output_dir}",
-            "--wandb.enable=false",
-            f"--batch_size={batch_size}",
-            f"--steps={steps}",
-            f"--save_freq={min(steps, 5_000)}",
-            "--log_freq=100",
-            "--env_eval_freq=0",
-        ]
-    )
-    return arguments
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")

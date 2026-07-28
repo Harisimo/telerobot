@@ -29,6 +29,24 @@ log_filters = import_module("log_filters")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
+    def test_ai_logs_are_flushed_in_one_batched_ui_update(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.ai_log_textbox = Mock()
+        app._ai_log_queue = launcher_module.queue.Queue(maxsize=10)
+        app._remove_ai_progress_line = Mock()
+        app._append_ai_progress_line = Mock()
+        app._close_after_shutdown = False
+        app.after = Mock()
+
+        app.log_ai("first\n")
+        app.log_ai("second\n")
+        app._flush_ai_log_queue()
+
+        app.ai_log_textbox.insert.assert_called_once_with(
+            "end", "first\nsecond\n"
+        )
+        app.after.assert_called_once_with(50, app._flush_ai_log_queue)
+
     def test_windows_camera_requires_measured_30_fps_source(self):
         self.assertFalse(
             launcher_module.windows_camera_source_ready(

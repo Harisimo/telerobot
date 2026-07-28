@@ -222,6 +222,7 @@ class TelerobotLauncher(ctk.CTk):
         self._webxr_log_active = False
         self._webxr_log_queue = queue.Queue(maxsize=2000)
         self._webxr_log_stop = threading.Event()
+        self._ai_log_queue = queue.Queue(maxsize=5000)
         self._shutdown_in_progress = False
         self._close_after_shutdown = False
         self._ai_process_lock = threading.RLock()
@@ -265,6 +266,7 @@ class TelerobotLauncher(ctk.CTk):
             self.train_progress_label.configure(text="", text_color="gray")
 
         self._ensure_datasets_folders()
+        self.after(50, self._flush_ai_log_queue)
 
 
 
@@ -1434,19 +1436,45 @@ class TelerobotLauncher(ctk.CTk):
             self._ai_training_progress_active = True
 
     def log_ai(self, message):
-        """Thread-safe append to the Training & AI System Log."""
+        """Queue Training & AI log text without flooding Tk's event queue."""
         if not getattr(self, "ai_log_textbox", None):
             return
+        try:
+            self._ai_log_queue.put_nowait(str(message))
+        except queue.Full:
+            try:
+                self._ai_log_queue.get_nowait()
+                self._ai_log_queue.put_nowait(str(message))
+            except (queue.Empty, queue.Full):
+                pass
 
-        def _append():
+    def _drain_ai_log_queue(self):
+        """Append currently queued AI log messages on the UI thread."""
+        messages = []
+        log_queue = getattr(self, "_ai_log_queue", None)
+        if log_queue is not None:
+            while len(messages) < 200:
+                try:
+                    messages.append(log_queue.get_nowait())
+                except queue.Empty:
+                    break
+
+        if messages and getattr(self, "ai_log_textbox", None):
             self.ai_log_textbox.configure(state="normal")
             self._remove_ai_progress_line()
-            self.ai_log_textbox.insert("end", message)
+            self.ai_log_textbox.insert("end", "".join(messages))
             self._append_ai_progress_line()
             self.ai_log_textbox.see("end")
             self.ai_log_textbox.configure(state="disabled")
 
-        self.after(0, _append)
+    def _flush_ai_log_queue(self):
+        """Drain AI logs and schedule the next bounded UI update."""
+        self._drain_ai_log_queue()
+        if not getattr(self, "_close_after_shutdown", False):
+            try:
+                self.after(50, self._flush_ai_log_queue)
+            except Exception:
+                pass
 
     def _update_training_progress_display(self, text):
         """Update the status label and one replaceable line in the regular log."""
@@ -1491,6 +1519,7 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_progress_active = False
 
         def _do():
+            self._drain_ai_log_queue()
             if getattr(self, "ai_log_textbox", None):
                 self.ai_log_textbox.configure(state="normal")
                 self._remove_ai_progress_line()
@@ -1510,6 +1539,7 @@ class TelerobotLauncher(ctk.CTk):
         self._training_finalized = True
 
         def _do():
+            self._drain_ai_log_queue()
             if getattr(self, "ai_log_textbox", None):
                 self.ai_log_textbox.configure(state="normal")
                 self._remove_ai_progress_line()

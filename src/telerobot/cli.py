@@ -1009,7 +1009,7 @@ def main():
             builtins.input = auto_accept_existing_calibration
 
         try:
-            # Windows Camera Bridge cameras are HTTP/MJPEG URLs.
+            # Windows-native cameras arrive as HTTP/MJPEG URLs.
             # LeRobot's OpenCVCamera tries to set capture width/height/fourcc on connect(),
             # which can fail for URL streams. Temporarily remove URL cameras during
             # physical robot connection, then restore them so TeLeRobot's low-latency
@@ -1030,12 +1030,12 @@ def main():
                 if bridge_url_cameras_for_manual_read:
                     log_message(
                         logger,
-                        "Windows Camera Bridge URL cameras will be opened by TeLeRobot's low-latency URL reader after arm connection.",
+                        "Windows-native URL cameras will be opened by TeLeRobot's low-latency reader after arm connection.",
                     )
 
             duo_robot.connect()
         finally:
-            # Keep Windows Camera Bridge URL cameras out of duo_robot.cameras in real-arm mode.
+            # Keep Windows-native URL cameras out of duo_robot.cameras in real-arm mode.
             # LeRobot's SOFollower.is_connected includes camera connection state, and URL cameras
             # are intentionally handled by TeLeRobot's low-latency URL reader instead of LeRobot.
             robot_connected = bool(getattr(duo_robot, "is_connected", False))
@@ -1070,7 +1070,7 @@ def main():
         if bridge_url_cameras_for_manual_read and debug_logs:
             log_message(
                 logger,
-                "Windows Camera Bridge: captured initial arm pose; bridge cameras are handled by TeLeRobot URL reader.",
+                "Windows-native cameras: captured initial arm pose; URL cameras are handled by TeLeRobot's reader.",
             )
     except Exception as e:
         if args.dummy:
@@ -1118,7 +1118,7 @@ def main():
                     if debug_logs:
                         log_message(
                             logger,
-                            f"Windows Camera Bridge: opening low-latency URL camera reader for '{cam_name}'...",
+                            f"Windows-native camera service: opening low-latency reader for '{cam_name}'...",
                         )
                     reader = LatestUrlCameraReader(source, name=cam_name)
                     if reader.running:
@@ -1126,21 +1126,21 @@ def main():
                         if debug_logs:
                             log_message(
                                 logger,
-                                f"Windows Camera Bridge: URL camera reader for '{cam_name}' opened.",
+                                f"Windows-native camera service: reader for '{cam_name}' opened.",
                             )
                     else:
                         log_message(
                             logger,
-                            f"Windows Camera Bridge: failed to open or timed out URL camera reader for '{cam_name}'.",
+                            f"Windows-native camera service: reader for '{cam_name}' failed to open or timed out.",
                         )
             except Exception as e:
                 log_message(
                     logger,
-                    f"Windows Camera Bridge: failed to open URL camera reader for '{cam_name}': {type(e).__name__}: {e}",
+                    f"Windows-native camera service: failed to open reader for '{cam_name}': {type(e).__name__}: {e}",
                 )
 
     # Open direct WSL cameras via LatestUrlCameraReader so camera reads
-    # never block the teleop loop (same non-blocking pattern as bridge cameras).
+    # never block the teleop loop (the same pattern as Windows-native cameras).
     if wsl_cameras_for_manual_read and not mock_cameras:
         for cam_name, cam in list(wsl_cameras_for_manual_read.items()):
             try:

@@ -5450,7 +5450,7 @@ class TelerobotLauncher(ctk.CTk):
                     CONFIG_PATH.write_text(scrubbed, encoding="utf-8")
         except OSError:
             self.log_to_terminal(
-                ">> WARNING: could not scrub stopped Camera Bridge credentials "
+                ">> WARNING: could not scrub stopped camera-service credentials "
                 "from config.yaml.\n"
             )
 
@@ -5807,7 +5807,7 @@ class TelerobotLauncher(ctk.CTk):
 
         except Exception as e:
             self.log_to_terminal(
-                f"âš ï¸ Could not check robot calibration state: {e}\n"
+                f"WARNING: Could not check robot calibration state: {e}\n"
             )
             # Safer to require calibration than to let backend crash on input().
             return True
@@ -6007,20 +6007,20 @@ class TelerobotLauncher(ctk.CTk):
                     "Export complete",
                     f"Calibration exported to Desktop:\n{export_win}",
                 )
-                self.log_to_terminal("âœ… Calibration exported to Desktop.\n")
+                self.log_to_terminal("Calibration exported to Desktop.\n")
             elif "NO_CALIBRATION" in output:
                 messagebox.showwarning(
                     "No calibration found",
                     "No calibration files were found to export.",
                 )
-                self.log_to_terminal("âš ï¸ No calibration files found to export.\n")
+                self.log_to_terminal("WARNING: No calibration files found to export.\n")
             else:
                 messagebox.showerror("Export failed", output or "Unknown export error.")
-                self.log_to_terminal(f"âŒ Calibration export failed: {output}\n")
+                self.log_to_terminal(f"Calibration export failed: {output}\n")
 
         except Exception as e:
             messagebox.showerror("Export failed", str(e))
-            self.log_to_terminal(f"âŒ Calibration export failed: {e}\n")
+            self.log_to_terminal(f"Calibration export failed: {e}\n")
 
     def import_calibration_files(self):
         """Import a calibration folder from Windows into WSL.
@@ -6281,7 +6281,8 @@ class TelerobotLauncher(ctk.CTk):
 
         if not self.no_cameras_var.get() and not self.detected_cameras:
             self.abort_launch(
-                "âŒ No usable camera was detected. Connect a camera and try again, or enable No Cameras Mode if you want to run without cameras."
+                "No usable camera was detected. Connect a camera and try again, "
+                "or enable No Cameras Mode if you want to run without cameras."
             )
             return
 
@@ -6543,7 +6544,9 @@ class TelerobotLauncher(ctk.CTk):
         if process is not None:
             self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
         self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)
-        self._safe_shutdown_stage(errors, "Camera Bridge stop", self.stop_camera_bridge)
+        self._safe_shutdown_stage(
+            errors, "Windows camera service stop", self.stop_camera_bridge
+        )
         self._safe_shutdown_stage(
             errors,
             "E-STOP button disable",

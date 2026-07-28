@@ -20,7 +20,7 @@ def consume_token_file(token_file):
         except FileNotFoundError:
             pass
     if len(token) < 24:
-        raise RuntimeError("Camera Bridge token is invalid")
+        raise RuntimeError("Camera service token is invalid")
     return token
 
 

@@ -16,8 +16,8 @@ def can_open_camera(spec):
     fourcc = str(spec.get("fourcc", "MJPG"))
     backend = str(spec.get("backend", "V4L2")).upper()
 
-    # Windows Camera Bridge uses an HTTP MJPEG URL instead of a numeric /dev/video index.
-    # Give the bridge a few seconds to produce its first frames.
+    # The Windows-native camera service uses an HTTP MJPEG URL instead of a
+    # numeric /dev/video index. Give the service a few seconds to produce frames.
     if isinstance(raw_index, str) and raw_index.startswith(("http://", "https://")):
         deadline = time.time() + 10.0
 

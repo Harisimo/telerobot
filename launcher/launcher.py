@@ -45,6 +45,12 @@ from training_configuration import (
     build_lerobot_training_arguments,
     resolve_training_configuration,
 )
+from dataset_validation import (
+    extract_marked_text,
+    format_deep_dataset_summary,
+    format_quick_dataset_summary,
+    summarize_dataset_validation,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -74,36 +80,6 @@ def windows_camera_source_ready(info, required_fps=30):
     frames = int(info.get("frames", 0) or 0)
     source_fps = float(info.get("capture_fps", 0.0) or 0.0)
     return bool(info.get("ok") or frames > 0) and source_fps >= float(required_fps)
-
-
-def summarize_dataset_validation(quick_summary, audit_report):
-    """Combine automatic metadata and motion checks into one result."""
-    cameras = quick_summary.get("cameras", [])
-    camera_names = ", ".join(camera.get("key", "?") for camera in cameras)
-    finite_failures = audit_report.get("finite_failures", 0)
-    passed = bool(quick_summary.get("passed")) and finite_failures == 0
-    lines = [
-        f"Dataset Validation & Audit: {'PASS' if passed else 'FAIL'}",
-        f"   Episodes: {quick_summary.get('episodes_total', '?')}",
-        f"   Frames: {quick_summary.get('total_frames', '?')}",
-        f"   FPS: {quick_summary.get('fps', '?')}",
-        (
-            f"   Action / state dimensions: {quick_summary.get('action_dim', '?')} / "
-            f"{quick_summary.get('state_dim', '?')}"
-        ),
-        f"   Cameras: {camera_names or 'none'}",
-        f"   Finite failures: {finite_failures}",
-    ]
-    start_pose = audit_report.get("inference_start_pose") or {}
-    names = start_pose.get("joint_names") or []
-    target = start_pose.get("target") or []
-    if len(names) == len(target) == 6:
-        pose = ", ".join(
-            f"{name.replace('.pos', '')}={float(value):.2f}"
-            for name, value in zip(names, target)
-        )
-        lines.append(f"   Dataset-Derived Starting Pose: {pose}")
-    return "\n".join(lines) + "\n"
 
 
 ctk.set_appearance_mode("Dark")
@@ -1835,62 +1811,11 @@ class TelerobotLauncher(ctk.CTk):
 
     def _display_deep_dataset_summary(self, data):
         """Update Dataset Summary from the current native deep-validation report."""
-        lines = []
-        ds_info = data.get("dataset_info", {})
-        metadata = ds_info.get("info", {})
-
-        episodes = ds_info.get("num_episodes")
-        if episodes is not None:
-            lines.append(f"Episodes: {episodes}")
-
-        frames = ds_info.get("num_frames")
-        if frames is not None:
-            lines.append(f"Frames: {frames}")
-
-        fps = metadata.get("fps")
-        if fps is not None:
-            lines.append(f"FPS: {fps}")
-
-        action_shape = ds_info.get("features", {}).get("action", {}).get("shape")
-        if action_shape:
-            lines.append(f"Action dim: {action_shape[0]}")
-
-        state_shape = (
-            ds_info.get("features", {}).get("observation.state", {}).get("shape")
-        )
-        if state_shape:
-            lines.append(f"State dim: {state_shape[0]}")
-
-        features = ds_info.get("features", {})
-        cameras = [
-            k.replace("observation.images.", "")
-            for k in features
-            if k.startswith("observation.images.")
-        ]
-        if cameras:
-            lines.append(f"Cameras: {', '.join(cameras)}")
-
-        passed = data.get("passed")
-        status_text = "PASS" if passed else "FAIL" if passed is False else "N/A"
-        lines.append(f"Status: {status_text}")
-
-        self.ds_summary_label.configure(text="\n".join(lines))
+        self.ds_summary_label.configure(text=format_deep_dataset_summary(data))
 
     def _display_quick_summary(self, summary):
         """Update the Dataset Summary label from quick validation result."""
-        lines = []
-        lines.append(f"Episodes: {summary.get('episodes_total', '?')}")
-        lines.append(f"Frames: {summary.get('total_frames', '?')}")
-        lines.append(f"FPS: {summary.get('fps', '?')}")
-        lines.append(f"Action dim: {summary.get('action_dim', '?')}")
-        lines.append(f"State dim: {summary.get('state_dim', '?')}")
-        cameras = summary.get("cameras", [])
-        if cameras:
-            cam_names = ", ".join(c["key"] for c in cameras)
-            lines.append(f"Cameras: {cam_names}")
-        lines.append(f"Data: {'OK' if summary.get('data_folder') else 'MISSING'}")
-        lines.append(f"Status: {'PASS' if summary.get('passed') else 'FAIL'}")
-        self.ds_summary_label.configure(text="\n".join(lines))
+        self.ds_summary_label.configure(text=format_quick_dataset_summary(summary))
 
     def motion_quality_audit(self, expected_path=None):
         """Run the read-only dataset motion audit in a background thread."""
@@ -1993,9 +1918,8 @@ class TelerobotLauncher(ctk.CTk):
         self._finish_motion_audit_ui()
         start_marker = "__MOTION_AUDIT_JSON_START__"
         end_marker = "__MOTION_AUDIT_JSON_END__"
-        start = stdout_text.find(start_marker)
-        end = stdout_text.find(end_marker)
-        if returncode != 0 or start == -1 or end <= start:
+        report_text = extract_marked_text(stdout_text, start_marker, end_marker)
+        if returncode != 0 or report_text is None:
             self.deep_progress_label.configure(text="Motion Quality Audit: failed")
             tail = "\n".join(stdout_text.splitlines()[-20:])
             self._pending_quick_validation_summary = None
@@ -2006,9 +1930,7 @@ class TelerobotLauncher(ctk.CTk):
             self.update_ai_button_states()
             return
         try:
-            report = json.loads(
-                stdout_text[start + len(start_marker) : end].strip()
-            )
+            report = json.loads(report_text)
         except json.JSONDecodeError as error:
             self.deep_progress_label.configure(text="Motion Quality Audit: invalid report")
             self._pending_quick_validation_summary = None
@@ -2368,14 +2290,9 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         # Extract JSON from between markers
-        json_text = None
         start_marker = "__VALIDATION_JSON_START__"
         end_marker = "__VALIDATION_JSON_END__"
-        start_idx = stdout_text.find(start_marker)
-        end_idx = stdout_text.find(end_marker)
-
-        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-            json_text = stdout_text[start_idx + len(start_marker) : end_idx].strip()
+        json_text = extract_marked_text(stdout_text, start_marker, end_marker)
 
         if not json_text:
             self.log_ai("⚠️ Deep Validate: no JSON report found in output\n")

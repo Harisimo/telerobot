@@ -26,6 +26,7 @@ fake_tkinter.messagebox = types.SimpleNamespace()
 
 launcher_module = import_module("launcher")
 log_filters = import_module("log_filters")
+dataset_validation = import_module("dataset_validation")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
@@ -377,6 +378,35 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertNotIn("Review flags", summary)
         self.assertNotIn("Boundary-heavy episodes", summary)
         self.assertNotIn("Action/state-gap episodes", summary)
+
+    def test_dataset_validation_helpers_parse_and_format_without_launcher_state(self):
+        report = {"passed": True, "dataset_info": {"num_frames": 2}}
+        output = (
+            "before\n__VALIDATION_JSON_START__\n"
+            + json.dumps(report)
+            + "\n__VALIDATION_JSON_END__\nafter"
+        )
+
+        self.assertEqual(
+            dataset_validation.extract_marked_text(
+                output, "__VALIDATION_JSON_START__", "__VALIDATION_JSON_END__"
+            ),
+            json.dumps(report),
+        )
+        self.assertIsNone(
+            dataset_validation.extract_marked_text(
+                "incomplete __VALIDATION_JSON_START__",
+                "__VALIDATION_JSON_START__",
+                "__VALIDATION_JSON_END__",
+            )
+        )
+        self.assertEqual(
+            dataset_validation.format_quick_dataset_summary(
+                {"passed": True, "data_folder": True}
+            ),
+            "Episodes: ?\nFrames: ?\nFPS: ?\nAction dim: ?\nState dim: ?\n"
+            "Data: OK\nStatus: PASS",
+        )
 
     def test_trained_run_restores_its_associated_dataset(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

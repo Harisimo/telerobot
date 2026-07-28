@@ -1,0 +1,100 @@
+"""Pure parsing and presentation helpers for launcher dataset validation."""
+
+
+def extract_marked_text(text, start_marker, end_marker):
+    """Return stripped text between the first complete pair of markers."""
+    start = text.find(start_marker)
+    end = text.find(end_marker)
+    if start == -1 or end == -1 or end <= start:
+        return None
+    return text[start + len(start_marker) : end].strip()
+
+
+def summarize_dataset_validation(quick_summary, audit_report):
+    """Combine automatic metadata and motion checks into one result."""
+    cameras = quick_summary.get("cameras", [])
+    camera_names = ", ".join(camera.get("key", "?") for camera in cameras)
+    finite_failures = audit_report.get("finite_failures", 0)
+    passed = bool(quick_summary.get("passed")) and finite_failures == 0
+    lines = [
+        f"Dataset Validation & Audit: {'PASS' if passed else 'FAIL'}",
+        f"   Episodes: {quick_summary.get('episodes_total', '?')}",
+        f"   Frames: {quick_summary.get('total_frames', '?')}",
+        f"   FPS: {quick_summary.get('fps', '?')}",
+        (
+            f"   Action / state dimensions: {quick_summary.get('action_dim', '?')} / "
+            f"{quick_summary.get('state_dim', '?')}"
+        ),
+        f"   Cameras: {camera_names or 'none'}",
+        f"   Finite failures: {finite_failures}",
+    ]
+    start_pose = audit_report.get("inference_start_pose") or {}
+    names = start_pose.get("joint_names") or []
+    target = start_pose.get("target") or []
+    if len(names) == len(target) == 6:
+        pose = ", ".join(
+            f"{name.replace('.pos', '')}={float(value):.2f}"
+            for name, value in zip(names, target)
+        )
+        lines.append(f"   Dataset-Derived Starting Pose: {pose}")
+    return "\n".join(lines) + "\n"
+
+
+def format_deep_dataset_summary(data):
+    """Format the Dataset Summary label from a native deep-validation report."""
+    lines = []
+    ds_info = data.get("dataset_info", {})
+    metadata = ds_info.get("info", {})
+
+    episodes = ds_info.get("num_episodes")
+    if episodes is not None:
+        lines.append(f"Episodes: {episodes}")
+
+    frames = ds_info.get("num_frames")
+    if frames is not None:
+        lines.append(f"Frames: {frames}")
+
+    fps = metadata.get("fps")
+    if fps is not None:
+        lines.append(f"FPS: {fps}")
+
+    action_shape = ds_info.get("features", {}).get("action", {}).get("shape")
+    if action_shape:
+        lines.append(f"Action dim: {action_shape[0]}")
+
+    state_shape = (
+        ds_info.get("features", {}).get("observation.state", {}).get("shape")
+    )
+    if state_shape:
+        lines.append(f"State dim: {state_shape[0]}")
+
+    features = ds_info.get("features", {})
+    cameras = [
+        key.replace("observation.images.", "")
+        for key in features
+        if key.startswith("observation.images.")
+    ]
+    if cameras:
+        lines.append(f"Cameras: {', '.join(cameras)}")
+
+    passed = data.get("passed")
+    status_text = "PASS" if passed else "FAIL" if passed is False else "N/A"
+    lines.append(f"Status: {status_text}")
+    return "\n".join(lines)
+
+
+def format_quick_dataset_summary(summary):
+    """Format the Dataset Summary label from a quick validation result."""
+    lines = []
+    lines.append(f"Episodes: {summary.get('episodes_total', '?')}")
+    lines.append(f"Frames: {summary.get('total_frames', '?')}")
+    lines.append(f"FPS: {summary.get('fps', '?')}")
+    lines.append(f"Action dim: {summary.get('action_dim', '?')}")
+    lines.append(f"State dim: {summary.get('state_dim', '?')}")
+    cameras = summary.get("cameras", [])
+    if cameras:
+        cam_names = ", ".join(camera["key"] for camera in cameras)
+        lines.append(f"Cameras: {cam_names}")
+    lines.append(f"Data: {'OK' if summary.get('data_folder') else 'MISSING'}")
+    lines.append(f"Status: {'PASS' if summary.get('passed') else 'FAIL'}")
+    return "\n".join(lines)

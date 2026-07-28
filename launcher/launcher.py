@@ -101,6 +101,8 @@ GRIPPER_JOINT_ORDER = (
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_JPEG_QUALITY = 50
 WINDOWS_CAMERA_CAPTURE_FPS = 60
+CAMERA_RESOLUTION_PRESETS = ("640x480", "960x720", "1280x960")
+CAMERA_FPS_PRESETS = ("15", "20", "30", "60")
 
 
 def windows_camera_source_ready(info, required_fps=30):
@@ -437,9 +439,23 @@ class TelerobotLauncher(ctk.CTk):
         save_launcher_config(self, CONFIG_PATH)
 
     def get_bridge_ui_settings(self):
-        """Return the fixed camera recording profile."""
-        width_text, height_text = DEFAULT_BRIDGE_RESOLUTION.split("x", 1)
-        return int(width_text), int(height_text), 30, BRIDGE_JPEG_QUALITY
+        """Return the selected next-launch camera profile, failing closed safely."""
+        resolution = (
+            self.camera_resolution_var.get()
+            if getattr(self, "camera_resolution_var", None) is not None
+            else DEFAULT_BRIDGE_RESOLUTION
+        )
+        fps_text = (
+            self.camera_fps_var.get()
+            if getattr(self, "camera_fps_var", None) is not None
+            else "30"
+        )
+        if resolution not in CAMERA_RESOLUTION_PRESETS:
+            resolution = DEFAULT_BRIDGE_RESOLUTION
+        if str(fps_text) not in CAMERA_FPS_PRESETS:
+            fps_text = "30"
+        width_text, height_text = resolution.split("x", 1)
+        return int(width_text), int(height_text), int(fps_text), BRIDGE_JPEG_QUALITY
 
     def update_bridge_controls_visibility(self):
         """Keep the Windows launcher on its single native camera backend."""
@@ -484,8 +500,26 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(
             bridge_row_frame,
-            text="Windows Native Cameras: 640x480 @ 30 FPS",
+            text="Windows Native Cameras:",
         ).pack(side="left", padx=(0, 18))
+
+        self.camera_resolution_var = ctk.StringVar(value=DEFAULT_BRIDGE_RESOLUTION)
+        ctk.CTkOptionMenu(
+            bridge_row_frame,
+            variable=self.camera_resolution_var,
+            values=list(CAMERA_RESOLUTION_PRESETS),
+            width=110,
+        ).pack(side="left", padx=(0, 6))
+        self.camera_fps_var = ctk.StringVar(value="30")
+        ctk.CTkOptionMenu(
+            bridge_row_frame,
+            variable=self.camera_fps_var,
+            values=list(CAMERA_FPS_PRESETS),
+            width=75,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            bridge_row_frame, text="FPS (applies next server launch)"
+        ).pack(side="left")
 
         self.update_bridge_controls_visibility()
 
@@ -5313,7 +5347,7 @@ class TelerobotLauncher(ctk.CTk):
             bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
             if not urls:
                 self.abort_launch(
-                    "❌ Windows-native cameras did not sustain 30 FPS. Server launch aborted."
+                    f"❌ Windows-native cameras did not sustain {bridge_fps} FPS. Server launch aborted."
                 )
                 return False
 

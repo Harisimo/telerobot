@@ -838,6 +838,17 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual(launcher_module.DEFAULT_BRIDGE_RESOLUTION, "640x480")
         self.assertEqual(launcher_module.WINDOWS_CAMERA_CAPTURE_FPS, 60)
 
+    def test_bridge_uses_selected_preset_profile_and_rejects_invalid_values(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.camera_resolution_var = SimpleNamespace(get=lambda: "1280x960")
+        app.camera_fps_var = SimpleNamespace(get=lambda: "60")
+
+        self.assertEqual(app.get_bridge_ui_settings(), (1280, 960, 60, 50))
+
+        app.camera_resolution_var = SimpleNamespace(get=lambda: "1920x1080")
+        app.camera_fps_var = SimpleNamespace(get=lambda: "29.97")
+        self.assertEqual(app.get_bridge_ui_settings(), (640, 480, 30, 50))
+
     def test_choose_dataset_starts_quick_validation_automatically(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.datasets_root = PROJECT_ROOT / "datasets"

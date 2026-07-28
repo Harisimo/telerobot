@@ -63,6 +63,13 @@ from training_runtime import (
     parse_resume_inspector_result,
     parse_training_progress_line,
 )
+from policy_runtime import (
+    build_dataset_pose_helper_argv,
+    evaluate_offline_compatibility,
+    is_policy_rollout_progress_line,
+    parse_dataset_pose_output,
+    policy_rollout_final_status,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -2858,27 +2865,11 @@ class TelerobotLauncher(ctk.CTk):
                 / "_request_dataset_pose.py"
             )
         )
-        argv = [
-            "wsl.exe",
-            "/home/pavlo/telerobot-venv-0.6/bin/python",
-            "-u",
-            script,
-            "--target-json",
-            json.dumps(target, allow_nan=False, separators=(",", ":")),
-            "--dataset-digest",
-            digest,
-        ]
-        if preview:
-            argv.append("--preview")
-        return argv
+        return build_dataset_pose_helper_argv(script, target, digest, preview=preview)
 
     @staticmethod
     def _parse_dataset_pose_output(output):
-        start = output.find("__DATASET_POSE_JSON_START__")
-        end = output.find("__DATASET_POSE_JSON_END__")
-        if start == -1 or end == -1:
-            raise RuntimeError("Dataset-pose helper returned no structured result")
-        return json.loads(output[start + len("__DATASET_POSE_JSON_START__") : end])
+        return parse_dataset_pose_output(output)
 
     def _confirm_dataset_pose_notice(self, source):
         """Show each session's automatic/manual movement notice only as needed."""
@@ -3385,28 +3376,14 @@ class TelerobotLauncher(ctk.CTk):
                     if not line:
                         break
                     stripped = line.strip()
-                    if re.fullmatch(
-                        r"Policy Rollout: \d+ actions sent", stripped
-                    ):
+                    if is_policy_rollout_progress_line(stripped):
                         self._update_policy_progress_display(stripped)
                     else:
                         self.after(0, lambda text=line: self.log_ai(text))
             returncode = proc.wait()
             with self._ai_process_lock:
                 requested = self._policy_stop_requested
-            status = (
-                (
-                    "Policy Rollout: stopped by user.\n"
-                    "  Robot left at its current pose; clear the gripper before "
-                    "starting another movement."
-                )
-                if requested
-                else (
-                    "Policy Rollout: stopped."
-                    if returncode == 0
-                    else f"Policy Rollout: failed (exit {returncode})."
-                )
-            )
+            status = policy_rollout_final_status(returncode, requested)
             self._finalize_policy_progress(status)
         except Exception as exc:
             self._policy_progress_active = False
@@ -3616,16 +3593,6 @@ class TelerobotLauncher(ctk.CTk):
         except Exception:
             return False, "Failed to read checkpoint config", None
 
-        # Checkpoint requirements
-        ckpt_cameras = set(
-            k.replace("observation.images.", "")
-            for k in config.get("input_features", {})
-            if k.startswith("observation.images.")
-        )
-        output_feats = config.get("output_features", {})
-        action_shape = output_feats.get("action", {}).get("shape", [])
-        ckpt_action_dim = action_shape[0] if action_shape else None
-
         # Dataset metadata (from quick validation or info.json)
         ds_path = self.dataset_path_var.get()
         if not ds_path or getattr(self, "_dataset_validation_state", "") != "valid":
@@ -3641,51 +3608,7 @@ class TelerobotLauncher(ctk.CTk):
         except Exception:
             return False, "Failed to parse dataset info.json", None
 
-        ds_features = ds_info.get("features", {})
-        ds_cameras = set(
-            k.replace("observation.images.", "")
-            for k in ds_features
-            if k.startswith("observation.images.")
-        )
-        ds_action_shape = ds_features.get("action", {}).get("shape", [])
-        ds_state_shape = ds_features.get("observation.state", {}).get("shape", [])
-
-        # Check action dim
-        ds_action_dim = ds_action_shape[0] if ds_action_shape else None
-        if (
-            ckpt_action_dim is not None
-            and ds_action_dim is not None
-            and ckpt_action_dim != ds_action_dim
-        ):
-            return (
-                False,
-                f"Action dim mismatch: checkpoint {ckpt_action_dim} vs dataset {ds_action_dim}",
-                None,
-            )
-
-        # Check cameras
-        if ckpt_cameras == ds_cameras:
-            return True, "Compatible", None
-
-        # Try known mapping: right_wrist -> wrist
-        known_map = {"right_wrist": "wrist"}
-        mapped_ckpt = set(known_map.get(c, c) for c in ckpt_cameras)
-        if mapped_ckpt == ds_cameras:
-            return (
-                True,
-                f"Compatible with camera mapping: right_wrist -> wrist",
-                known_map,
-            )
-
-        # Mismatch
-        missing = ckpt_cameras - ds_cameras
-        extra = ds_cameras - ckpt_cameras
-        parts = []
-        if missing:
-            parts.append(f"checkpoint needs {missing}")
-        if extra:
-            parts.append(f"dataset has extra {extra}")
-        return False, "Camera mismatch: " + ", ".join(parts), None
+        return evaluate_offline_compatibility(config, ds_info)
 
 
 

@@ -29,6 +29,7 @@ log_filters = import_module("log_filters")
 dataset_validation = import_module("dataset_validation")
 training_runs = import_module("training_runs")
 training_runtime = import_module("training_runtime")
+policy_runtime = import_module("policy_runtime")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
@@ -353,6 +354,49 @@ class LauncherUsabilityTests(unittest.TestCase):
             "Policy Rollout: 30 actions sent"
         )
         app.log_ai.assert_called_once_with("Policy detail\n")
+
+    def test_policy_runtime_helpers_preserve_pose_and_rollout_formats(self):
+        argv = policy_runtime.build_dataset_pose_helper_argv(
+            "/project/scripts/_request_dataset_pose.py",
+            [1, 2, 3, 4, 5, 6],
+            "a" * 64,
+            preview=True,
+        )
+        self.assertEqual(argv[-1], "--preview")
+        self.assertIn("[1,2,3,4,5,6]", argv)
+        self.assertEqual(
+            policy_runtime.parse_dataset_pose_output(
+                "noise __DATASET_POSE_JSON_START__{\"ok\":true}"
+                "__DATASET_POSE_JSON_END__"
+            ),
+            {"ok": True},
+        )
+        self.assertTrue(
+            policy_runtime.is_policy_rollout_progress_line(
+                "Policy Rollout: 30 actions sent"
+            )
+        )
+        self.assertEqual(
+            policy_runtime.policy_rollout_final_status(1, False),
+            "Policy Rollout: failed (exit 1).",
+        )
+
+    def test_policy_runtime_compatibility_maps_right_wrist(self):
+        compatible, reason, camera_map = policy_runtime.evaluate_offline_compatibility(
+            {
+                "input_features": {"observation.images.right_wrist": {}},
+                "output_features": {"action": {"shape": [6]}},
+            },
+            {
+                "features": {
+                    "observation.images.wrist": {},
+                    "action": {"shape": [6]},
+                }
+            },
+        )
+        self.assertTrue(compatible)
+        self.assertEqual(reason, "Compatible with camera mapping: right_wrist -> wrist")
+        self.assertEqual(camera_map, {"right_wrist": "wrist"})
 
     def test_combined_dataset_validation_has_one_result_header(self):
         quick = {

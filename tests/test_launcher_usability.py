@@ -27,6 +27,7 @@ fake_tkinter.messagebox = types.SimpleNamespace()
 launcher_module = import_module("launcher")
 log_filters = import_module("log_filters")
 dataset_validation = import_module("dataset_validation")
+training_runs = import_module("training_runs")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
@@ -460,6 +461,36 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0][1], "/train/run_a/checkpoints/005000")
         self.assertIn("ACT", runs[0][0])
+
+    def test_training_run_helpers_normalize_and_sort_registry_entries(self):
+        links = {
+            r"C:\runs\older\checkpoints\000200": {
+                "dataset_path": r"C:\datasets\selected",
+                "policy": "act",
+                "step": 200,
+            },
+            "/runs/newer/checkpoints/000500/": {
+                "dataset_path": "c:/datasets/selected/",
+                "policy": "diffusion",
+                "step": 500,
+            },
+            "/runs/other/checkpoints/000600": {"dataset_path": "C:/datasets/other"},
+            "/runs/invalid/checkpoints/000700": "not metadata",
+        }
+
+        runs = training_runs.training_runs_for_dataset(links, "C:/DATASETS/selected")
+
+        self.assertEqual(
+            [checkpoint for _label, checkpoint, _step in runs],
+            [
+                "/runs/newer/checkpoints/000500",
+                "C:/runs/older/checkpoints/000200",
+            ],
+        )
+        self.assertEqual(
+            training_runs.completed_checkpoint_candidate("/runs/newer/", 500),
+            "/runs/newer/checkpoints/000500",
+        )
 
     def test_camera_roles_are_persisted_by_device_identity(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

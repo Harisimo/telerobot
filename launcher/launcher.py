@@ -51,6 +51,13 @@ from dataset_validation import (
     format_quick_dataset_summary,
     summarize_dataset_validation,
 )
+from training_runs import (
+    completed_checkpoint_candidate,
+    load_training_run_links,
+    local_path_key,
+    normalize_checkpoint_path,
+    training_runs_for_dataset,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -4336,7 +4343,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _resolve_completed_training_checkpoint(self, output_dir, completed_step):
         """Find a concrete valid WSL checkpoint for a completed training run."""
-        concrete = f"{output_dir.rstrip('/')}/checkpoints/{int(completed_step):06d}"
+        concrete = completed_checkpoint_candidate(output_dir, completed_step)
         if self._checkpoint_files_exist(concrete):
             return concrete
 
@@ -4358,42 +4365,15 @@ class TelerobotLauncher(ctk.CTk):
         return None
 
     def _load_training_run_links(self):
-        try:
-            data = json.loads(TRAINING_RUN_LINKS_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            return {}
+        return load_training_run_links(TRAINING_RUN_LINKS_PATH)
 
     @staticmethod
     def _local_path_key(path):
-        return str(path or "").replace("\\", "/").rstrip("/").casefold()
+        return local_path_key(path)
 
     def _trained_runs_for_dataset(self, dataset_path):
         """Return registered checkpoints associated with one local dataset."""
-        dataset_key = self._local_path_key(dataset_path)
-        if not dataset_key:
-            return []
-        matches = []
-        for checkpoint, metadata in self._load_training_run_links().items():
-            if not isinstance(metadata, dict):
-                continue
-            if self._local_path_key(metadata.get("dataset_path")) != dataset_key:
-                continue
-            checkpoint = str(checkpoint).replace("\\", "/").rstrip("/")
-            parts = checkpoint.split("/")
-            checkpoint_name = parts[-1]
-            if len(parts) >= 3 and parts[-2] == "checkpoints":
-                run_name = parts[-3]
-            else:
-                run_name = parts[-2] if len(parts) >= 2 else "run"
-            policy = str(metadata.get("policy") or "").upper()
-            step = metadata.get("step")
-            details = [value for value in (policy, f"step {step}" if step else "") if value]
-            label = f"{run_name} / {checkpoint_name}"
-            if details:
-                label += f" — {', '.join(details)}"
-            matches.append((label, checkpoint, int(step or 0)))
-        return sorted(matches, key=lambda item: (item[2], item[0]), reverse=True)
+        return training_runs_for_dataset(self._load_training_run_links(), dataset_path)
 
     def _refresh_trained_run_choices(self):
         menu = getattr(self, "trained_run_menu", None)
@@ -4441,7 +4421,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _remember_training_run(self, checkpoint_path, dataset_path, **metadata):
         """Persist the local dataset associated with one trained checkpoint."""
-        key = str(checkpoint_path).replace("\\", "/").rstrip("/")
+        key = normalize_checkpoint_path(checkpoint_path)
         if not key or not dataset_path:
             return
         with self._ai_process_lock:
@@ -4461,7 +4441,7 @@ class TelerobotLauncher(ctk.CTk):
     def _restore_dataset_for_checkpoint(self, checkpoint_path):
         if not hasattr(self, "dataset_path_var"):
             return False
-        key = str(checkpoint_path).replace("\\", "/").rstrip("/")
+        key = normalize_checkpoint_path(checkpoint_path)
         links = self._load_training_run_links()
         linked = links.get(key, {})
         if not linked and key.endswith("/last"):
@@ -4473,7 +4453,7 @@ class TelerobotLauncher(ctk.CTk):
                     timeout=10,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 ).stdout.strip()
-                linked = links.get(resolved.replace("\\", "/").rstrip("/"), {})
+                linked = links.get(normalize_checkpoint_path(resolved), {})
             except Exception:
                 linked = {}
         dataset_path = linked.get("dataset_path")
@@ -4496,7 +4476,7 @@ class TelerobotLauncher(ctk.CTk):
         compatible, _reason, _camera_map = self._check_offline_compatibility()
         if not compatible:
             return False
-        checkpoint = self._to_wsl_path(checkpoint).replace("\\", "/").rstrip("/")
+        checkpoint = normalize_checkpoint_path(self._to_wsl_path(checkpoint))
         if checkpoint.endswith("/pretrained_model"):
             checkpoint = checkpoint.rsplit("/", 1)[0]
         self._remember_training_run(

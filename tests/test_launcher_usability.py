@@ -699,6 +699,14 @@ class LauncherUsabilityTests(unittest.TestCase):
         )
         run.assert_not_called()
 
+    def test_launcher_uses_shared_windows_path_conversion(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+
+        self.assertEqual(
+            app._to_wsl_path(r"D:\robot data\run"),
+            "/mnt/d/robot data/run",
+        )
+
     def test_completed_training_prefers_concrete_step_checkpoint(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._checkpoint_files_exist = Mock(return_value=True)

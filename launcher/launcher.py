@@ -26,6 +26,7 @@ from usb import (
     release_usbipd_devices_to_windows,
 )
 from log_filters import should_hide_log_line
+from path_utils import to_wsl_path
 from camera_candidates import (
     clean_camera_friendly_name,
     build_windows_camera_candidates,
@@ -4662,28 +4663,8 @@ class TelerobotLauncher(ctk.CTk):
         self._refresh_trained_run_choices()
 
     def _to_wsl_path(self, path):
-        """Convert a Windows path to a WSL path.
-        Handles C:\\... -> /mnt/c/..., \\wsl.localhost\\... -> /home/..."""
-        if not path:
-            return path
-        if path.startswith("/") and not path.startswith("//"):
-            return path  # Already a WSL path
-        # Parse WSL UNC paths directly. Passing them back through wslpath can
-        # strip their separators and produce a bogus /mnt/c/... path.
-        normalized = str(path).replace("\\", "/")
-        unc_match = re.match(
-            r"^//(?:wsl\.localhost|wsl\$)/[^/]+(?P<linux_path>/.*)$",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-        if unc_match:
-            return unc_match.group("linux_path")
-        # Standard Windows path: C:\\... -> /mnt/c/...
-        wsl = normalized
-        if ":" in wsl:
-            drive = wsl[0].lower()
-            return f"/mnt/{drive}{wsl[2:]}"
-        return path
+        """Convert Windows and WSL UNC paths to Linux paths."""
+        return to_wsl_path(path)
 
     def log_to_terminal(self, text):
         if not getattr(self, "terminal", None):
@@ -5798,12 +5779,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def wsl_project_path(self):
         """Return ROOT_DIR as a WSL /mnt/... path."""
-        return (
-            str(ROOT_DIR)
-            .replace("\\", "/")
-            .replace("C:", "/mnt/c")
-            .replace("c:", "/mnt/c")
-        )
+        return self._to_wsl_path(ROOT_DIR)
 
     def calibration_missing(self):
         """Return True when no usable LeRobot calibration JSON file exists."""
@@ -6005,7 +5981,7 @@ class TelerobotLauncher(ctk.CTk):
         try:
             desktop_win = Path.home() / "Desktop"
             export_win = desktop_win / "telerobot_calibration_backup"
-            export_wsl = self.windows_path_to_wsl_path(export_win)
+            export_wsl = self._to_wsl_path(export_win)
 
             cmd = (
                 f"rm -rf '{export_wsl}' && "
@@ -6142,13 +6118,7 @@ class TelerobotLauncher(ctk.CTk):
             )
             return
 
-        def to_wsl_path(win_path):
-            p = str(Path(win_path).resolve()).replace("\\", "/")
-            if len(p) >= 2 and p[1] == ":":
-                return "/mnt/" + p[0].lower() + p[2:]
-            return p
-
-        source_wsl = to_wsl_path(source_path)
+        source_wsl = self._to_wsl_path(source_path)
         self.log_to_terminal(f"Calibration import source mode: {mode}\n")
         self.log_to_terminal(f"Calibration import source: {source_path}\n")
         self.log_to_terminal(f"Calibration import WSL source: {source_wsl}\n")

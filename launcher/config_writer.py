@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from path_utils import to_wsl_path
 
 
 def recording_dataset_dirname(repo_id):
@@ -46,14 +47,10 @@ def next_available_recording_name(config_path, repo_id, dataset_name):
 def windows_path_to_wsl(path):
     """Convert an absolute Windows path to the corresponding WSL mount path."""
     resolved = Path(path).resolve()
-    resolved_posix = resolved.as_posix()
-    if re.match(r"^/mnt/[A-Za-z]/", resolved_posix):
-        return resolved_posix
-    drive = resolved.drive.rstrip(":").lower()
-    if not drive:
+    converted = to_wsl_path(resolved)
+    if not str(converted).startswith("/mnt/"):
         raise ValueError(f"Recording path must be on a Windows drive: {resolved}")
-    relative = resolved_posix.split(":", 1)[1].lstrip("/")
-    return f"/mnt/{drive}/{relative}"
+    return converted
 
 
 def camera_config_index(cam):

@@ -31,6 +31,8 @@ training_runs = import_module("training_runs")
 training_runtime = import_module("training_runtime")
 policy_runtime = import_module("policy_runtime")
 process_runtime = import_module("process_runtime")
+camera_candidates = import_module("camera_candidates")
+usb = import_module("usb")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
@@ -416,6 +418,12 @@ class LauncherUsabilityTests(unittest.TestCase):
             ],
         )
         self.assertIsNone(process_runtime.wsl_termination_argv("unknown"))
+
+    def test_camera_usb_identity_helpers_preserve_launcher_wrapper_behavior(self):
+        camera = {"vidpid": " 1234:ABCD ", "usb_name": " Wrist ", "busid": " 6-1 "}
+        self.assertEqual(camera_candidates.camera_role_key(camera), "1234:abcd|wrist|6-1")
+        self.assertTrue(usb.is_usbipd_busid("6-1"))
+        self.assertFalse(usb.is_usbipd_busid("{device-guid}"))
 
     def test_combined_dataset_validation_has_one_result_header(self):
         quick = {

@@ -23,11 +23,13 @@ from usb import (
     attach_usbipd_device_to_wsl,
     find_wsl_serial_port,
     release_usbipd_devices_to_windows,
+    is_usbipd_busid,
 )
 from log_filters import should_hide_log_line
 from path_utils import to_wsl_path
 from camera_candidates import (
     clean_camera_friendly_name,
+    camera_role_key,
     build_windows_camera_candidates,
 )
 from config_writer import (
@@ -372,9 +374,7 @@ class TelerobotLauncher(ctk.CTk):
         usbipd list may also contain persisted device GUIDs. Those are not valid
         for --busid attach and must be ignored.
         """
-        return (
-            isinstance(value, str) and re.match(r"^\d+-\d+$", value.strip()) is not None
-        )
+        return is_usbipd_busid(value)
 
     def abort_launch(self, message):
         """Abort server launch cleanly and restore launcher buttons."""
@@ -4690,13 +4690,7 @@ class TelerobotLauncher(ctk.CTk):
 
     @staticmethod
     def _camera_role_key(camera):
-        return "|".join(
-            [
-                str(camera.get("vidpid", "")).strip().lower(),
-                str(camera.get("usb_name", "")).strip().lower(),
-                str(camera.get("busid", "")).strip().lower(),
-            ]
-        )
+        return camera_role_key(camera)
 
     def _load_camera_roles(self):
         try:

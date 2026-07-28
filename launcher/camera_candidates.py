@@ -1,6 +1,17 @@
 import re
 
 
+def camera_role_key(camera):
+    """Return the stable persisted-role key for a Windows camera candidate."""
+    return "|".join(
+        [
+            str(camera.get("vidpid", "")).strip().lower(),
+            str(camera.get("usb_name", "")).strip().lower(),
+            str(camera.get("busid", "")).strip().lower(),
+        ]
+    )
+
+
 def clean_camera_friendly_name(name):
     """Clean duplicated/cluttered camera names from usbipd/V4L2 output."""
     name = str(name or "").strip()

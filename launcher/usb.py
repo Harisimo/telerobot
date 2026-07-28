@@ -1,5 +1,11 @@
+import re
 import subprocess
 import time
+
+
+def is_usbipd_busid(value):
+    """Return True only for attachable usbipd BUSIDs such as ``1-4``."""
+    return isinstance(value, str) and re.match(r"^\d+-\d+$", value.strip()) is not None
 
 
 def ensure_usbipd_buses_shared(app, buses, label):

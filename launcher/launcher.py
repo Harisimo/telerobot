@@ -492,117 +492,9 @@ class TelerobotLauncher(ctk.CTk):
         save_launcher_config(self, CONFIG_PATH)
 
     def get_bridge_ui_settings(self):
-        resolution_text = (
-            self.camera_bridge_resolution_var.get()
-            if hasattr(self, "camera_bridge_resolution_var")
-            else DEFAULT_BRIDGE_RESOLUTION
-        )
-        try:
-            width_text, height_text = resolution_text.lower().split("x", 1)
-            bridge_width = int(width_text)
-            bridge_height = int(height_text)
-        except Exception:
-            bridge_width = 640
-            bridge_height = 480
-
-        fps_text = (
-            self.camera_bridge_fps_var.get()
-            if hasattr(self, "camera_bridge_fps_var")
-            else "30"
-        )
-        try:
-            bridge_fps = int(fps_text)
-        except Exception:
-            bridge_fps = 30
-        bridge_fps = max(1, min(60, bridge_fps))
-
-        bridge_quality = BRIDGE_JPEG_QUALITY
-        latency_overlay = False
-
-        return bridge_width, bridge_height, bridge_fps, bridge_quality, latency_overlay
-
-    def apply_bridge_settings_live(self):
-        import json
-        import urllib.parse
-        import urllib.request
-
-        processes = getattr(self, "camera_bridge_processes", {})
-        tokens = getattr(self, "camera_bridge_tokens", {})
-        ports = getattr(self, "camera_bridge_ports", {})
-
-        if not processes:
-            self.log_to_terminal(
-                "Bridge settings will apply on next launch. Bridge is not currently running.\n"
-            )
-            return
-
-        bridge_width, bridge_height, bridge_fps, bridge_quality, latency_overlay = (
-            self.get_bridge_ui_settings()
-        )
-
-        any_applied = False
-        for role, proc in list(processes.items()):
-            if proc is None or proc.poll() is not None:
-                continue
-            token = tokens.get(role)
-            port = ports.get(role)
-            if not token or not port:
-                continue
-
-            params = urllib.parse.urlencode(
-                {
-                    "token": token,
-                    "width": bridge_width,
-                    "height": bridge_height,
-                    "fps": bridge_fps,
-                    "jpeg_quality": bridge_quality,
-                    "backend": "msmf",
-                    "latency_overlay": "1" if latency_overlay else "0",
-                }
-            )
-            url = f"http://127.0.0.1:{port}/set?{params}"
-
-            for attempt in range(1, 3):
-                try:
-                    with urllib.request.urlopen(url, timeout=3.0) as response:
-                        body = response.read().decode("utf-8", "replace")
-                    info = json.loads(body)
-
-                    if not info.get("ok"):
-                        self.log_to_terminal(
-                            f"  Bridge settings update failed for '{role}': {info}\n"
-                        )
-                        break
-
-                    any_applied = True
-                    break
-                except Exception as e:
-                    if attempt < 2:
-                        time.sleep(0.5)
-                    else:
-                        self.log_to_terminal(
-                            f"  Bridge settings update failed for '{role}' after 2 attempts: {type(e).__name__}: {e}\n"
-                        )
-
-        if any_applied:
-            self.camera_bridge_last_width = bridge_width
-            self.camera_bridge_last_height = bridge_height
-            self.camera_bridge_last_fps = bridge_fps
-            self.camera_bridge_last_quality = bridge_quality
-
-            for cam in getattr(self, "detected_cameras", []) or []:
-                if cam.get("usb_name") == "Windows Native Camera Service":
-                    cam["width"] = bridge_width
-                    cam["height"] = bridge_height
-                    cam["fps"] = bridge_fps
-
-            self.save_config()
-            self.log_to_terminal(
-                f"✨ Bridge settings applied live: {bridge_width}x{bridge_height}@{bridge_fps}, JPEG {bridge_quality}.\n"
-            )
-            self.log_to_terminal(
-                "   If dataset recording is active, these changes may cause frame shape mismatches. Restart recording if needed.\n"
-            )
+        """Return the fixed camera recording profile."""
+        width_text, height_text = DEFAULT_BRIDGE_RESOLUTION.split("x", 1)
+        return int(width_text), int(height_text), 30, BRIDGE_JPEG_QUALITY
 
     def update_bridge_controls_visibility(self):
         """Keep the Windows launcher on its single native camera backend."""
@@ -650,13 +542,6 @@ class TelerobotLauncher(ctk.CTk):
             text="Windows Native Cameras: 640x480 @ 30 FPS",
         ).pack(side="left", padx=(0, 18))
 
-        # Hidden bridge camera index default. Role is assigned through the normal camera role popup.
-        self.camera_bridge_index_var = ctk.StringVar(value="0")
-
-        self.camera_bridge_resolution_var = ctk.StringVar(
-            value=DEFAULT_BRIDGE_RESOLUTION
-        )
-        self.camera_bridge_fps_var = ctk.StringVar(value="30")
         self.update_bridge_controls_visibility()
 
         # Control precision collapsible panel.
@@ -5003,7 +4888,7 @@ class TelerobotLauncher(ctk.CTk):
                 break
 
             name = camera_names[len(cameras)]
-            selected_width, selected_height, selected_camera_fps, _quality, _overlay = (
+            selected_width, selected_height, selected_camera_fps, _quality = (
                 self.get_bridge_ui_settings()
             )
 
@@ -5576,7 +5461,7 @@ class TelerobotLauncher(ctk.CTk):
         self.stop_camera_bridge()
 
         bridge_script = LAUNCHER_DIR / "camera_bridge_windows.py"
-        bridge_width, bridge_height, bridge_fps, bridge_quality, latency_overlay = (
+        bridge_width, bridge_height, bridge_fps, bridge_quality = (
             self.get_bridge_ui_settings()
         )
 
@@ -5628,9 +5513,6 @@ class TelerobotLauncher(ctk.CTk):
                 "--backend",
                 "msmf",
             ]
-            if latency_overlay:
-                cmd.append("--latency-overlay")
-
             try:
                 proc = subprocess.Popen(
                     cmd,

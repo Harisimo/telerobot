@@ -42,7 +42,6 @@ def recording_app(repo_id, dataset_name="telerobot_data"):
 class RecordingConfigTests(unittest.TestCase):
     def test_camera_fps_does_not_change_robot_control_rate(self):
         app = recording_app("my_org/telerobot_data")
-        app.camera_bridge_fps_var = Var("20")
 
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"

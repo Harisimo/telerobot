@@ -58,7 +58,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         )
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.log_to_terminal = Mock()
-        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50, False))
+        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
 
         with patch.object(
             launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
@@ -601,10 +601,10 @@ class LauncherUsabilityTests(unittest.TestCase):
     def test_bridge_defaults_to_telerobot_480p_resolution(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
 
-        width, height, fps, quality, overlay = app.get_bridge_ui_settings()
+        width, height, fps, quality = app.get_bridge_ui_settings()
 
         self.assertEqual((width, height), (640, 480))
-        self.assertEqual((fps, quality, overlay), (30, 50, False))
+        self.assertEqual((fps, quality), (30, 50))
         self.assertEqual(launcher_module.DEFAULT_BRIDGE_RESOLUTION, "640x480")
         self.assertEqual(launcher_module.WINDOWS_CAMERA_CAPTURE_FPS, 60)
 

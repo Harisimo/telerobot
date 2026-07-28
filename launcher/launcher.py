@@ -14,7 +14,6 @@ import hashlib
 import hmac
 import math
 import secrets
-import shlex
 import uuid
 from pathlib import Path
 from tkinter import filedialog
@@ -57,6 +56,12 @@ from training_runs import (
     local_path_key,
     normalize_checkpoint_path,
     training_runs_for_dataset,
+)
+from training_runtime import (
+    build_resume_inspector_command,
+    build_training_wsl_command,
+    parse_resume_inspector_result,
+    parse_training_progress_line,
 )
 
 # Paths
@@ -3834,16 +3839,9 @@ class TelerobotLauncher(ctk.CTk):
     def _inspect_training_resume_checkpoint(self, checkpoint, prepare=False):
         """Run the no-hardware checkpoint resume inspector in WSL."""
         project_wsl = self._to_wsl_path(str(ROOT_DIR))
-        script_path = f"{project_wsl}/scripts/prepare_training_resume.py"
-        command = [
-            "wsl.exe",
-            f"{WSL_VENV_PATH}/bin/python",
-            script_path,
-            "--checkpoint",
-            checkpoint,
-        ]
-        if prepare:
-            command.append("--prepare")
+        command = build_resume_inspector_command(
+            project_wsl, WSL_VENV_PATH, checkpoint, prepare=prepare
+        )
         result = subprocess.run(
             command,
             capture_output=True,
@@ -3855,15 +3853,9 @@ class TelerobotLauncher(ctk.CTk):
                 subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             ),
         )
-        lines = [line for line in result.stdout.splitlines() if line.strip()]
-        try:
-            report = json.loads(lines[-1]) if lines else {}
-        except json.JSONDecodeError:
-            report = {}
-        if result.returncode != 0 or not report.get("resumable"):
-            detail = report.get("error") or result.stderr.strip() or "unknown error"
-            raise ValueError(f"Selected checkpoint cannot resume: {detail}")
-        return report
+        return parse_resume_inspector_result(
+            result.returncode, result.stdout, result.stderr
+        )
 
     def start_training(self):
         if getattr(self, "_dataset_validation_state", "not_validated") != "valid":
@@ -4022,18 +4014,9 @@ class TelerobotLauncher(ctk.CTk):
                 steps,
                 resume_config_path=resume_config_path,
             )
-            quoted_arguments = " ".join(
-                shlex.quote(argument) for argument in train_arguments
+            cmd = build_training_wsl_command(
+                project_wsl, train_bin, train_arguments, log_dir, log_path
             )
-            cmd = [
-                "wsl",
-                "bash",
-                "-c",
-                f"set -o pipefail; cd {shlex.quote(project_wsl)} && "
-                f"mkdir -p {shlex.quote(log_dir)} && "
-                f"{shlex.quote(train_bin)} {quoted_arguments} "
-                f"2>&1 | tee {shlex.quote(log_path)}",
-            ]
             try:
                 if self._train_run_id != train_run_id or self._train_stop_requested:
                     return
@@ -4226,7 +4209,6 @@ class TelerobotLauncher(ctk.CTk):
         stripped = line.strip()
         if not stripped:
             return
-        import re
 
         if not hasattr(self, "_train_step"):
             self._train_step = 0
@@ -4237,54 +4219,21 @@ class TelerobotLauncher(ctk.CTk):
         if not hasattr(self, "_train_sps"):
             self._train_sps = None
 
-        # Check ALL patterns — don't return after first match
-        # Loss parsing: extract and store, update display if we have step
-        if "loss:" in stripped.lower():
-            m_step = re.search(r"step:\s*(\d+)", stripped, re.IGNORECASE)
-            m_loss = re.search(r"loss:\s*([\d.]+)", stripped, re.IGNORECASE)
-            if m_loss:
-                self._train_loss = float(m_loss.group(1))
-            if m_step:
-                self._train_step = int(m_step.group(1))
-            loss_str = (
-                f"Loss: {self._train_loss:.3f}"
-                if self._train_loss is not None
-                else "Loss: waiting..."
-            )
-            text = f"Training: {self._train_step} / {self._train_total} — {loss_str}"
+        (
+            self._train_step,
+            self._train_total,
+            self._train_loss,
+            self._train_sps,
+            display_texts,
+        ) = parse_training_progress_line(
+            line,
+            self._train_step,
+            self._train_total,
+            self._train_loss,
+            self._train_sps,
+        )
+        for text in display_texts:
             self._update_training_progress_display(text)
-
-        # Saving checkpoint
-        if "saving checkpoint" in stripped.lower():
-            m = re.search(r"checkpoint\s*(\d+)", stripped, re.IGNORECASE)
-            ckpt = m.group(1) if m else "?"
-            loss_str = (
-                f" — Loss: {self._train_loss:.3f}"
-                if self._train_loss is not None
-                else ""
-            )
-            text = f"Saving checkpoint {ckpt}{loss_str}"
-            self._update_training_progress_display(text)
-
-        # tqdm progress (always parse, don't return if loss was also found)
-        if "%" in stripped and "|" in stripped:
-            m_step = re.search(r"(\d+)/(\d+)", stripped)
-            m_pct = re.search(r"(\d+)%", stripped)
-            m_sps = re.search(r"([\d.]+)step/s", stripped)
-            if m_step:
-                self._train_step = int(m_step.group(1))
-                self._train_total = int(m_step.group(2))
-                pct = m_pct.group(1) if m_pct else "?"
-                if m_sps:
-                    self._train_sps = m_sps.group(1)
-                loss_str = (
-                    f"Loss: {self._train_loss:.3f}"
-                    if self._train_loss is not None
-                    else "Loss: waiting..."
-                )
-                sps_str = f" — {self._train_sps} steps/s" if self._train_sps else ""
-                text = f"Training: {self._train_step} / {self._train_total} — {pct}%{sps_str} — {loss_str}"
-                self._update_training_progress_display(text)
 
     def open_training_output_folder(self):
         """Open the training output folder in Windows Explorer via WSL."""

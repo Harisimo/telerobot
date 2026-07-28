@@ -28,6 +28,7 @@ launcher_module = import_module("launcher")
 log_filters = import_module("log_filters")
 dataset_validation = import_module("dataset_validation")
 training_runs = import_module("training_runs")
+training_runtime = import_module("training_runtime")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
@@ -651,6 +652,85 @@ class LauncherUsabilityTests(unittest.TestCase):
             "--config_path=/checkpoint/pretrained_model/resume.json", resumed
         )
         self.assertNotIn("--policy.type=act", resumed)
+
+    def test_training_runtime_builds_resume_and_training_commands(self):
+        resume_command = training_runtime.build_resume_inspector_command(
+            "/project root",
+            "/venv",
+            "/checkpoint/path",
+            prepare=True,
+        )
+        train_command = training_runtime.build_training_wsl_command(
+            "/project root",
+            "/venv/bin/lerobot-train",
+            ["--dataset.root=/data set", "--steps=200"],
+            "/logs dir",
+            "/logs dir/run name.log",
+        )
+
+        self.assertEqual(
+            resume_command,
+            [
+                "wsl.exe",
+                "/venv/bin/python",
+                "/project root/scripts/prepare_training_resume.py",
+                "--checkpoint",
+                "/checkpoint/path",
+                "--prepare",
+            ],
+        )
+        self.assertEqual(train_command[:3], ["wsl", "bash", "-c"])
+        self.assertIn("cd '/project root'", train_command[3])
+        self.assertIn("'--dataset.root=/data set'", train_command[3])
+        self.assertIn("tee '/logs dir/run name.log'", train_command[3])
+
+    def test_training_runtime_parses_resume_and_combined_progress(self):
+        report = training_runtime.parse_resume_inspector_result(
+            0,
+            "prelude\n" + json.dumps({"resumable": True, "step": 200}),
+            "",
+        )
+        self.assertEqual(report["step"], 200)
+        with self.assertRaisesRegex(
+            ValueError, "Selected checkpoint cannot resume: incompatible"
+        ):
+            training_runtime.parse_resume_inspector_result(
+                1, json.dumps({"error": "incompatible"}), "stderr detail"
+            )
+
+        state = training_runtime.parse_training_progress_line(
+            "step: 4 loss: 1.25 40%| 4/10 [00:00, 2.5step/s]", 0, 10, None, None
+        )
+        self.assertEqual(state[:4], (4, 10, 1.25, "2.5"))
+        self.assertEqual(
+            state[4],
+            [
+                "Training: 4 / 10 — Loss: 1.250",
+                "Training: 4 / 10 — 40% — 2.5 steps/s — Loss: 1.250",
+            ],
+        )
+
+    def test_launcher_applies_each_training_progress_display_in_order(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._training_finalized = False
+        app._update_training_progress_display = Mock()
+
+        app._parse_train_line(
+            "step: 4 loss: 1.25 40%| 4/10 [00:00, 2.5step/s]"
+        )
+
+        self.assertEqual((app._train_step, app._train_total), (4, 10))
+        self.assertEqual(app._train_loss, 1.25)
+        self.assertEqual(app._train_sps, "2.5")
+        self.assertEqual(
+            app._update_training_progress_display.call_args_list,
+            [
+                unittest.mock.call("Training: 4 / 0 — Loss: 1.250"),
+                unittest.mock.call(
+                    "Training: 4 / 10 — 40% — 2.5 steps/s — Loss: 1.250"
+                ),
+            ],
+        )
 
     def test_webxr_mirror_receives_only_visible_control_log_lines(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

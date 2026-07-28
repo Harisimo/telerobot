@@ -70,6 +70,13 @@ from policy_runtime import (
     parse_dataset_pose_output,
     policy_rollout_final_status,
 )
+from process_runtime import (
+    collect_process_output,
+    register_process,
+    taskkill_argv,
+    unregister_process,
+    wsl_termination_argv,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -3442,12 +3449,10 @@ class TelerobotLauncher(ctk.CTk):
 
     def _register_ai_process(self, label, process):
         """Track a non-backend child so E-STOP/close can terminate it."""
-        with self._ai_process_lock:
-            self._ai_helper_processes[id(process)] = (label, process)
+        register_process(self._ai_process_lock, self._ai_helper_processes, label, process)
 
     def _unregister_ai_process(self, process):
-        with self._ai_process_lock:
-            self._ai_helper_processes.pop(id(process), None)
+        unregister_process(self._ai_process_lock, self._ai_helper_processes, process)
 
     def _terminate_process_tree(self, process):
         """Best-effort bounded termination of a Windows child and descendants."""
@@ -3458,7 +3463,7 @@ class TelerobotLauncher(ctk.CTk):
         if process.poll() is None:
             try:
                 subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    taskkill_argv(process),
                     capture_output=True,
                     timeout=10,
                     creationflags=subprocess.CREATE_NO_WINDOW,
@@ -3481,24 +3486,12 @@ class TelerobotLauncher(ctk.CTk):
 
     def _terminate_wsl_ai_process(self, label):
         """Kill only the known Linux-side worker for a tracked launcher task."""
-        patterns = {
-            "policy rollout": "[r]un_policy_rollout.py",
-            "reset helper": "[_]request_server_reset.py",
-            "dataset pose helper": "[_]request_dataset_pose.py",
-            "training": "[l]erobot_train.py",
-        }
-        pattern = patterns.get(label)
-        if pattern is None:
+        command = wsl_termination_argv(label)
+        if command is None:
             return
         try:
             subprocess.run(
-                [
-                    "wsl.exe",
-                    "--",
-                    "bash",
-                    "-lc",
-                    f"pkill -9 -f '{pattern}' || true",
-                ],
+                command,
                 capture_output=True,
                 timeout=8,
                 creationflags=subprocess.CREATE_NO_WINDOW,
@@ -3514,51 +3507,13 @@ class TelerobotLauncher(ctk.CTk):
 
     def _collect_ai_process_output(self, process, timeout, stdout_callback=None):
         """Drain output concurrently while enforcing a real wall-clock deadline."""
-        stdout_lines = []
-        stderr_lines = []
-
-        def _read(stream, destination, callback=None):
-            if stream is None:
-                return
-            try:
-                for line in iter(stream.readline, ""):
-                    if not line:
-                        break
-                    destination.append(line)
-                    if callback is not None:
-                        callback(line)
-            except (OSError, ValueError):
-                pass
-
-        readers = []
-        if process.stdout is not None:
-            readers.append(
-                threading.Thread(
-                    target=_read,
-                    args=(process.stdout, stdout_lines, stdout_callback),
-                    daemon=True,
-                )
-            )
-        if process.stderr is not None and process.stderr is not process.stdout:
-            readers.append(
-                threading.Thread(
-                    target=_read,
-                    args=(process.stderr, stderr_lines),
-                    daemon=True,
-                )
-            )
-        for reader in readers:
-            reader.start()
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self._terminate_process_tree(process)
-            raise
-        finally:
-            for reader in readers:
-                reader.join(timeout=5)
-            self._unregister_ai_process(process)
-        return "".join(stdout_lines), "".join(stderr_lines)
+        return collect_process_output(
+            process,
+            timeout,
+            self._terminate_process_tree,
+            self._unregister_ai_process,
+            stdout_callback=stdout_callback,
+        )
 
 
 

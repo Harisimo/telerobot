@@ -30,6 +30,7 @@ dataset_validation = import_module("dataset_validation")
 training_runs = import_module("training_runs")
 training_runtime = import_module("training_runtime")
 policy_runtime = import_module("policy_runtime")
+process_runtime = import_module("process_runtime")
 
 
 class LauncherUsabilityTests(unittest.TestCase):
@@ -397,6 +398,24 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertTrue(compatible)
         self.assertEqual(reason, "Compatible with camera mapping: right_wrist -> wrist")
         self.assertEqual(camera_map, {"right_wrist": "wrist"})
+
+    def test_process_runtime_builds_bounded_termination_commands(self):
+        process = SimpleNamespace(pid=1234)
+        self.assertEqual(
+            process_runtime.taskkill_argv(process),
+            ["taskkill", "/F", "/T", "/PID", "1234"],
+        )
+        self.assertEqual(
+            process_runtime.wsl_termination_argv("training"),
+            [
+                "wsl.exe",
+                "--",
+                "bash",
+                "-lc",
+                "pkill -9 -f '[l]erobot_train.py' || true",
+            ],
+        )
+        self.assertIsNone(process_runtime.wsl_termination_argv("unknown"))
 
     def test_combined_dataset_validation_has_one_result_header(self):
         quick = {

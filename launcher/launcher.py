@@ -25,7 +25,7 @@ from usb import (
     release_usbipd_devices_to_windows,
     is_usbipd_busid,
 )
-from log_filters import should_hide_log_line
+from log_filters import NormalModeLogCompactor, should_hide_log_line
 from path_utils import to_wsl_path
 from camera_candidates import (
     clean_camera_friendly_name,
@@ -184,6 +184,8 @@ class TelerobotLauncher(ctk.CTk):
         self._camera_profile_restart_pending = False
         self._camera_profile_relaunching = False
         self._camera_profile_requires_new_dataset = False
+        self._terminal_log_compactor = NormalModeLogCompactor()
+        self._robot_no_response_compacted = False
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -4650,6 +4652,17 @@ class TelerobotLauncher(ctk.CTk):
             and self.debug_logs_var.get()
         )
 
+        compactor = getattr(self, "_terminal_log_compactor", None)
+        if compactor is None:
+            compactor = NormalModeLogCompactor()
+            self._terminal_log_compactor = compactor
+        for display_text in compactor.feed(
+            clean_text, debug_enabled=debug_enabled
+        ):
+            self._insert_terminal_log_line(display_text, debug_enabled)
+        return
+
+    def _insert_terminal_log_line(self, clean_text, debug_enabled):
         if should_hide_log_line(clean_text, debug_enabled=debug_enabled):
             return
 
@@ -4672,6 +4685,19 @@ class TelerobotLauncher(ctk.CTk):
                     self._webxr_log_queue.put_nowait(clean_text)
                 except (queue.Empty, queue.Full):
                     pass
+
+    def _flush_terminal_log_compactor(self):
+        compactor = getattr(self, "_terminal_log_compactor", None)
+        if compactor is None:
+            return
+        debug_enabled = (
+            getattr(self, "debug_logs_var", None) is not None
+            and self.debug_logs_var.get()
+        )
+        display_lines, compacted = compactor.flush(debug_enabled=debug_enabled)
+        self._robot_no_response_compacted = compacted
+        for display_text in display_lines:
+            self._insert_terminal_log_line(display_text, debug_enabled)
 
     def _start_webxr_log_mirror(self, action_secret):
         """Mirror only already-filtered Control Center lines to WebXR."""
@@ -4750,7 +4776,12 @@ class TelerobotLauncher(ctk.CTk):
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
-        self.after(0, lambda p=process: self._handle_backend_exit(p))
+        self.after(0, lambda p=process: self._finish_backend_output(p))
+
+    def _finish_backend_output(self, process):
+        """Flush buffered output before applying backend-exit UI state."""
+        self._flush_terminal_log_compactor()
+        self._handle_backend_exit(process)
 
     def _handle_backend_exit(self, process):
         if self.server_process is not process:
@@ -4785,6 +4816,10 @@ class TelerobotLauncher(ctk.CTk):
                 hover_color="darkgreen",
             )
             returncode = process.poll()
+            if getattr(self, "_robot_no_response_compacted", False):
+                self._update_policy_server_button_visibility()
+                self._refresh_camera_profile_controls()
+                return
             if returncode == 0:
                 detail = "normally (code 0)"
             elif returncode is None:
@@ -5168,6 +5203,12 @@ class TelerobotLauncher(ctk.CTk):
         """Prepare launcher UI/state for a new server launch."""
         self.detected_port = "/dev/ttyACM0"
         self.detected_cameras = []
+        compactor = getattr(self, "_terminal_log_compactor", None)
+        if compactor is None:
+            compactor = NormalModeLogCompactor()
+            self._terminal_log_compactor = compactor
+        compactor.reset()
+        self._robot_no_response_compacted = False
 
         self.log_to_terminal("\n>> Starting Server...\n")
         self.warn_if_firewall_rules_missing()

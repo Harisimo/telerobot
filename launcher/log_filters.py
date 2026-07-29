@@ -1,9 +1,13 @@
-"""Log filtering rules for the launcher terminal.
+"""Log filtering and narrowly scoped normal-mode compaction rules."""
 
-Keyword lists are coarse substring matches. A line is hidden if it contains
-any keyword from the applicable list. This may also hide unrelated lines that
-happen to contain the same substrings.
-"""
+import ast
+import re
+
+
+ROBOT_NO_RESPONSE_MESSAGE = (
+    "Robot did not respond. Check the arm power supply and USB cable, "
+    "then start the server again."
+)
 
 # Always hidden regardless of Debug Logs toggle.
 # These are high-volume HTTP/access-log lines that are never useful in the
@@ -98,3 +102,75 @@ def should_hide_log_line(clean_text, debug_enabled=False):
         return True
 
     return False
+
+
+class NormalModeLogCompactor:
+    """Buffer tracebacks until they can be safely classified at process exit."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._traceback_lines = None
+
+    def feed(self, clean_text, *, debug_enabled=False):
+        """Return displayable lines; normal-mode tracebacks wait for ``flush``."""
+        if debug_enabled:
+            buffered = self._take_buffer()
+            return buffered + [clean_text]
+
+        if self._traceback_lines is not None:
+            self._traceback_lines.append(clean_text)
+            return []
+        if clean_text.startswith("Traceback (most recent call last):"):
+            self._traceback_lines = [clean_text]
+            return []
+        return [clean_text]
+
+    def flush(self, *, debug_enabled=False):
+        """Return ``(lines, compacted_robot_failure)`` for buffered output."""
+        buffered = self._take_buffer()
+        if not buffered:
+            return [], False
+        if not debug_enabled and self._is_all_expected_feetech_motors_missing(buffered):
+            return [ROBOT_NO_RESPONSE_MESSAGE], True
+        return buffered, False
+
+    def _take_buffer(self):
+        buffered = self._traceback_lines or []
+        self._traceback_lines = None
+        return buffered
+
+    @staticmethod
+    def _is_all_expected_feetech_motors_missing(lines):
+        text = "\n".join(lines)
+        if (
+            "FeetechMotorsBus motor check failed on port " not in text
+            or "Missing motor IDs:" not in text
+            or "Full expected motor list (id: model_number):" not in text
+            or "Full found motor list (id: model_number):" not in text
+        ):
+            return False
+
+        missing_section = text.split("Missing motor IDs:", 1)[1].split(
+            "Full expected motor list (id: model_number):", 1
+        )[0]
+        missing_ids = {
+            int(match)
+            for match in re.findall(
+                r"^\s*-\s*(\d+)\s+\(expected model:", missing_section, re.MULTILINE
+            )
+        }
+        expected_section, found_section = text.split(
+            "Full expected motor list (id: model_number):", 1
+        )[1].split("Full found motor list (id: model_number):", 1)
+        try:
+            expected = ast.literal_eval(expected_section.strip())
+        except (SyntaxError, ValueError):
+            return False
+        if not isinstance(expected, dict) or len(expected) != 6:
+            return False
+
+        found_lines = [line.strip() for line in found_section.splitlines() if line.strip()]
+        found_is_empty = bool(found_lines) and found_lines[0] == "{}"
+        return found_is_empty and missing_ids == set(expected)

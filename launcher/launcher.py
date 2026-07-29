@@ -15,6 +15,7 @@ import hmac
 import math
 import secrets
 import uuid
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -79,6 +80,9 @@ from process_runtime import (
     unregister_process,
     wsl_termination_argv,
 )
+from supervisor_api import FilteredLogBuffer, SupervisorAPIServer
+from supervisor_runtime import LauncherStateBridge, SupervisorCommandQueue
+from supervisor_state import SupervisorStateStore
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -186,6 +190,17 @@ class TelerobotLauncher(ctk.CTk):
         self._camera_profile_requires_new_dataset = False
         self._terminal_log_compactor = NormalModeLogCompactor()
         self._robot_no_response_compacted = False
+        self._supervisor_backend_ready = False
+        self._supervisor_state = SupervisorStateStore()
+        self._supervisor_logs = FilteredLogBuffer(capacity=2000)
+        self._supervisor_bridge = LauncherStateBridge(self._supervisor_state)
+        self._supervisor_commands = SupervisorCommandQueue(
+            self._supervisor_state.instance_id,
+            lambda: self._supervisor_state.revision,
+        )
+        self._supervisor_api = None
+        self._supervisor_url = None
+        self._supervisor_command_token = secrets.token_urlsafe(32)
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -199,6 +214,13 @@ class TelerobotLauncher(ctk.CTk):
             command=self.restart_program,
         )
         self.btn_restart_program.place(relx=1.0, x=-28, y=24, anchor="ne")
+        self.btn_web_dashboard = ctk.CTkButton(
+            self,
+            text="Open Web Dashboard",
+            width=150,
+            command=self.open_web_dashboard,
+        )
+        self.btn_web_dashboard.place(relx=1.0, x=-158, y=24, anchor="ne")
 
         self.tab_control = self.tabs.add("Control Center")
         self.tab_training = self.tabs.add("Training & AI")
@@ -221,6 +243,7 @@ class TelerobotLauncher(ctk.CTk):
 
         self._ensure_datasets_folders()
         self.after(50, self._flush_ai_log_queue)
+        self._start_supervisor_web_ui()
 
 
 
@@ -390,6 +413,7 @@ class TelerobotLauncher(ctk.CTk):
         self._cancel_pending_policy_launch()
         self._clear_action_secret()
         self._backend_session_id = None
+        self._supervisor_backend_ready = False
         self.stop_wsl_keepalive()
         self.log_to_terminal(message + "\n")
         self.btn_launch.configure(
@@ -420,6 +444,292 @@ class TelerobotLauncher(ctk.CTk):
             "gripper_speed_mode": self.gripper_speed_mode_var.get(),
         }
 
+    def _start_supervisor_web_ui(self):
+        """Start the loopback management dashboard without touching hardware."""
+        try:
+            self._supervisor_api = SupervisorAPIServer(
+                self._supervisor_state,
+                log_buffer=self._supervisor_logs,
+                port=8770,
+                command_token=self._supervisor_command_token,
+                command_dispatch=self._dispatch_supervisor_command,
+            )
+            try:
+                host, port = self._supervisor_api.start()
+            except OSError:
+                self._supervisor_api = SupervisorAPIServer(
+                    self._supervisor_state,
+                    log_buffer=self._supervisor_logs,
+                    port=0,
+                    command_token=self._supervisor_command_token,
+                    command_dispatch=self._dispatch_supervisor_command,
+                )
+                host, port = self._supervisor_api.start()
+            self.log_to_terminal(f"Web dashboard: http://{host}:{port}\n")
+            self._supervisor_url = f"http://{host}:{port}/"
+            self.after(100, self._poll_supervisor_runtime)
+        except Exception as exc:
+            self._supervisor_api = None
+            self._supervisor_url = None
+            self.log_to_terminal(
+                f"Web dashboard unavailable: {type(exc).__name__}: {exc}\n"
+            )
+
+    def open_web_dashboard(self):
+        url = getattr(self, "_supervisor_url", None)
+        if not url:
+            self.log_to_terminal("Web dashboard is not available.\n")
+            return
+        webbrowser.open(url)
+
+    def _dispatch_supervisor_command(self, action, envelope):
+        """Queue one authenticated browser command for Tk-thread execution."""
+        command = {
+            "command_id": envelope["command_id"],
+            "type": f"server.{action}",
+            "supervisor_instance_id": self._supervisor_state.instance_id,
+            "expected_revision": envelope["expected_revision"],
+            "payload": envelope.get("payload", {}),
+        }
+        result = self._supervisor_commands.submit(command)
+        response = {
+            "status": result["status"],
+            "operation_id": envelope["command_id"],
+        }
+        if result.get("reason_code"):
+            response["reason_code"] = result["reason_code"]
+        return response
+
+    def _poll_supervisor_runtime(self):
+        """Publish observations and execute bounded web commands on Tk's thread."""
+        try:
+            self._publish_supervisor_observation()
+            for _index in range(4):
+                command = self._supervisor_commands.take()
+                if command is None:
+                    break
+                self._execute_supervisor_command(command)
+        finally:
+            if not getattr(self, "_close_after_shutdown", False):
+                try:
+                    self.after(200, self._poll_supervisor_runtime)
+                except Exception:
+                    pass
+
+    def _execute_supervisor_command(self, command):
+        command_id = command["command_id"]
+        command_type = command["type"]
+        try:
+            if command_type == "server.start":
+                if self.enable_dataset_var.get():
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "recording_start_requires_desktop",
+                    }
+                elif self._camera_server_running() or self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_transition_active",
+                    }
+                else:
+                    self.launch_server()
+                    result = {
+                        "status": (
+                            "succeeded"
+                            if self._camera_server_running()
+                            else "failed"
+                        )
+                    }
+            elif command_type == "server.stop":
+                if not self._camera_server_running() and not self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_not_running",
+                    }
+                else:
+                    self.stop_server()
+                    result = {"status": "succeeded"}
+            else:
+                result = {"status": "rejected", "reason_code": "unknown_command"}
+        except Exception as exc:
+            result = {
+                "status": "failed",
+                "reason_code": type(exc).__name__,
+            }
+            self.log_to_terminal(
+                f"Web server command failed: {type(exc).__name__}: {exc}\n"
+            )
+        self._publish_supervisor_observation()
+        self._supervisor_commands.complete(command_id, result)
+
+    def _publish_supervisor_observation(self):
+        """Map current launcher-owned state into the read-only web snapshot."""
+        process = getattr(self, "server_process", None)
+        process_live = self._process_is_live(process)
+        if self._shutdown_in_progress:
+            server_status = "stopping"
+        elif process_live:
+            server_status = (
+                "running" if self._supervisor_backend_ready else "starting"
+            )
+        else:
+            server_status = "idle"
+
+        desired_width, desired_height, desired_fps = self._selected_camera_profile()
+        active = self._active_camera_profile
+        cameras = []
+        for camera in getattr(self, "detected_cameras", []):
+            role = camera.get("role") or camera.get("name") or "unknown"
+            camera_process = getattr(self, "camera_bridge_processes", {}).get(role)
+            cameras.append(
+                {
+                    "role": role,
+                    "friendly_name": camera.get("name") or role,
+                    "desired": {
+                        "width": desired_width,
+                        "height": desired_height,
+                        "fps": desired_fps,
+                    },
+                    "active": (
+                        {"width": active[0], "height": active[1], "fps": active[2]}
+                        if active is not None
+                        else None
+                    ),
+                    "process_status": (
+                        "running" if self._process_is_live(camera_process) else "idle"
+                    ),
+                    "health_status": "unknown",
+                    "capture_fps": None,
+                }
+            )
+
+        dataset_path = (
+            self.dataset_path_var.get().strip()
+            if hasattr(self, "dataset_path_var")
+            else ""
+        )
+        validation_raw = getattr(self, "_dataset_validation_state", "not_validated")
+        validation_status = {
+            "valid": "succeeded",
+            "invalid": "failed",
+            "validating": "running",
+        }.get(validation_raw, "idle")
+        training_live = self._process_is_live(getattr(self, "_train_process", None))
+        policy_live = self._process_is_live(getattr(self, "_policy_process", None))
+        recording_enabled = bool(
+            hasattr(self, "enable_dataset_var") and self.enable_dataset_var.get()
+        )
+        interlocks = []
+        busy_reason = self._camera_profile_busy_reason()
+        if busy_reason:
+            interlocks.append(
+                {
+                    "code": "launcher_busy",
+                    "reason": busy_reason,
+                    "owner": "windows_supervisor",
+                    "severity": "warning",
+                    "blocked_commands": ["server.start"],
+                }
+            )
+        if recording_enabled:
+            interlocks.append(
+                {
+                    "code": "recording_start_requires_desktop",
+                    "reason": "Starting a recording server requires the desktop dataset confirmation.",
+                    "owner": "windows_supervisor",
+                    "severity": "info",
+                    "blocked_commands": ["server.start"],
+                }
+            )
+
+        observation = {
+            "server": {
+                "status": server_status,
+                "ready": bool(process_live and self._supervisor_backend_ready),
+                "session_id": self._backend_session_id,
+                "restart_pending": bool(self._camera_profile_restart_pending),
+            },
+            "robot": {
+                "status": (
+                    "ready"
+                    if process_live and self._supervisor_backend_ready
+                    else ("connecting" if process_live else "disconnected")
+                ),
+                "backend_session_id": self._backend_session_id,
+                "active_operation": (
+                    "policy" if policy_live else ("reset" if self._reset_executing else None)
+                ),
+            },
+            "cameras": cameras,
+            "recording": {
+                "status": (
+                    "unknown"
+                    if process_live and recording_enabled
+                    else ("configured" if recording_enabled else "disabled")
+                ),
+                "dataset_id": (
+                    self.dataset_name_var.get().strip()
+                    if hasattr(self, "dataset_name_var")
+                    else None
+                ),
+            },
+            "dataset": {
+                "status": validation_status,
+                "identity": dataset_path or None,
+                "path": dataset_path or None,
+                "exists": bool(dataset_path and Path(dataset_path).is_dir()),
+                "fresh_target_required": bool(
+                    self._camera_profile_requires_new_dataset
+                ),
+            },
+            "validation": {
+                "status": validation_status,
+                "mode": (
+                    "deep" if self._deep_validation_active else "quick"
+                ),
+                "dataset_id": dataset_path or None,
+            },
+            "training": {
+                "status": "running" if training_live else "idle",
+                "run_id": self._train_run_id,
+                "policy_type": (
+                    self.train_policy_var.get()
+                    if hasattr(self, "train_policy_var")
+                    else None
+                ),
+                "progress": {
+                    "step": getattr(self, "_train_step", 0),
+                    "total": getattr(self, "_train_total", 0),
+                    "loss": getattr(self, "_train_loss", None),
+                },
+                "stop_requested": bool(
+                    getattr(self, "_train_stop_requested", False)
+                ),
+            },
+            "checkpoint": {
+                "status": "succeeded" if self._ckpt_valid else "idle",
+                "selection": (
+                    self.ckpt_path_var.get().strip()
+                    if hasattr(self, "ckpt_path_var")
+                    else None
+                ),
+            },
+            "policy": {
+                "status": "running" if policy_live else "idle",
+                "phase": "rollout" if policy_live else None,
+            },
+            "settings": {
+                "desired": self.current_runtime_settings(),
+                "applied": {},
+                "revisions": {},
+            },
+            "interlocks": interlocks,
+            "log_cursor": self._supervisor_logs.read(after=0, limit=1)[
+                "latest_cursor"
+            ],
+        }
+        self._supervisor_bridge.publish(observation)
+
     def write_runtime_settings(self, quiet=False):
         """Write runtime_settings.yaml for the running server to poll."""
         try:
@@ -439,6 +749,16 @@ class TelerobotLauncher(ctk.CTk):
                 )
         except Exception as e:
             self.log_to_terminal(f"⚠️ Failed to write runtime settings: {e}\n")
+
+    def _stop_supervisor_web_ui(self):
+        api = getattr(self, "_supervisor_api", None)
+        self._supervisor_api = None
+        self._supervisor_url = None
+        if api is not None:
+            try:
+                api.stop()
+            except Exception:
+                pass
 
     def on_runtime_setting_changed(self, *_args):
         """Callback for dropdown changes."""
@@ -1686,6 +2006,10 @@ class TelerobotLauncher(ctk.CTk):
         """Queue Training & AI log text without flooding Tk's event queue."""
         if not getattr(self, "ai_log_textbox", None):
             return
+        supervisor_logs = getattr(self, "_supervisor_logs", None)
+        if supervisor_logs is not None:
+            for line in str(message).splitlines():
+                supervisor_logs.append(line)
         try:
             self._ai_log_queue.put_nowait(str(message))
         except queue.Full:
@@ -3665,6 +3989,7 @@ class TelerobotLauncher(ctk.CTk):
             self.enable_dataset_var.set(previous)
 
     def _on_backend_ready(self):
+        self._supervisor_backend_ready = True
         launch_profile = getattr(self, "_backend_launch_camera_profile", None)
         if launch_profile is not None:
             self._active_camera_profile = launch_profile
@@ -4666,6 +4991,10 @@ class TelerobotLauncher(ctk.CTk):
         if should_hide_log_line(clean_text, debug_enabled=debug_enabled):
             return
 
+        supervisor_logs = getattr(self, "_supervisor_logs", None)
+        if supervisor_logs is not None:
+            supervisor_logs.append(clean_text)
+
         is_progress = clean_text.startswith("⏱ Loop") or clean_text.startswith("Loop")
 
         if getattr(self, "last_line_is_progress", False) and is_progress:
@@ -4789,6 +5118,7 @@ class TelerobotLauncher(ctk.CTk):
         self.server_process = None
         self._clear_action_secret()
         self._backend_session_id = None
+        self._supervisor_backend_ready = False
         self._dataset_pose_executing = False
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
@@ -5203,6 +5533,7 @@ class TelerobotLauncher(ctk.CTk):
         """Prepare launcher UI/state for a new server launch."""
         self.detected_port = "/dev/ttyACM0"
         self.detected_cameras = []
+        self._supervisor_backend_ready = False
         compactor = getattr(self, "_terminal_log_compactor", None)
         if compactor is None:
             compactor = NormalModeLogCompactor()
@@ -5236,6 +5567,7 @@ class TelerobotLauncher(ctk.CTk):
             self._restart_launcher_process()
 
     def _restart_launcher_process(self):
+        self._stop_supervisor_web_ui()
         try:
             subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve())],
@@ -6519,10 +6851,12 @@ class TelerobotLauncher(ctk.CTk):
 
         if getattr(self, "_restart_after_shutdown", False):
             self._restart_after_shutdown = False
+            self._stop_supervisor_web_ui()
             self._restart_launcher_process()
             return
         if self._close_after_shutdown:
             self._camera_profile_relaunching = False
+            self._stop_supervisor_web_ui()
             self._safe_shutdown_stage(errors, "launcher destroy", self.destroy)
             return
         if camera_restart_pending and not errors:
@@ -6591,6 +6925,7 @@ class TelerobotLauncher(ctk.CTk):
                 self._train_process = None
         self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
         self._backend_session_id = None
+        self._supervisor_backend_ready = False
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
         self.server_process = None

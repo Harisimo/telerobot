@@ -189,3 +189,19 @@ updates it before starting the backend.
 
 The running backend polls this file and applies changes without reconnecting the robot or cameras.
 
+### Local Web dashboard
+
+The Windows launcher also starts a loopback-only management dashboard and
+shows its address in the System Log. Use **Open Web Dashboard** in the launcher
+to open it.
+
+The Phase 3 dashboard mirrors filtered logs and structured status for the
+server, robot, cameras, recording, datasets, validation, training, checkpoints,
+policies, and interlocks. Its only write controls are authenticated
+**Start Server** and **Stop Server**, which are queued back onto the existing
+launcher lifecycle. Starting a recording-enabled server still requires the
+desktop dataset confirmation.
+
+The dashboard is intentionally restricted to the local Windows computer during
+this foundation phase. Remote/mobile access will be enabled only after its TLS
+and operator-authentication deployment is finalized.

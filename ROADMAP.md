@@ -122,6 +122,12 @@ Before replacing the desktop UI:
 
 ## Phase 3 — Web UI Foundation
 
+Status: functional foundation complete. During the transition, the Windows
+launcher process hosts the supervisor runtime while the state, command queue,
+API, and dashboard remain Tk-independent modules. Splitting the desktop window
+into a separate supervisor client is deferred until migrated workflows no
+longer depend on Tk-owned dialogs.
+
 Goal: establish a browser interface without changing robot behavior or removing
 the proven desktop launcher.
 

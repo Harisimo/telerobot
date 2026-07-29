@@ -179,6 +179,11 @@ class TelerobotLauncher(ctk.CTk):
         self._checkpoint_last_inspected = None
         self._restart_after_shutdown = False
         self._inference_camera_dialog = None
+        self._active_camera_profile = None
+        self._backend_launch_camera_profile = None
+        self._camera_profile_restart_pending = False
+        self._camera_profile_relaunching = False
+        self._camera_profile_requires_new_dataset = False
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -396,6 +401,9 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "btn_return_start"):
             self.btn_return_start.configure(state="disabled")
         self.server_process = None
+        self._backend_launch_camera_profile = None
+        self._camera_profile_relaunching = False
+        self._refresh_camera_profile_controls()
 
     def camera_config_index(self, cam):
         """Return a numeric OpenCV camera index for config.yaml."""
@@ -457,6 +465,246 @@ class TelerobotLauncher(ctk.CTk):
         width_text, height_text = resolution.split("x", 1)
         return int(width_text), int(height_text), int(fps_text), BRIDGE_JPEG_QUALITY
 
+    def _selected_camera_profile(self):
+        width, height, fps, _quality = self.get_bridge_ui_settings()
+        return width, height, fps
+
+    @staticmethod
+    def _format_camera_profile(profile):
+        width, height, fps = profile
+        return f"{width}x{height} @ {fps} FPS"
+
+    def _camera_server_running(self):
+        process = getattr(self, "server_process", None)
+        if process is None or not callable(getattr(process, "poll", None)):
+            return False
+        try:
+            return process.poll() is None
+        except Exception:
+            return False
+
+    def _camera_profile_transition_active(self):
+        return bool(
+            getattr(self, "_shutdown_in_progress", False)
+            or getattr(self, "_camera_profile_restart_pending", False)
+            or getattr(self, "_camera_profile_relaunching", False)
+        )
+
+    def _refresh_camera_profile_controls(self):
+        selected = self._selected_camera_profile()
+        transitioning = self._camera_profile_transition_active()
+        running = self._camera_server_running()
+        active = getattr(self, "_active_camera_profile", None)
+
+        menu_state = "disabled" if transitioning else "normal"
+        for name in ("camera_resolution_menu", "camera_fps_menu"):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.configure(state=menu_state)
+
+        button = getattr(self, "btn_apply_camera_profile", None)
+        status = getattr(self, "camera_profile_status_label", None)
+        if transitioning:
+            text = f"Restarting server with {self._format_camera_profile(selected)}..."
+            button_state = "disabled"
+        elif running and active is not None:
+            changed = selected != active
+            if changed:
+                text = (
+                    f"Active: {self._format_camera_profile(active)} | "
+                    f"Selected: {self._format_camera_profile(selected)}"
+                )
+            else:
+                text = f"Active: {self._format_camera_profile(active)}"
+            button_state = "normal" if changed else "disabled"
+        elif running:
+            text = f"Server starting with {self._format_camera_profile(selected)}..."
+            button_state = "disabled"
+        else:
+            text = (
+                f"Selected: {self._format_camera_profile(selected)} "
+                "(applies on next server launch)"
+            )
+            button_state = "disabled"
+        if button is not None:
+            button.configure(state=button_state)
+        if status is not None:
+            status.configure(text=text)
+
+    def _on_camera_profile_changed(self, *_args):
+        self._refresh_camera_profile_controls()
+
+    @staticmethod
+    def _process_is_live(process):
+        if process is None or process == "starting":
+            return process == "starting"
+        poll = getattr(process, "poll", None)
+        if not callable(poll):
+            return False
+        try:
+            return poll() is None
+        except Exception:
+            return True
+
+    def _camera_profile_busy_reason(self):
+        if getattr(self, "_shutdown_in_progress", False):
+            return "Server shutdown is already in progress."
+        if (
+            getattr(self, "_policy_start_after_backend", False)
+            or getattr(self, "_policy_start_after_pose", False)
+            or self._process_is_live(getattr(self, "_policy_process", None))
+        ):
+            return "Autonomous policy startup or rollout is active."
+        if getattr(self, "_dataset_pose_executing", False):
+            return "A dataset-pose transition is active."
+        if getattr(self, "_reset_executing", False):
+            return "A robot reset is active."
+        if self._process_is_live(getattr(self, "_train_process", None)):
+            return "Training is starting or active."
+        validation = getattr(self, "_validate_thread", None)
+        if validation is not None:
+            try:
+                if validation.is_alive():
+                    return "Dataset validation or motion audit is active."
+            except Exception:
+                return "Dataset validation state is uncertain."
+        if (
+            getattr(self, "_deep_validation_active", False)
+            or self._process_is_live(getattr(self, "_deep_process", None))
+        ):
+            return "Deep dataset validation is active."
+
+        lock = getattr(self, "_ai_process_lock", None)
+        helpers = getattr(self, "_ai_helper_processes", {})
+        try:
+            if lock is None:
+                tracked = list(helpers.values())
+            else:
+                with lock:
+                    tracked = list(helpers.values())
+        except Exception:
+            return "AI helper process state is uncertain."
+        if any(self._process_is_live(process) for _label, process in tracked):
+            return "A tracked AI helper is active."
+        return None
+
+    def _query_backend_dataset_state(self):
+        """Read authoritative recording state from the localhost backend."""
+        helper = ROOT_DIR / "scripts" / "_query_backend_state.py"
+        result = subprocess.run(
+            [
+                "wsl.exe",
+                f"{WSL_VENV_PATH}/bin/python",
+                self._to_wsl_path(str(helper)),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            ),
+        )
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if result.returncode != 0 or not lines:
+            detail = (result.stderr or result.stdout or "no response").strip()
+            raise RuntimeError(detail[-500:])
+        try:
+            state = json.loads(lines[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Backend returned an invalid dataset-state report.") from exc
+        if (
+            state.get("type") != "dataset_state"
+            or not isinstance(state.get("configured"), bool)
+            or not isinstance(state.get("recording"), bool)
+        ):
+            raise RuntimeError("Backend returned an incomplete dataset-state report.")
+        return state
+
+    def apply_camera_profile_restart(self):
+        """Confirm and request a controlled full backend/camera restart."""
+        from tkinter import messagebox
+
+        if not self._camera_server_running():
+            self._refresh_camera_profile_controls()
+            return
+        selected = self._selected_camera_profile()
+        active = getattr(self, "_active_camera_profile", None)
+        if active is None or selected == active:
+            self._refresh_camera_profile_controls()
+            return
+
+        busy = self._camera_profile_busy_reason()
+        if busy:
+            messagebox.showwarning("Camera restart blocked", busy)
+            return
+        try:
+            state = self._query_backend_dataset_state()
+        except Exception as exc:
+            self.log_to_terminal(
+                f">> Camera profile restart blocked: dataset state query failed: {exc}\n"
+            )
+            messagebox.showerror(
+                "Camera restart blocked",
+                "Could not confirm the backend recording state. The server was not stopped.",
+            )
+            return
+        if state["recording"]:
+            messagebox.showwarning(
+                "Camera restart blocked",
+                "Dataset recording is active. Stop recording before restarting cameras.",
+            )
+            return
+
+        active_text = self._format_camera_profile(active)
+        selected_text = self._format_camera_profile(selected)
+        dataset_warning = ""
+        if state["configured"]:
+            dataset_warning = (
+                "\n\nThe configured dataset cannot be resumed with changed camera "
+                "dimensions or FPS. Choose a new dataset name on relaunch or disable "
+                "recording."
+            )
+        confirmed = messagebox.askokcancel(
+            "Apply camera profile and restart server?",
+            f"{active_text} \u2192 {selected_text}\n\n"
+            "The headset will disconnect, camera feeds will pause, and you must "
+            "reconnect after the server is ready."
+            f"{dataset_warning}",
+            default="cancel",
+        )
+        if not confirmed:
+            return
+
+        busy = self._camera_profile_busy_reason()
+        if busy:
+            messagebox.showwarning("Camera restart blocked", busy)
+            return
+        try:
+            latest_state = self._query_backend_dataset_state()
+        except Exception as exc:
+            self.log_to_terminal(
+                f">> Camera profile restart blocked: final dataset state query failed: {exc}\n"
+            )
+            messagebox.showerror(
+                "Camera restart blocked",
+                "Could not re-confirm the backend recording state. The server was not stopped.",
+            )
+            return
+        if latest_state["recording"]:
+            messagebox.showwarning(
+                "Camera restart blocked",
+                "Dataset recording started before restart. Stop recording and try again.",
+            )
+            return
+
+        self._camera_profile_requires_new_dataset = bool(latest_state["configured"])
+        self._camera_profile_restart_pending = True
+        self._camera_profile_relaunching = False
+        self._refresh_camera_profile_controls()
+        self._request_shutdown(close_after=False)
+
     def update_bridge_controls_visibility(self):
         """Keep the Windows launcher on its single native camera backend."""
         self.camera_bridge_var.set(True)
@@ -504,22 +752,42 @@ class TelerobotLauncher(ctk.CTk):
         ).pack(side="left", padx=(0, 18))
 
         self.camera_resolution_var = ctk.StringVar(value=DEFAULT_BRIDGE_RESOLUTION)
-        ctk.CTkOptionMenu(
+        self.camera_resolution_menu = ctk.CTkOptionMenu(
             bridge_row_frame,
             variable=self.camera_resolution_var,
             values=list(CAMERA_RESOLUTION_PRESETS),
             width=110,
-        ).pack(side="left", padx=(0, 6))
+            command=self._on_camera_profile_changed,
+        )
+        self.camera_resolution_menu.pack(side="left", padx=(0, 6))
         self.camera_fps_var = ctk.StringVar(value="30")
-        ctk.CTkOptionMenu(
+        self.camera_fps_menu = ctk.CTkOptionMenu(
             bridge_row_frame,
             variable=self.camera_fps_var,
             values=list(CAMERA_FPS_PRESETS),
             width=75,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(
-            bridge_row_frame, text="FPS (applies next server launch)"
-        ).pack(side="left")
+            command=self._on_camera_profile_changed,
+        )
+        self.camera_fps_menu.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(bridge_row_frame, text="FPS").pack(side="left")
+
+        profile_action_frame = ctk.CTkFrame(toggles_frame, fg_color="transparent")
+        profile_action_frame.pack(fill="x", padx=10, pady=(0, 5))
+        self.btn_apply_camera_profile = ctk.CTkButton(
+            profile_action_frame,
+            text="Apply & Restart Server",
+            width=170,
+            state="disabled",
+            command=self.apply_camera_profile_restart,
+        )
+        self.btn_apply_camera_profile.pack(side="left", padx=(0, 10))
+        self.camera_profile_status_label = ctk.CTkLabel(
+            profile_action_frame,
+            text="",
+            anchor="w",
+        )
+        self.camera_profile_status_label.pack(side="left", fill="x", expand=True)
+        self._refresh_camera_profile_controls()
 
         self.update_bridge_controls_visibility()
 
@@ -3395,6 +3663,12 @@ class TelerobotLauncher(ctk.CTk):
             self.enable_dataset_var.set(previous)
 
     def _on_backend_ready(self):
+        launch_profile = getattr(self, "_backend_launch_camera_profile", None)
+        if launch_profile is not None:
+            self._active_camera_profile = launch_profile
+        self._camera_profile_restart_pending = False
+        self._camera_profile_relaunching = False
+        self._refresh_camera_profile_controls()
         self._update_reset_button_state()
         self._update_policy_server_button_visibility()
         if not self._policy_start_after_backend:
@@ -4488,6 +4762,9 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
         self._cancel_pending_policy_launch()
+        self._active_camera_profile = None
+        self._backend_launch_camera_profile = None
+        self._camera_profile_relaunching = False
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: backend stopped", text_color="gray"
@@ -4518,6 +4795,7 @@ class TelerobotLauncher(ctk.CTk):
                 f">> Backend exited {detail}. Windows camera service stopped.\n"
             )
             self._update_policy_server_button_visibility()
+            self._refresh_camera_profile_controls()
 
     def ensure_usbipd_buses_shared(self, buses, label):
         """Ensure one or more USB devices are shared with usbipd."""
@@ -5949,9 +6227,13 @@ class TelerobotLauncher(ctk.CTk):
 
     def launch_server(self):
         if not self.confirm_recording_dataset_target():
+            self._camera_profile_relaunching = False
+            self._refresh_camera_profile_controls()
             return
 
+        self._backend_launch_camera_profile = self._selected_camera_profile()
         self.begin_launch()
+        self._refresh_camera_profile_controls()
 
         usbipd_out = self.scan_windows_usb_devices()
         self.prepare_camera_role_selection(usbipd_out)
@@ -6016,6 +6298,7 @@ class TelerobotLauncher(ctk.CTk):
         repo_id = self.repo_var.get()
         root = recording_dataset_root(CONFIG_PATH, repo_id, safe_name)
         if not root.exists():
+            self._camera_profile_requires_new_dataset = False
             return True
 
         info_path = root / "meta" / "info.json"
@@ -6032,16 +6315,25 @@ class TelerobotLauncher(ctk.CTk):
                     "Choose another dataset name.",
                 )
                 return False
+            self._camera_profile_requires_new_dataset = False
             return True
 
-        choice = messagebox.askyesnocancel(
-            "Dataset already exists",
-            f"A dataset named '{safe_name}' already exists.\n\n"
-            "Yes: resume recording into it\n"
-            "No: choose a name for a new dataset\n"
-            "Cancel: do not start the server",
-            default="cancel",
-        )
+        if getattr(self, "_camera_profile_requires_new_dataset", False):
+            messagebox.showwarning(
+                "New dataset required",
+                f"The camera profile changed, so '{safe_name}' cannot be resumed.\n\n"
+                "Choose a name for a new dataset, or cancel and disable recording.",
+            )
+            choice = False
+        else:
+            choice = messagebox.askyesnocancel(
+                "Dataset already exists",
+                f"A dataset named '{safe_name}' already exists.\n\n"
+                "Yes: resume recording into it\n"
+                "No: choose a name for a new dataset\n"
+                "Cancel: do not start the server",
+                default="cancel",
+            )
         if choice is None:
             return False
         if choice:
@@ -6067,6 +6359,7 @@ class TelerobotLauncher(ctk.CTk):
             )
             return False
         self.dataset_name_var.set(new_name)
+        self._camera_profile_requires_new_dataset = False
         self.log_to_terminal(f"New dataset selected: {new_name}\n")
         return True
 
@@ -6167,6 +6460,10 @@ class TelerobotLauncher(ctk.CTk):
 
     def _finish_shutdown(self, errors):
         self._shutdown_in_progress = False
+        camera_restart_pending = getattr(
+            self, "_camera_profile_restart_pending", False
+        )
+        self._camera_profile_restart_pending = False
         if errors:
             message = (
                 ">> WARNING: shutdown was not fully confirmed: "
@@ -6184,8 +6481,24 @@ class TelerobotLauncher(ctk.CTk):
             self._restart_launcher_process()
             return
         if self._close_after_shutdown:
+            self._camera_profile_relaunching = False
             self._safe_shutdown_stage(errors, "launcher destroy", self.destroy)
             return
+        if camera_restart_pending and not errors:
+            self._camera_profile_relaunching = True
+            self._refresh_camera_profile_controls()
+            self.after(0, self._launch_after_camera_profile_restart)
+            return
+        if camera_restart_pending:
+            self._camera_profile_relaunching = False
+            self._safe_shutdown_stage(
+                errors,
+                "camera profile restart failure log",
+                lambda: self.log_to_terminal(
+                    ">> Camera profile restart cancelled because shutdown was not "
+                    "fully confirmed. The selection remains for a manual next launch.\n"
+                ),
+            )
         self._safe_shutdown_stage(
             errors,
             "Launch button restore",
@@ -6211,6 +6524,14 @@ class TelerobotLauncher(ctk.CTk):
                 "Reset button disable",
                 lambda: self.btn_return_start.configure(state="disabled"),
             )
+        self._refresh_camera_profile_controls()
+
+    def _launch_after_camera_profile_restart(self):
+        """Run exactly one ordinary launch after a confirmed clean shutdown."""
+        self.launch_server()
+        if not self._camera_server_running():
+            self._camera_profile_relaunching = False
+            self._refresh_camera_profile_controls()
 
     def _request_shutdown(self, close_after=False):
         with self._ai_process_lock:
@@ -6261,6 +6582,7 @@ class TelerobotLauncher(ctk.CTk):
                 state="disabled", text="SHUTTING DOWN WSL..."
             ),
         )
+        self.after(0, self._refresh_camera_profile_controls)
 
         worker = threading.Thread(
             target=self._shutdown_worker,

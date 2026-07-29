@@ -195,8 +195,7 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_logs = FilteredLogBuffer(capacity=2000)
         self._supervisor_bridge = LauncherStateBridge(self._supervisor_state)
         self._supervisor_commands = SupervisorCommandQueue(
-            self._supervisor_state.instance_id,
-            lambda: self._supervisor_state.revision,
+            self._supervisor_state.instance_id
         )
         self._supervisor_api = None
         self._supervisor_url = None
@@ -488,7 +487,6 @@ class TelerobotLauncher(ctk.CTk):
             "command_id": envelope["command_id"],
             "type": f"server.{action}",
             "supervisor_instance_id": self._supervisor_state.instance_id,
-            "expected_revision": envelope["expected_revision"],
             "payload": envelope.get("payload", {}),
         }
         result = self._supervisor_commands.submit(command)

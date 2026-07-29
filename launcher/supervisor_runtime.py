@@ -9,13 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 import threading
-import uuid
 from collections import OrderedDict, deque
-from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 try:
     from .supervisor_state import SupervisorStateStore
@@ -23,103 +19,15 @@ except ImportError:  # pragma: no cover - direct launcher imports
     from supervisor_state import SupervisorStateStore
 
 
-class RuntimeLockHeld(RuntimeError):
-    """The supervisor runtime directory already has an owner."""
-
-
-class RuntimeInstanceLock:
-    """Atomic lock file plus atomically replaced, non-secret metadata.
-
-    ``O_EXCL`` is supported by NTFS and POSIX filesystems.  The lock is not
-    automatically broken: a stale lock is intentionally fail-closed and must
-    be recovered by an explicit operator/supervisor recovery policy.
-    """
-
-    def __init__(self, runtime_dir: str | os.PathLike[str], instance_id: str | None = None):
-        self.runtime_dir = Path(runtime_dir)
-        self.instance_id = instance_id or uuid.uuid4().hex
-        self.lock_path = self.runtime_dir / "supervisor.lock"
-        self.metadata_path = self.runtime_dir / "supervisor.json"
-        self._owned = False
-
-    @staticmethod
-    def _encode(value: Mapping[str, Any]) -> bytes:
-        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-    def acquire(self, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        record = {**dict(metadata or {}), "supervisor_instance_id": self.instance_id}
-        data = self._encode(record)
-        try:
-            fd = os.open(str(self.lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError as exc:
-            raise RuntimeLockHeld(str(self.lock_path)) from exc
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            self._owned = True
-            self.write_metadata(record)
-            return record
-        except BaseException:
-            try:
-                self.lock_path.unlink()
-            except OSError:
-                pass
-            raise
-
-    def write_metadata(self, metadata: Mapping[str, Any]) -> None:
-        if not self._owned:
-            raise RuntimeError("Runtime lock is not held")
-        record = {**dict(metadata), "supervisor_instance_id": self.instance_id}
-        fd, temporary = tempfile.mkstemp(prefix="supervisor-", suffix=".tmp", dir=self.runtime_dir)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(self._encode(record))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.metadata_path)
-        finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-
-    def release(self) -> None:
-        if not self._owned:
-            return
-        try:
-            # Do not remove a lock that was unexpectedly replaced.
-            if json.loads(self.lock_path.read_text(encoding="utf-8")).get("supervisor_instance_id") == self.instance_id:
-                self.lock_path.unlink()
-                try:
-                    if json.loads(self.metadata_path.read_text(encoding="utf-8")).get(
-                        "supervisor_instance_id"
-                    ) == self.instance_id:
-                        self.metadata_path.unlink()
-                except (FileNotFoundError, json.JSONDecodeError, OSError):
-                    pass
-        finally:
-            self._owned = False
-
-    def __enter__(self):
-        self.acquire()
-        return self
-
-    def __exit__(self, *_args):
-        self.release()
-
-
 class SupervisorCommandQueue:
     """Bounded exact-once handoff for the only Phase-3 write commands."""
 
     ALLOWED_TYPES = frozenset({"server.start", "server.stop"})
 
-    def __init__(self, instance_id: str, revision: Callable[[], int], *, capacity: int = 32, result_capacity: int = 128):
+    def __init__(self, instance_id: str, *, capacity: int = 32, result_capacity: int = 128):
         if capacity < 1 or result_capacity < 1:
             raise ValueError("Queue bounds must be positive")
-        self.instance_id, self._revision = instance_id, revision
+        self.instance_id = instance_id
         self._capacity, self._result_capacity = capacity, result_capacity
         self._pending: deque[str] = deque()
         self._commands: dict[str, dict[str, Any]] = {}
@@ -135,7 +43,7 @@ class SupervisorCommandQueue:
     def submit(self, command: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(command, Mapping):
             raise TypeError("Command must be a mapping")
-        required = {"command_id", "type", "supervisor_instance_id", "expected_revision"}
+        required = {"command_id", "type", "supervisor_instance_id"}
         if set(command) - (required | {"payload"}) or not required <= set(command):
             return {"status": "rejected", "reason_code": "invalid_command"}
         command = dict(command)
@@ -144,22 +52,10 @@ class SupervisorCommandQueue:
             return {"status": "rejected", "reason_code": "invalid_command"}
         fingerprint = self._fingerprint(command)
         with self._lock:
-            current_revision = self._revision()
             if command["supervisor_instance_id"] != self.instance_id:
                 return {
                     "status": "rejected",
                     "reason_code": "stale_supervisor_instance",
-                    "current_revision": current_revision,
-                }
-            if (
-                isinstance(command["expected_revision"], bool)
-                or not isinstance(command["expected_revision"], int)
-                or command["expected_revision"] != current_revision
-            ):
-                return {
-                    "status": "rejected",
-                    "reason_code": "stale_revision",
-                    "current_revision": current_revision,
                 }
             previous = self._fingerprints.get(command_id)
             if previous is not None:
@@ -190,7 +86,7 @@ class SupervisorCommandQueue:
         with self._lock:
             if command_id not in self._taken or command_id in self._results:
                 raise ValueError("Command was not taken exactly once")
-            final = {"command_id": command_id, **dict(result), "current_revision": self._revision()}
+            final = {"command_id": command_id, **dict(result)}
             self._results[command_id] = final
             self._results.move_to_end(command_id)
             while len(self._results) > self._result_capacity:

@@ -1,6 +1,4 @@
-import json
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,38 +8,19 @@ sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from supervisor_runtime import (  # noqa: E402
     LauncherStateBridge,
-    RuntimeInstanceLock,
-    RuntimeLockHeld,
     SupervisorCommandQueue,
 )
 from supervisor_state import SupervisorStateStore  # noqa: E402
 
 
 class SupervisorRuntimeTests(unittest.TestCase):
-    def test_runtime_lock_is_atomic_and_metadata_is_removed_on_release(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            runtime_dir = Path(temporary)
-            first = RuntimeInstanceLock(runtime_dir, "one")
-            self.assertEqual(first.acquire({"port": 3210})["port"], 3210)
-            with self.assertRaises(RuntimeLockHeld):
-                RuntimeInstanceLock(runtime_dir, "two").acquire()
-            first.write_metadata({"port": 3211})
-            metadata = json.loads((runtime_dir / "supervisor.json").read_text())
-            self.assertEqual(metadata["port"], 3211)
-            first.release()
-            self.assertFalse((runtime_dir / "supervisor.lock").exists())
-            self.assertFalse((runtime_dir / "supervisor.json").exists())
-            RuntimeInstanceLock(runtime_dir, "two").acquire()
-
-    def test_queue_checks_staleness_and_processes_a_command_once(self):
-        revision = [3]
-        commands = SupervisorCommandQueue("boot", lambda: revision[0], capacity=1)
+    def test_queue_checks_instance_and_processes_a_command_once(self):
+        commands = SupervisorCommandQueue("boot", capacity=1)
         bad = commands.submit(
             {
                 "command_id": "x",
                 "type": "server.start",
                 "supervisor_instance_id": "old",
-                "expected_revision": 3,
             }
         )
         self.assertEqual(bad["reason_code"], "stale_supervisor_instance")
@@ -49,7 +28,6 @@ class SupervisorRuntimeTests(unittest.TestCase):
             "command_id": "x",
             "type": "server.start",
             "supervisor_instance_id": "boot",
-            "expected_revision": 3,
         }
         self.assertEqual(commands.submit(command)["status"], "accepted")
         self.assertEqual(commands.take(), command)

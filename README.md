@@ -106,12 +106,14 @@ python launcher\launcher.py
 The launcher now handles:
 
 - scanning Windows USB devices with `usbipd`,
-- assigning camera roles before cameras are attached to WSL,
-- attaching the robot arm and selected cameras to WSL,
+- assigning and persisting camera roles,
+- attaching the robot arm to WSL while keeping cameras on Windows,
+- running the Windows-native camera service with synchronized dataset sampling,
 - generating/updating `config.yaml`,
 - writing live runtime settings to `runtime_settings.yaml`,
 - starting the WebXR/backend server,
-- E-STOP and WSL shutdown cleanup.
+- dataset recording, validation, training, and policy execution,
+- unified Stop Server and bounded Windows/WSL process cleanup.
 
 ### Launcher folder layout
 
@@ -128,10 +130,8 @@ launcher/launcher.py              Main GUI and launch orchestration
 launcher/camera_prompt.py         Camera role assignment popup
 launcher/camera_candidates.py     Windows usbipd camera candidate parsing
 launcher/config_writer.py         config.yaml generation
-launcher/discover_wsl_cameras.py  WSL/OpenCV camera discovery tool
-launcher/validate_wsl_cameras.py  Final WSL/OpenCV camera validation tool
 launcher/log_filters.py           Launcher terminal log filtering
-launcher/usb.py                   usbipd / WSL USB helpers
+launcher/usb.py                   Robot usbipd / WSL USB helpers
 ```
 
 Generated runtime files are stored in:
@@ -140,25 +140,34 @@ Generated runtime files are stored in:
 _runtime/
 ```
 
-### Camera role assignment
+### Camera capture and role assignment
 
-Camera role assignment now happens before cameras are attached to WSL.
+On Windows, cameras stay under Windows ownership and are captured by the
+Windows-native camera service. The robot serial adapter still uses `usbipd` to
+reach the WSL backend.
 
-This prevents WSL `/dev/video*` devices from sitting idle while the assignment window is open.
+Camera roles are selected once and then reused on later launches. The launcher
+supports configurable resolution and frame rate, and dataset recording samples
+the camera streams at the configured dataset rate.
 
 Supported camera roles:
 
 ```text
-wrist
+right_wrist
+left_wrist
 workspace
 side
 overhead
 disabled
 ```
 
-Disabled cameras are not attached to WSL and are not written to `config.yaml`.
+Disabled cameras are not started by the Windows camera service and are not
+written to `config.yaml`.
 
 If many cameras are listed, resize or expand the assignment window to see all rows and the **Done** button.
+
+The native V4L2 discovery path is retained for the planned Linux-native
+version. See [ROADMAP.md](ROADMAP.md) for the migration sequence.
 
 ### Runtime teleop settings
 
@@ -166,6 +175,8 @@ The launcher and VR web UI can change runtime settings live:
 
 - Workspace Scale: `1:1 (Normal)` or `2:1 (Delicate)`
 - Gripper Trigger Mode: `Press Trigger to Close` or `Press Trigger to Open`
+- Motion Smoothing
+- Gripper Speed
 
 These settings are written to:
 
@@ -177,8 +188,4 @@ This machine-local generated file is ignored by Git. The launcher creates or
 updates it before starting the backend.
 
 The running backend polls this file and applies changes without reconnecting the robot or cameras.
-
-### Known issue
-
-If a headset connects, disconnects, and the server keeps running, reconnecting from a PC/browser can sometimes make camera feeds go black. Reloading the page may not fix it. Restarting the server currently clears the issue.
 

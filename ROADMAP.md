@@ -23,7 +23,8 @@ The current program includes:
   and training resume.
 - Checkpoint discovery, dataset association, and autonomous policy execution.
 - Dataset-derived starting poses.
-- Windows-native camera capture with synchronized 30 FPS dataset sampling.
+- Windows-native camera capture with synchronized, selectable dataset sampling
+  profiles.
 - Native Linux/V4L2 camera code retained for future Linux support.
 - Persistent camera-role assignment.
 - Support for as many as eight configured cameras. Multi-camera support is an
@@ -121,21 +122,77 @@ Before replacing the desktop UI:
 
 ## Phase 3 — Web UI Foundation
 
-- Choose the smallest practical web stack after defining the required backend API.
-- Create one structured backend state model for server, cameras, recording,
-  datasets, training, policies, settings, and logs.
-- Build a read-only dashboard first.
-- Add authenticated controls incrementally.
-- Keep the desktop launcher working throughout the migration.
-- Reuse the existing WebXR camera and terminal infrastructure where appropriate.
-- Avoid duplicating business logic between desktop and web clients.
+Goal: establish a browser interface without changing robot behavior or removing
+the proven desktop launcher.
+
+### Checkpoint 3.1 — State and command inventory
+
+- Inventory every launcher state the browser must display: server, cameras,
+  recording, datasets, validation, training, checkpoints, policies, settings,
+  processes, and logs.
+- Inventory every user command and its existing authorization/interlock owner.
+- Mark Windows-only orchestration that must remain launcher-owned initially.
+- Define the Windows supervisor as the always-running control plane and the WSL
+  robot backend as a supervised child; the web UI must remain available when
+  the robot backend is stopped.
+- Define the supervisor as a single-instance process with an explicit lifetime
+  independent of Tk windows, authenticated local IPC, bounded child-process
+  ownership, and clear startup/crash-recovery behavior.
+- Produce an API contract before selecting UI components.
+
+### Checkpoint 3.2 — Shared backend state model
+
+- Add one typed, serializable supervisor state snapshot assembled from existing
+  services and backend events.
+- Give long-running operations explicit idle, starting, running, stopping,
+  succeeded, and failed states.
+- Include stable identifiers and timestamps so clients can reject stale updates.
+- Add unit tests without changing desktop behavior.
+
+### Checkpoint 3.3 — Read-only supervisor API
+
+- Expose snapshots, health, and bounded log updates from the always-running
+  Windows supervisor.
+- Host the dashboard, API, authentication, and TLS in the Windows supervisor so
+  they remain available while the WSL backend is stopped.
+- Mirror WSL backend state into the supervisor instead of making the browser
+  infer process state from logs.
+- Reuse protocols or filtering logic from the authenticated WebXR/terminal
+  transport where practical, but do not depend on its WSL-hosted lifetime.
+- Keep camera tokens and action secrets out of URLs, logs, and browser storage.
+- Bind sensitive endpoints according to the existing network trust model.
+
+### Checkpoint 3.4 — Read-only dashboard
+
+- Choose the smallest practical web stack based on the API contract.
+- Display server, robot, camera, dataset, training, and policy status.
+- Display the filtered system log with reconnect and stale-state handling.
+- Make the layout responsive for desktop and phone-sized browsers.
+- Do not add robot commands in this checkpoint.
+
+### Checkpoint 3.5 — First controlled command
+
+- Add only Start/Stop Server as the first authenticated write workflow.
+- Route it through existing launcher/backend ownership rather than duplicating
+  process or hardware logic in the web layer.
+- Preserve recording, training, inference, and teleoperation interlocks.
+- Verify browser disconnects and duplicate requests cannot leave ambiguous state.
+
+### Phase 3 exit gate
+
+- Desktop and web clients show the same backend state and filtered logs.
+- Start/Stop Server works from the web UI with the same cleanup behavior.
+- Existing desktop, WebXR, recording, training, and inference tests still pass.
+- The desktop launcher remains the supported fallback.
+- A hardware smoke test and backup checkpoint pass before Phase 4 begins.
 
 ## Phase 4 — Web UI Workflow Migration
 
 Move and verify one complete workflow at a time:
 
 1. System status, logs, and server lifecycle.
-2. Camera roles, still-image identification, and camera settings.
+2. Camera roles, still-image identification, and camera settings, preserving
+   controlled full restart and the incompatible-dataset protection gate.
 3. Teleoperation configuration.
 4. Dataset recording and episode controls.
 5. Dataset library and validation.

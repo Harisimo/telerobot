@@ -6,9 +6,17 @@
   const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, serverStartBlocked: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
+  const progressText = (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return text(value);
+    const step = Number(value.step) || 0;
+    const total = Number(value.total) || 0;
+    if (step <= 0 && total <= 0 && value.loss === null) return "—";
+    const base = total > 0 ? `${step} / ${total}` : String(step);
+    return value.loss === null || value.loss === undefined ? base : `${base} — loss ${value.loss}`;
+  };
   const detail = (target, rows) => {
     target.replaceChildren();
-    for (const [label, value] of rows) { const row = document.createElement("div"); const key = document.createElement("dt"); const datum = document.createElement("dd"); key.textContent = label; datum.textContent = text(value); row.append(key, datum); target.append(row); }
+    for (const [label, value] of rows) { const row = document.createElement("div"); const key = document.createElement("dt"); const datum = document.createElement("dd"); key.textContent = label; datum.textContent = text(value); if (typeof value === "string" && value.length > 28) datum.title = value; row.append(key, datum); target.append(row); }
   };
   const status = (name, value) => { const node = byId(`${name}-status`); const valueText = text(value || "unknown"); node.textContent = valueText; node.dataset.status = valueText.toLowerCase(); };
   const formatTime = (value) => { if (!value) return "—"; const date = new Date(value); return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString(); };
@@ -25,8 +33,8 @@
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] });
     const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
     const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
-    const validation = snapshot.validation || {}; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", validation.progress], ["Summary", validation.summary]] });
-    const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", training.progress]] });
+    const validation = snapshot.validation || {}; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
+    const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", progressText(training.progress)]] });
     const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
     const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
@@ -54,24 +62,39 @@
     state.pendingAction = action;
     button.disabled = true;
     byId("server-action-status").textContent = `${action === "start" ? "Starting" : "Stopping"} server...`;
-    const issued = new Date();
-    const envelope = {
-      command_id: crypto.randomUUID(),
-      expected_revision: state.revision,
-      issued_at: issued.toISOString(),
-      expires_at: new Date(issued.valueOf() + 20000).toISOString(),
-      payload: {}
-    };
     try {
-      const response = await fetch(`/api/v1/server/${action}`, {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(envelope)
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error?.message || `Request failed (${response.status})`);
+      let accepted = false;
+      for (let attempt = 0; attempt < 2 && !accepted; attempt += 1) {
+        const issued = new Date();
+        const envelope = {
+          command_id: crypto.randomUUID(),
+          expected_revision: state.revision,
+          issued_at: issued.toISOString(),
+          expires_at: new Date(issued.valueOf() + 20000).toISOString(),
+          payload: {}
+        };
+        const response = await fetch(`/api/v1/server/${action}`, {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(envelope)
+        });
+        const result = await response.json();
+        const reasonCode = result.error?.code || result.reason_code;
+        if (!response.ok && reasonCode === "stale_revision" && attempt === 0) {
+          const snapshot = await getJson("/api/v1/snapshot");
+          renderSnapshot(snapshot);
+          const serverStatus = snapshot.server?.status;
+          const stillApplicable = action === "stop"
+            ? ["starting", "running"].includes(serverStatus)
+            : ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked;
+          if (!stillApplicable) throw new Error("Server state changed; command was not sent.");
+          continue;
+        }
+        if (!response.ok) throw new Error(result.error?.message || result.message || reasonCode || `Request failed (${response.status})`);
+        accepted = true;
+      }
       byId("server-action-status").textContent = "Command accepted.";
       window.clearTimeout(state.timer);
       state.timer = window.setTimeout(refresh, 150);
@@ -81,7 +104,7 @@
       button.disabled = false;
     }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — read-only monitoring"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and server control available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", sendServerCommand);
   refresh();
 })();

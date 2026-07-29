@@ -38,3 +38,17 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("MAX_VISIBLE_LOGS", script)
         self.assertIn("supervisor_instance_id", script)
         self.assertIn("snapshot.revision < state.revision", script)
+
+    def test_dashboard_recovers_once_from_a_stale_command_revision(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn('reasonCode === "stale_revision"', script)
+        self.assertIn("attempt < 2", script)
+        self.assertIn('getJson("/api/v1/snapshot")', script)
+        self.assertIn("stillApplicable", script)
+
+    def test_dashboard_formats_structured_progress_and_connection_loss(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("progressText(training.progress)", script)
+        self.assertNotIn("[object Object]", script)
+        self.assertIn('status("supervisor", "unavailable")', script)
+        self.assertIn("monitoring and server control available", script)

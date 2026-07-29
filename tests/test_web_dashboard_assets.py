@@ -1,0 +1,40 @@
+from pathlib import Path
+import unittest
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DASHBOARD = PROJECT_ROOT / "launcher" / "web_dashboard"
+
+
+class WebDashboardAssetTests(unittest.TestCase):
+    def test_dashboard_assets_are_present_and_locally_linked(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertIn('href="styles.css"', index)
+        self.assertIn('src="app.js"', index)
+        for name in ("styles.css", "app.js"):
+            self.assertTrue((DASHBOARD / name).is_file())
+
+    def test_dashboard_uses_read_only_endpoints_without_browser_storage(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://", "X-Telerobot-Supervisor-Token"):
+            self.assertNotIn(forbidden, script)
+        self.assertIn("/api/v1/snapshot", script)
+        self.assertIn("/api/v1/logs", script)
+        self.assertIn("/api/v1/server/", script)
+        self.assertIn('method: "POST"', script)
+
+    def test_dashboard_has_required_sections_and_accessible_status(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        for section in (
+            "Supervisor", "Server", "Robot", "Cameras", "Recording", "Dataset",
+            "Validation", "Training", "Checkpoint", "Policy", "Interlocks",
+        ):
+            self.assertIn(f">{section}<", index)
+        self.assertIn('aria-live="polite"', index)
+        self.assertIn('role="status"', index)
+
+    def test_dashboard_has_bounded_logs_and_stale_instance_handling(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("MAX_VISIBLE_LOGS", script)
+        self.assertIn("supervisor_instance_id", script)
+        self.assertIn("snapshot.revision < state.revision", script)

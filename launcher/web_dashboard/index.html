@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Telerobot Supervisor</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div>
+      <h1>Telerobot Supervisor</h1>
+      <p id="connection-status" class="connection-status" role="status" aria-live="polite">Connecting to supervisor…</p>
+    </div>
+    <dl class="revision" aria-label="Snapshot details">
+      <div><dt>Instance</dt><dd id="instance-id">—</dd></div>
+      <div><dt>Revision</dt><dd id="revision">—</dd></div>
+      <div><dt>Updated</dt><dd id="generated-at">—</dd></div>
+    </dl>
+  </header>
+
+  <main>
+    <section class="card-grid" aria-label="Supervisor status">
+      <article class="card"><h2>Supervisor</h2><p id="supervisor-status" class="status-value">Unknown</p><dl id="supervisor-details" class="details"></dl></article>
+      <article class="card"><h2>Server</h2><p id="server-status" class="status-value">Unknown</p><dl id="server-details" class="details"></dl><button id="server-action" type="button" disabled>Server unavailable</button><p id="server-action-status" class="action-status" role="status" aria-live="polite"></p></article>
+      <article class="card"><h2>Robot</h2><p id="robot-status" class="status-value">Unknown</p><dl id="robot-details" class="details"></dl></article>
+      <article class="card"><h2>Recording</h2><p id="recording-status" class="status-value">Unknown</p><dl id="recording-details" class="details"></dl></article>
+      <article class="card"><h2>Dataset</h2><p id="dataset-status" class="status-value">Unknown</p><dl id="dataset-details" class="details"></dl></article>
+      <article class="card"><h2>Validation</h2><p id="validation-status" class="status-value">Unknown</p><dl id="validation-details" class="details"></dl></article>
+      <article class="card"><h2>Training</h2><p id="training-status" class="status-value">Unknown</p><dl id="training-details" class="details"></dl></article>
+      <article class="card"><h2>Checkpoint</h2><p id="checkpoint-status" class="status-value">Unknown</p><dl id="checkpoint-details" class="details"></dl></article>
+      <article class="card"><h2>Policy</h2><p id="policy-status" class="status-value">Unknown</p><dl id="policy-details" class="details"></dl></article>
+    </section>
+
+    <section class="card wide-card" aria-labelledby="cameras-heading">
+      <h2 id="cameras-heading">Cameras</h2><p id="cameras-status" class="empty-state">No camera state reported.</p>
+      <div class="table-wrap"><table><thead><tr><th>Role</th><th>Process</th><th>Health</th><th>Profile</th><th>Capture FPS</th></tr></thead><tbody id="camera-list"></tbody></table></div>
+    </section>
+
+    <section class="card wide-card" aria-labelledby="interlocks-heading">
+      <h2 id="interlocks-heading">Interlocks</h2><p id="interlocks-status" class="empty-state">No interlocks reported.</p>
+      <ul id="interlock-list" class="interlocks"></ul>
+    </section>
+
+    <section class="card wide-card" aria-labelledby="logs-heading">
+      <div class="section-heading"><h2 id="logs-heading">Filtered logs</h2><p id="logs-status" class="empty-state" role="status">Waiting for logs…</p></div>
+      <pre id="log-output" class="logs" aria-live="polite" aria-label="Recent filtered logs"></pre>
+    </section>
+  </main>
+  <script src="app.js" defer></script>
+</body>
+</html>

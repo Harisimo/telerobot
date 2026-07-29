@@ -2,7 +2,8 @@ import json
 import sys
 import threading
 import unittest
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -12,6 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from supervisor_api import (  # noqa: E402
+    MAX_COMMAND_BODY_BYTES,
     MAX_LOG_LIMIT,
     FilteredLogBuffer,
     SupervisorAPIServer,
@@ -21,12 +23,25 @@ from supervisor_state import SupervisorStateStore  # noqa: E402
 
 class SupervisorAPITests(unittest.TestCase):
     def setUp(self):
+        self.now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
         self.store = SupervisorStateStore(
             instance_id="test-instance",
-            clock=lambda: datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+            clock=lambda: self.now,
         )
         self.logs = FilteredLogBuffer(capacity=3)
-        self.api = SupervisorAPIServer(self.store, log_buffer=self.logs)
+        self.dispatched = []
+
+        def dispatch(action, envelope):
+            self.dispatched.append((action, envelope))
+            return {"status": "accepted", "operation_id": f"{action}-operation"}
+
+        self.api = SupervisorAPIServer(
+            self.store,
+            log_buffer=self.logs,
+            command_token="test-supervisor-token",
+            command_dispatch=dispatch,
+            clock=lambda: self.now,
+        )
         host, port = self.api.start()
         self.base = f"http://{host}:{port}"
 
@@ -43,6 +58,35 @@ class SupervisorAPITests(unittest.TestCase):
         response = caught.exception
         return response, json.loads(response.read())
 
+    def envelope(self, **changes):
+        envelope = {
+            "command_id": str(uuid.uuid4()),
+            "expected_revision": self.store.revision,
+            "issued_at": self.now.isoformat().replace("+00:00", "Z"),
+            "expires_at": (self.now + timedelta(seconds=20))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "payload": {},
+        }
+        envelope.update(changes)
+        return envelope
+
+    def post(self, path, envelope, *, token="test-supervisor-token", content_type="application/json"):
+        request = Request(
+            self.base + path,
+            data=json.dumps(envelope, separators=(",", ":")).encode(),
+            method="POST",
+            headers={
+                "Content-Type": content_type,
+                "X-Telerobot-Supervisor-Token": token,
+            },
+        )
+        try:
+            with urlopen(request, timeout=3) as response:
+                return response, json.loads(response.read())
+        except HTTPError as response:
+            return response, json.loads(response.read())
+
     def test_health_snapshot_and_no_store_headers(self):
         health_response, health = self.get("/healthz")
         snapshot_response, snapshot = self.get("/api/v1/snapshot")
@@ -51,6 +95,22 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(snapshot["supervisor_instance_id"], "test-instance")
         self.assertEqual(snapshot_response.headers["Cache-Control"], "no-store")
         self.assertEqual(health_response.headers["Cache-Control"], "no-store")
+
+    def test_dashboard_assets_set_strict_http_only_command_cookie(self):
+        with urlopen(self.base + "/", timeout=3) as response:
+            page = response.read().decode("utf-8")
+            cookie = response.headers["Set-Cookie"]
+            self.assertIn("Telerobot Supervisor", page)
+            self.assertIn("telerobot_supervisor=test-supervisor-token", cookie)
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertIn(
+                "default-src 'self'", response.headers["Content-Security-Policy"]
+            )
+
+        with urlopen(self.base + "/app.js", timeout=3) as script_response:
+            script = script_response.read().decode("utf-8")
+        self.assertIn("/api/v1/snapshot", script)
 
     def test_snapshot_response_is_copy_isolated(self):
         _response, first = self.get("/api/v1/snapshot")
@@ -143,6 +203,117 @@ class SupervisorAPITests(unittest.TestCase):
         second = self.api.start()
         self.assertEqual(first[0], "127.0.0.1")
         self.assertEqual(second[0], "127.0.0.1")
+
+    def test_authenticated_start_and_stop_dispatch_only_the_envelope(self):
+        for action in ("start", "stop"):
+            envelope = self.envelope()
+            response, body = self.post(f"/api/v1/server/{action}", envelope)
+            self.assertEqual(response.code, 202)
+            self.assertEqual(body["status"], "accepted")
+            self.assertEqual(body["command_id"], envelope["command_id"])
+            self.assertNotIn("token", json.dumps(body).lower())
+
+        self.assertEqual([item[0] for item in self.dispatched], ["start", "stop"])
+        self.assertEqual(self.dispatched[0][1]["payload"], {})
+
+    def test_command_cookie_authentication_works_without_exposing_header_token(self):
+        envelope = self.envelope()
+        request = Request(
+            self.base + "/api/v1/server/start",
+            data=json.dumps(envelope, separators=(",", ":")).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Cookie": "telerobot_supervisor=test-supervisor-token",
+            },
+        )
+        with urlopen(request, timeout=3) as response:
+            body = json.loads(response.read())
+        self.assertEqual(response.status, 202)
+        self.assertEqual(body["status"], "accepted")
+
+    def test_commands_require_exact_token_and_current_revision(self):
+        for token in ("", "wrong"):
+            with self.subTest(token=token):
+                response, body = self.post(
+                    "/api/v1/server/start", self.envelope(), token=token
+                )
+                self.assertEqual(response.code, 401)
+                self.assertEqual(body["error"]["code"], "unauthorized")
+        response, body = self.post(
+            "/api/v1/server/start", self.envelope(expected_revision=99)
+        )
+        self.assertEqual(response.code, 409)
+        self.assertEqual(body["error"]["code"], "stale_revision")
+        self.assertEqual(self.dispatched, [])
+
+    def test_command_envelope_rejects_bad_content_time_and_shape(self):
+        expired = self.envelope(
+            issued_at=(self.now - timedelta(seconds=20))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            expires_at=self.now.isoformat().replace("+00:00", "Z"),
+        )
+        future = self.envelope(
+            issued_at=(self.now + timedelta(seconds=10))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            expires_at=(self.now + timedelta(seconds=20))
+            .isoformat()
+            .replace("+00:00", "Z"),
+        )
+        cases = (
+            (self.envelope(command_id="not-a-uuid"), "application/json", "invalid_command_id"),
+            (self.envelope(expected_revision=True), "application/json", "invalid_revision"),
+            (expired, "application/json", "expired_command"),
+            (future, "application/json", "future_command"),
+            (self.envelope(extra=True), "application/json", "invalid_envelope"),
+            (self.envelope(), "text/plain", "invalid_content_type"),
+        )
+        for envelope, content_type, code in cases:
+            with self.subTest(code=code):
+                response, body = self.post(
+                    "/api/v1/server/start", envelope, content_type=content_type
+                )
+                self.assertEqual(body["error"]["code"], code)
+                self.assertGreaterEqual(response.code, 400)
+        self.assertEqual(self.dispatched, [])
+
+    def test_oversized_body_is_rejected_before_dispatch(self):
+        request = Request(
+            self.base + "/api/v1/server/start",
+            data=b"x" * (MAX_COMMAND_BODY_BYTES + 1),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Telerobot-Supervisor-Token": "test-supervisor-token",
+            },
+        )
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(request, timeout=3)
+        body = json.loads(caught.exception.read())
+        self.assertEqual(caught.exception.code, 413)
+        self.assertEqual(body["error"]["code"], "body_too_large")
+        self.assertEqual(self.dispatched, [])
+
+    def test_replay_is_idempotent_and_conflicting_body_is_rejected(self):
+        envelope = self.envelope()
+        first_response, first = self.post("/api/v1/server/start", envelope)
+        replay_response, replay = self.post("/api/v1/server/start", envelope)
+        changed = dict(envelope)
+        changed["expires_at"] = (self.now + timedelta(seconds=21)).isoformat().replace(
+            "+00:00", "Z"
+        )
+        conflict_response, conflict = self.post("/api/v1/server/start", changed)
+
+        self.assertEqual(first_response.code, 202)
+        self.assertEqual(first["status"], "accepted")
+        self.assertEqual(replay_response.code, 200)
+        self.assertEqual(replay["status"], "already_applied")
+        self.assertEqual(replay["original_status"], "accepted")
+        self.assertEqual(conflict_response.code, 409)
+        self.assertEqual(conflict["error"]["code"], "replay_conflict")
+        self.assertEqual(len(self.dispatched), 1)
 
 
 if __name__ == "__main__":

@@ -1,18 +1,26 @@
-"""Loopback-only, read-only Phase 3.3a supervisor API core.
+"""Loopback-only Phase 3 supervisor API core.
 
 This reusable component is not auto-started or integrated with Tk. It exposes
-no writes, events, TLS, authentication, hardware access, or secrets yet.
+only authenticated, state-checked Start/Stop writes; no events, TLS, hardware
+access, or secret-bearing responses.
 Callers must append only already-filtered/redacted launcher log lines.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import mimetypes
 import re
+import secrets
 import threading
-from collections import deque
+import uuid
+from collections import OrderedDict, deque
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable
+from http.cookies import SimpleCookie
+from pathlib import Path
+from typing import Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 try:
@@ -23,6 +31,17 @@ except ImportError:  # Support direct imports with launcher/ on sys.path.
 
 DEFAULT_LOG_LIMIT = 100
 MAX_LOG_LIMIT = 200
+MAX_COMMAND_BODY_BYTES = 8192
+MAX_COMMAND_VALIDITY_SECONDS = 30
+MAX_FUTURE_SKEW_SECONDS = 0
+MAX_REPLAY_ENTRIES = 256
+_COMMAND_FIELDS = {
+    "command_id",
+    "expected_revision",
+    "issued_at",
+    "expires_at",
+    "payload",
+}
 
 
 class FilteredLogBuffer:
@@ -103,6 +122,11 @@ class SupervisorAPIServer:
         log_buffer: FilteredLogBuffer | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
+        command_token: str | None = None,
+        command_dispatch: Callable[[str, dict], Mapping] | None = None,
+        clock: Callable[[], datetime] | None = None,
+        asset_dir: str | Path | None = None,
+        secure_cookie: bool = False,
     ):
         if host != "127.0.0.1":
             raise ValueError("Phase 3.3a API must bind to 127.0.0.1")
@@ -112,6 +136,19 @@ class SupervisorAPIServer:
         self.log_buffer = log_buffer or FilteredLogBuffer()
         self.host = host
         self.port = port
+        self._command_token = command_token
+        self._command_dispatch = command_dispatch
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._asset_dir = (
+            Path(asset_dir)
+            if asset_dir is not None
+            else Path(__file__).resolve().parent / "web_dashboard"
+        )
+        self._secure_cookie = bool(secure_cookie)
+        self._command_lock = threading.RLock()
+        self._replay_cache: OrderedDict[str, tuple[str, dict, datetime]] = (
+            OrderedDict()
+        )
         self._server: _LoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
@@ -182,20 +219,50 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/logs":
                     after, limit = self._parse_log_query(parsed.query)
                     self._json(200, api.log_buffer.read(after=after, limit=limit))
+                elif parsed.path in {"/", "/index.html", "/app.js", "/styles.css"}:
+                    self._require_no_query(parsed.query)
+                    self._asset(parsed.path)
                 else:
                     self._json_error(404, "not_found", "Unknown path")
+
+            def do_POST(self):
+                try:
+                    parsed = urlsplit(self.path)
+                    actions = {
+                        "/api/v1/server/start": "start",
+                        "/api/v1/server/stop": "stop",
+                    }
+                    action = actions.get(parsed.path)
+                    if action is None:
+                        if parsed.path in {
+                            "/healthz",
+                            "/api/v1/snapshot",
+                            "/api/v1/logs",
+                        }:
+                            self._method_not_allowed()
+                        else:
+                            self._json_error(404, "not_found", "Unknown path")
+                        return
+                    self._require_no_query(parsed.query)
+                    self._authenticate()
+                    envelope = self._read_command_envelope()
+                    status, response = api._dispatch_command(action, envelope)
+                    self._json(status, response)
+                except _RequestError as exc:
+                    self._json_error(exc.status, exc.code, exc.message)
+                except Exception:
+                    self._json_error(500, "internal_error", "Request failed")
 
             def do_HEAD(self):
                 self._method_not_allowed()
 
-            do_POST = do_HEAD
             do_PUT = do_HEAD
             do_PATCH = do_HEAD
             do_DELETE = do_HEAD
             do_OPTIONS = do_HEAD
 
             def _method_not_allowed(self):
-                self._json_error(405, "method_not_allowed", "Only GET is supported")
+                self._json_error(405, "method_not_allowed", "Method is not supported")
 
             def send_error(self, code, _message=None, _explain=None):
                 if code == 501:
@@ -207,6 +274,65 @@ class SupervisorAPIServer:
             def _require_no_query(query):
                 if query:
                     raise _RequestError("invalid_query", "Query is not allowed")
+
+            def _authenticate(self):
+                supplied = self.headers.get("X-Telerobot-Supervisor-Token", "")
+                if not supplied:
+                    cookie = SimpleCookie(self.headers.get("Cookie", ""))
+                    morsel = cookie.get("telerobot_supervisor")
+                    supplied = morsel.value if morsel is not None else ""
+                configured = api._command_token
+                if (
+                    not isinstance(configured, str)
+                    or not configured
+                    or not secrets.compare_digest(supplied, configured)
+                ):
+                    raise _RequestError(
+                        "unauthorized", "Command authentication failed", status=401
+                    )
+                if api._command_dispatch is None:
+                    raise _RequestError(
+                        "command_unavailable",
+                        "Command dispatcher is unavailable",
+                        status=503,
+                    )
+
+            def _read_command_envelope(self):
+                content_type = self.headers.get("Content-Type", "")
+                if content_type.split(";", 1)[0].strip().lower() != "application/json":
+                    raise _RequestError(
+                        "invalid_content_type",
+                        "Content-Type must be application/json",
+                        status=415,
+                    )
+                length_text = self.headers.get("Content-Length")
+                if (
+                    length_text is None
+                    or len(length_text) > 10
+                    or not re.fullmatch(r"\d+", length_text)
+                ):
+                    raise _RequestError(
+                        "invalid_content_length", "Valid Content-Length is required"
+                    )
+                length = int(length_text)
+                if length > MAX_COMMAND_BODY_BYTES:
+                    raise _RequestError(
+                        "body_too_large", "Command body is too large", status=413
+                    )
+                if length < 2:
+                    raise _RequestError("invalid_json", "Command body must be an object")
+                try:
+                    body = self.rfile.read(length).decode("utf-8")
+                    envelope = json.loads(
+                        body,
+                        object_pairs_hook=_reject_duplicate_keys,
+                        parse_constant=lambda value: (_ for _ in ()).throw(
+                            ValueError(value)
+                        ),
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    raise _RequestError("invalid_json", "Command body is invalid")
+                return api._validate_command_envelope(envelope)
 
             @staticmethod
             def _parse_log_query(query):
@@ -228,6 +354,43 @@ class SupervisorAPIServer:
                     )
                 return after, limit
 
+            def _asset(self, request_path):
+                names = {
+                    "/": "index.html",
+                    "/index.html": "index.html",
+                    "/app.js": "app.js",
+                    "/styles.css": "styles.css",
+                }
+                path = api._asset_dir / names[request_path]
+                try:
+                    body = path.read_bytes()
+                except OSError:
+                    self._json_error(404, "asset_unavailable", "Dashboard asset unavailable")
+                    return
+                content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "connect-src 'self'; img-src 'self'; object-src 'none'; "
+                    "base-uri 'none'; frame-ancestors 'none'",
+                )
+                if path.name == "index.html" and api._command_token:
+                    cookie = (
+                        "telerobot_supervisor="
+                        + api._command_token
+                        + "; HttpOnly; SameSite=Strict; Path=/"
+                    )
+                    if api._secure_cookie:
+                        cookie += "; Secure"
+                    self.send_header("Set-Cookie", cookie)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def _json(self, status, payload):
                 body = json.dumps(
                     payload, allow_nan=False, sort_keys=True, separators=(",", ":")
@@ -248,9 +411,138 @@ class SupervisorAPIServer:
 
         return Handler
 
+    def _validate_command_envelope(self, envelope) -> dict:
+        if not isinstance(envelope, dict) or set(envelope) != _COMMAND_FIELDS:
+            raise _RequestError("invalid_envelope", "Command envelope fields are invalid")
+        command_id = envelope["command_id"]
+        try:
+            parsed_id = uuid.UUID(command_id)
+        except (AttributeError, TypeError, ValueError):
+            raise _RequestError("invalid_command_id", "command_id must be a UUID")
+        if str(parsed_id) != command_id:
+            raise _RequestError("invalid_command_id", "command_id must be canonical")
+        revision = envelope["expected_revision"]
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            raise _RequestError(
+                "invalid_revision", "expected_revision must be nonnegative"
+            )
+        if envelope["payload"] != {}:
+            raise _RequestError("invalid_payload", "Start/Stop payload must be empty")
+
+        issued = _parse_rfc3339(envelope["issued_at"], "issued_at")
+        expires = _parse_rfc3339(envelope["expires_at"], "expires_at")
+        validity = (expires - issued).total_seconds()
+        if not 0 < validity <= MAX_COMMAND_VALIDITY_SECONDS:
+            raise _RequestError(
+                "invalid_validity", "Command validity window is invalid"
+            )
+        now = self._clock()
+        if now.tzinfo is None:
+            raise RuntimeError("Supervisor API clock must be timezone-aware")
+        now = now.astimezone(timezone.utc)
+        if issued > now + timedelta(seconds=MAX_FUTURE_SKEW_SECONDS):
+            raise _RequestError("future_command", "Command was issued in the future")
+        if expires <= now:
+            raise _RequestError("expired_command", "Command has expired")
+        return envelope
+
+    def _dispatch_command(self, action: str, envelope: dict) -> tuple[int, dict]:
+        canonical = json.dumps(
+            envelope, allow_nan=False, sort_keys=True, separators=(",", ":")
+        )
+        digest = hashlib.sha256(f"{action}\n{canonical}".encode("utf-8")).hexdigest()
+        now = self._clock().astimezone(timezone.utc)
+        command_id = envelope["command_id"]
+        with self._command_lock:
+            self._prune_replays(now)
+            prior = self._replay_cache.get(command_id)
+            if prior is not None:
+                prior_digest, prior_response, _expiry = prior
+                if not secrets.compare_digest(digest, prior_digest):
+                    raise _RequestError(
+                        "replay_conflict",
+                        "command_id was already used with different content",
+                        status=409,
+                    )
+                replay = dict(prior_response)
+                replay["original_status"] = replay["status"]
+                replay["status"] = "already_applied"
+                replay["revision"] = self.state_store.revision
+                return 200, replay
+
+            if envelope["expected_revision"] != self.state_store.revision:
+                raise _RequestError(
+                    "stale_revision",
+                    "expected_revision does not match current state",
+                    status=409,
+                )
+            result = self._command_dispatch(action, json.loads(canonical))
+            if not isinstance(result, Mapping) or result.get("status") not in {
+                "accepted",
+                "rejected",
+            }:
+                raise RuntimeError("Dispatcher returned an invalid result")
+            response = {
+                "status": result["status"],
+                "command_id": command_id,
+                "revision": self.state_store.revision,
+            }
+            for key in ("reason_code", "operation_id", "message"):
+                value = result.get(key)
+                exposes_token = (
+                    isinstance(value, str)
+                    and isinstance(self._command_token, str)
+                    and self._command_token in value
+                )
+                if (
+                    value is not None
+                    and isinstance(value, (str, int, bool))
+                    and not exposes_token
+                ):
+                    response[key] = value
+            expiry = _parse_rfc3339(envelope["expires_at"], "expires_at")
+            self._replay_cache[command_id] = (digest, response, expiry)
+            while len(self._replay_cache) > MAX_REPLAY_ENTRIES:
+                self._replay_cache.popitem(last=False)
+            return (202 if response["status"] == "accepted" else 409), response
+
+    def _prune_replays(self, now: datetime) -> None:
+        expired = [
+            command_id
+            for command_id, (_digest, _response, expiry) in self._replay_cache.items()
+            if expiry <= now
+        ]
+        for command_id in expired:
+            self._replay_cache.pop(command_id, None)
+
 
 class _RequestError(ValueError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, status: int = 400):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.status = status
+
+
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate key: {key}")
+        result[key] = value
+    return result
+
+
+_RFC3339 = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _parse_rfc3339(value, field: str) -> datetime:
+    if not isinstance(value, str) or not _RFC3339.fullmatch(value):
+        raise _RequestError("invalid_timestamp", f"{field} must be RFC3339")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise _RequestError("invalid_timestamp", f"{field} must be RFC3339")
+    return parsed.astimezone(timezone.utc)

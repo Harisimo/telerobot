@@ -29,7 +29,7 @@
     operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
     const interlocks = snapshot.interlocks || [];
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
-    const server = snapshot.server || {}; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Last exit", server.last_exit_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server.status);
+    const server = snapshot.server || {}; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server.status);
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] });
     const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
     const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });

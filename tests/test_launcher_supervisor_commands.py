@@ -67,6 +67,50 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
 
+    def test_snapshot_reports_owned_lifecycle_and_configured_recording_state(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.server_process = SimpleNamespace(poll=lambda: None)
+        app._shutdown_in_progress = False
+        app._supervisor_backend_ready = True
+        app._supervisor_server_started_at = "2026-07-30T10:00:00Z"
+        app._supervisor_server_stopped_at = None
+        app._supervisor_last_exit_code = None
+        app._supervisor_last_error_code = None
+        app._backend_session_id = "session"
+        app._active_camera_profile = None
+        app.detected_cameras = []
+        app._dataset_validation_state = "not_validated"
+        app._deep_validation_active = False
+        app._train_process = None
+        app._policy_process = None
+        app._train_run_id = None
+        app._train_step = 0
+        app._train_total = 0
+        app._train_loss = None
+        app._train_stop_requested = False
+        app._reset_executing = False
+        app._ckpt_valid = False
+        app._camera_profile_restart_pending = False
+        app._camera_profile_requires_new_dataset = False
+        app.enable_dataset_var = SimpleNamespace(get=lambda: True)
+        app.dataset_name_var = SimpleNamespace(get=lambda: "recording")
+        app.train_policy_var = SimpleNamespace(get=lambda: "act")
+        app._selected_camera_profile = Mock(return_value=(640, 480, 30))
+        app._camera_profile_busy_reason = Mock(return_value=None)
+        app.current_runtime_settings = Mock(return_value={})
+        app._supervisor_logs = Mock()
+        app._supervisor_logs.read.return_value = {"latest_cursor": 7}
+        app._supervisor_bridge = Mock()
+
+        app._publish_supervisor_observation()
+
+        observation = app._supervisor_bridge.publish.call_args.args[0]
+        self.assertEqual(observation["server"]["status"], "running")
+        self.assertEqual(
+            observation["server"]["started_at"], "2026-07-30T10:00:00Z"
+        )
+        self.assertEqual(observation["recording"]["status"], "configured")
+
 
 if __name__ == "__main__":
     unittest.main()

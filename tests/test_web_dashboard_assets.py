@@ -52,3 +52,10 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertNotIn("[object Object]", script)
         self.assertIn('status("supervisor", "unavailable")', script)
         self.assertIn("monitoring and server control available", script)
+        for lifecycle_field in (
+            "server.started_at",
+            "server.stopped_at",
+            "server.last_exit_code",
+            "server.last_error_code",
+        ):
+            self.assertIn(lifecycle_field, script)

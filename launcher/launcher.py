@@ -191,6 +191,10 @@ class TelerobotLauncher(ctk.CTk):
         self._terminal_log_compactor = NormalModeLogCompactor()
         self._robot_no_response_compacted = False
         self._supervisor_backend_ready = False
+        self._supervisor_server_started_at = None
+        self._supervisor_server_stopped_at = None
+        self._supervisor_last_exit_code = None
+        self._supervisor_last_error_code = None
         self._supervisor_state = SupervisorStateStore()
         self._supervisor_logs = FilteredLogBuffer(capacity=2000)
         self._supervisor_bridge = LauncherStateBridge(self._supervisor_state)
@@ -413,6 +417,8 @@ class TelerobotLauncher(ctk.CTk):
         self._clear_action_secret()
         self._backend_session_id = None
         self._supervisor_backend_ready = False
+        self._supervisor_server_stopped_at = self._supervisor_timestamp()
+        self._supervisor_last_error_code = "launch_aborted"
         self.stop_wsl_keepalive()
         self.log_to_terminal(message + "\n")
         self.btn_launch.configure(
@@ -645,6 +651,10 @@ class TelerobotLauncher(ctk.CTk):
                 "status": server_status,
                 "ready": bool(process_live and self._supervisor_backend_ready),
                 "session_id": self._backend_session_id,
+                "started_at": self._supervisor_server_started_at,
+                "stopped_at": self._supervisor_server_stopped_at,
+                "last_exit_code": self._supervisor_last_exit_code,
+                "last_error_code": self._supervisor_last_error_code,
                 "restart_pending": bool(self._camera_profile_restart_pending),
             },
             "robot": {
@@ -661,9 +671,7 @@ class TelerobotLauncher(ctk.CTk):
             "cameras": cameras,
             "recording": {
                 "status": (
-                    "unknown"
-                    if process_live and recording_enabled
-                    else ("configured" if recording_enabled else "disabled")
+                    "configured" if recording_enabled else "disabled"
                 ),
                 "dataset_id": (
                     self.dataset_name_var.get().strip()
@@ -802,6 +810,11 @@ class TelerobotLauncher(ctk.CTk):
             return process.poll() is None
         except Exception:
             return False
+
+    @staticmethod
+    def _supervisor_timestamp():
+        """Return a compact UTC timestamp for the public lifecycle snapshot."""
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def _camera_profile_transition_active(self):
         return bool(
@@ -3988,6 +4001,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_backend_ready(self):
         self._supervisor_backend_ready = True
+        if getattr(self, "_supervisor_server_started_at", None) is None:
+            self._supervisor_server_started_at = self._supervisor_timestamp()
         launch_profile = getattr(self, "_backend_launch_camera_profile", None)
         if launch_profile is not None:
             self._active_camera_profile = launch_profile
@@ -5113,6 +5128,7 @@ class TelerobotLauncher(ctk.CTk):
     def _handle_backend_exit(self, process):
         if self.server_process is not process:
             return
+        returncode = process.poll()
         self.server_process = None
         self._clear_action_secret()
         self._backend_session_id = None
@@ -5124,6 +5140,11 @@ class TelerobotLauncher(ctk.CTk):
         self._active_camera_profile = None
         self._backend_launch_camera_profile = None
         self._camera_profile_relaunching = False
+        self._supervisor_server_stopped_at = self._supervisor_timestamp()
+        self._supervisor_last_exit_code = returncode
+        self._supervisor_last_error_code = (
+            None if returncode == 0 else "backend_exit_unexpected"
+        )
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: backend stopped", text_color="gray"
@@ -5143,7 +5164,6 @@ class TelerobotLauncher(ctk.CTk):
                 fg_color="green",
                 hover_color="darkgreen",
             )
-            returncode = process.poll()
             if getattr(self, "_robot_no_response_compacted", False):
                 self._update_policy_server_button_visibility()
                 self._refresh_camera_profile_controls()
@@ -5532,6 +5552,10 @@ class TelerobotLauncher(ctk.CTk):
         self.detected_port = "/dev/ttyACM0"
         self.detected_cameras = []
         self._supervisor_backend_ready = False
+        self._supervisor_server_started_at = None
+        self._supervisor_server_stopped_at = None
+        self._supervisor_last_exit_code = None
+        self._supervisor_last_error_code = None
         compactor = getattr(self, "_terminal_log_compactor", None)
         if compactor is None:
             compactor = NormalModeLogCompactor()
@@ -6823,6 +6847,11 @@ class TelerobotLauncher(ctk.CTk):
         )
         if result is not None and result.returncode != 0:
             errors.append(f"WSL shutdown: exit {result.returncode}")
+        if process is not None:
+            try:
+                self._supervisor_last_exit_code = process.poll()
+            except Exception:
+                self._supervisor_last_exit_code = None
 
         try:
             self.after(0, lambda: self._finish_shutdown(errors))
@@ -6831,6 +6860,10 @@ class TelerobotLauncher(ctk.CTk):
 
     def _finish_shutdown(self, errors):
         self._shutdown_in_progress = False
+        self._supervisor_server_stopped_at = self._supervisor_timestamp()
+        self._supervisor_last_error_code = (
+            "shutdown_incomplete" if errors else None
+        )
         camera_restart_pending = getattr(
             self, "_camera_profile_restart_pending", False
         )

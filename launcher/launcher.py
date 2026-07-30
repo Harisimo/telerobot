@@ -224,6 +224,8 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_camera_candidates = []
         self._supervisor_camera_scan_status = "idle"
         self._supervisor_camera_preview_process = None
+        self._supervisor_dataset_library_cache = []
+        self._supervisor_dataset_library_refresh_at = 0.0
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -860,6 +862,93 @@ class TelerobotLauncher(ctk.CTk):
                     )
                     self.write_runtime_settings(quiet=False)
                     result = {"status": "succeeded"}
+            elif command_type == "recording.config":
+                payload = command.get("payload", {})
+                if self._camera_server_running() or self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                else:
+                    requested_name = payload["dataset_name"].strip()
+                    normalized_name = recording_dataset_dirname(requested_name)
+                    if normalized_name != requested_name:
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "invalid_dataset_name",
+                        }
+                    else:
+                        self.enable_dataset_var.set(payload["enabled"])
+                        self.dataset_name_var.set(normalized_name)
+                        self.repo_var.set(payload["repository_id"].strip())
+                        self.push_hub_var.set(payload["push_to_hub"])
+                        self.save_config()
+                        result = {"status": "succeeded"}
+            elif command_type == "dataset.select":
+                requested_path = Path(command.get("payload", {}).get("path", ""))
+                try:
+                    root = self._ensure_datasets_folders().resolve()
+                    selected = requested_path.resolve()
+                    selected.relative_to(root)
+                except (OSError, ValueError):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "dataset_not_in_library",
+                    }
+                else:
+                    library_paths = {
+                        Path(item["path"]).resolve()
+                        for item in self._supervisor_dataset_library()
+                    }
+                    if selected not in library_paths:
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "dataset_not_in_library",
+                        }
+                    elif not selected.is_dir():
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "dataset_not_found",
+                        }
+                    elif getattr(self, "_deep_validation_active", False) or (
+                        getattr(self, "_validate_thread", None) is not None
+                        and self._validate_thread.is_alive()
+                    ):
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "validation_active",
+                        }
+                    else:
+                        self.dataset_path_var.set(str(selected))
+                        self._dataset_validation_state = "not_validated"
+                        self.validate_selected_dataset()
+                        result = {"status": "succeeded"}
+            elif command_type == "validation.deep.start":
+                if getattr(self, "_deep_validation_active", False) or (
+                    getattr(self, "_validate_thread", None) is not None
+                    and self._validate_thread.is_alive()
+                ):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "validation_active",
+                    }
+                elif not self.dataset_path_var.get().strip():
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "dataset_not_selected",
+                    }
+                else:
+                    self.deep_validate_dataset()
+                    result = {"status": "succeeded"}
+            elif command_type == "validation.deep.cancel":
+                if not getattr(self, "_deep_validation_active", False):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "deep_validation_not_running",
+                    }
+                else:
+                    self.cancel_deep_validation()
+                    result = {"status": "succeeded"}
             else:
                 result = {"status": "rejected", "reason_code": "unknown_command"}
         except Exception as exc:
@@ -872,6 +961,40 @@ class TelerobotLauncher(ctk.CTk):
             )
         self._publish_supervisor_observation()
         self._supervisor_commands.complete(command_id, result)
+
+    def _supervisor_dataset_library(self):
+        """Return a bounded, short-lived project dataset-library snapshot."""
+        now = time.monotonic()
+        if now < getattr(self, "_supervisor_dataset_library_refresh_at", 0.0):
+            return list(getattr(self, "_supervisor_dataset_library_cache", []))
+
+        library = []
+        try:
+            root = getattr(self, "datasets_root", None) or self._ensure_datasets_folders()
+            for category in ("recorded", "imported"):
+                category_root = root / category
+                if not category_root.is_dir():
+                    continue
+                for item in sorted(
+                    category_root.iterdir(), key=lambda entry: entry.name.lower()
+                ):
+                    if item.is_dir():
+                        library.append(
+                            {
+                                "name": item.name,
+                                "category": category,
+                                "path": str(item.resolve()),
+                            }
+                        )
+                        if len(library) >= 100:
+                            break
+                if len(library) >= 100:
+                    break
+        except OSError:
+            library = []
+        self._supervisor_dataset_library_cache = library
+        self._supervisor_dataset_library_refresh_at = now + 2.0
+        return list(library)
 
     def _publish_supervisor_observation(self):
         """Map current launcher-owned state into the read-only web snapshot."""
@@ -926,6 +1049,14 @@ class TelerobotLauncher(ctk.CTk):
             "invalid": "failed",
             "validating": "running",
         }.get(validation_raw, "idle")
+        if getattr(self, "_deep_validation_active", False):
+            validation_status = "running"
+        deep_progress = None
+        if getattr(self, "_deep_validation_active", False):
+            try:
+                deep_progress = self.deep_progress_label.cget("text")
+            except Exception:
+                deep_progress = "Deep validation is running"
         training_live = self._process_is_live(getattr(self, "_train_process", None))
         policy_live = self._process_is_live(getattr(self, "_policy_process", None))
         recording_enabled = bool(
@@ -966,6 +1097,8 @@ class TelerobotLauncher(ctk.CTk):
                     "blocked_commands": ["server.start"],
                 }
             )
+
+        dataset_library = self._supervisor_dataset_library()
 
         observation = {
             "server": {
@@ -1014,6 +1147,7 @@ class TelerobotLauncher(ctk.CTk):
                 "mode": (
                     "deep" if self._deep_validation_active else "quick"
                 ),
+                "progress": deep_progress,
                 "dataset_id": dataset_path or None,
             },
             "training": {
@@ -1048,6 +1182,23 @@ class TelerobotLauncher(ctk.CTk):
             "settings": {
                 "desired": {
                     **self.current_runtime_settings(),
+                    "recording_config": {
+                        "enabled": recording_enabled,
+                        "dataset_name": (
+                            self.dataset_name_var.get().strip()
+                            if hasattr(self, "dataset_name_var")
+                            else ""
+                        ),
+                        "repository_id": (
+                            self.repo_var.get().strip()
+                            if hasattr(self, "repo_var")
+                            else ""
+                        ),
+                        "push_to_hub": bool(
+                            hasattr(self, "push_hub_var") and self.push_hub_var.get()
+                        ),
+                    },
+                    "dataset_library": dataset_library,
                     "camera_profile": {
                         "resolution": desired_resolution,
                         "fps": desired_fps,

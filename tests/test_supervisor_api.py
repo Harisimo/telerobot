@@ -324,6 +324,41 @@ class SupervisorAPITests(unittest.TestCase):
                 self.assertEqual(response.code, 400)
                 self.assertEqual(body["error"]["code"], "invalid_payload")
 
+    def test_recording_dataset_and_deep_validation_commands_are_strictly_validated(self):
+        recording = {
+            "enabled": True,
+            "dataset_name": "pick_plush_v1",
+            "repository_id": "my_org/pick_plush_v1",
+            "push_to_hub": False,
+        }
+        cases = (
+            ("/api/v1/recording/config", recording, "recording.config"),
+            ("/api/v1/datasets/select", {"path": "C:/project/datasets/recorded/pick_plush_v1"}, "dataset.select"),
+            ("/api/v1/validation/deep/start", {}, "validation.deep.start"),
+            ("/api/v1/validation/deep/cancel", {}, "validation.deep.cancel"),
+        )
+        for path, payload, action in cases:
+            with self.subTest(action=action):
+                response, body = self.post(path, self.envelope(payload=payload))
+                self.assertEqual(response.code, 202)
+                self.assertEqual(body["status"], "accepted")
+                self.assertEqual(self.dispatched[-1][0], action)
+
+        invalid = (
+            ("/api/v1/recording/config", {**recording, "enabled": "yes"}),
+            ("/api/v1/recording/config", {**recording, "extra": True}),
+            ("/api/v1/recording/config", {**recording, "repository_id": "", "push_to_hub": True}),
+            ("/api/v1/datasets/select", {"path": ""}),
+            ("/api/v1/datasets/select", {"path": 3}),
+            ("/api/v1/validation/deep/start", {"anything": True}),
+            ("/api/v1/validation/deep/cancel", {"anything": True}),
+        )
+        for path, payload in invalid:
+            with self.subTest(path=path, payload=payload):
+                response, body = self.post(path, self.envelope(payload=payload))
+                self.assertEqual(response.code, 400)
+                self.assertEqual(body["error"]["code"], "invalid_payload")
+
     def test_command_cookie_authentication_works_without_exposing_header_token(self):
         envelope = self.envelope()
         request = Request(

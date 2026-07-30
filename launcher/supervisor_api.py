@@ -255,6 +255,10 @@ class SupervisorAPIServer:
                         "/api/v1/cameras/scan": "camera.scan",
                         "/api/v1/cameras/roles": "camera.roles",
                         "/api/v1/teleop/settings": "teleop.settings",
+                        "/api/v1/recording/config": "recording.config",
+                        "/api/v1/datasets/select": "dataset.select",
+                        "/api/v1/validation/deep/start": "validation.deep.start",
+                        "/api/v1/validation/deep/cancel": "validation.deep.cancel",
                     }
                     action = actions.get(parsed.path)
                     if action is None:
@@ -557,6 +561,30 @@ class SupervisorAPIServer:
                     "invalid_payload",
                     "Teleoperation settings contain unsupported values",
                 )
+        elif action == "recording.config":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"enabled", "dataset_name", "repository_id", "push_to_hub"}
+                or not isinstance(payload["enabled"], bool)
+                or not isinstance(payload["dataset_name"], str)
+                or not 1 <= len(payload["dataset_name"].strip()) <= 120
+                or not isinstance(payload["repository_id"], str)
+                or len(payload["repository_id"].strip()) > 255
+                or not isinstance(payload["push_to_hub"], bool)
+                or (payload["push_to_hub"] and not payload["repository_id"].strip())
+            ):
+                raise _RequestError("invalid_payload", "Recording configuration is invalid")
+        elif action == "dataset.select":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"path"}
+                or not isinstance(payload["path"], str)
+                or not 1 <= len(payload["path"]) <= 1024
+            ):
+                raise _RequestError("invalid_payload", "Dataset selection is invalid")
+        elif action in {"validation.deep.start", "validation.deep.cancel"}:
+            if payload != {}:
+                raise _RequestError("invalid_payload", "Validation command payload must be empty")
         elif payload != {}:
             raise _RequestError("invalid_payload", "Start/Stop payload must be empty")
 

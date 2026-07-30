@@ -3,7 +3,7 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, serverStartBlocked: false, serverStatus: "unknown", cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, serverStartBlocked: false, serverStatus: "unknown", validationStatus: "unknown", validationMode: "", cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -33,7 +33,7 @@
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] });
     const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
     const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
-    const validation = snapshot.validation || {}; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
+    const validation = snapshot.validation || {}; state.validationStatus = validation.status || "unknown"; state.validationMode = validation.mode || ""; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
     const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", progressText(training.progress)]] });
     const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
     const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
@@ -41,6 +41,8 @@
     renderCameraProfile(desired.camera_profile || {}, server.status);
     renderCameraRoles(desired.camera_assignment || {}, server.status);
     renderTeleop(desired, desired.teleop_options || {});
+    renderRecordingConfig(desired.recording_config || {}, server.status);
+    renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
   }
   function setOptions(select, values) {
@@ -130,6 +132,42 @@
     }
     byId("teleop-apply").disabled = !state.teleopDirty || state.teleopPending;
     if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? "Changes are applied live." : "Settings will be used on the next server launch.";
+  }
+  function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
+  function renderRecordingConfig(config, serverStatus) {
+    const stopped = serverIsStopped(serverStatus);
+    const fields = ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"];
+    if (!state.recordingDirty && !state.recordingPending) {
+      byId("recording-enabled").checked = Boolean(config.enabled);
+      byId("recording-dataset-name").value = config.dataset_name || "";
+      byId("recording-repository-id").value = config.repository_id || "";
+      byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
+    }
+    for (const id of fields) byId(id).disabled = !stopped || state.recordingPending;
+    byId("recording-config-apply").disabled = !stopped || !state.recordingDirty || state.recordingPending;
+    if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next desktop launch." : "Stop the server before changing recording setup.";
+  }
+  function renderDatasetLibrary(library, dataset, validation, serverStatus) {
+    const select = byId("dataset-library");
+    const libraryKey = library.map((item) => `${item.path}\u0000${item.category}\u0000${item.name}`).join("\u0001");
+    if (select.dataset.libraryKey !== libraryKey) {
+      const previous = select.value;
+      select.replaceChildren(); select.dataset.libraryKey = libraryKey;
+      const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = library.length ? "Choose a project dataset" : "No project datasets found"; select.append(placeholder);
+      for (const item of library) { const option = document.createElement("option"); option.value = item.path; option.textContent = `${item.category}: ${item.name}`; select.append(option); }
+      if (library.some((item) => item.path === previous)) select.value = previous;
+    }
+    if (!state.datasetPending && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
+    const validationActive = validation.status === "running" || state.validationPending;
+    select.disabled = !library.length || validationActive || state.datasetPending;
+    byId("dataset-select").disabled = !select.value || validationActive || state.datasetPending;
+    const deep = byId("deep-validation-action");
+    const deepActive = validation.status === "running" && validation.mode === "deep";
+    deep.disabled = state.validationPending || (!deepActive && (!dataset.path || validation.status === "running"));
+    deep.textContent = deepActive ? "Cancel Deep Validation" : "Run Deep Validation";
+    if (validationActive) byId("dataset-library-status").textContent = deepActive ? "Deep validation is running." : "Quick validation is running.";
+    else if (dataset.path) byId("dataset-library-status").textContent = "Dataset selection is validated automatically.";
+    else byId("dataset-library-status").textContent = "Choose a project dataset to validate it.";
   }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
@@ -303,7 +341,55 @@
       state.teleopPending = false;
     }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; byId("camera-resolution").disabled = true; byId("camera-fps").disabled = true; byId("camera-profile-apply").disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  function recordingChanged() {
+    state.recordingDirty = true;
+    byId("recording-config-apply").disabled = false;
+    byId("recording-config-status").textContent = "Unsaved recording setup.";
+  }
+  async function saveRecordingConfig() {
+    if (byId("recording-config-apply").disabled) return;
+    const payload = {
+      enabled: byId("recording-enabled").checked,
+      dataset_name: byId("recording-dataset-name").value.trim(),
+      repository_id: byId("recording-repository-id").value.trim(),
+      push_to_hub: byId("recording-push-to-hub").checked
+    };
+    state.recordingPending = true;
+    byId("recording-config-status").textContent = "Saving recording setup...";
+    try {
+      await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
+      state.recordingDirty = false;
+      byId("recording-config-status").textContent = "Recording setup saved for the next desktop launch.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;
+    } finally { state.recordingPending = false; }
+  }
+  async function selectDataset() {
+    const path = byId("dataset-library").value;
+    if (!path || state.datasetPending || state.validationPending || state.validationStatus === "running") return;
+    state.datasetPending = true;
+    byId("dataset-library-status").textContent = "Selecting dataset and starting quick validation...";
+    try {
+      await postCommand("/api/v1/datasets/select", { path }, () => true);
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("dataset-library-status").textContent = `Dataset selection rejected: ${error.message}`;
+    } finally { state.datasetPending = false; }
+  }
+  async function toggleDeepValidation() {
+    const cancel = state.validationStatus === "running" && state.validationMode === "deep";
+    if (byId("deep-validation-action").disabled) return;
+    state.validationPending = true;
+    byId("dataset-library-status").textContent = cancel ? "Cancelling deep validation..." : "Starting deep validation...";
+    try {
+      await postCommand(cancel ? "/api/v1/validation/deep/cancel" : "/api/v1/validation/deep/start", {}, () => true);
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("dataset-library-status").textContent = `Deep validation rejected: ${error.message}`;
+    } finally { state.validationPending = false; }
+  }
+  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-apply", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "recording-config-apply", "dataset-library", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", sendServerCommand);
   byId("camera-resolution").addEventListener("change", cameraProfileChanged);
   byId("camera-fps").addEventListener("change", cameraProfileChanged);
@@ -312,5 +398,10 @@
   byId("camera-roles-apply").addEventListener("click", saveCameraRoles);
   for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).addEventListener("change", teleopChanged);
   byId("teleop-apply").addEventListener("click", saveTeleop);
+  for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).addEventListener("change", recordingChanged);
+  byId("recording-config-apply").addEventListener("click", saveRecordingConfig);
+  byId("dataset-select").addEventListener("click", selectDataset);
+  byId("dataset-library").addEventListener("change", selectDataset);
+  byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
   refresh();
 })();

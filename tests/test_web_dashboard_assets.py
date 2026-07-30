@@ -25,6 +25,9 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/cameras/scan", script)
         self.assertIn("/api/v1/cameras/roles", script)
         self.assertIn("/api/v1/teleop/settings", script)
+        self.assertIn("/api/v1/recording/config", script)
+        self.assertIn("/api/v1/datasets/select", script)
+        self.assertIn("/api/v1/validation/deep/", script)
         self.assertIn('method: "POST"', script)
 
     def test_dashboard_has_required_sections_and_accessible_status(self):
@@ -94,3 +97,23 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("renderCameraRoles", script)
         self.assertIn("renderTeleop", script)
         self.assertIn("window.confirm", script)
+
+    def test_dashboard_exposes_recording_setup_and_dataset_validation_controls(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for element_id in (
+            "recording-enabled",
+            "recording-dataset-name",
+            "recording-repository-id",
+            "recording-push-to-hub",
+            "recording-config-apply",
+            "dataset-library",
+            "dataset-select",
+            "deep-validation-action",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("renderRecordingConfig", script)
+        self.assertIn("renderDatasetLibrary", script)
+        self.assertIn('addEventListener("change", selectDataset)', script)
+        self.assertNotIn('byId("dataset-select").disabled) return', script)
+        self.assertIn("Episode save and discard controls remain in the WebXR session", index)

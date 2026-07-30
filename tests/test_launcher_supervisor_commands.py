@@ -1,9 +1,10 @@
 import sys
+import tempfile
 import types
 import unittest
 from importlib import import_module
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from pathlib import Path
 
@@ -204,6 +205,118 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app.motion_smoothing_var.set.assert_called_once_with("Smooth")
         app.gripper_speed_mode_var.set.assert_called_once_with("Slow")
         app.write_runtime_settings.assert_called_once_with(quiet=False)
+
+    def test_web_recording_config_only_updates_stopped_launcher_settings(self):
+        app = self._app()
+        app.enable_dataset_var = Mock()
+        app._camera_server_running = Mock(return_value=False)
+        app.dataset_name_var = Mock()
+        app.repo_var = Mock()
+        app.push_hub_var = Mock()
+        app.save_config = Mock()
+        payload = {
+            "enabled": True,
+            "dataset_name": "pick_plush_v1",
+            "repository_id": "my_org/pick_plush_v1",
+            "push_to_hub": False,
+        }
+
+        app._execute_supervisor_command(
+            {**self._command("recording.config"), "payload": payload}
+        )
+
+        app.enable_dataset_var.set.assert_called_once_with(True)
+        app.dataset_name_var.set.assert_called_once_with("pick_plush_v1")
+        app.repo_var.set.assert_called_once_with("my_org/pick_plush_v1")
+        app.push_hub_var.set.assert_called_once_with(False)
+        app.save_config.assert_called_once_with()
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["status"], "succeeded")
+
+    def test_web_deep_validation_uses_existing_launcher_actions(self):
+        app = self._app()
+        app._deep_validation_active = False
+        app._validate_thread = None
+        app.dataset_path_var = SimpleNamespace(get=lambda: "C:/datasets/selected")
+        app.deep_validate_dataset = Mock()
+
+        app._execute_supervisor_command(self._command("validation.deep.start"))
+
+        app.deep_validate_dataset.assert_called_once_with()
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["status"], "succeeded")
+
+        app._deep_validation_active = True
+        app.cancel_deep_validation = Mock()
+        app._execute_supervisor_command(self._command("validation.deep.cancel"))
+        app.cancel_deep_validation.assert_called_once_with()
+
+    def test_web_dataset_selection_is_confined_to_project_library_and_validates(self):
+        app = self._app()
+        app._deep_validation_active = False
+        app._validate_thread = None
+        app.dataset_path_var = Mock()
+        app.validate_selected_dataset = Mock()
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root) / "datasets"
+            selected = root / "recorded" / "run_a"
+            selected.mkdir(parents=True)
+            app._ensure_datasets_folders = Mock(return_value=root)
+            app._execute_supervisor_command(
+                {
+                    **self._command("dataset.select"),
+                    "payload": {"path": str(selected)},
+                }
+            )
+            app.dataset_path_var.set.assert_called_once_with(str(selected.resolve()))
+            app.validate_selected_dataset.assert_called_once_with()
+            result = app._supervisor_commands.complete.call_args.args[1]
+            self.assertEqual(result["status"], "succeeded")
+
+            app._execute_supervisor_command(
+                {
+                    **self._command("dataset.select"),
+                    "payload": {"path": str(root / "recorded")},
+                }
+            )
+            result = app._supervisor_commands.complete.call_args.args[1]
+            self.assertEqual(result["reason_code"], "dataset_not_in_library")
+
+            app._execute_supervisor_command(
+                {
+                    **self._command("dataset.select"),
+                    "payload": {"path": str(Path(temp_root) / "outside")},
+                }
+            )
+            result = app._supervisor_commands.complete.call_args.args[1]
+            self.assertEqual(result["reason_code"], "dataset_not_in_library")
+
+    def test_supervisor_dataset_library_is_cached_between_state_publishes(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._supervisor_dataset_library_cache = []
+        app._supervisor_dataset_library_refresh_at = 0.0
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root) / "datasets"
+            item = root / "recorded" / "run_a"
+            item.mkdir(parents=True)
+            (root / "imported").mkdir()
+            app.datasets_root = root
+            with patch.object(
+                launcher_module.time, "monotonic", return_value=100.0
+            ):
+                first = app._supervisor_dataset_library()
+            self.assertEqual(first[0]["name"], "run_a")
+            item.rmdir()
+            with patch.object(
+                launcher_module.time, "monotonic", return_value=101.0
+            ):
+                cached = app._supervisor_dataset_library()
+            self.assertEqual(cached, first)
+            with patch.object(
+                launcher_module.time, "monotonic", return_value=103.0
+            ):
+                refreshed = app._supervisor_dataset_library()
+            self.assertEqual(refreshed, [])
 
     def test_snapshot_reports_owned_lifecycle_and_configured_recording_state(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

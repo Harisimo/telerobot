@@ -31,6 +31,10 @@ class SupervisorCommandQueue:
             "camera.scan",
             "camera.roles",
             "teleop.settings",
+            "recording.config",
+            "dataset.select",
+            "validation.deep.start",
+            "validation.deep.cancel",
         }
     )
 

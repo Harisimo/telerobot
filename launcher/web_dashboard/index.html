@@ -64,6 +64,28 @@
       <p id="teleop-status" class="action-status" role="status" aria-live="polite"></p>
     </section>
 
+    <section class="card wide-card" aria-labelledby="recording-heading">
+      <div class="section-heading"><div><h2 id="recording-heading">Recording setup</h2><p class="empty-state">Configure recording before starting the server. Episode save and discard controls remain in the WebXR session.</p></div></div>
+      <div class="control-row recording-controls">
+        <label class="checkbox-label"><input id="recording-enabled" type="checkbox" disabled> Enable dataset recording</label>
+        <label>Dataset name <input id="recording-dataset-name" maxlength="120" disabled></label>
+        <label>Repository ID <input id="recording-repository-id" maxlength="255" disabled></label>
+        <label class="checkbox-label"><input id="recording-push-to-hub" type="checkbox" disabled> Push to Hub on finalize</label>
+        <button id="recording-config-apply" type="button" disabled>Save Recording Setup</button>
+      </div>
+      <p id="recording-config-status" class="action-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card wide-card" aria-labelledby="datasets-heading">
+      <div class="section-heading"><div><h2 id="datasets-heading">Dataset library</h2><p class="empty-state">Selecting a project dataset automatically starts the lightweight validation.</p></div></div>
+      <div class="control-row dataset-controls">
+        <label>Dataset <select id="dataset-library" disabled></select></label>
+        <button id="dataset-select" type="button" disabled>Select & Validate</button>
+        <button id="deep-validation-action" type="button" disabled>Run Deep Validation</button>
+      </div>
+      <p id="dataset-library-status" class="action-status" role="status" aria-live="polite"></p>
+    </section>
+
     <section class="card wide-card" aria-labelledby="interlocks-heading">
       <h2 id="interlocks-heading">Interlocks</h2><p id="interlocks-status" class="empty-state">No interlocks reported.</p>
       <ul id="interlock-list" class="interlocks"></ul>

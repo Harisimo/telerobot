@@ -112,6 +112,20 @@ class SupervisorAPITests(unittest.TestCase):
             script = script_response.read().decode("utf-8")
         self.assertIn("/api/v1/snapshot", script)
 
+    def test_recording_start_requires_an_explicit_bounded_decision_payload(self):
+        invalid, body = self.post(
+            "/api/v1/server/start", self.envelope(payload={"recording_mode": "new"})
+        )
+        self.assertEqual(invalid.code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
+        valid, _body = self.post(
+            "/api/v1/server/start",
+            self.envelope(payload={"recording_mode": "new", "new_dataset_name": "run_two"}),
+        )
+        self.assertEqual(valid.code, 202)
+        self.assertEqual(self.dispatched[-1][0], "start")
+
     def test_camera_previews_require_authentication_and_are_bounded(self):
         preview_id = "0123456789abcdef"
         self.api._camera_preview_provider = (

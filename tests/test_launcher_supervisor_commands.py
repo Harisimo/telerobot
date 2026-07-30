@@ -48,15 +48,65 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
 
-    def test_web_start_cannot_bypass_recording_dataset_confirmation(self):
+    def test_web_recording_start_requires_an_explicit_resume_or_new_decision(self):
         app = self._app(recording=True)
         app._camera_server_running = Mock(return_value=False)
+        app.dataset_name_var = Mock()
+        app.dataset_name_var.get.return_value = "pick_plush"
+        app.repo_var = Mock()
+        app.repo_var.get.return_value = "my_org/pick_plush"
+        app._camera_profile_requires_new_dataset = False
 
         app._execute_supervisor_command(self._command("server.start"))
 
         app.launch_server.assert_not_called()
         result = app._supervisor_commands.complete.call_args.args[1]
-        self.assertEqual(result["reason_code"], "recording_start_requires_desktop")
+        self.assertEqual(result["reason_code"], "recording_target_confirmation_required")
+
+    def test_web_recording_resume_uses_existing_launch_path_after_validation(self):
+        app = self._app(recording=True)
+        app._camera_server_running = Mock(side_effect=[False, True])
+        app.dataset_name_var = Mock()
+        app.dataset_name_var.get.return_value = "pick_plush"
+        app.repo_var = Mock()
+        app.repo_var.get.return_value = "my_org/pick_plush"
+        app._camera_profile_requires_new_dataset = False
+        with tempfile.TemporaryDirectory() as temp_root:
+            config = Path(temp_root) / "config.yaml"
+            target = Path(temp_root) / "datasets" / "recorded" / "my_org__pick_plush"
+            (target / "meta").mkdir(parents=True)
+            (target / "meta" / "info.json").write_text("{}", encoding="utf-8")
+            with patch.object(launcher_module, "CONFIG_PATH", config):
+                app._execute_supervisor_command(
+                    {**self._command("server.start"), "payload": {"recording_mode": "resume"}}
+                )
+
+        app.launch_server.assert_called_once_with(recording_target_confirmed=True)
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["status"], "succeeded")
+
+    def test_web_recording_new_name_must_not_overwrite_existing_dataset(self):
+        app = self._app(recording=True)
+        app._camera_server_running = Mock(return_value=False)
+        app.dataset_name_var = Mock()
+        app.dataset_name_var.get.return_value = "pick_plush"
+        app.repo_var = Mock()
+        app.repo_var.get.return_value = "my_org/pick_plush"
+        app._camera_profile_requires_new_dataset = False
+        with tempfile.TemporaryDirectory() as temp_root:
+            config = Path(temp_root) / "config.yaml"
+            target = Path(temp_root) / "datasets" / "recorded" / "my_org__other"
+            target.mkdir(parents=True)
+            with patch.object(launcher_module, "CONFIG_PATH", config):
+                app._execute_supervisor_command(
+                    {
+                        **self._command("server.start"),
+                        "payload": {"recording_mode": "new", "new_dataset_name": "other"},
+                    }
+                )
+        app.launch_server.assert_not_called()
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["reason_code"], "dataset_already_exists")
 
     def test_web_stop_uses_existing_immediate_stop_path(self):
         app = self._app()

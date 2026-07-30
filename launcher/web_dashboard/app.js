@@ -3,7 +3,7 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, serverStartBlocked: false, serverStatus: "unknown", validationStatus: "unknown", validationMode: "", cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, serverStartBlocked: false, serverStatus: "unknown", validationStatus: "unknown", validationMode: "", recordingTarget: {}, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -41,6 +41,7 @@
     renderCameraProfile(desired.camera_profile || {}, server.status);
     renderCameraRoles(desired.camera_assignment || {}, server.status);
     renderTeleop(desired, desired.teleop_options || {});
+    state.recordingTarget = desired.recording_target || {};
     renderRecordingConfig(desired.recording_config || {}, server.status);
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
@@ -215,7 +216,7 @@
     button.dataset.action = running ? "stop" : "start";
     button.textContent = state.pendingAction ? "Command pending..." : (available ? (running ? "Stop Server" : "Start Server") : "Server unavailable");
   }
-  async function sendServerCommand() {
+  async function sendServerCommand(payload = {}) {
     const button = byId("server-action");
     const action = button.dataset.action;
     if (!["start", "stop"].includes(action) || button.disabled) return;
@@ -223,7 +224,7 @@
     button.disabled = true;
     byId("server-action-status").textContent = `${action === "start" ? "Starting" : "Stopping"} server...`;
     try {
-      await postCommand(`/api/v1/server/${action}`, {}, (snapshot) => {
+      await postCommand(`/api/v1/server/${action}`, payload, (snapshot) => {
         const serverStatus = snapshot.server?.status;
         return action === "stop"
           ? ["starting", "running"].includes(serverStatus)
@@ -237,6 +238,41 @@
       byId("server-action-status").textContent = `Command rejected: ${error.message}`;
       button.disabled = false;
     }
+  }
+  function openRecordingStartDialog() {
+    const target = state.recordingTarget || {};
+    const dialog = byId("recording-start-dialog");
+    const message = byId("recording-start-message");
+    const nameRow = byId("recording-new-name-row");
+    const name = byId("recording-new-dataset-name");
+    const resume = byId("recording-start-resume");
+    const create = byId("recording-start-new");
+    const decision = target.decision;
+    if (decision === "resume_or_new") {
+      message.textContent = `A recording dataset named “${target.dataset_name}” already exists. Resume it or provide a distinct new name.`;
+      nameRow.hidden = false; resume.hidden = false; create.hidden = false;
+      name.value = `${target.dataset_name}_new`;
+    } else if (decision === "new_required") {
+      message.textContent = "The camera profile changed, so this dataset cannot be resumed. Provide a new dataset name.";
+      nameRow.hidden = false; resume.hidden = true; create.hidden = false;
+      name.value = `${target.dataset_name}_new`;
+    } else if (decision === "new") {
+      sendServerCommand({ recording_mode: "new", new_dataset_name: target.dataset_name });
+      return;
+    } else {
+      byId("server-action-status").textContent = "Recording setup is invalid or unavailable. Review the recording settings.";
+      return;
+    }
+    if (typeof dialog.showModal === "function") dialog.showModal();
+  }
+  function closeRecordingStartDialog() { const dialog = byId("recording-start-dialog"); if (dialog.open) dialog.close(); }
+  function startRecordingWith(mode) {
+    const target = state.recordingTarget || {};
+    const payload = mode === "resume"
+      ? { recording_mode: "resume" }
+      : { recording_mode: "new", new_dataset_name: byId("recording-new-dataset-name").value.trim() };
+    if (mode === "new" && !payload.new_dataset_name) { byId("recording-start-message").textContent = "Enter a new dataset name."; return; }
+    closeRecordingStartDialog(); sendServerCommand(payload);
   }
   function cameraProfileChanged() {
     state.cameraProfileDirty = true;
@@ -390,7 +426,13 @@
     } finally { state.validationPending = false; }
   }
   async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-apply", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "recording-config-apply", "dataset-library", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
-  byId("server-action").addEventListener("click", sendServerCommand);
+  byId("server-action").addEventListener("click", () => {
+    if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
+    else sendServerCommand();
+  });
+  byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
+  byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
+  byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));
   byId("camera-resolution").addEventListener("change", cameraProfileChanged);
   byId("camera-fps").addEventListener("change", cameraProfileChanged);
   byId("camera-profile-apply").addEventListener("click", saveCameraProfile);

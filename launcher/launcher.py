@@ -646,12 +646,7 @@ class TelerobotLauncher(ctk.CTk):
         command_type = command["type"]
         try:
             if command_type == "server.start":
-                if self.enable_dataset_var.get():
-                    result = {
-                        "status": "rejected",
-                        "reason_code": "recording_start_requires_desktop",
-                    }
-                elif (
+                if (
                     self._camera_server_running()
                     or self._shutdown_in_progress
                     or getattr(self, "_supervisor_camera_scan_status", "idle")
@@ -662,14 +657,30 @@ class TelerobotLauncher(ctk.CTk):
                         "reason_code": "server_transition_active",
                     }
                 else:
-                    self.launch_server()
-                    result = {
-                        "status": (
-                            "succeeded"
-                            if self._camera_server_running()
-                            else "failed"
-                        )
-                    }
+                    recording_decision = command.get("payload", {})
+                    if self.enable_dataset_var.get() and not self._prepare_browser_recording_target(
+                        recording_decision
+                    ):
+                        result = {
+                            "status": "rejected",
+                            "reason_code": getattr(
+                                self,
+                                "_browser_recording_start_error",
+                                "recording_target_confirmation_required",
+                            ),
+                        }
+                    else:
+                        if self.enable_dataset_var.get():
+                            self.launch_server(recording_target_confirmed=True)
+                        else:
+                            self.launch_server()
+                        result = {
+                            "status": (
+                                "succeeded"
+                                if self._camera_server_running()
+                                else "failed"
+                            )
+                        }
             elif command_type == "server.stop":
                 if not self._camera_server_running() and not self._shutdown_in_progress:
                     result = {
@@ -1087,17 +1098,6 @@ class TelerobotLauncher(ctk.CTk):
                     "blocked_commands": ["server.start"],
                 }
             )
-        if recording_enabled:
-            interlocks.append(
-                {
-                    "code": "recording_start_requires_desktop",
-                    "reason": "Starting a recording server requires the desktop dataset confirmation.",
-                    "owner": "windows_supervisor",
-                    "severity": "info",
-                    "blocked_commands": ["server.start"],
-                }
-            )
-
         dataset_library = self._supervisor_dataset_library()
 
         observation = {
@@ -1198,6 +1198,7 @@ class TelerobotLauncher(ctk.CTk):
                             hasattr(self, "push_hub_var") and self.push_hub_var.get()
                         ),
                     },
+                    "recording_target": self._browser_recording_target(),
                     "dataset_library": dataset_library,
                     "camera_profile": {
                         "resolution": desired_resolution,
@@ -7135,8 +7136,8 @@ class TelerobotLauncher(ctk.CTk):
             target=self.read_process_output, args=(self.server_process,), daemon=True
         ).start()
 
-    def launch_server(self):
-        if not self.confirm_recording_dataset_target():
+    def launch_server(self, *, recording_target_confirmed=False):
+        if not recording_target_confirmed and not self.confirm_recording_dataset_target():
             self._camera_profile_relaunching = False
             self._refresh_camera_profile_controls()
             return
@@ -7184,6 +7185,72 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 pass
             self.abort_launch(f"Backend failed to start: {type(exc).__name__}: {exc}")
+
+    def _prepare_browser_recording_target(self, decision):
+        """Validate an explicit browser recording decision without opening Tk UI."""
+        self._browser_recording_start_error = "recording_target_confirmation_required"
+        if not isinstance(decision, dict):
+            return False
+        requested = self.dataset_name_var.get().strip()
+        if not requested or recording_dataset_dirname(requested) != requested:
+            self._browser_recording_start_error = "invalid_dataset_name"
+            return False
+        repo_id = self.repo_var.get().strip()
+        root = recording_dataset_root(CONFIG_PATH, repo_id, requested)
+        exists = root.exists()
+        info_path = root / "meta" / "info.json"
+        requires_fresh = bool(getattr(self, "_camera_profile_requires_new_dataset", False))
+        mode = decision.get("recording_mode")
+
+        if mode == "resume":
+            if not exists or not info_path.is_file() or requires_fresh:
+                self._browser_recording_start_error = (
+                    "recording_resume_unavailable"
+                )
+                return False
+            self.log_to_terminal(f"Dataset recording will resume: {requested}\n")
+            return True
+
+        if mode != "new":
+            return False
+        new_name = decision.get("new_dataset_name", "").strip()
+        if not new_name or recording_dataset_dirname(new_name) != new_name:
+            self._browser_recording_start_error = "invalid_dataset_name"
+            return False
+        new_root = recording_dataset_root(CONFIG_PATH, repo_id, new_name)
+        if new_root.exists():
+            self._browser_recording_start_error = "dataset_already_exists"
+            return False
+        self.dataset_name_var.set(new_name)
+        self._camera_profile_requires_new_dataset = False
+        self.log_to_terminal(f"New dataset selected: {new_name}\n")
+        return True
+
+    def _browser_recording_target(self):
+        """Describe the next recording launch without mutating files or configuration."""
+        if not (hasattr(self, "enable_dataset_var") and self.enable_dataset_var.get()):
+            return {"enabled": False, "decision": "not_required"}
+        requested = self.dataset_name_var.get().strip()
+        if not requested or recording_dataset_dirname(requested) != requested:
+            return {"enabled": True, "decision": "invalid_name"}
+        try:
+            repository_id = (
+                self.repo_var.get().strip()
+                if hasattr(self, "repo_var")
+                else ""
+            )
+            root = recording_dataset_root(CONFIG_PATH, repository_id, requested)
+            exists = root.exists()
+            valid_dataset = (root / "meta" / "info.json").is_file()
+        except OSError:
+            return {"enabled": True, "decision": "unavailable"}
+        if not exists:
+            return {"enabled": True, "decision": "new", "dataset_name": requested}
+        if not valid_dataset:
+            return {"enabled": True, "decision": "unavailable", "dataset_name": requested}
+        if getattr(self, "_camera_profile_requires_new_dataset", False):
+            return {"enabled": True, "decision": "new_required", "dataset_name": requested}
+        return {"enabled": True, "decision": "resume_or_new", "dataset_name": requested}
 
     def confirm_recording_dataset_target(self):
         """Confirm resume or choose a fresh name before hardware setup begins."""

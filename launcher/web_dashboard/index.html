@@ -96,6 +96,18 @@
       <pre id="log-output" class="logs" aria-live="polite" aria-label="Recent filtered logs"></pre>
     </section>
   </main>
+  <dialog id="recording-start-dialog" class="recording-dialog" aria-labelledby="recording-start-title">
+    <form method="dialog">
+      <h2 id="recording-start-title">Confirm recording dataset</h2>
+      <p id="recording-start-message"></p>
+      <label id="recording-new-name-row" hidden>New dataset name <input id="recording-new-dataset-name" maxlength="120" autocomplete="off"></label>
+      <div class="dialog-actions">
+        <button id="recording-start-cancel" type="button" class="secondary-button">Cancel</button>
+        <button id="recording-start-new" type="button">Use New Dataset</button>
+        <button id="recording-start-resume" type="button">Resume Recording</button>
+      </div>
+    </form>
+  </dialog>
   <script src="app.js" defer></script>
 </body>
 </html>

@@ -468,7 +468,25 @@ class SupervisorAPIServer:
                 "invalid_revision", "expected_revision must be nonnegative"
             )
         payload = envelope["payload"]
-        if action in {"camera.profile", "camera.profile.restart"}:
+        if action == "start":
+            valid_start = payload == {} or (
+                isinstance(payload, dict)
+                and (
+                    (set(payload) == {"recording_mode"} and payload["recording_mode"] == "resume")
+                    or (
+                        set(payload) == {"recording_mode", "new_dataset_name"}
+                        and payload["recording_mode"] == "new"
+                        and isinstance(payload["new_dataset_name"], str)
+                        and 1 <= len(payload["new_dataset_name"].strip()) <= 120
+                    )
+                )
+            )
+            if not valid_start:
+                raise _RequestError(
+                    "invalid_payload",
+                    "Start requires an empty payload or an explicit recording decision",
+                )
+        elif action in {"camera.profile", "camera.profile.restart"}:
             expected = {"resolution", "fps"}
             if action == "camera.profile.restart":
                 expected.add("confirmed")

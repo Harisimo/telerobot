@@ -1,8 +1,8 @@
 """Tk-free runtime primitives for the Windows supervisor boundary.
 
-This module deliberately owns neither a process nor hardware.  A launcher may
-publish plain, already-redacted observations and consume the two allowed
-server-lifecycle requests on its own thread.
+This module deliberately owns neither a process nor hardware. A launcher may
+publish plain, already-redacted observations and consume bounded, authenticated
+requests on its own thread.
 """
 
 from __future__ import annotations
@@ -23,7 +23,15 @@ class SupervisorCommandQueue:
     """Bounded exact-once handoff for supported supervisor write commands."""
 
     ALLOWED_TYPES = frozenset(
-        {"server.start", "server.stop", "camera.profile"}
+        {
+            "server.start",
+            "server.stop",
+            "camera.profile",
+            "camera.profile.restart",
+            "camera.scan",
+            "camera.roles",
+            "teleop.settings",
+        }
     )
 
     def __init__(self, instance_id: str, *, capacity: int = 32, result_capacity: int = 128):

@@ -107,6 +107,23 @@ BRIDGE_JPEG_QUALITY = 50
 WINDOWS_CAMERA_CAPTURE_FPS = 60
 CAMERA_RESOLUTION_PRESETS = ("640x480", "960x720", "1280x960")
 CAMERA_FPS_PRESETS = ("15", "20", "30", "60")
+CAMERA_ROLE_PRESETS = (
+    "disabled",
+    "right_wrist",
+    "left_wrist",
+    "workspace",
+    "side",
+    "overhead",
+)
+TELEOP_SETTING_OPTIONS = {
+    "workspace_scale": ("1:1 (Normal)", "2:1 (Delicate)"),
+    "gripper_trigger_mode": (
+        "Press Trigger to Close",
+        "Press Trigger to Open",
+    ),
+    "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
+    "gripper_speed_mode": ("Normal", "Slow"),
+}
 
 
 def windows_camera_source_ready(info, required_fps=30):
@@ -204,6 +221,9 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_api = None
         self._supervisor_url = None
         self._supervisor_command_token = secrets.token_urlsafe(32)
+        self._supervisor_camera_candidates = []
+        self._supervisor_camera_scan_status = "idle"
+        self._supervisor_camera_preview_process = None
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -458,6 +478,7 @@ class TelerobotLauncher(ctk.CTk):
                 port=8770,
                 command_token=self._supervisor_command_token,
                 command_dispatch=self._dispatch_supervisor_command,
+                camera_preview_provider=self._read_supervisor_camera_preview,
             )
             try:
                 host, port = self._supervisor_api.start()
@@ -468,6 +489,7 @@ class TelerobotLauncher(ctk.CTk):
                     port=0,
                     command_token=self._supervisor_command_token,
                     command_dispatch=self._dispatch_supervisor_command,
+                    camera_preview_provider=self._read_supervisor_camera_preview,
                 )
                 host, port = self._supervisor_api.start()
             self.log_to_terminal(f"Web dashboard: http://{host}:{port}\n")
@@ -486,6 +508,101 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal("Web dashboard is not available.\n")
             return
         webbrowser.open(url)
+
+    def _read_supervisor_camera_preview(self, preview_id):
+        if re.fullmatch(r"[0-9a-f]{16}", str(preview_id or "")) is None:
+            return None
+        path = RUNTIME_DIR / "camera_previews" / f"{preview_id}.jpg"
+        try:
+            body = path.read_bytes()
+        except OSError:
+            return None
+        return body if 0 < len(body) <= 5_000_000 else None
+
+    def _stop_supervisor_camera_preview(self):
+        process = getattr(self, "_supervisor_camera_preview_process", None)
+        self._supervisor_camera_preview_process = None
+        if self._process_is_live(process):
+            try:
+                process.terminate()
+                process.wait(timeout=2)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+
+    def _start_supervisor_camera_previews(self):
+        self._stop_supervisor_camera_preview()
+        candidates = list(self._supervisor_camera_candidates)
+        if not candidates:
+            self._supervisor_camera_scan_status = "failed"
+            return
+        preview_dir = RUNTIME_DIR / "camera_previews"
+        preview_dir.mkdir(exist_ok=True)
+        for path in preview_dir.glob("*.jpg"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        width, height, _fps = self._selected_camera_profile()
+        command = [
+            sys.executable,
+            str(LAUNCHER_DIR / "camera_snapshot_windows.py"),
+            "--output-dir",
+            str(preview_dir),
+            "--width",
+            str(width),
+            "--height",
+            str(height),
+        ]
+        for index, camera in enumerate(candidates):
+            command.extend(
+                ["--camera", f"{index}:{camera['preview_id']}"]
+            )
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(ROOT_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            self._supervisor_camera_scan_status = "failed"
+            return
+        self._supervisor_camera_preview_process = process
+
+        def wait_for_previews():
+            try:
+                process.wait(timeout=30)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+
+            def finish():
+                if self._supervisor_camera_preview_process is process:
+                    self._supervisor_camera_preview_process = None
+                ready = 0
+                for camera in self._supervisor_camera_candidates:
+                    path = preview_dir / f"{camera['preview_id']}.jpg"
+                    camera["preview_status"] = (
+                        "ready" if path.is_file() else "failed"
+                    )
+                    ready += int(path.is_file())
+                self._supervisor_camera_scan_status = (
+                    "succeeded" if ready else "failed"
+                )
+                self._publish_supervisor_observation()
+
+            try:
+                self.after(0, finish)
+            except Exception:
+                pass
+
+        threading.Thread(target=wait_for_previews, daemon=True).start()
 
     def _dispatch_supervisor_command(self, action, envelope):
         """Queue one authenticated browser command for Tk-thread execution."""
@@ -532,7 +649,12 @@ class TelerobotLauncher(ctk.CTk):
                         "status": "rejected",
                         "reason_code": "recording_start_requires_desktop",
                     }
-                elif self._camera_server_running() or self._shutdown_in_progress:
+                elif (
+                    self._camera_server_running()
+                    or self._shutdown_in_progress
+                    or getattr(self, "_supervisor_camera_scan_status", "idle")
+                    == "running"
+                ):
                     result = {
                         "status": "rejected",
                         "reason_code": "server_transition_active",
@@ -577,6 +699,166 @@ class TelerobotLauncher(ctk.CTk):
                     self.camera_fps_var.set(str(fps))
                     self.save_config()
                     self._refresh_camera_profile_controls()
+                    result = {"status": "succeeded"}
+            elif command_type == "camera.profile.restart":
+                payload = command.get("payload", {})
+                resolution = payload.get("resolution")
+                fps = payload.get("fps")
+                if not self._camera_server_running():
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_not_running",
+                    }
+                elif self._camera_profile_transition_active():
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_transition_active",
+                    }
+                elif (
+                    resolution not in CAMERA_RESOLUTION_PRESETS
+                    or str(fps) not in CAMERA_FPS_PRESETS
+                    or payload.get("confirmed") is not True
+                ):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "unsupported_camera_profile",
+                    }
+                elif (busy := self._camera_profile_busy_reason()):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "launcher_busy",
+                        "message": busy,
+                    }
+                else:
+                    backend_state = self._query_backend_dataset_state()
+                    if backend_state["recording"]:
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "recording_active",
+                        }
+                    else:
+                        self.camera_resolution_var.set(resolution)
+                        self.camera_fps_var.set(str(fps))
+                        selected = self._selected_camera_profile()
+                        if selected == self._active_camera_profile:
+                            result = {
+                                "status": "rejected",
+                                "reason_code": "profile_unchanged",
+                            }
+                        else:
+                            self.save_config()
+                            self._camera_profile_requires_new_dataset = bool(
+                                backend_state["configured"]
+                            )
+                            self._camera_profile_restart_pending = True
+                            self._camera_profile_relaunching = False
+                            self._refresh_camera_profile_controls()
+                            self._request_shutdown(close_after=False)
+                            result = {"status": "succeeded"}
+            elif command_type == "camera.scan":
+                if self._camera_server_running() or self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                else:
+                    self._supervisor_camera_scan_status = "running"
+                    usbipd_out = self.scan_windows_usb_devices()
+                    candidates = self.build_windows_camera_candidates(usbipd_out)
+                    saved_roles = self._load_camera_roles()
+                    self._supervisor_camera_candidates = []
+                    for camera in candidates[:8]:
+                        key = self._camera_role_key(camera)
+                        preview_id = hashlib.sha256(
+                            key.encode("utf-8")
+                        ).hexdigest()[:16]
+                        self._supervisor_camera_candidates.append(
+                            {
+                                **camera,
+                                "key": key,
+                                "role": saved_roles.get(key, "disabled"),
+                                "preview_id": preview_id,
+                                "preview_status": "pending",
+                            }
+                        )
+                    if candidates:
+                        self._start_supervisor_camera_previews()
+                    else:
+                        self._supervisor_camera_scan_status = "failed"
+                    result = {
+                        "status": (
+                            "succeeded" if candidates else "failed"
+                        ),
+                        "reason_code": None if candidates else "no_cameras_found",
+                    }
+            elif command_type == "camera.roles":
+                if (
+                    self._camera_server_running()
+                    or self._shutdown_in_progress
+                    or getattr(self, "_supervisor_camera_scan_status", "idle")
+                    == "running"
+                ):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                else:
+                    requested = {
+                        item["key"]: item["role"]
+                        for item in command.get("payload", {}).get(
+                            "assignments", []
+                        )
+                    }
+                    candidates = list(self._supervisor_camera_candidates)
+                    candidate_keys = {item["key"] for item in candidates}
+                    if set(requested) != candidate_keys or not candidate_keys:
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "camera_scan_stale",
+                        }
+                    else:
+                        pending = []
+                        for camera in candidates:
+                            role = requested[camera["key"]]
+                            camera["role"] = role
+                            pending.append(
+                                {
+                                    "role": role,
+                                    "busid": camera.get("busid"),
+                                    "vidpid": camera.get("vidpid", ""),
+                                    "usb_name": camera.get("usb_name", ""),
+                                }
+                            )
+                        self._save_camera_roles(pending)
+                        self.pending_camera_roles = pending
+                        self.camera_roles_prompted_before_attach = True
+                        self.last_camera_buses = [
+                            item.get("busid")
+                            for item in pending
+                            if item.get("busid")
+                            and item.get("role") != "disabled"
+                        ]
+                        result = {"status": "succeeded"}
+            elif command_type == "teleop.settings":
+                payload = command.get("payload", {})
+                if any(
+                    payload.get(key) not in values
+                    for key, values in TELEOP_SETTING_OPTIONS.items()
+                ):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "unsupported_teleop_setting",
+                    }
+                else:
+                    self.precision_var.set(payload["workspace_scale"])
+                    self.gripper_trigger_mode_var.set(
+                        payload["gripper_trigger_mode"]
+                    )
+                    self.motion_smoothing_var.set(payload["motion_smoothing"])
+                    self.gripper_speed_mode_var.set(
+                        payload["gripper_speed_mode"]
+                    )
+                    self.write_runtime_settings(quiet=False)
                     result = {"status": "succeeded"}
             else:
                 result = {"status": "rejected", "reason_code": "unknown_command"}
@@ -658,6 +940,19 @@ class TelerobotLauncher(ctk.CTk):
                     "reason": busy_reason,
                     "owner": "windows_supervisor",
                     "severity": "warning",
+                    "blocked_commands": ["server.start"],
+                }
+            )
+        if (
+            getattr(self, "_supervisor_camera_scan_status", "idle")
+            == "running"
+        ):
+            interlocks.append(
+                {
+                    "code": "camera_preview_active",
+                    "reason": "Camera identification previews are being captured.",
+                    "owner": "windows_supervisor",
+                    "severity": "info",
                     "blocked_commands": ["server.start"],
                 }
             )
@@ -761,6 +1056,38 @@ class TelerobotLauncher(ctk.CTk):
                             int(value) for value in CAMERA_FPS_PRESETS
                         ],
                     },
+                    "camera_assignment": {
+                        "scan_status": getattr(
+                            self, "_supervisor_camera_scan_status", "idle"
+                        ),
+                        "role_options": list(CAMERA_ROLE_PRESETS),
+                        "candidates": [
+                            {
+                                "key": item.get("key"),
+                                "name": item.get("usb_name")
+                                or item.get("busid")
+                                or "Camera",
+                                "busid": item.get("busid"),
+                                "role": item.get("role", "disabled"),
+                                "preview_url": (
+                                    "/api/v1/cameras/previews/"
+                                    f"{item.get('preview_id')}.jpg"
+                                    if item.get("preview_status") == "ready"
+                                    else None
+                                ),
+                                "preview_status": item.get(
+                                    "preview_status", "unavailable"
+                                ),
+                            }
+                            for item in getattr(
+                                self, "_supervisor_camera_candidates", []
+                            )
+                        ],
+                    },
+                    "teleop_options": {
+                        key: list(values)
+                        for key, values in TELEOP_SETTING_OPTIONS.items()
+                    },
                 },
                 "applied": {},
                 "revisions": {},
@@ -793,6 +1120,7 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal(f"⚠️ Failed to write runtime settings: {e}\n")
 
     def _stop_supervisor_web_ui(self):
+        self._stop_supervisor_camera_preview()
         api = getattr(self, "_supervisor_api", None)
         self._supervisor_api = None
         self._supervisor_url = None

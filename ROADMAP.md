@@ -194,24 +194,23 @@ the proven desktop launcher.
 
 ## Phase 4 — Web UI Workflow Migration
 
-Status: in progress. Workflow 1 (system status, filtered logs, and authenticated
-server lifecycle control) is complete. Workflow 2 has begun with stopped-server
-camera resolution and FPS selection; camera identification, role assignment, and
-controlled restart remain. The dashboard reuses the existing launcher-owned
-configuration, startup, and shutdown paths.
+Status: in progress. The foundation already provides system status, filtered
+logs, and authenticated server lifecycle control. The remaining migration is
+organized as four complete, independently reversible workflow checkpoints:
 
-Move and verify one complete workflow at a time:
+1. Cameras and teleoperation. **Complete.** Browser controls reuse the existing
+   camera profile, controlled restart, persistent role assignment, still-image
+   identification, and live teleoperation settings paths.
+2. Recording and datasets. Migrate recording configuration, episode controls,
+   dataset library, and validation.
+3. Training and policies. Migrate training configuration, progress, resume,
+   outputs, checkpoint selection, policy preparation, execution, and stopping.
+4. System completion. Migrate calibration, health, repair, settings, and
+   diagnostics; provide browser-first startup and retire Tkinter as the primary
+   interface after final regression testing.
 
-1. System status, logs, and server lifecycle. **Complete.**
-2. Camera roles, still-image identification, and camera settings, preserving
-   controlled full restart and the incompatible-dataset protection gate.
-3. Teleoperation configuration.
-4. Dataset recording and episode controls.
-5. Dataset library and validation.
-6. Training configuration, progress, resume, and outputs.
-7. Policy selection, preparation, execution, and stopping.
-8. Calibration, health, and repair tools.
-9. General settings and diagnostics.
+The dashboard continues to reuse launcher-owned configuration, process
+lifecycle, hardware ownership, and interlocks rather than duplicating them.
 
 The desktop interface remains available until every replacement workflow passes
 its regression tests.

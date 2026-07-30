@@ -112,6 +112,27 @@ class SupervisorAPITests(unittest.TestCase):
             script = script_response.read().decode("utf-8")
         self.assertIn("/api/v1/snapshot", script)
 
+    def test_camera_previews_require_authentication_and_are_bounded(self):
+        preview_id = "0123456789abcdef"
+        self.api._camera_preview_provider = (
+            lambda requested: b"\xff\xd8preview\xff\xd9"
+            if requested == preview_id
+            else None
+        )
+        unauthenticated, body = self.error(
+            f"/api/v1/cameras/previews/{preview_id}.jpg"
+        )
+        self.assertEqual(unauthenticated.code, 400)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+        request = Request(
+            self.base + f"/api/v1/cameras/previews/{preview_id}.jpg",
+            headers={"X-Telerobot-Supervisor-Token": "test-supervisor-token"},
+        )
+        with urlopen(request, timeout=3) as response:
+            self.assertEqual(response.headers["Content-Type"], "image/jpeg")
+            self.assertEqual(response.read(), b"\xff\xd8preview\xff\xd9")
+
     def test_snapshot_response_is_copy_isolated(self):
         _response, first = self.get("/api/v1/snapshot")
         first["server"]["ready"] = True
@@ -246,6 +267,62 @@ class SupervisorAPITests(unittest.TestCase):
                 )
                 self.assertEqual(rejected.code, 400)
                 self.assertEqual(error["error"]["code"], "invalid_payload")
+
+    def test_camera_role_and_teleop_commands_are_strictly_validated(self):
+        role_payload = {
+            "assignments": [
+                {"key": "camera-a", "role": "right_wrist"},
+                {"key": "camera-b", "role": "overhead"},
+            ]
+        }
+        teleop_payload = {
+            "workspace_scale": "2:1 (Delicate)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Smooth",
+            "gripper_speed_mode": "Slow",
+        }
+        cases = (
+            ("/api/v1/cameras/scan", {}, "camera.scan"),
+            ("/api/v1/cameras/roles", role_payload, "camera.roles"),
+            ("/api/v1/teleop/settings", teleop_payload, "teleop.settings"),
+            (
+                "/api/v1/cameras/profile/restart",
+                {"resolution": "960x720", "fps": 30, "confirmed": True},
+                "camera.profile.restart",
+            ),
+        )
+        for path, payload, action in cases:
+            with self.subTest(action=action):
+                response, body = self.post(
+                    path, self.envelope(payload=payload)
+                )
+                self.assertEqual(response.code, 202)
+                self.assertEqual(body["status"], "accepted")
+                self.assertEqual(self.dispatched[-1][0], action)
+
+        invalid_payloads = (
+            (
+                "/api/v1/cameras/roles",
+                {"assignments": [{"key": "a", "role": "overhead"}, {"key": "b", "role": "overhead"}]},
+            ),
+            (
+                "/api/v1/cameras/roles",
+                {"assignments": [{"key": "a", "role": "disabled"}]},
+            ),
+            (
+                "/api/v1/teleop/settings",
+                {**teleop_payload, "motion_smoothing": "Unsafe"},
+            ),
+            (
+                "/api/v1/cameras/profile/restart",
+                {"resolution": "960x720", "fps": 30, "confirmed": False},
+            ),
+        )
+        for path, payload in invalid_payloads:
+            with self.subTest(path=path, payload=payload):
+                response, body = self.post(path, self.envelope(payload=payload))
+                self.assertEqual(response.code, 400)
+                self.assertEqual(body["error"]["code"], "invalid_payload")
 
     def test_command_cookie_authentication_works_without_exposing_header_token(self):
         envelope = self.envelope()

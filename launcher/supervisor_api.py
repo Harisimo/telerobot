@@ -123,6 +123,7 @@ class SupervisorAPIServer:
         port: int = 0,
         command_token: str | None = None,
         command_dispatch: Callable[[str, dict], Mapping] | None = None,
+        camera_preview_provider: Callable[[str], bytes | None] | None = None,
         clock: Callable[[], datetime] | None = None,
         asset_dir: str | Path | None = None,
         secure_cookie: bool = False,
@@ -137,6 +138,7 @@ class SupervisorAPIServer:
         self.port = port
         self._command_token = command_token
         self._command_dispatch = command_dispatch
+        self._camera_preview_provider = camera_preview_provider
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._asset_dir = (
             Path(asset_dir)
@@ -218,6 +220,24 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/logs":
                     after, limit = self._parse_log_query(parsed.query)
                     self._json(200, api.log_buffer.read(after=after, limit=limit))
+                elif re.fullmatch(
+                    r"/api/v1/cameras/previews/[0-9a-f]{16}\.jpg",
+                    parsed.path,
+                ):
+                    self._require_no_query(parsed.query)
+                    self._authenticate()
+                    preview_id = parsed.path.rsplit("/", 1)[-1][:-4]
+                    body = (
+                        api._camera_preview_provider(preview_id)
+                        if api._camera_preview_provider is not None
+                        else None
+                    )
+                    if body is None:
+                        self._json_error(
+                            404, "preview_unavailable", "Camera preview unavailable"
+                        )
+                    else:
+                        self._bytes(200, body, "image/jpeg")
                 elif parsed.path in {"/", "/index.html", "/app.js", "/styles.css"}:
                     self._require_no_query(parsed.query)
                     self._asset(parsed.path)
@@ -231,6 +251,10 @@ class SupervisorAPIServer:
                         "/api/v1/server/start": "start",
                         "/api/v1/server/stop": "stop",
                         "/api/v1/cameras/profile": "camera.profile",
+                        "/api/v1/cameras/profile/restart": "camera.profile.restart",
+                        "/api/v1/cameras/scan": "camera.scan",
+                        "/api/v1/cameras/roles": "camera.roles",
+                        "/api/v1/teleop/settings": "teleop.settings",
                     }
                     action = actions.get(parsed.path)
                     if action is None:
@@ -403,6 +427,19 @@ class SupervisorAPIServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _bytes(self, status, body, content_type):
+                if not isinstance(body, bytes) or len(body) > 5_000_000:
+                    raise _RequestError(
+                        "invalid_preview", "Camera preview is invalid"
+                    )
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def _json_error(self, status, code, message):
                 self._json(status, {"error": {"code": code, "message": message}})
 
@@ -427,19 +464,98 @@ class SupervisorAPIServer:
                 "invalid_revision", "expected_revision must be nonnegative"
             )
         payload = envelope["payload"]
-        if action == "camera.profile":
+        if action in {"camera.profile", "camera.profile.restart"}:
+            expected = {"resolution", "fps"}
+            if action == "camera.profile.restart":
+                expected.add("confirmed")
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"resolution", "fps"}
+                or set(payload) != expected
                 or not isinstance(payload["resolution"], str)
                 or re.fullmatch(r"\d{2,4}x\d{2,4}", payload["resolution"]) is None
                 or isinstance(payload["fps"], bool)
                 or not isinstance(payload["fps"], int)
                 or not 1 <= payload["fps"] <= 120
+                or (
+                    action == "camera.profile.restart"
+                    and payload["confirmed"] is not True
+                )
             ):
                 raise _RequestError(
                     "invalid_payload",
                     "Camera profile requires resolution and integer fps",
+                )
+        elif action == "camera.scan":
+            if payload != {}:
+                raise _RequestError("invalid_payload", "Camera scan payload must be empty")
+        elif action == "camera.roles":
+            assignments = payload.get("assignments") if isinstance(payload, dict) else None
+            valid_roles = {
+                "disabled",
+                "right_wrist",
+                "left_wrist",
+                "workspace",
+                "side",
+                "overhead",
+            }
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"assignments"}
+                or not isinstance(assignments, list)
+                or not 1 <= len(assignments) <= 8
+                or any(
+                    not isinstance(item, dict)
+                    or set(item) != {"key", "role"}
+                    or not isinstance(item["key"], str)
+                    or not 1 <= len(item["key"]) <= 512
+                    or item["role"] not in valid_roles
+                    for item in assignments
+                )
+                or len({item["key"] for item in assignments}) != len(assignments)
+                or len(
+                    {
+                        item["role"]
+                        for item in assignments
+                        if item["role"] != "disabled"
+                    }
+                )
+                != len(
+                    [
+                        item
+                        for item in assignments
+                        if item["role"] != "disabled"
+                    ]
+                )
+                or not any(item["role"] != "disabled" for item in assignments)
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Camera roles require unique camera keys and enabled roles",
+                )
+        elif action == "teleop.settings":
+            options = {
+                "workspace_scale": {"1:1 (Normal)", "2:1 (Delicate)"},
+                "gripper_trigger_mode": {
+                    "Press Trigger to Close",
+                    "Press Trigger to Open",
+                },
+                "motion_smoothing": {
+                    "Off",
+                    "Light",
+                    "Balanced",
+                    "Smooth",
+                    "Very Smooth",
+                },
+                "gripper_speed_mode": {"Normal", "Slow"},
+            }
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != set(options)
+                or any(payload[key] not in values for key, values in options.items())
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Teleoperation settings contain unsupported values",
                 )
         elif payload != {}:
             raise _RequestError("invalid_payload", "Start/Stop payload must be empty")

@@ -22,6 +22,9 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/logs", script)
         self.assertIn("/api/v1/server/", script)
         self.assertIn("/api/v1/cameras/profile", script)
+        self.assertIn("/api/v1/cameras/scan", script)
+        self.assertIn("/api/v1/cameras/roles", script)
+        self.assertIn("/api/v1/teleop/settings", script)
         self.assertIn('method: "POST"', script)
 
     def test_dashboard_has_required_sections_and_accessible_status(self):
@@ -73,3 +76,21 @@ class WebDashboardAssetTests(unittest.TestCase):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("serverStopped", script)
         self.assertIn("state.cameraProfileDirty", script)
+
+    def test_dashboard_exposes_camera_roles_and_live_teleop_controls(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for element_id in (
+            "camera-scan",
+            "camera-role-list",
+            "camera-roles-apply",
+            "teleop-workspace-scale",
+            "teleop-gripper-trigger",
+            "teleop-motion-smoothing",
+            "teleop-gripper-speed",
+            "teleop-apply",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("renderCameraRoles", script)
+        self.assertIn("renderTeleop", script)
+        self.assertIn("window.confirm", script)

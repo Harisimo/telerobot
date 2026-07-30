@@ -41,8 +41,27 @@
         <button id="camera-profile-apply" type="button" disabled>Save Camera Profile</button>
       </div>
       <p id="camera-profile-status" class="action-status" role="status" aria-live="polite"></p>
+      <div class="subsection-heading">
+        <div><h3>Camera roles</h3><p class="empty-state">Identify each connected camera and choose its persistent role.</p></div>
+        <button id="camera-scan" class="compact-button" type="button" disabled>Scan Cameras</button>
+      </div>
+      <div id="camera-role-list" class="assignment-grid"></div>
+      <button id="camera-roles-apply" class="compact-button" type="button" disabled>Save Camera Roles</button>
+      <p id="camera-roles-status" class="action-status" role="status" aria-live="polite"></p>
       <p id="cameras-status" class="empty-state">No camera state reported.</p>
       <div class="table-wrap"><table><thead><tr><th>Role</th><th>Process</th><th>Health</th><th>Profile</th><th>Capture FPS</th></tr></thead><tbody id="camera-list"></tbody></table></div>
+    </section>
+
+    <section class="card wide-card" aria-labelledby="teleop-heading">
+      <div class="section-heading"><div><h2 id="teleop-heading">Teleoperation</h2><p class="empty-state">These settings update live while the server is running.</p></div></div>
+      <div class="control-row teleop-controls">
+        <label>Workspace scale <select id="teleop-workspace-scale" disabled></select></label>
+        <label>Gripper trigger <select id="teleop-gripper-trigger" disabled></select></label>
+        <label>Motion smoothing <select id="teleop-motion-smoothing" disabled></select></label>
+        <label>Gripper speed <select id="teleop-gripper-speed" disabled></select></label>
+        <button id="teleop-apply" type="button" disabled>Apply Teleoperation Settings</button>
+      </div>
+      <p id="teleop-status" class="action-status" role="status" aria-live="polite"></p>
     </section>
 
     <section class="card wide-card" aria-labelledby="interlocks-heading">

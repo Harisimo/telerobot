@@ -34,7 +34,14 @@
     </section>
 
     <section class="card wide-card" aria-labelledby="cameras-heading">
-      <h2 id="cameras-heading">Cameras</h2><p id="cameras-status" class="empty-state">No camera state reported.</p>
+      <div class="section-heading"><h2 id="cameras-heading">Cameras</h2><p id="camera-profile-summary" class="empty-state">Waiting for camera settings…</p></div>
+      <div class="control-row" aria-label="Camera capture profile">
+        <label>Resolution <select id="camera-resolution" disabled></select></label>
+        <label>FPS <select id="camera-fps" disabled></select></label>
+        <button id="camera-profile-apply" type="button" disabled>Save Camera Profile</button>
+      </div>
+      <p id="camera-profile-status" class="action-status" role="status" aria-live="polite"></p>
+      <p id="cameras-status" class="empty-state">No camera state reported.</p>
       <div class="table-wrap"><table><thead><tr><th>Role</th><th>Process</th><th>Health</th><th>Profile</th><th>Capture FPS</th></tr></thead><tbody id="camera-list"></tbody></table></div>
     </section>
 

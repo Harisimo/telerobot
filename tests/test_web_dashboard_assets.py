@@ -21,6 +21,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/snapshot", script)
         self.assertIn("/api/v1/logs", script)
         self.assertIn("/api/v1/server/", script)
+        self.assertIn("/api/v1/cameras/profile", script)
         self.assertIn('method: "POST"', script)
 
     def test_dashboard_has_required_sections_and_accessible_status(self):
@@ -51,7 +52,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("progressText(training.progress)", script)
         self.assertNotIn("[object Object]", script)
         self.assertIn('status("supervisor", "unavailable")', script)
-        self.assertIn("monitoring and server control available", script)
+        self.assertIn("monitoring and controls available", script)
         for lifecycle_field in (
             "server.started_at",
             "server.stopped_at",
@@ -59,3 +60,16 @@ class WebDashboardAssetTests(unittest.TestCase):
             "server.last_error_code",
         ):
             self.assertIn(lifecycle_field, script)
+
+    def test_dashboard_exposes_stopped_server_camera_profile_controls(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for element_id in (
+            "camera-resolution",
+            "camera-fps",
+            "camera-profile-apply",
+            "camera-profile-status",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("serverStopped", script)
+        self.assertIn("state.cameraProfileDirty", script)

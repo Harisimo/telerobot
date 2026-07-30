@@ -1,8 +1,7 @@
-"""Loopback-only Phase 3 supervisor API core.
+"""Loopback-only browser supervisor API core.
 
-This reusable component is not auto-started or integrated with Tk. It exposes
-only authenticated, state-checked Start/Stop writes; no events, TLS, hardware
-access, or secret-bearing responses.
+It exposes authenticated, state-checked lifecycle and configuration writes
+without directly accessing hardware or returning secrets.
 Callers must append only already-filtered/redacted launcher log lines.
 """
 
@@ -231,6 +230,7 @@ class SupervisorAPIServer:
                     actions = {
                         "/api/v1/server/start": "start",
                         "/api/v1/server/stop": "stop",
+                        "/api/v1/cameras/profile": "camera.profile",
                     }
                     action = actions.get(parsed.path)
                     if action is None:
@@ -245,7 +245,7 @@ class SupervisorAPIServer:
                         return
                     self._require_no_query(parsed.query)
                     self._authenticate()
-                    envelope = self._read_command_envelope()
+                    envelope = self._read_command_envelope(action)
                     status, response = api._dispatch_command(action, envelope)
                     self._json(status, response)
                 except _RequestError as exc:
@@ -297,7 +297,7 @@ class SupervisorAPIServer:
                         status=503,
                     )
 
-            def _read_command_envelope(self):
+            def _read_command_envelope(self, action):
                 content_type = self.headers.get("Content-Type", "")
                 if content_type.split(";", 1)[0].strip().lower() != "application/json":
                     raise _RequestError(
@@ -332,7 +332,7 @@ class SupervisorAPIServer:
                     )
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     raise _RequestError("invalid_json", "Command body is invalid")
-                return api._validate_command_envelope(envelope)
+                return api._validate_command_envelope(envelope, action)
 
             @staticmethod
             def _parse_log_query(query):
@@ -411,7 +411,7 @@ class SupervisorAPIServer:
 
         return Handler
 
-    def _validate_command_envelope(self, envelope) -> dict:
+    def _validate_command_envelope(self, envelope, action: str) -> dict:
         if not isinstance(envelope, dict) or set(envelope) != _COMMAND_FIELDS:
             raise _RequestError("invalid_envelope", "Command envelope fields are invalid")
         command_id = envelope["command_id"]
@@ -426,7 +426,22 @@ class SupervisorAPIServer:
             raise _RequestError(
                 "invalid_revision", "expected_revision must be nonnegative"
             )
-        if envelope["payload"] != {}:
+        payload = envelope["payload"]
+        if action == "camera.profile":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"resolution", "fps"}
+                or not isinstance(payload["resolution"], str)
+                or re.fullmatch(r"\d{2,4}x\d{2,4}", payload["resolution"]) is None
+                or isinstance(payload["fps"], bool)
+                or not isinstance(payload["fps"], int)
+                or not 1 <= payload["fps"] <= 120
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Camera profile requires resolution and integer fps",
+                )
+        elif payload != {}:
             raise _RequestError("invalid_payload", "Start/Stop payload must be empty")
 
         issued = _parse_rfc3339(envelope["issued_at"], "issued_at")

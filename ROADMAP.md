@@ -195,9 +195,10 @@ the proven desktop launcher.
 ## Phase 4 — Web UI Workflow Migration
 
 Status: in progress. Workflow 1 (system status, filtered logs, and authenticated
-server lifecycle control) is complete. The dashboard now reports authoritative
-ready/start/stop/exit/error state while reusing the existing launcher-owned
-startup and shutdown paths.
+server lifecycle control) is complete. Workflow 2 has begun with stopped-server
+camera resolution and FPS selection; camera identification, role assignment, and
+controlled restart remain. The dashboard reuses the existing launcher-owned
+configuration, startup, and shutdown paths.
 
 Move and verify one complete workflow at a time:
 

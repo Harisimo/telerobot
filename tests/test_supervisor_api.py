@@ -216,6 +216,37 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual([item[0] for item in self.dispatched], ["start", "stop"])
         self.assertEqual(self.dispatched[0][1]["payload"], {})
 
+    def test_authenticated_camera_profile_dispatch_validates_payload(self):
+        envelope = self.envelope(
+            payload={"resolution": "1280x960", "fps": 30}
+        )
+        response, body = self.post("/api/v1/cameras/profile", envelope)
+
+        self.assertEqual(response.code, 202)
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual(self.dispatched[-1][0], "camera.profile")
+        self.assertEqual(
+            self.dispatched[-1][1]["payload"],
+            {"resolution": "1280x960", "fps": 30},
+        )
+
+        for payload in (
+            {},
+            {"resolution": "1280x960"},
+            {"resolution": "../bad", "fps": 30},
+            {"resolution": "640x480", "fps": True},
+            {"resolution": "640x480", "fps": 0},
+            {"resolution": "640x480", "fps": 121},
+            {"resolution": "640x480", "fps": 30, "extra": 1},
+        ):
+            with self.subTest(payload=payload):
+                rejected, error = self.post(
+                    "/api/v1/cameras/profile",
+                    self.envelope(payload=payload),
+                )
+                self.assertEqual(rejected.code, 400)
+                self.assertEqual(error["error"]["code"], "invalid_payload")
+
     def test_command_cookie_authentication_works_without_exposing_header_token(self):
         envelope = self.envelope()
         request = Request(

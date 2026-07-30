@@ -20,9 +20,11 @@ except ImportError:  # pragma: no cover - direct launcher imports
 
 
 class SupervisorCommandQueue:
-    """Bounded exact-once handoff for the only Phase-3 write commands."""
+    """Bounded exact-once handoff for supported supervisor write commands."""
 
-    ALLOWED_TYPES = frozenset({"server.start", "server.stop"})
+    ALLOWED_TYPES = frozenset(
+        {"server.start", "server.stop", "camera.profile"}
+    )
 
     def __init__(self, instance_id: str, *, capacity: int = 32, result_capacity: int = 128):
         if capacity < 1 or result_capacity < 1:

@@ -491,7 +491,9 @@ class TelerobotLauncher(ctk.CTk):
         """Queue one authenticated browser command for Tk-thread execution."""
         command = {
             "command_id": envelope["command_id"],
-            "type": f"server.{action}",
+            "type": (
+                f"server.{action}" if action in {"start", "stop"} else action
+            ),
             "supervisor_instance_id": self._supervisor_state.instance_id,
             "payload": envelope.get("payload", {}),
         }
@@ -553,6 +555,29 @@ class TelerobotLauncher(ctk.CTk):
                 else:
                     self.stop_server()
                     result = {"status": "succeeded"}
+            elif command_type == "camera.profile":
+                payload = command.get("payload", {})
+                resolution = payload.get("resolution")
+                fps = payload.get("fps")
+                if self._camera_server_running() or self._camera_profile_transition_active():
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                elif (
+                    resolution not in CAMERA_RESOLUTION_PRESETS
+                    or str(fps) not in CAMERA_FPS_PRESETS
+                ):
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "unsupported_camera_profile",
+                    }
+                else:
+                    self.camera_resolution_var.set(resolution)
+                    self.camera_fps_var.set(str(fps))
+                    self.save_config()
+                    self._refresh_camera_profile_controls()
+                    result = {"status": "succeeded"}
             else:
                 result = {"status": "rejected", "reason_code": "unknown_command"}
         except Exception as exc:
@@ -580,6 +605,7 @@ class TelerobotLauncher(ctk.CTk):
             server_status = "idle"
 
         desired_width, desired_height, desired_fps = self._selected_camera_profile()
+        desired_resolution = f"{desired_width}x{desired_height}"
         active = self._active_camera_profile
         cameras = []
         for camera in getattr(self, "detected_cameras", []):
@@ -725,7 +751,17 @@ class TelerobotLauncher(ctk.CTk):
                 "phase": "rollout" if policy_live else None,
             },
             "settings": {
-                "desired": self.current_runtime_settings(),
+                "desired": {
+                    **self.current_runtime_settings(),
+                    "camera_profile": {
+                        "resolution": desired_resolution,
+                        "fps": desired_fps,
+                        "resolution_options": list(CAMERA_RESOLUTION_PRESETS),
+                        "fps_options": [
+                            int(value) for value in CAMERA_FPS_PRESETS
+                        ],
+                    },
+                },
                 "applied": {},
                 "revisions": {},
             },

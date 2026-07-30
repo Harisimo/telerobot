@@ -67,6 +67,41 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
 
+    def test_web_camera_profile_updates_existing_launcher_settings_when_stopped(self):
+        app = self._app()
+        app._camera_server_running = Mock(return_value=False)
+        app._camera_profile_transition_active = Mock(return_value=False)
+        app.camera_resolution_var = Mock()
+        app.camera_fps_var = Mock()
+        app.save_config = Mock()
+        app._refresh_camera_profile_controls = Mock()
+        command = {
+            **self._command("camera.profile"),
+            "payload": {"resolution": "960x720", "fps": 30},
+        }
+
+        app._execute_supervisor_command(command)
+
+        app.camera_resolution_var.set.assert_called_once_with("960x720")
+        app.camera_fps_var.set.assert_called_once_with("30")
+        app.save_config.assert_called_once_with()
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["status"], "succeeded")
+
+    def test_web_camera_profile_cannot_change_while_server_runs(self):
+        app = self._app()
+        app._camera_server_running = Mock(return_value=True)
+        app._camera_profile_transition_active = Mock(return_value=False)
+        command = {
+            **self._command("camera.profile"),
+            "payload": {"resolution": "960x720", "fps": 30},
+        }
+
+        app._execute_supervisor_command(command)
+
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["reason_code"], "server_must_be_stopped")
+
     def test_snapshot_reports_owned_lifecycle_and_configured_recording_state(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.server_process = SimpleNamespace(poll=lambda: None)
@@ -110,6 +145,15 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             observation["server"]["started_at"], "2026-07-30T10:00:00Z"
         )
         self.assertEqual(observation["recording"]["status"], "configured")
+        self.assertEqual(
+            observation["settings"]["desired"]["camera_profile"],
+            {
+                "resolution": "640x480",
+                "fps": 30,
+                "resolution_options": ["640x480", "960x720", "1280x960"],
+                "fps_options": [15, 20, 30, 60],
+            },
+        )
 
 
 if __name__ == "__main__":

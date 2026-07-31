@@ -68,7 +68,7 @@
     resolution.disabled = !stable || state.cameraProfilePending;
     fps.disabled = !stable || state.cameraProfilePending;
     apply.disabled = !stable || !state.cameraProfileDirty || state.cameraProfilePending;
-    apply.textContent = serverRunning ? "Apply & Restart Server" : "Save Camera Profile";
+    apply.textContent = "Apply & Restart Server";
     byId("camera-profile-summary").textContent = profile.resolution && profile.fps ? `Selected: ${profile.resolution} @ ${profile.fps} FPS` : "Camera profile unavailable";
     if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? "Select a new profile to perform a controlled restart." : "Changes apply on the next server launch.";
   }
@@ -131,7 +131,6 @@
       if (!state.teleopDirty && !state.teleopPending) select.value = settings[key] || "";
       select.disabled = state.teleopPending;
     }
-    byId("teleop-apply").disabled = !state.teleopDirty || state.teleopPending;
     if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? "Changes are applied live." : "Settings will be used on the next server launch.";
   }
   function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
@@ -145,7 +144,6 @@
       byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
     }
     for (const id of fields) byId(id).disabled = !stopped || state.recordingPending;
-    byId("recording-config-apply").disabled = !stopped || !state.recordingDirty || state.recordingPending;
     if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next desktop launch." : "Stop the server before changing recording setup.";
   }
   function renderDatasetLibrary(library, dataset, validation, serverStatus) {
@@ -172,7 +170,7 @@
   }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
-  function renderLogs(payload) { if (payload.resync_required || payload.truncated) { state.logs = []; state.cursor = 0; } for (const entry of payload.entries || []) { state.logs.push(text(entry.line)); state.cursor = Math.max(state.cursor, Number(entry.cursor) || 0); } state.logs = state.logs.slice(-MAX_VISIBLE_LOGS); byId("log-output").textContent = state.logs.join("\n"); byId("logs-status").textContent = payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`; }
+  function renderLogs(payload) { if (payload.resync_required || payload.truncated) { state.logs = []; state.cursor = 0; } for (const entry of payload.entries || []) { state.logs.push(text(entry.line)); state.cursor = Math.max(state.cursor, Number(entry.cursor) || 0); } state.logs = state.logs.slice(-MAX_VISIBLE_LOGS); const output = state.logs.join("\n"); byId("log-output").textContent = output; byId("ai-log-output").textContent = output; byId("logs-status").textContent = payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`; }
   async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
   async function postCommand(path, payload, stillApplicable) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -207,14 +205,23 @@
   function renderServerAction(serverStatus) {
     const button = byId("server-action");
     const running = serverStatus === "running";
-    if (
-      (state.pendingAction === "start" && ["starting", "running"].includes(serverStatus)) ||
-      (state.pendingAction === "stop" && ["stopping", "idle"].includes(serverStatus))
-    ) state.pendingAction = null;
+    // A start is only pending while the launcher reports a transitional or live
+    // server.  In particular, do not strand the primary button in "Starting"
+    // after a robot/camera connection failure returns the launcher to idle.
+    if (state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)) {
+      state.pendingAction = null;
+      if (["failed", "idle", "succeeded", "cancelled"].includes(serverStatus)) {
+        byId("server-action-status").textContent = serverStatus === "failed"
+          ? "Server failed to start. Check System Log and try again."
+          : "Server is not running.";
+      }
+    } else if (state.pendingAction === "stop" && ["stopping", "idle"].includes(serverStatus)) {
+      state.pendingAction = null;
+    }
     const available = running || (["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked);
-    button.disabled = !available || state.pendingAction !== null;
+    button.disabled = !available || state.pendingAction !== null || state.recordingPending;
     button.dataset.action = running ? "stop" : "start";
-    button.textContent = state.pendingAction ? "Command pending..." : (available ? (running ? "Stop Server" : "Start Server") : "Server unavailable");
+    button.textContent = state.pendingAction ? (state.pendingAction === "start" ? "STARTING SERVER..." : "STOPPING SERVER...") : (available ? (running ? "STOP SERVER" : "LAUNCH SERVER") : "SERVER UNAVAILABLE");
   }
   async function sendServerCommand(payload = {}) {
     const button = byId("server-action");
@@ -351,12 +358,13 @@
     }
   }
   function teleopChanged() {
+    if (state.teleopPending) return;
     state.teleopDirty = true;
-    byId("teleop-apply").disabled = false;
     byId("teleop-status").textContent = "Unsaved teleoperation changes.";
+    void saveTeleop();
   }
   async function saveTeleop() {
-    if (byId("teleop-apply").disabled) return;
+    if (!state.teleopDirty || state.teleopPending) return;
     const payload = {
       workspace_scale: byId("teleop-workspace-scale").value,
       gripper_trigger_mode: byId("teleop-gripper-trigger").value,
@@ -364,6 +372,7 @@
       gripper_speed_mode: byId("teleop-gripper-speed").value
     };
     state.teleopPending = true;
+    for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).disabled = true;
     byId("teleop-status").textContent = state.serverStatus === "running" ? "Applying live teleoperation settings..." : "Saving teleoperation settings...";
     try {
       await postCommand("/api/v1/teleop/settings", payload, () => true);
@@ -378,12 +387,14 @@
     }
   }
   function recordingChanged() {
+    if (state.recordingPending) return;
     state.recordingDirty = true;
-    byId("recording-config-apply").disabled = false;
+    byId("server-action").disabled = true;
     byId("recording-config-status").textContent = "Unsaved recording setup.";
+    void saveRecordingConfig();
   }
   async function saveRecordingConfig() {
-    if (byId("recording-config-apply").disabled) return;
+    if (!state.recordingDirty || state.recordingPending) return;
     const payload = {
       enabled: byId("recording-enabled").checked,
       dataset_name: byId("recording-dataset-name").value.trim(),
@@ -391,6 +402,7 @@
       push_to_hub: byId("recording-push-to-hub").checked
     };
     state.recordingPending = true;
+    for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).disabled = true;
     byId("recording-config-status").textContent = "Saving recording setup...";
     try {
       await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
@@ -425,7 +437,7 @@
       byId("dataset-library-status").textContent = `Deep validation rejected: ${error.message}`;
     } finally { state.validationPending = false; }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-apply", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "recording-config-apply", "dataset-library", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
     else sendServerCommand();
@@ -439,11 +451,26 @@
   byId("camera-scan").addEventListener("click", scanCameras);
   byId("camera-roles-apply").addEventListener("click", saveCameraRoles);
   for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).addEventListener("change", teleopChanged);
-  byId("teleop-apply").addEventListener("click", saveTeleop);
   for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).addEventListener("change", recordingChanged);
-  byId("recording-config-apply").addEventListener("click", saveRecordingConfig);
   byId("dataset-select").addEventListener("click", selectDataset);
   byId("dataset-library").addEventListener("change", selectDataset);
   byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
+  for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
+    byId(tabId).addEventListener("click", () => {
+      for (const [otherTab, otherPanel] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
+        const active = otherTab === tabId;
+        byId(otherTab).classList.toggle("active", active);
+        byId(otherTab).setAttribute("aria-selected", String(active));
+        byId(otherPanel).hidden = !active;
+      }
+    });
+  }
+  for (const [buttonId, bodyId] of [["logs-toggle", "logs-body"], ["ai-logs-toggle", "ai-logs-body"]]) {
+    byId(buttonId).addEventListener("click", () => {
+      const body = byId(bodyId);
+      body.hidden = !body.hidden;
+      byId(buttonId).textContent = body.hidden ? "Show System Log" : "Hide System Log";
+    });
+  }
   refresh();
 })();

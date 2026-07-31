@@ -100,7 +100,7 @@ class SupervisorAPITests(unittest.TestCase):
         with urlopen(self.base + "/", timeout=3) as response:
             page = response.read().decode("utf-8")
             cookie = response.headers["Set-Cookie"]
-            self.assertIn("Telerobot Supervisor", page)
+            self.assertIn("Telerobot VR Control Center", page)
             self.assertIn("telerobot_supervisor=test-supervisor-token", cookie)
             self.assertIn("HttpOnly", cookie)
             self.assertIn("SameSite=Strict", cookie)

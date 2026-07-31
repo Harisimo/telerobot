@@ -3,111 +3,103 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <title>Telerobot Supervisor</title>
+  <meta name="color-scheme" content="dark">
+  <title>Telerobot VR Control Center</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="site-header">
-    <div>
-      <h1>Telerobot Supervisor</h1>
-      <p id="connection-status" class="connection-status" role="status" aria-live="polite">Connecting to supervisor…</p>
-    </div>
-    <dl class="revision" aria-label="Snapshot details">
-      <div><dt>Instance</dt><dd id="instance-id">—</dd></div>
-      <div><dt>Revision</dt><dd id="revision">—</dd></div>
-      <div><dt>Updated</dt><dd id="generated-at">—</dd></div>
-    </dl>
+    <h1>Telerobot VR Control Center</h1>
+    <p id="connection-status" class="connection-status" role="status" aria-live="polite">Connecting…</p>
   </header>
-
   <main>
-    <section class="card-grid" aria-label="Supervisor status">
-      <article class="card"><h2>Supervisor</h2><p id="supervisor-status" class="status-value">Unknown</p><dl id="supervisor-details" class="details"></dl></article>
-      <article class="card"><h2>Server</h2><p id="server-status" class="status-value">Unknown</p><dl id="server-details" class="details"></dl><button id="server-action" type="button" disabled>Server unavailable</button><p id="server-action-status" class="action-status" role="status" aria-live="polite"></p></article>
-      <article class="card"><h2>Robot</h2><p id="robot-status" class="status-value">Unknown</p><dl id="robot-details" class="details"></dl></article>
-      <article class="card"><h2>Recording</h2><p id="recording-status" class="status-value">Unknown</p><dl id="recording-details" class="details"></dl></article>
-      <article class="card"><h2>Dataset</h2><p id="dataset-status" class="status-value">Unknown</p><dl id="dataset-details" class="details"></dl></article>
-      <article class="card"><h2>Validation</h2><p id="validation-status" class="status-value">Unknown</p><dl id="validation-details" class="details"></dl></article>
-      <article class="card"><h2>Training</h2><p id="training-status" class="status-value">Unknown</p><dl id="training-details" class="details"></dl></article>
-      <article class="card"><h2>Checkpoint</h2><p id="checkpoint-status" class="status-value">Unknown</p><dl id="checkpoint-details" class="details"></dl></article>
-      <article class="card"><h2>Policy</h2><p id="policy-status" class="status-value">Unknown</p><dl id="policy-details" class="details"></dl></article>
-    </section>
+    <div class="tabs" role="tablist" aria-label="Telerobot controls">
+      <button class="tab active" id="control-tab" role="tab" aria-selected="true" aria-controls="control-panel">Control Center</button>
+      <button class="tab" id="training-tab" role="tab" aria-selected="false" aria-controls="training-panel">Training &amp; AI</button>
+    </div>
 
-    <section class="card wide-card" aria-labelledby="cameras-heading">
-      <div class="section-heading"><h2 id="cameras-heading">Cameras</h2><p id="camera-profile-summary" class="empty-state">Waiting for camera settings…</p></div>
-      <div class="control-row" aria-label="Camera capture profile">
-        <label>Resolution <select id="camera-resolution" disabled></select></label>
-        <label>FPS <select id="camera-fps" disabled></select></label>
-        <button id="camera-profile-apply" type="button" disabled>Save Camera Profile</button>
-      </div>
-      <p id="camera-profile-status" class="action-status" role="status" aria-live="polite"></p>
-      <div class="subsection-heading">
-        <div><h3>Camera roles</h3><p class="empty-state">Identify each connected camera and choose its persistent role.</p></div>
+    <section id="control-panel" class="tab-panel" role="tabpanel" aria-labelledby="control-tab">
+      <section class="panel">
+        <h2>System Toggles</h2>
+        <div class="form-row camera-profile-row">
+          <label>Windows Native Cameras:
+            <select id="camera-resolution" disabled></select>
+          </label>
+          <label>FPS
+            <select id="camera-fps" disabled></select>
+          </label>
+          <button id="camera-profile-apply" type="button" disabled>Apply &amp; Restart Server</button>
+        </div>
+        <p id="camera-profile-summary" class="hint">Waiting for camera settings…</p>
+        <p id="camera-profile-status" class="status-line" role="status" aria-live="polite"></p>
+      </section>
+
+      <details class="panel">
+        <summary>⚙ Show Control Precision Settings</summary>
+        <div class="settings-stack">
+          <label>Workspace Scale: <select id="teleop-workspace-scale" disabled></select></label>
+          <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
+          <label>Motion Smoothing: <select id="teleop-motion-smoothing" disabled></select></label>
+          <label>Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
+        </div>
+        <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>
+      </details>
+
+      <details class="panel">
+        <summary>Manage Camera Roles</summary>
+        <p class="hint">Identify each connected camera and select its persistent role.</p>
         <button id="camera-scan" class="compact-button" type="button" disabled>Scan Cameras</button>
+        <div id="camera-role-list" class="assignment-grid"></div>
+        <button id="camera-roles-apply" class="compact-button" type="button" disabled>Save Camera Roles</button>
+        <p id="camera-roles-status" class="status-line" role="status" aria-live="polite"></p>
+      </details>
+
+      <div class="server-actions">
+        <button id="server-action" type="button" disabled>LAUNCH SERVER</button>
       </div>
-      <div id="camera-role-list" class="assignment-grid"></div>
-      <button id="camera-roles-apply" class="compact-button" type="button" disabled>Save Camera Roles</button>
-      <p id="camera-roles-status" class="action-status" role="status" aria-live="polite"></p>
-      <p id="cameras-status" class="empty-state">No camera state reported.</p>
-      <div class="table-wrap"><table><thead><tr><th>Role</th><th>Process</th><th>Health</th><th>Profile</th><th>Capture FPS</th></tr></thead><tbody id="camera-list"></tbody></table></div>
+      <p id="server-action-status" class="status-line server-status" role="status" aria-live="polite"></p>
+      <section class="log-panel">
+        <div class="log-heading"><h2>System Log</h2><button id="logs-toggle" class="text-button" type="button">Hide System Log</button></div>
+        <div id="logs-body"><p id="logs-status" class="hint" role="status">Waiting for logs…</p><pre id="log-output" class="logs" aria-live="polite" aria-label="Recent filtered logs"></pre></div>
+      </section>
     </section>
 
-    <section class="card wide-card" aria-labelledby="teleop-heading">
-      <div class="section-heading"><div><h2 id="teleop-heading">Teleoperation</h2><p class="empty-state">These settings update live while the server is running.</p></div></div>
-      <div class="control-row teleop-controls">
-        <label>Workspace scale <select id="teleop-workspace-scale" disabled></select></label>
-        <label>Gripper trigger <select id="teleop-gripper-trigger" disabled></select></label>
-        <label>Motion smoothing <select id="teleop-motion-smoothing" disabled></select></label>
-        <label>Gripper speed <select id="teleop-gripper-speed" disabled></select></label>
-        <button id="teleop-apply" type="button" disabled>Apply Teleoperation Settings</button>
+    <section id="training-panel" class="tab-panel" role="tabpanel" aria-labelledby="training-tab" hidden>
+      <div class="two-column">
+        <div>
+          <section class="panel">
+            <h2>Dataset Recording</h2>
+            <label class="check"><input id="recording-enabled" type="checkbox" disabled> Enable Dataset Recording</label>
+            <label>Dataset Name:<input id="recording-dataset-name" maxlength="120" disabled></label>
+            <h3>Hugging Face (Optional)</h3>
+            <label>Repository ID:<input id="recording-repository-id" maxlength="255" disabled></label>
+            <label class="check"><input id="recording-push-to-hub" type="checkbox" disabled> Push to Hub when recording stops</label>
+            <p id="recording-config-status" class="status-line" role="status" aria-live="polite"></p>
+          </section>
+          <section class="panel">
+            <h2>Dataset Selection &amp; Validation</h2>
+            <label>Dataset:<select id="dataset-library" disabled></select></label>
+            <button id="dataset-select" type="button" disabled>Choose Dataset</button>
+            <button id="deep-validation-action" type="button" disabled>Run Deep Validation</button>
+            <h3>Dataset Summary</h3>
+            <p id="dataset-library-status" class="status-line" role="status" aria-live="polite">None selected</p>
+          </section>
+        </div>
+        <aside class="unavailable-panel"><h2>Training &amp; Policy Evaluation</h2><p>These desktop controls are not available in the browser yet.</p></aside>
       </div>
-      <p id="teleop-status" class="action-status" role="status" aria-live="polite"></p>
-    </section>
-
-    <section class="card wide-card" aria-labelledby="recording-heading">
-      <div class="section-heading"><div><h2 id="recording-heading">Recording setup</h2><p class="empty-state">Configure recording before starting the server. Episode save and discard controls remain in the WebXR session.</p></div></div>
-      <div class="control-row recording-controls">
-        <label class="checkbox-label"><input id="recording-enabled" type="checkbox" disabled> Enable dataset recording</label>
-        <label>Dataset name <input id="recording-dataset-name" maxlength="120" disabled></label>
-        <label>Repository ID <input id="recording-repository-id" maxlength="255" disabled></label>
-        <label class="checkbox-label"><input id="recording-push-to-hub" type="checkbox" disabled> Push to Hub on finalize</label>
-        <button id="recording-config-apply" type="button" disabled>Save Recording Setup</button>
-      </div>
-      <p id="recording-config-status" class="action-status" role="status" aria-live="polite"></p>
-    </section>
-
-    <section class="card wide-card" aria-labelledby="datasets-heading">
-      <div class="section-heading"><div><h2 id="datasets-heading">Dataset library</h2><p class="empty-state">Selecting a project dataset automatically starts the lightweight validation.</p></div></div>
-      <div class="control-row dataset-controls">
-        <label>Dataset <select id="dataset-library" disabled></select></label>
-        <button id="dataset-select" type="button" disabled>Select & Validate</button>
-        <button id="deep-validation-action" type="button" disabled>Run Deep Validation</button>
-      </div>
-      <p id="dataset-library-status" class="action-status" role="status" aria-live="polite"></p>
-    </section>
-
-    <section class="card wide-card" aria-labelledby="interlocks-heading">
-      <h2 id="interlocks-heading">Interlocks</h2><p id="interlocks-status" class="empty-state">No interlocks reported.</p>
-      <ul id="interlock-list" class="interlocks"></ul>
-    </section>
-
-    <section class="card wide-card" aria-labelledby="logs-heading">
-      <div class="section-heading"><h2 id="logs-heading">Filtered logs</h2><p id="logs-status" class="empty-state" role="status">Waiting for logs…</p></div>
-      <pre id="log-output" class="logs" aria-live="polite" aria-label="Recent filtered logs"></pre>
+      <section class="log-panel">
+        <div class="log-heading"><h2>System Log</h2><button id="ai-logs-toggle" class="text-button" type="button">Hide System Log</button></div>
+        <div id="ai-logs-body"><pre id="ai-log-output" class="logs" aria-label="Recent filtered logs"></pre></div>
+      </section>
     </section>
   </main>
-  <dialog id="recording-start-dialog" class="recording-dialog" aria-labelledby="recording-start-title">
-    <form method="dialog">
-      <h2 id="recording-start-title">Confirm recording dataset</h2>
-      <p id="recording-start-message"></p>
-      <label id="recording-new-name-row" hidden>New dataset name <input id="recording-new-dataset-name" maxlength="120" autocomplete="off"></label>
-      <div class="dialog-actions">
-        <button id="recording-start-cancel" type="button" class="secondary-button">Cancel</button>
-        <button id="recording-start-new" type="button">Use New Dataset</button>
-        <button id="recording-start-resume" type="button">Resume Recording</button>
-      </div>
-    </form>
-  </dialog>
+
+  <!-- Kept offscreen for the snapshot renderer; no supervisor diagnostics are shown in the primary UI. -->
+  <div class="sr-only" aria-hidden="true">
+    <span id="instance-id"></span><span id="revision"></span><span id="generated-at"></span>
+    <span id="supervisor-status"></span><dl id="supervisor-details"></dl><span id="server-status"></span><dl id="server-details"></dl><span id="robot-status"></span><dl id="robot-details"></dl><span id="recording-status"></span><dl id="recording-details"></dl><span id="dataset-status"></span><dl id="dataset-details"></dl><span id="validation-status"></span><dl id="validation-details"></dl><span id="training-status"></span><dl id="training-details"></dl><span id="checkpoint-status"></span><dl id="checkpoint-details"></dl><span id="policy-status"></span><dl id="policy-details"></dl><span id="cameras-status"></span><table><tbody id="camera-list"></tbody></table><span id="interlocks-status"></span><ul id="interlock-list"></ul>
+  </div>
+  <dialog id="recording-start-dialog" class="recording-dialog" aria-labelledby="recording-start-title"><form method="dialog"><h2 id="recording-start-title">Confirm recording dataset</h2><p id="recording-start-message"></p><label id="recording-new-name-row" hidden>New dataset name <input id="recording-new-dataset-name" maxlength="120" autocomplete="off"></label><div class="dialog-actions"><button id="recording-start-cancel" type="button" class="secondary-button">Cancel</button><button id="recording-start-new" type="button">Use New Dataset</button><button id="recording-start-resume" type="button">Resume Recording</button></div></form></dialog>
   <script src="app.js" defer></script>
 </body>
 </html>

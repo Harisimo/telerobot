@@ -30,13 +30,15 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/validation/deep/", script)
         self.assertIn('method: "POST"', script)
 
-    def test_dashboard_has_required_sections_and_accessible_status(self):
+    def test_dashboard_uses_launcher_tabs_without_supervisor_cards(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        for section in (
-            "Supervisor", "Server", "Robot", "Cameras", "Recording", "Dataset",
-            "Validation", "Training", "Checkpoint", "Policy", "Interlocks",
-        ):
-            self.assertIn(f">{section}<", index)
+        self.assertIn(">Control Center<", index)
+        self.assertIn(">Training &amp; AI<", index)
+        self.assertIn(">System Toggles<", index)
+        self.assertIn(">Dataset Recording<", index)
+        self.assertIn(">Dataset Selection &amp; Validation<", index)
+        self.assertNotIn('aria-label="Snapshot details"', index)
+        self.assertNotIn('aria-label="Supervisor status"', index)
         self.assertIn('aria-live="polite"', index)
         self.assertIn('role="status"', index)
 
@@ -52,6 +54,11 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("attempt < 2", script)
         self.assertIn('getJson("/api/v1/snapshot")', script)
         self.assertIn("stillApplicable", script)
+
+    def test_start_button_recovers_from_failed_or_idle_startup_snapshot(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn('state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)', script)
+        self.assertIn('"LAUNCH SERVER"', script)
 
     def test_dashboard_formats_structured_progress_and_connection_loss(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
@@ -91,7 +98,6 @@ class WebDashboardAssetTests(unittest.TestCase):
             "teleop-gripper-trigger",
             "teleop-motion-smoothing",
             "teleop-gripper-speed",
-            "teleop-apply",
         ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("renderCameraRoles", script)
@@ -106,7 +112,6 @@ class WebDashboardAssetTests(unittest.TestCase):
             "recording-dataset-name",
             "recording-repository-id",
             "recording-push-to-hub",
-            "recording-config-apply",
             "dataset-library",
             "dataset-select",
             "deep-validation-action",
@@ -116,4 +121,4 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("renderDatasetLibrary", script)
         self.assertIn('addEventListener("change", selectDataset)', script)
         self.assertNotIn('byId("dataset-select").disabled) return', script)
-        self.assertIn("Episode save and discard controls remain in the WebXR session", index)
+        self.assertIn("Enable Dataset Recording", index)

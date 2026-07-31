@@ -3,7 +3,8 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, serverStartBlocked: false, serverStatus: "unknown", validationStatus: "unknown", validationMode: "", recordingTarget: {}, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false };
+  const START_TRANSITION_TIMEOUT_MS = 20000;
+  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -29,7 +30,7 @@
     operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
     const interlocks = snapshot.interlocks || [];
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
-    const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server.status);
+    const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server);
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] });
     const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
     const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
@@ -38,6 +39,7 @@
     const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
     const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
     const desired = snapshot.settings?.desired || {};
+    renderLauncherToggles(desired.launcher_toggles || {}, server.status);
     renderCameraProfile(desired.camera_profile || {}, server.status);
     renderCameraRoles(desired.camera_assignment || {}, server.status);
     renderTeleop(desired, desired.teleop_options || {});
@@ -45,6 +47,16 @@
     renderRecordingConfig(desired.recording_config || {}, server.status);
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
+  }
+  function renderLauncherToggles(toggles, serverStatus) {
+    const stopped = serverIsStopped(serverStatus);
+    const fields = [["dummy-mode", "dummy_mode"], ["no-cameras-mode", "no_cameras_mode"], ["debug-logs", "debug_logs"]];
+    for (const [id, key] of fields) {
+      const input = byId(id);
+      if (!state.launcherTogglesPending) input.checked = Boolean(toggles[key]);
+      input.disabled = !stopped || state.launcherTogglesPending;
+    }
+    if (!state.launcherTogglesPending) byId("launcher-toggles-status").textContent = stopped ? "" : "Stop the server before changing system toggles.";
   }
   function setOptions(select, values) {
     const normalized = (values || []).map(String);
@@ -202,20 +214,23 @@
     }
     throw new Error("Command could not be applied.");
   }
-  function renderServerAction(serverStatus) {
+  function renderServerAction(server) {
     const button = byId("server-action");
+    const serverStatus = server.status || "unknown";
     const running = serverStatus === "running";
     // A start is only pending while the launcher reports a transitional or live
     // server.  In particular, do not strand the primary button in "Starting"
     // after a robot/camera connection failure returns the launcher to idle.
-    if (state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)) {
+    const hasNewStartError = server.last_error_code && server.last_error_code !== state.pendingStartErrorCode;
+    const startTimedOut = Date.now() - state.pendingStartAt >= START_TRANSITION_TIMEOUT_MS;
+    if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError || startTimedOut)) {
       state.pendingAction = null;
-      if (["failed", "idle", "succeeded", "cancelled"].includes(serverStatus)) {
-        byId("server-action-status").textContent = serverStatus === "failed"
-          ? "Server failed to start. Check System Log and try again."
-          : "Server is not running.";
-      }
-    } else if (state.pendingAction === "stop" && ["stopping", "idle"].includes(serverStatus)) {
+      byId("server-action-status").textContent = hasNewStartError || serverStatus === "failed"
+        ? "Server failed to start. Check System Log and try again."
+        : "Server start timed out. Check System Log and try again.";
+    } else if (state.pendingAction === "start" && serverStatus === "running") {
+      state.pendingAction = null;
+    } else if (state.pendingAction === "stop" && serverStatus === "idle") {
       state.pendingAction = null;
     }
     const available = running || (["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked);
@@ -228,7 +243,12 @@
     const action = button.dataset.action;
     if (!["start", "stop"].includes(action) || button.disabled) return;
     state.pendingAction = action;
+    if (action === "start") {
+      state.pendingStartAt = Date.now();
+      state.pendingStartErrorCode = state.serverLastErrorCode;
+    }
     button.disabled = true;
+    button.textContent = action === "start" ? "STARTING SERVER..." : "STOPPING SERVER...";
     byId("server-action-status").textContent = `${action === "start" ? "Starting" : "Stopping"} server...`;
     try {
       await postCommand(`/api/v1/server/${action}`, payload, (snapshot) => {
@@ -243,7 +263,27 @@
     } catch (error) {
       state.pendingAction = null;
       byId("server-action-status").textContent = `Command rejected: ${error.message}`;
-      button.disabled = false;
+      renderServerAction({ status: state.serverStatus });
+    }
+  }
+  async function saveLauncherToggles() {
+    if (state.launcherTogglesPending || !serverIsStopped(state.serverStatus)) return;
+    const payload = {
+      dummy_mode: byId("dummy-mode").checked,
+      no_cameras_mode: byId("no-cameras-mode").checked,
+      debug_logs: byId("debug-logs").checked
+    };
+    state.launcherTogglesPending = true;
+    byId("launcher-toggles-status").textContent = "Saving system toggles...";
+    renderLauncherToggles(payload, state.serverStatus);
+    try {
+      await postCommand("/api/v1/launcher/toggles", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
+      byId("launcher-toggles-status").textContent = "System toggles saved.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("launcher-toggles-status").textContent = `System toggles rejected: ${error.message}`;
+    } finally {
+      state.launcherTogglesPending = false;
     }
   }
   function openRecordingStartDialog() {
@@ -445,6 +485,7 @@
   byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
   byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
   byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));
+  for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) byId(id).addEventListener("change", saveLauncherToggles);
   byId("camera-resolution").addEventListener("change", cameraProfileChanged);
   byId("camera-fps").addEventListener("change", cameraProfileChanged);
   byId("camera-profile-apply").addEventListener("click", saveCameraProfile);

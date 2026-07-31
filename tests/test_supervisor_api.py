@@ -126,6 +126,22 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(valid.code, 202)
         self.assertEqual(self.dispatched[-1][0], "start")
 
+    def test_launcher_toggles_are_authenticated_and_strictly_boolean(self):
+        payload = {"dummy_mode": True, "no_cameras_mode": False, "debug_logs": True}
+        response, body = self.post(
+            "/api/v1/launcher/toggles", self.envelope(payload=payload)
+        )
+        self.assertEqual(response.code, 202)
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual(self.dispatched[-1][0], "launcher.toggles")
+
+        response, body = self.post(
+            "/api/v1/launcher/toggles",
+            self.envelope(payload={**payload, "debug_logs": "yes"}),
+        )
+        self.assertEqual(response.code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
     def test_camera_previews_require_authentication_and_are_bounded(self):
         preview_id = "0123456789abcdef"
         self.api._camera_preview_provider = (

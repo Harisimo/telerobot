@@ -873,6 +873,18 @@ class TelerobotLauncher(ctk.CTk):
                     )
                     self.write_runtime_settings(quiet=False)
                     result = {"status": "succeeded"}
+            elif command_type == "launcher.toggles":
+                payload = command.get("payload", {})
+                if self._camera_server_running() or self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                else:
+                    self.dummy_var.set(payload["dummy_mode"])
+                    self.no_cameras_var.set(payload["no_cameras_mode"])
+                    self.debug_logs_var.set(payload["debug_logs"])
+                    result = {"status": "succeeded"}
             elif command_type == "recording.config":
                 payload = command.get("payload", {})
                 if self._camera_server_running() or self._shutdown_in_progress:
@@ -1182,6 +1194,20 @@ class TelerobotLauncher(ctk.CTk):
             "settings": {
                 "desired": {
                     **self.current_runtime_settings(),
+                    "launcher_toggles": {
+                        "dummy_mode": bool(
+                            getattr(self, "dummy_var", None)
+                            and self.dummy_var.get()
+                        ),
+                        "no_cameras_mode": bool(
+                            getattr(self, "no_cameras_var", None)
+                            and self.no_cameras_var.get()
+                        ),
+                        "debug_logs": bool(
+                            getattr(self, "debug_logs_var", None)
+                            and self.debug_logs_var.get()
+                        ),
+                    },
                     "recording_config": {
                         "enabled": recording_enabled,
                         "dataset_name": (

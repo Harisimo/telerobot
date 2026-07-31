@@ -21,6 +21,10 @@
     <section id="control-panel" class="tab-panel" role="tabpanel" aria-labelledby="control-tab">
       <section class="panel">
         <h2>System Toggles</h2>
+        <label class="check"><input id="dummy-mode" type="checkbox" disabled> Dummy Mode (Test without physical Robot Arm)</label>
+        <label class="check"><input id="no-cameras-mode" type="checkbox" disabled> No Cameras Mode (Disable physical cameras)</label>
+        <label class="check"><input id="debug-logs" type="checkbox" disabled> Debug Logs</label>
+        <p id="launcher-toggles-status" class="status-line" role="status" aria-live="polite"></p>
         <div class="form-row camera-profile-row">
           <label>Windows Native Cameras:
             <select id="camera-resolution" disabled></select>

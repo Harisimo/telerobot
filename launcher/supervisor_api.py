@@ -254,6 +254,7 @@ class SupervisorAPIServer:
                         "/api/v1/cameras/profile/restart": "camera.profile.restart",
                         "/api/v1/cameras/scan": "camera.scan",
                         "/api/v1/cameras/roles": "camera.roles",
+                        "/api/v1/launcher/toggles": "launcher.toggles",
                         "/api/v1/teleop/settings": "teleop.settings",
                         "/api/v1/recording/config": "recording.config",
                         "/api/v1/datasets/select": "dataset.select",
@@ -554,6 +555,13 @@ class SupervisorAPIServer:
                     "invalid_payload",
                     "Camera roles require unique camera keys and enabled roles",
                 )
+        elif action == "launcher.toggles":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"dummy_mode", "no_cameras_mode", "debug_logs"}
+                or any(not isinstance(value, bool) for value in payload.values())
+            ):
+                raise _RequestError("invalid_payload", "Launcher toggles must be boolean values")
         elif action == "teleop.settings":
             options = {
                 "workspace_scale": {"1:1 (Normal)", "2:1 (Delicate)"},

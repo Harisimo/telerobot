@@ -55,10 +55,24 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('getJson("/api/v1/snapshot")', script)
         self.assertIn("stillApplicable", script)
 
-    def test_start_button_recovers_from_failed_or_idle_startup_snapshot(self):
+    def test_start_button_ignores_an_intervening_idle_snapshot_but_recovers_from_failure(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        self.assertIn('state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)', script)
+        self.assertIn("const hasNewStartError", script)
+        self.assertIn("const startTimedOut", script)
+        self.assertIn("state.pendingStartErrorCode = state.serverLastErrorCode", script)
+        self.assertIn('serverStatus === "failed" || hasNewStartError || startTimedOut', script)
+        self.assertIn('state.pendingAction === "start" && serverStatus === "running"', script)
+        self.assertIn('state.pendingAction === "stop" && serverStatus === "idle"', script)
+        self.assertNotIn('state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)', script)
         self.assertIn('"LAUNCH SERVER"', script)
+        self.assertIn('button.textContent = action === "start" ? "STARTING SERVER..."', script)
+
+    def test_control_center_has_only_launcher_owned_system_toggle_controls(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for control in ("dummy-mode", "no-cameras-mode", "debug-logs"):
+            self.assertIn(f'id="{control}"', index)
+        self.assertIn("/api/v1/launcher/toggles", script)
 
     def test_dashboard_formats_structured_progress_and_connection_loss(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")

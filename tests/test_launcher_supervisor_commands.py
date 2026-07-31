@@ -48,6 +48,31 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
 
+    def test_web_system_toggles_use_existing_launcher_variables(self):
+        app = self._app()
+        app._camera_server_running = Mock(return_value=False)
+        app.dummy_var = Mock()
+        app.no_cameras_var = Mock()
+        app.debug_logs_var = Mock()
+
+        app._execute_supervisor_command(
+            {
+                **self._command("launcher.toggles"),
+                "payload": {
+                    "dummy_mode": True,
+                    "no_cameras_mode": True,
+                    "debug_logs": False,
+                },
+            }
+        )
+
+        app.dummy_var.set.assert_called_once_with(True)
+        app.no_cameras_var.set.assert_called_once_with(True)
+        app.debug_logs_var.set.assert_called_once_with(False)
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"], "succeeded"
+        )
+
     def test_web_recording_start_requires_an_explicit_resume_or_new_decision(self):
         app = self._app(recording=True)
         app._camera_server_running = Mock(return_value=False)

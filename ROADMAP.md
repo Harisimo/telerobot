@@ -201,12 +201,11 @@ organized as four complete, independently reversible workflow checkpoints:
 1. Cameras and teleoperation. **Complete.** Browser controls reuse the existing
    camera profile, controlled restart, persistent role assignment, still-image
    identification, and live teleoperation settings paths.
-2. Recording and datasets. **In progress.** Browser recording configuration,
+2. Recording and datasets. **Complete.** Browser recording configuration,
    explicit new/resume recording startup, project dataset selection, automatic
    quick validation, and deep-validation start/cancel are complete. Episode
-   save/discard/finalize controls remain on the existing WebXR path until a
-   narrow authenticated backend protocol can preserve their reset and shutdown
-   semantics.
+   save/discard/finalize controls remain intentionally on the existing WebXR
+   path where recording occurs, preserving their reset and shutdown semantics.
 3. Training and policies. Migrate training configuration, progress, resume,
    outputs, checkpoint selection, policy preparation, execution, and stopping.
 4. System completion. Migrate calibration, health, repair, settings, and

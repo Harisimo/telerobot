@@ -82,11 +82,12 @@
           </section>
           <section class="panel">
             <h2>Dataset Selection &amp; Validation</h2>
-            <label>Dataset:<select id="dataset-library" disabled></select></label>
-            <button id="dataset-select" type="button" disabled>Choose Dataset</button>
+            <div class="dataset-path-row"><input id="dataset-path" readonly placeholder="Choose a dataset folder..."><button id="dataset-choose-open" type="button" disabled>Choose Dataset</button></div>
             <button id="deep-validation-action" type="button" disabled>Run Deep Validation</button>
             <h3>Dataset Summary</h3>
-            <p id="dataset-library-status" class="status-line" role="status" aria-live="polite">None selected</p>
+            <pre id="dataset-summary" class="dataset-summary">None selected</pre>
+            <p id="dataset-status" class="status-line" role="status" aria-live="polite">Dataset Status: Not selected</p>
+            <p id="dataset-library-status" class="hint" role="status"></p>
           </section>
         </div>
         <aside class="unavailable-panel"><h2>Training &amp; Policy Evaluation</h2><p>These desktop controls are not available in the browser yet.</p></aside>
@@ -104,6 +105,7 @@
     <span id="supervisor-status"></span><dl id="supervisor-details"></dl><span id="server-status"></span><dl id="server-details"></dl><span id="robot-status"></span><dl id="robot-details"></dl><span id="recording-status"></span><dl id="recording-details"></dl><span id="dataset-status"></span><dl id="dataset-details"></dl><span id="validation-status"></span><dl id="validation-details"></dl><span id="training-status"></span><dl id="training-details"></dl><span id="checkpoint-status"></span><dl id="checkpoint-details"></dl><span id="policy-status"></span><dl id="policy-details"></dl><span id="cameras-status"></span><table><tbody id="camera-list"></tbody></table><span id="interlocks-status"></span><ul id="interlock-list"></ul>
   </div>
   <dialog id="recording-start-dialog" class="recording-dialog" aria-labelledby="recording-start-title"><form method="dialog"><h2 id="recording-start-title">Confirm recording dataset</h2><p id="recording-start-message"></p><label id="recording-new-name-row" hidden>New dataset name <input id="recording-new-dataset-name" maxlength="120" autocomplete="off"></label><div class="dialog-actions"><button id="recording-start-cancel" type="button" class="secondary-button">Cancel</button><button id="recording-start-new" type="button">Use New Dataset</button><button id="recording-start-resume" type="button">Resume Recording</button></div></form></dialog>
+  <dialog id="dataset-choose-dialog" class="recording-dialog" aria-labelledby="dataset-choose-title"><form method="dialog"><h2 id="dataset-choose-title">Choose Dataset</h2><label>Project Dataset<select id="dataset-library" disabled></select></label><div class="dialog-actions"><button id="dataset-choose-cancel" type="button" class="secondary-button">Cancel</button><button id="dataset-select" type="button" disabled>Use Selected Dataset</button></div></form></dialog>
   <script src="app.js" defer></script>
 </body>
 </html>

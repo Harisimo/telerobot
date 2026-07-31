@@ -160,6 +160,7 @@
   }
   function renderDatasetLibrary(library, dataset, validation, serverStatus) {
     const select = byId("dataset-library");
+    const path = byId("dataset-path");
     const libraryKey = library.map((item) => `${item.path}\u0000${item.category}\u0000${item.name}`).join("\u0001");
     if (select.dataset.libraryKey !== libraryKey) {
       const previous = select.value;
@@ -169,8 +170,10 @@
       if (library.some((item) => item.path === previous)) select.value = previous;
     }
     if (!state.datasetPending && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
+    path.value = dataset.path || "";
     const validationActive = validation.status === "running" || state.validationPending;
     select.disabled = !library.length || validationActive || state.datasetPending;
+    byId("dataset-choose-open").disabled = !library.length || validationActive || state.datasetPending;
     byId("dataset-select").disabled = !select.value || validationActive || state.datasetPending;
     const deep = byId("deep-validation-action");
     const deepActive = validation.status === "running" && validation.mode === "deep";
@@ -179,6 +182,10 @@
     if (validationActive) byId("dataset-library-status").textContent = deepActive ? "Deep validation is running." : "Quick validation is running.";
     else if (dataset.path) byId("dataset-library-status").textContent = "Dataset selection is validated automatically.";
     else byId("dataset-library-status").textContent = "Choose a project dataset to validate it.";
+    const presentation = validation.summary || {};
+    const lines = Array.isArray(presentation.lines) ? presentation.lines : [];
+    byId("dataset-summary").textContent = lines.length ? lines.join("\n") : "None selected";
+    byId("dataset-status").textContent = presentation.status_text || "Dataset Status: Not selected";
   }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
@@ -465,6 +472,14 @@
       byId("dataset-library-status").textContent = `Dataset selection rejected: ${error.message}`;
     } finally { state.datasetPending = false; }
   }
+  function openDatasetDialog() {
+    const dialog = byId("dataset-choose-dialog");
+    if (typeof dialog.showModal === "function") dialog.showModal();
+  }
+  function closeDatasetDialog() {
+    const dialog = byId("dataset-choose-dialog");
+    if (dialog.open) dialog.close();
+  }
   async function toggleDeepValidation() {
     const cancel = state.validationStatus === "running" && state.validationMode === "deep";
     if (byId("deep-validation-action").disabled) return;
@@ -477,7 +492,7 @@
       byId("dataset-library-status").textContent = `Deep validation rejected: ${error.message}`;
     } finally { state.validationPending = false; }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
     else sendServerCommand();
@@ -493,8 +508,10 @@
   byId("camera-roles-apply").addEventListener("click", saveCameraRoles);
   for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).addEventListener("change", teleopChanged);
   for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).addEventListener("change", recordingChanged);
-  byId("dataset-select").addEventListener("click", selectDataset);
-  byId("dataset-library").addEventListener("change", selectDataset);
+  byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
+  byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
+  byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
+  byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
   byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
     byId(tabId).addEventListener("click", () => {

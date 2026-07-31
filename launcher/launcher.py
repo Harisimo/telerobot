@@ -1111,6 +1111,16 @@ class TelerobotLauncher(ctk.CTk):
                 }
             )
         dataset_library = self._supervisor_dataset_library()
+        try:
+            dataset_status_text = self.ds_status_label.cget("text")
+        except Exception:
+            dataset_status_text = "Dataset Status: Not selected"
+        summary_text = getattr(self, "_supervisor_dataset_summary", None)
+        if summary_text is None:
+            try:
+                summary_text = self.ds_summary_label.cget("text")
+            except Exception:
+                summary_text = "None selected"
 
         observation = {
             "server": {
@@ -1160,6 +1170,10 @@ class TelerobotLauncher(ctk.CTk):
                     "deep" if self._deep_validation_active else "quick"
                 ),
                 "progress": deep_progress,
+                "summary": {
+                    "lines": str(summary_text).splitlines(),
+                    "status_text": str(dataset_status_text),
+                },
                 "dataset_id": dataset_path or None,
             },
             "training": {
@@ -3018,11 +3032,15 @@ class TelerobotLauncher(ctk.CTk):
 
     def _display_deep_dataset_summary(self, data):
         """Update Dataset Summary from the current native deep-validation report."""
-        self.ds_summary_label.configure(text=format_deep_dataset_summary(data))
+        summary = format_deep_dataset_summary(data)
+        self._supervisor_dataset_summary = summary
+        self.ds_summary_label.configure(text=summary)
 
     def _display_quick_summary(self, summary):
         """Update the Dataset Summary label from quick validation result."""
-        self.ds_summary_label.configure(text=format_quick_dataset_summary(summary))
+        display = format_quick_dataset_summary(summary)
+        self._supervisor_dataset_summary = display
+        self.ds_summary_label.configure(text=display)
 
     def motion_quality_audit(self, expected_path=None):
         """Run the read-only dataset motion audit in a background thread."""

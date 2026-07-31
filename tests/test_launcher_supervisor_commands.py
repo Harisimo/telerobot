@@ -418,6 +418,10 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._ckpt_valid = False
         app._camera_profile_restart_pending = False
         app._camera_profile_requires_new_dataset = False
+        app._supervisor_dataset_summary = "Episodes: 4\nFrames: 120\nStatus: PASS"
+        app.ds_status_label = SimpleNamespace(
+            cget=lambda _name: "Dataset Status: Valid"
+        )
         app.enable_dataset_var = SimpleNamespace(get=lambda: True)
         app.dataset_name_var = SimpleNamespace(get=lambda: "recording")
         app.train_policy_var = SimpleNamespace(get=lambda: "act")
@@ -436,6 +440,13 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             observation["server"]["started_at"], "2026-07-30T10:00:00Z"
         )
         self.assertEqual(observation["recording"]["status"], "configured")
+        self.assertEqual(
+            observation["validation"]["summary"],
+            {
+                "lines": ["Episodes: 4", "Frames: 120", "Status: PASS"],
+                "status_text": "Dataset Status: Valid",
+            },
+        )
         self.assertEqual(
             observation["settings"]["desired"]["camera_profile"],
             {

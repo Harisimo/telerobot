@@ -119,6 +119,7 @@ class SupervisorAPIServer:
         state_store: SupervisorStateStore,
         *,
         log_buffer: FilteredLogBuffer | None = None,
+        ai_log_buffer: FilteredLogBuffer | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         command_token: str | None = None,
@@ -134,6 +135,7 @@ class SupervisorAPIServer:
             raise ValueError("Port must be an integer from 0 to 65535")
         self.state_store = state_store
         self.log_buffer = log_buffer or FilteredLogBuffer()
+        self.ai_log_buffer = ai_log_buffer or self.log_buffer
         self.host = host
         self.port = port
         self._command_token = command_token
@@ -220,6 +222,9 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/logs":
                     after, limit = self._parse_log_query(parsed.query)
                     self._json(200, api.log_buffer.read(after=after, limit=limit))
+                elif parsed.path == "/api/v1/logs/ai":
+                    after, limit = self._parse_log_query(parsed.query)
+                    self._json(200, api.ai_log_buffer.read(after=after, limit=limit))
                 elif re.fullmatch(
                     r"/api/v1/cameras/previews/[0-9a-f]{16}\.jpg",
                     parsed.path,
@@ -265,6 +270,9 @@ class SupervisorAPIServer:
                         "/api/v1/training/stop": "training.stop",
                         "/api/v1/training/output/open": "training.output.open",
                         "/api/v1/checkpoints/select": "checkpoint.select",
+                        "/api/v1/health/refresh": "health.refresh",
+                        "/api/v1/health/repair": "health.repair",
+                        "/api/v1/health/certificates": "health.certificates",
                     }
                     action = actions.get(parsed.path)
                     if action is None:

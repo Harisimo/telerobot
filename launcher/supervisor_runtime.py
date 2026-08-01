@@ -41,6 +41,9 @@ class SupervisorCommandQueue:
             "training.stop",
             "training.output.open",
             "checkpoint.select",
+            "health.refresh",
+            "health.repair",
+            "health.certificates",
         }
     )
 

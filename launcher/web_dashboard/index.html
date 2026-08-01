@@ -58,6 +58,19 @@
         <p id="camera-roles-status" class="status-line" role="status" aria-live="polite"></p>
       </details>
 
+      <details class="panel">
+        <summary>Show Calibration Settings</summary>
+        <p class="hint">Calibration import, export, and deletion remain local desktop maintenance actions because they use Windows folder selection or remove calibration files.</p>
+      </details>
+
+      <details class="panel">
+        <summary>Show System Health / Repair</summary>
+        <p class="hint">Use this when setup, certificates, calibration, WSL, firewall, or USB seems broken.</p>
+        <dl id="health-list" class="health-list"><div><dt>Status</dt><dd>Not checked</dd></div></dl>
+        <div class="button-row"><button id="health-refresh" type="button">Refresh Status</button><button id="health-repair" type="button">Repair Current Folder Install</button><button id="health-certificates" type="button">Generate SSL Certificates</button></div>
+        <p id="health-command-status" class="status-line" role="status" aria-live="polite"></p>
+      </details>
+
       <div class="server-actions">
         <button id="server-action" type="button" disabled>LAUNCH SERVER</button>
       </div>

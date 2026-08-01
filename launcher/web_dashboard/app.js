@@ -4,7 +4,7 @@
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
   const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -24,7 +24,7 @@
   const operation = (name, values) => { status(name, values.status); detail(byId(`${name}-details`), values.rows); };
   function renderSnapshot(snapshot) {
     const isNewInstance = state.instanceId && state.instanceId !== snapshot.supervisor_instance_id;
-    if (isNewInstance || (state.instanceId === snapshot.supervisor_instance_id && snapshot.revision < state.revision)) { state.cursor = 0; state.logs = []; byId("log-output").textContent = ""; }
+    if (isNewInstance || (state.instanceId === snapshot.supervisor_instance_id && snapshot.revision < state.revision)) { state.cursor = 0; state.aiCursor = 0; state.logs = []; state.aiLogs = []; byId("log-output").textContent = ""; byId("ai-log-output").textContent = ""; }
     state.instanceId = snapshot.supervisor_instance_id; state.revision = snapshot.revision;
     byId("instance-id").textContent = text(snapshot.supervisor_instance_id); byId("revision").textContent = text(snapshot.revision); byId("generated-at").textContent = formatTime(snapshot.generated_at);
     operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
@@ -48,6 +48,7 @@
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderTraining(desired.training_config || {}, training, validation);
     renderPolicy(desired.trained_runs || {}, checkpoint, policy, server);
+    renderHealth(desired.system_health || {}, server.status);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
   }
   function renderLauncherToggles(toggles, serverStatus) {
@@ -223,9 +224,21 @@
       ? "Policy is running from the desktop launcher."
       : (runs.start_pose_status || "Policy controls require explicit browser hardware-control approval.");
   }
+  function renderHealth(health, serverStatus) {
+    const list = byId("health-list");
+    list.replaceChildren();
+    const entries = Object.entries(health);
+    for (const [label, value] of entries.length ? entries : [["Status", "Not checked"]]) {
+      const row = document.createElement("div"); const term = document.createElement("dt"); const detail = document.createElement("dd");
+      term.textContent = label; detail.textContent = text(value); row.append(term, detail); list.append(row);
+    }
+    const stopped = serverIsStopped(serverStatus);
+    byId("health-repair").disabled = !stopped;
+    byId("health-certificates").disabled = !stopped;
+  }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
-  function renderLogs(payload) { if (payload.resync_required || payload.truncated) { state.logs = []; state.cursor = 0; } for (const entry of payload.entries || []) { state.logs.push(text(entry.line)); state.cursor = Math.max(state.cursor, Number(entry.cursor) || 0); } state.logs = state.logs.slice(-MAX_VISIBLE_LOGS); const output = state.logs.join("\n"); byId("log-output").textContent = output; byId("ai-log-output").textContent = output; byId("logs-status").textContent = payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`; }
+  function renderLogs(payload, channel = "control") { const ai = channel === "ai"; const linesKey = ai ? "aiLogs" : "logs"; const cursorKey = ai ? "aiCursor" : "cursor"; if (payload.resync_required || payload.truncated) { state[linesKey] = []; state[cursorKey] = 0; } for (const entry of payload.entries || []) { state[linesKey].push(text(entry.line)); state[cursorKey] = Math.max(state[cursorKey], Number(entry.cursor) || 0); } state[linesKey] = state[linesKey].slice(-MAX_VISIBLE_LOGS); byId(ai ? "ai-log-output" : "log-output").textContent = state[linesKey].join("\n"); if (!ai) byId("logs-status").textContent = payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`; }
   async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
   async function postCommand(path, payload, stillApplicable) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -583,7 +596,17 @@
     try { await postCommand("/api/v1/training/output/open", {}, () => true); }
     catch (error) { byId("training-progress").textContent = `Could not open output: ${error.message}`; }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  async function runHealthAction(action) {
+    const statusNode = byId("health-command-status");
+    statusNode.textContent = action === "refresh" ? "Checking system health..." : "Running maintenance action...";
+    for (const id of ["health-refresh", "health-repair", "health-certificates"]) byId(id).disabled = true;
+    try {
+      await postCommand(`/api/v1/health/${action}`, {}, () => true);
+      statusNode.textContent = "Command accepted; status will refresh shortly.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 250);
+    } catch (error) { statusNode.textContent = `Health command rejected: ${error.message}`; }
+  }
+  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); const aiLogs = await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`); renderLogs(aiLogs, "ai"); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
     else sendServerCommand();
@@ -608,6 +631,9 @@
   byId("training-action").addEventListener("click", toggleTraining);
   byId("training-output-open").addEventListener("click", openTrainingOutput);
   byId("trained-run").addEventListener("change", selectTrainedRun);
+  byId("health-refresh").addEventListener("click", () => runHealthAction("refresh"));
+  byId("health-repair").addEventListener("click", () => runHealthAction("repair"));
+  byId("health-certificates").addEventListener("click", () => runHealthAction("certificates"));
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
     byId(tabId).addEventListener("click", () => {
       for (const [otherTab, otherPanel] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {

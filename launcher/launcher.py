@@ -214,6 +214,7 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_last_error_code = None
         self._supervisor_state = SupervisorStateStore()
         self._supervisor_logs = FilteredLogBuffer(capacity=2000)
+        self._supervisor_ai_logs = FilteredLogBuffer(capacity=2000)
         self._supervisor_bridge = LauncherStateBridge(self._supervisor_state)
         self._supervisor_commands = SupervisorCommandQueue(
             self._supervisor_state.instance_id
@@ -477,6 +478,7 @@ class TelerobotLauncher(ctk.CTk):
             self._supervisor_api = SupervisorAPIServer(
                 self._supervisor_state,
                 log_buffer=self._supervisor_logs,
+                ai_log_buffer=self._supervisor_ai_logs,
                 port=8770,
                 command_token=self._supervisor_command_token,
                 command_dispatch=self._dispatch_supervisor_command,
@@ -488,6 +490,7 @@ class TelerobotLauncher(ctk.CTk):
                 self._supervisor_api = SupervisorAPIServer(
                     self._supervisor_state,
                     log_buffer=self._supervisor_logs,
+                    ai_log_buffer=self._supervisor_ai_logs,
                     port=0,
                     command_token=self._supervisor_command_token,
                     command_dispatch=self._dispatch_supervisor_command,
@@ -1022,6 +1025,18 @@ class TelerobotLauncher(ctk.CTk):
                 else:
                     self._select_trained_run(label)
                     result = {"status": "succeeded"}
+            elif command_type == "health.refresh":
+                self.refresh_health_status()
+                result = {"status": "succeeded"}
+            elif command_type in {"health.repair", "health.certificates"}:
+                if self._camera_server_running() or self._shutdown_in_progress:
+                    result = {"status": "rejected", "reason_code": "server_must_be_stopped"}
+                elif command_type == "health.repair":
+                    self.repair_current_folder_install()
+                    result = {"status": "succeeded"}
+                else:
+                    self.generate_ssl_certificates()
+                    result = {"status": "succeeded"}
             else:
                 result = {"status": "rejected", "reason_code": "unknown_command"}
         except Exception as exc:
@@ -1352,6 +1367,10 @@ class TelerobotLauncher(ctk.CTk):
                             if hasattr(self, "dataset_pose_status_label")
                             else "Dataset start pose: not prepared"
                         ),
+                    },
+                    "system_health": {
+                        label: widget.cget("text")
+                        for label, widget in getattr(self, "health_rows", {}).items()
                     },
                     "camera_profile": {
                         "resolution": desired_resolution,
@@ -2686,7 +2705,7 @@ class TelerobotLauncher(ctk.CTk):
         """Queue Training & AI log text without flooding Tk's event queue."""
         if not getattr(self, "ai_log_textbox", None):
             return
-        supervisor_logs = getattr(self, "_supervisor_logs", None)
+        supervisor_logs = getattr(self, "_supervisor_ai_logs", None)
         if supervisor_logs is not None:
             for line in str(message).splitlines():
                 supervisor_logs.append(line)

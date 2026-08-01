@@ -226,6 +226,7 @@ class TelerobotLauncher(ctk.CTk):
         self._manual_pose_notice_acknowledged = False
         self._policy_progress_active = False
         self._reset_executing = False
+        self._reset_auto_confirm = False
         self._reset_preview_data = None
         self._dataset_pose_executing = False
         self._dataset_pose_preview_data = None
@@ -1164,6 +1165,50 @@ class TelerobotLauncher(ctk.CTk):
                         self._dataset_validation_state = "not_validated"
                         self.validate_selected_dataset()
                         result = {"status": "succeeded"}
+            elif command_type == "dataset.select_path":
+                requested = Path(command.get("payload", {}).get("path", "")).expanduser()
+                if not requested.is_absolute() or not requested.is_dir():
+                    result = {"status": "rejected", "reason_code": "dataset_not_found"}
+                elif getattr(self, "_deep_validation_active", False) or (
+                    getattr(self, "_validate_thread", None) is not None
+                    and self._validate_thread.is_alive()
+                ):
+                    result = {"status": "rejected", "reason_code": "validation_active"}
+                else:
+                    self.dataset_path_var.set(str(requested.resolve()))
+                    self._dataset_validation_state = "not_validated"
+                    self.validate_selected_dataset()
+                    result = {"status": "succeeded"}
+            elif command_type == "dataset.import_path":
+                requested = Path(command.get("payload", {}).get("path", "")).expanduser()
+                if not requested.is_absolute() or not requested.is_dir():
+                    result = {"status": "rejected", "reason_code": "dataset_not_found"}
+                elif getattr(self, "_deep_validation_active", False) or (
+                    getattr(self, "_validate_thread", None) is not None
+                    and self._validate_thread.is_alive()
+                ):
+                    result = {"status": "rejected", "reason_code": "validation_active"}
+                else:
+                    destination_root = self._ensure_datasets_folders().resolve() / "imported"
+                    source = requested.resolve()
+                    try:
+                        source.relative_to(destination_root)
+                        source_inside_destination = True
+                    except ValueError:
+                        source_inside_destination = False
+                    if source_inside_destination:
+                        result = {"status": "rejected", "reason_code": "dataset_already_imported"}
+                    else:
+                        destination = destination_root / source.name
+                        if destination.exists():
+                            destination = destination_root / f"{source.name}_{time.strftime('%Y%m%d_%H%M%S')}"
+                        shutil.copytree(source, destination)
+                        self._supervisor_dataset_library_refresh_at = 0.0
+                        self.dataset_path_var.set(str(destination))
+                        self._dataset_validation_state = "not_validated"
+                        self.log_ai(f"Imported dataset to: {destination}\n")
+                        self.validate_selected_dataset()
+                        result = {"status": "succeeded"}
             elif command_type == "validation.deep.start":
                 if getattr(self, "_deep_validation_active", False) or (
                     getattr(self, "_validate_thread", None) is not None
@@ -1240,6 +1285,15 @@ class TelerobotLauncher(ctk.CTk):
                 else:
                     self._select_trained_run(label)
                     result = {"status": "succeeded"}
+            elif command_type == "checkpoint.select_path":
+                requested = command.get("payload", {}).get("path", "").strip()
+                self.ckpt_path_var.set(self._to_wsl_path(requested))
+                self._checkpoint_last_inspected = None
+                self.inspect_checkpoint_basic()
+                result = {
+                    "status": "succeeded" if self._ckpt_valid else "rejected",
+                    "reason_code": None if self._ckpt_valid else "checkpoint_not_valid",
+                }
             elif command_type == "policy.start":
                 if (
                     self._process_is_live(getattr(self, "_policy_process", None))
@@ -1287,6 +1341,17 @@ class TelerobotLauncher(ctk.CTk):
                             "status": "rejected",
                             "reason_code": "dataset_pose_not_started",
                         }
+            elif command_type == "server.reset_pose":
+                if not self._camera_server_running() or self._backend_session_id is None:
+                    result = {"status": "rejected", "reason_code": "server_not_running"}
+                elif self._camera_profile_busy_reason():
+                    result = {"status": "rejected", "reason_code": "robot_operation_active"}
+                else:
+                    self.return_to_server_start_pose(auto_confirm=True)
+                    result = {
+                        "status": "succeeded" if self._reset_executing else "rejected",
+                        "reason_code": None if self._reset_executing else "reset_not_started",
+                    }
             elif command_type == "calibration.import":
                 if self._camera_server_running() or self._shutdown_in_progress:
                     result = {
@@ -4317,7 +4382,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         self.log_ai("Checkpoint Details (automatic): VALID\n" + details)
 
-    def return_to_server_start_pose(self):
+    def return_to_server_start_pose(self, auto_confirm=False):
         """Preview the captured startup pose before any reset motion is authorized."""
         if self._reset_executing:
             return
@@ -4329,6 +4394,7 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal("Return to Start Pose: backend must be running.\n")
             return
         self._reset_executing = True
+        self._reset_auto_confirm = bool(auto_confirm)
         self.btn_return_start.configure(state="disabled")
         threading.Thread(target=self._prepare_server_start_reset, daemon=True).start()
 
@@ -4382,9 +4448,14 @@ class TelerobotLauncher(ctk.CTk):
                 "backend_session_id": self._backend_session_id,
                 "prepared_at": time.monotonic(),
             }
-            self.after(0, self._show_server_start_reset_dialog)
+            if self._reset_auto_confirm:
+                self._reset_auto_confirm = False
+                self._execute_server_start_reset(self._reset_preview_data)
+            else:
+                self.after(0, self._show_server_start_reset_dialog)
         except Exception as exc:
             self._reset_executing = False
+            self._reset_auto_confirm = False
             self._reset_preview_data = None
             self.after(
                 0,

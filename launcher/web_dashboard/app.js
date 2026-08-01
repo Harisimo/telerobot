@@ -31,7 +31,7 @@
     const interlocks = snapshot.interlocks || [];
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
     const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server);
-    const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] });
+    const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
     const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
     const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
     const validation = snapshot.validation || {}; state.validationStatus = validation.status || "unknown"; state.validationMode = validation.mode || ""; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
@@ -179,6 +179,9 @@
     select.disabled = !library.length || validationActive || state.datasetPending;
     byId("dataset-choose-open").disabled = !library.length || validationActive || state.datasetPending;
     byId("dataset-select").disabled = !select.value || validationActive || state.datasetPending;
+    byId("dataset-manual-path").disabled = validationActive || state.datasetPending;
+    byId("dataset-select-path").disabled = validationActive || state.datasetPending;
+    byId("dataset-import-path").disabled = validationActive || state.datasetPending;
     const deep = byId("deep-validation-action");
     const deepActive = validation.status === "running" && validation.mode === "deep";
     deep.disabled = state.validationPending || (!deepActive && (!dataset.path || validation.status === "running"));
@@ -217,6 +220,7 @@
     setOptions(select, choices.map((item) => item.label));
     if (!state.checkpointPending && choices.some((item) => item.label === runs.selected)) select.value = runs.selected;
     select.disabled = !choices.length || state.checkpointPending || active;
+    byId("checkpoint-search-open").disabled = state.checkpointPending || active;
     byId("checkpoint-presentation").textContent = runs.checkpoint_details || "Checkpoint Status: Not selected";
     const action = byId("policy-action");
     action.dataset.action = active ? "stop" : "start";
@@ -304,6 +308,11 @@
     button.dataset.action = running ? "stop" : "start";
     button.textContent = state.pendingAction ? (state.pendingAction === "start" ? "STARTING SERVER..." : "STOPPING SERVER...") : (available ? (running ? "STOP SERVER" : "LAUNCH SERVER") : "SERVER UNAVAILABLE");
   }
+  function renderResetAction(server, robot) {
+    const button = byId("server-reset-pose");
+    button.disabled = !server.ready || Boolean(robot.active_operation) || state.policyPending;
+    button.textContent = robot.active_operation === "reset" ? "RETURNING TO START POSE..." : "RETURN TO SERVER START POSE";
+  }
   async function sendServerCommand(payload = {}) {
     const button = byId("server-action");
     const action = button.dataset.action;
@@ -331,6 +340,18 @@
       byId("server-action-status").textContent = `Command rejected: ${error.message}`;
       renderServerAction({ status: state.serverStatus });
     }
+  }
+  async function resetServerPose() {
+    const button = byId("server-reset-pose");
+    if (button.disabled) return;
+    if (!window.confirm("Return the robot to the pose captured when this server session connected? The existing bounded reset will stop if motion appears stalled or resisted.")) return;
+    button.disabled = true;
+    byId("server-reset-status").textContent = "Preparing and verifying the server-start pose reset...";
+    try {
+      await postCommand("/api/v1/server/reset-pose", { pose_notice_acknowledged: true }, (snapshot) => Boolean(snapshot.server?.ready));
+      byId("server-reset-status").textContent = "Reset accepted. Progress is shown in System Log.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) { byId("server-reset-status").textContent = `Reset rejected: ${error.message}`; }
   }
   async function saveLauncherToggles() {
     if (state.launcherTogglesPending || !serverIsStopped(state.serverStatus)) return;
@@ -531,6 +552,19 @@
       byId("dataset-library-status").textContent = `Dataset selection rejected: ${error.message}`;
     } finally { state.datasetPending = false; }
   }
+  async function selectDatasetPath(importing) {
+    const path = byId("dataset-manual-path").value.trim();
+    if (!path || state.datasetPending) { byId("dataset-dialog-status").textContent = "Enter an existing folder path."; return; }
+    state.datasetPending = true;
+    byId("dataset-dialog-status").textContent = importing ? "Importing dataset..." : "Selecting dataset...";
+    try {
+      await postCommand(importing ? "/api/v1/datasets/import-path" : "/api/v1/datasets/select-path", { path }, () => true);
+      closeDatasetDialog();
+      byId("dataset-library-status").textContent = "Dataset selected; automatic validation is starting.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) { byId("dataset-dialog-status").textContent = `Dataset command rejected: ${error.message}`; }
+    finally { state.datasetPending = false; }
+  }
   function openDatasetDialog() {
     const dialog = byId("dataset-choose-dialog");
     if (typeof dialog.showModal === "function") dialog.showModal();
@@ -601,6 +635,23 @@
     } catch (error) {
       byId("policy-browser-status").textContent = `Checkpoint selection rejected: ${error.message}`;
     } finally { state.checkpointPending = false; }
+  }
+  function openCheckpointDialog() {
+    const dialog = byId("checkpoint-search-dialog");
+    if (typeof dialog.showModal === "function") dialog.showModal();
+  }
+  function closeCheckpointDialog() { const dialog = byId("checkpoint-search-dialog"); if (dialog.open) dialog.close(); }
+  async function selectCheckpointPath() {
+    const path = byId("checkpoint-manual-path").value.trim();
+    if (!path || state.checkpointPending) { byId("checkpoint-dialog-status").textContent = "Enter a checkpoint folder path."; return; }
+    state.checkpointPending = true;
+    byId("checkpoint-dialog-status").textContent = "Inspecting checkpoint...";
+    try {
+      await postCommand("/api/v1/checkpoints/select-path", { path }, () => true);
+      closeCheckpointDialog();
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) { byId("checkpoint-dialog-status").textContent = `Checkpoint rejected: ${error.message}`; }
+    finally { state.checkpointPending = false; }
   }
   async function openTrainingOutput() {
     try { await postCommand("/api/v1/training/output/open", {}, () => true); }
@@ -726,6 +777,7 @@
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
     else sendServerCommand();
   });
+  byId("server-reset-pose").addEventListener("click", resetServerPose);
   byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
   byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
   byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));
@@ -740,12 +792,17 @@
   byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
   byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
   byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
+  byId("dataset-select-path").addEventListener("click", () => selectDatasetPath(false));
+  byId("dataset-import-path").addEventListener("click", () => selectDatasetPath(true));
   byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
   byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
   for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
   byId("training-action").addEventListener("click", toggleTraining);
   byId("training-output-open").addEventListener("click", openTrainingOutput);
   byId("trained-run").addEventListener("change", selectTrainedRun);
+  byId("checkpoint-search-open").addEventListener("click", openCheckpointDialog);
+  byId("checkpoint-search-cancel").addEventListener("click", closeCheckpointDialog);
+  byId("checkpoint-select-path").addEventListener("click", selectCheckpointPath);
   byId("policy-action").addEventListener("click", togglePolicy);
   byId("policy-pose").addEventListener("click", moveToDatasetPose);
   byId("health-refresh").addEventListener("click", () => runHealthAction("refresh"));

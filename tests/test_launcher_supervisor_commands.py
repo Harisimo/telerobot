@@ -376,6 +376,84 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             "succeeded",
         )
 
+    def test_web_server_start_pose_reuses_existing_confirmed_reset(self):
+        app = self._app()
+        app._camera_server_running = Mock(return_value=True)
+        app._backend_session_id = "session"
+        app._reset_executing = False
+        app._camera_profile_busy_reason = Mock(return_value=None)
+        app.return_to_server_start_pose = Mock(
+            side_effect=lambda **_kwargs: setattr(app, "_reset_executing", True)
+        )
+
+        app._execute_supervisor_command(
+            {
+                **self._command("server.reset_pose"),
+                "payload": {"pose_notice_acknowledged": True},
+            }
+        )
+
+        app.return_to_server_start_pose.assert_called_once_with(auto_confirm=True)
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
+    def test_web_can_select_or_import_an_existing_host_dataset(self):
+        app = self._app()
+        app._deep_validation_active = False
+        app._validate_thread = None
+        app.dataset_path_var = Mock()
+        app.validate_selected_dataset = Mock()
+        app.log_ai = Mock()
+        app._supervisor_dataset_library_refresh_at = 10.0
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            source = root / "external" / "run_a"
+            source.mkdir(parents=True)
+            (source / "marker.txt").write_text("dataset", encoding="utf-8")
+            datasets = root / "project" / "datasets"
+            (datasets / "imported").mkdir(parents=True)
+            app._ensure_datasets_folders = Mock(return_value=datasets)
+
+            app._execute_supervisor_command(
+                {**self._command("dataset.select_path"), "payload": {"path": str(source)}}
+            )
+            self.assertEqual(
+                app._supervisor_commands.complete.call_args.args[1]["status"],
+                "succeeded",
+            )
+
+            app._execute_supervisor_command(
+                {**self._command("dataset.import_path"), "payload": {"path": str(source)}}
+            )
+            imported = datasets / "imported" / "run_a"
+            self.assertTrue((imported / "marker.txt").is_file())
+            self.assertEqual(app._supervisor_dataset_library_refresh_at, 0.0)
+
+    def test_web_manual_checkpoint_path_reuses_checkpoint_inspection(self):
+        app = self._app()
+        app.ckpt_path_var = Mock()
+        app._to_wsl_path = Mock(return_value="/home/pavlo/run/checkpoints/050000")
+        app._ckpt_valid = True
+        app.inspect_checkpoint_basic = Mock()
+
+        app._execute_supervisor_command(
+            {
+                **self._command("checkpoint.select_path"),
+                "payload": {"path": "C:/run/checkpoints/050000"},
+            }
+        )
+
+        app.ckpt_path_var.set.assert_called_once_with(
+            "/home/pavlo/run/checkpoints/050000"
+        )
+        app.inspect_checkpoint_basic.assert_called_once_with()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
     def test_web_calibration_import_and_delete_require_a_stopped_server(self):
         content = {
             name: {

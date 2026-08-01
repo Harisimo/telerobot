@@ -162,3 +162,21 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('addEventListener("click", openDatasetDialog)', script)
         self.assertIn("validation.summary", script)
         self.assertIn("Enable Dataset Recording", index)
+
+    def test_dashboard_exposes_remaining_desktop_parity_controls(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for element_id in (
+            "server-reset-pose",
+            "dataset-manual-path",
+            "dataset-select-path",
+            "dataset-import-path",
+            "checkpoint-search-open",
+            "checkpoint-manual-path",
+            "checkpoint-select-path",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("/api/v1/server/reset-pose", script)
+        self.assertIn("/api/v1/datasets/select-path", script)
+        self.assertIn("/api/v1/datasets/import-path", script)
+        self.assertIn("/api/v1/checkpoints/select-path", script)

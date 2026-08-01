@@ -232,6 +232,9 @@ or deleting calibration; export is read-only and remains available while it is
 running. Normal teleoperation, recording, datasets, validation, training,
 checkpoints, camera roles/settings, health checks, repair, dataset-derived pose
 movement, and autonomous policy start/stop are also available in the browser.
+The browser also accepts host-local folder paths for selecting or importing an
+external dataset and for manually selecting a checkpoint, and it exposes the
+same confirmed return-to-server-start-pose reset used by the desktop UI.
 Robot-motion actions show an explicit workspace-clearance confirmation and
 then reuse the same launcher-owned backend, interlocks, and stop paths as the
 desktop UI.

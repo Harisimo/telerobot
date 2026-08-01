@@ -304,6 +304,8 @@ class SupervisorAPIServer:
                         "/api/v1/teleop/settings": "teleop.settings",
                         "/api/v1/recording/config": "recording.config",
                         "/api/v1/datasets/select": "dataset.select",
+                        "/api/v1/datasets/select-path": "dataset.select_path",
+                        "/api/v1/datasets/import-path": "dataset.import_path",
                         "/api/v1/validation/deep/start": "validation.deep.start",
                         "/api/v1/validation/deep/cancel": "validation.deep.cancel",
                         "/api/v1/training/config": "training.config",
@@ -311,9 +313,11 @@ class SupervisorAPIServer:
                         "/api/v1/training/stop": "training.stop",
                         "/api/v1/training/output/open": "training.output.open",
                         "/api/v1/checkpoints/select": "checkpoint.select",
+                        "/api/v1/checkpoints/select-path": "checkpoint.select_path",
                         "/api/v1/policy/start": "policy.start",
                         "/api/v1/policy/stop": "policy.stop",
                         "/api/v1/policy/pose": "policy.pose",
+                        "/api/v1/server/reset-pose": "server.reset_pose",
                         "/api/v1/calibration/import": "calibration.import",
                         "/api/v1/calibration/delete": "calibration.delete",
                         "/api/v1/health/refresh": "health.refresh",
@@ -668,7 +672,7 @@ class SupervisorAPIServer:
                 or (payload["push_to_hub"] and not payload["repository_id"].strip())
             ):
                 raise _RequestError("invalid_payload", "Recording configuration is invalid")
-        elif action == "dataset.select":
+        elif action in {"dataset.select", "dataset.select_path", "dataset.import_path"}:
             if (
                 not isinstance(payload, dict)
                 or set(payload) != {"path"}
@@ -695,15 +699,15 @@ class SupervisorAPIServer:
                 or not isinstance(payload["confirm_batch_change"], bool)
             ):
                 raise _RequestError("invalid_payload", "Training start payload is invalid")
-        elif action == "checkpoint.select":
+        elif action in {"checkpoint.select", "checkpoint.select_path"}:
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"label"}
-                or not isinstance(payload["label"], str)
-                or not 1 <= len(payload["label"]) <= 255
+                or set(payload) != ({"label"} if action == "checkpoint.select" else {"path"})
+                or not isinstance(payload["label" if action == "checkpoint.select" else "path"], str)
+                or not 1 <= len(payload["label" if action == "checkpoint.select" else "path"]) <= 1024
             ):
                 raise _RequestError("invalid_payload", "Checkpoint selection is invalid")
-        elif action in {"policy.start", "policy.pose"}:
+        elif action in {"policy.start", "policy.pose", "server.reset_pose"}:
             if (
                 not isinstance(payload, dict)
                 or set(payload) != {"pose_notice_acknowledged"}

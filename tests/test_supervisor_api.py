@@ -465,6 +465,7 @@ class SupervisorAPITests(unittest.TestCase):
         for path, action in (
             ("/api/v1/policy/start", "policy.start"),
             ("/api/v1/policy/pose", "policy.pose"),
+            ("/api/v1/server/reset-pose", "server.reset_pose"),
         ):
             with self.subTest(path=path):
                 response, body = self.post(
@@ -483,6 +484,19 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(response.code, 202)
         self.assertEqual(body["status"], "accepted")
         self.assertEqual(self.dispatched[-1][0], "policy.stop")
+
+    def test_manual_dataset_and_checkpoint_paths_are_bounded_strings(self):
+        for path, action in (
+            ("/api/v1/datasets/select-path", "dataset.select_path"),
+            ("/api/v1/datasets/import-path", "dataset.import_path"),
+            ("/api/v1/checkpoints/select-path", "checkpoint.select_path"),
+        ):
+            response, _body = self.post(path, self.envelope(payload={"path": "C:/data/run"}))
+            self.assertEqual(response.code, 202)
+            self.assertEqual(self.dispatched[-1][0], action)
+            response, body = self.post(path, self.envelope(payload={"path": ""}))
+            self.assertEqual(response.code, 400)
+            self.assertEqual(body["error"]["code"], "invalid_payload")
 
     def test_calibration_export_and_maintenance_routes_are_authenticated_and_strict(self):
         calibration = {

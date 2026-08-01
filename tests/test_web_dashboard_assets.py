@@ -52,6 +52,16 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("supervisor_instance_id", script)
         self.assertIn("snapshot.revision < state.revision", script)
 
+    def test_exit_is_explicit_and_tab_close_is_non_destructive(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn(">Exit TeLeRobot<", index)
+        self.assertIn("Closing this tab disconnects only this device", index)
+        self.assertIn("shutdownRequested", script)
+        self.assertIn("for every connected device", script)
+        self.assertNotIn("beforeunload", script)
+        self.assertNotIn("pagehide", script)
+
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn('reasonCode === "stale_revision"', script)

@@ -226,6 +226,10 @@ authenticated session in a secure, HTTP-only cookie. Because TeLeRobot uses a
 self-signed local certificate, each new device may require accepting its
 browser's certificate warning once.
 
+Closing a browser tab disconnects only that device; it does not stop TeLeRobot
+or another connected PC, Quest, or phone. Use **Exit TeLeRobot** in the browser
+header to deliberately stop the complete program for every connected device.
+
 Calibration JSON import, export, and deletion are available under **Show
 Calibration Settings** in the browser. Stop the robot server before importing
 or deleting calibration; export is read-only and remains available while it is

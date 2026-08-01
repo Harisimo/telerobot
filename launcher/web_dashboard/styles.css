@@ -3,3 +3,4 @@
 .button-row { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; } .health-list { margin: 8px 0; } .health-list div { display: grid; grid-template-columns: minmax(120px, 1fr) 2fr; gap: 8px; padding: 4px 0; border-bottom: 1px solid #444; } .health-list dt { color: #aaa; } .health-list dd { margin: 0; overflow-wrap: anywhere; }
 .header-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .danger-button { background: #9d2929; }
+.device-hint { margin: 3px 0 0; color: #888; font-size: 11px; }

@@ -4,7 +4,7 @@
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
   const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -764,14 +764,50 @@
     }
   }
   async function runLauncherAction(action) {
-    const label = action === "restart" ? "restart the Telerobot program" : "exit Telerobot and stop its server";
-    if (!window.confirm(`Do you want to ${label}?`)) return;
+    const restarting = action === "restart";
+    const message = restarting
+      ? "Restart TeLeRobot? Connected browser pages will briefly disconnect and reconnect."
+      : "Exit TeLeRobot completely? This stops the server, cameras, recording, training, and autonomous policy for every connected device. Closing this tab alone only disconnects this device.";
+    if (!window.confirm(message)) return;
+    if (!restarting) {
+      state.shutdownRequested = true;
+      window.clearTimeout(state.timer);
+      for (const control of document.querySelectorAll("button, input, select")) control.disabled = true;
+      byId("exit-program").textContent = "Shutting Down...";
+      byId("connection-status").textContent = "Shutting down TeLeRobot for every connected device...";
+    }
     try {
       await postCommand(`/api/v1/launcher/${action}`, {}, () => true);
-      byId("connection-status").textContent = action === "restart" ? "Restarting Telerobot..." : "Closing Telerobot...";
-    } catch (error) { byId("connection-status").textContent = `Launcher command rejected: ${error.message}`; }
+      byId("connection-status").textContent = restarting ? "Restarting TeLeRobot..." : "TeLeRobot is shutting down. You may close this tab.";
+      if (!restarting) document.title = "TeLeRobot — Shutting Down";
+    } catch (error) {
+      state.shutdownRequested = false;
+      byId("connection-status").textContent = `Launcher command rejected: ${error.message}`;
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); const aiLogs = await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`); renderLogs(aiLogs, "ai"); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "policy-action", "policy-pose"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  async function refresh() {
+    if (state.shutdownRequested) return;
+    try {
+      const snapshot = await getJson("/api/v1/snapshot");
+      if (state.shutdownRequested) return;
+      renderSnapshot(snapshot);
+      renderLogs(await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`));
+      renderLogs(await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`), "ai");
+      byId("connection-status").textContent = "Connected — monitoring and controls available";
+      state.retryMs = POLL_MS;
+    } catch (error) {
+      if (state.shutdownRequested) return;
+      byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`;
+      status("supervisor", "unavailable");
+      const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable";
+      for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+      state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
+    } finally {
+      window.clearTimeout(state.timer);
+      if (!state.shutdownRequested) state.timer = window.setTimeout(refresh, state.retryMs);
+    }
+  }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
     else sendServerCommand();

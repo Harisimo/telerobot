@@ -194,7 +194,7 @@ the proven desktop launcher.
 
 ## Phase 4 — Web UI Workflow Migration
 
-Status: final integration and regression gate. The foundation provides
+Status: complete. The foundation provides
 structured status, separate Control/AI logs, authenticated server lifecycle
 control, HTTPS LAN pairing, and browser-first startup. The migration is
 organized as four independently reversible workflow checkpoints:
@@ -207,16 +207,17 @@ organized as four independently reversible workflow checkpoints:
    quick validation, and deep-validation start/cancel are complete. Episode
    save/discard/finalize controls remain intentionally on the existing WebXR
    path where recording occurs, preserving their reset and shutdown semantics.
-3. Training and policies. **Training complete.** Browser controls cover training
-   configuration, progress, resume, outputs, trained-run discovery, and
-   checkpoint selection. Browser policy motion remains gated until the LAN
-   hardware-control route receives explicit operator authorization.
-4. System completion. **Substantially complete.** Health, repair, certificates,
+3. Training and policies. **Complete.** Browser controls cover training
+   configuration, progress, resume, outputs, trained-run discovery, checkpoint
+   selection, dataset-derived pose movement, and autonomous policy start/stop.
+   Browser motion commands reuse the launcher-owned backend and existing
+   confirmations/interlocks rather than introducing another motor owner.
+4. System completion. **Complete.** Health, repair, certificates,
    settings, diagnostics, separate logs, authenticated LAN pairing, and
    browser-first startup are complete. Calibration file import/export/deletion
    remains in the desktop fallback because it depends on Windows-local file
-   selection. Final regression testing and the portable installer checkpoint
-   close the phase.
+   selection; this is the documented maintenance-only exception to browser
+   parity. The portable installer and regression gate close the phase.
 
 The dashboard continues to reuse launcher-owned configuration, process
 lifecycle, hardware ownership, and interlocks rather than duplicating them.

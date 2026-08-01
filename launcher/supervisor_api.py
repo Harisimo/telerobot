@@ -293,6 +293,9 @@ class SupervisorAPIServer:
                         "/api/v1/training/stop": "training.stop",
                         "/api/v1/training/output/open": "training.output.open",
                         "/api/v1/checkpoints/select": "checkpoint.select",
+                        "/api/v1/policy/start": "policy.start",
+                        "/api/v1/policy/stop": "policy.stop",
+                        "/api/v1/policy/pose": "policy.pose",
                         "/api/v1/health/refresh": "health.refresh",
                         "/api/v1/health/repair": "health.repair",
                         "/api/v1/health/certificates": "health.certificates",
@@ -680,9 +683,20 @@ class SupervisorAPIServer:
                 or not 1 <= len(payload["label"]) <= 255
             ):
                 raise _RequestError("invalid_payload", "Checkpoint selection is invalid")
+        elif action in {"policy.start", "policy.pose"}:
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"pose_notice_acknowledged"}
+                or payload["pose_notice_acknowledged"] is not True
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Robot movement notice must be explicitly acknowledged",
+                )
         elif action in {
             "training.stop",
             "training.output.open",
+            "policy.stop",
             "health.refresh",
             "health.repair",
             "health.certificates",

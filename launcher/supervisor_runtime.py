@@ -41,6 +41,9 @@ class SupervisorCommandQueue:
             "training.stop",
             "training.output.open",
             "checkpoint.select",
+            "policy.start",
+            "policy.stop",
+            "policy.pose",
             "health.refresh",
             "health.repair",
             "health.certificates",
@@ -164,7 +167,7 @@ class LauncherStateBridge:
         "validation": {"status", "mode", "progress", "summary", "dataset_id"},
         "training": {"status", "run_id", "policy_type", "progress", "output_id", "resumable_checkpoint", "stop_requested"},
         "checkpoint": {"status", "selection", "associated_dataset_id", "compatibility"},
-        "policy": {"status", "phase", "session_id", "sequence", "stop_reason", "return_pose_status"},
+        "policy": {"status", "phase", "session_id", "sequence", "stop_reason", "return_pose_status", "stop_available"},
         "settings": {"desired", "applied", "revisions"},
     }
 

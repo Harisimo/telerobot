@@ -30,6 +30,8 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/recording/config", script)
         self.assertIn("/api/v1/datasets/select", script)
         self.assertIn("/api/v1/validation/deep/", script)
+        self.assertIn("/api/v1/policy/", script)
+        self.assertIn("pose_notice_acknowledged", script)
         self.assertIn('method: "POST"', script)
 
     def test_dashboard_uses_launcher_tabs_without_supervisor_cards(self):

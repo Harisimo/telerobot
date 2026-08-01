@@ -1071,6 +1071,53 @@ class TelerobotLauncher(ctk.CTk):
                 else:
                     self._select_trained_run(label)
                     result = {"status": "succeeded"}
+            elif command_type == "policy.start":
+                if (
+                    self._process_is_live(getattr(self, "_policy_process", None))
+                    or getattr(self, "_policy_start_after_backend", False)
+                    or getattr(self, "_policy_start_after_pose", False)
+                    or getattr(self, "_dataset_pose_executing", False)
+                ):
+                    result = {"status": "rejected", "reason_code": "policy_active"}
+                elif not self._ckpt_valid:
+                    result = {"status": "rejected", "reason_code": "checkpoint_not_valid"}
+                elif self._dataset_validation_state != "valid":
+                    result = {"status": "rejected", "reason_code": "dataset_not_valid"}
+                else:
+                    self._inference_pose_notice_acknowledged = True
+                    self.start_policy_rollout()
+                    result = {"status": "succeeded"}
+            elif command_type == "policy.stop":
+                if getattr(self, "_policy_start_after_pose", False):
+                    self._policy_start_after_pose = False
+                    self.log_ai("Policy Rollout: cancelled before rollout.\n")
+                    result = {"status": "succeeded"}
+                elif getattr(self, "_policy_start_after_backend", False):
+                    self._cancel_pending_policy_launch()
+                    self.log_ai("Policy Rollout: cancelled before rollout.\n")
+                    result = {"status": "succeeded"}
+                elif self._process_is_live(getattr(self, "_policy_process", None)):
+                    self._stop_policy_rollout(announce=True)
+                    result = {"status": "succeeded"}
+                else:
+                    result = {"status": "rejected", "reason_code": "policy_not_running"}
+            elif command_type == "policy.pose":
+                if (
+                    self._process_is_live(getattr(self, "_policy_process", None))
+                    or getattr(self, "_policy_start_after_backend", False)
+                    or getattr(self, "_policy_start_after_pose", False)
+                    or getattr(self, "_dataset_pose_executing", False)
+                ):
+                    result = {"status": "rejected", "reason_code": "robot_operation_active"}
+                else:
+                    self._manual_pose_notice_acknowledged = True
+                    if self.move_to_dataset_start_pose(auto_confirm=True):
+                        result = {"status": "succeeded"}
+                    else:
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "dataset_pose_not_started",
+                        }
             elif command_type == "health.refresh":
                 self.refresh_health_status()
                 result = {"status": "succeeded"}
@@ -1204,10 +1251,22 @@ class TelerobotLauncher(ctk.CTk):
             if training_live and getattr(self, "_train_stop_requested", False)
             else ("running" if training_live else "idle")
         )
+        policy_pending_backend = bool(
+            getattr(self, "_policy_start_after_backend", False)
+        )
+        policy_pending_pose = bool(
+            getattr(self, "_policy_start_after_pose", False)
+        )
+        dataset_pose_executing = bool(
+            getattr(self, "_dataset_pose_executing", False)
+        )
+        policy_pending = (
+            policy_pending_backend or policy_pending_pose or dataset_pose_executing
+        )
         policy_status = (
             "stopping"
             if policy_live and getattr(self, "_policy_stop_requested", False)
-            else ("running" if policy_live else "idle")
+            else ("running" if policy_live else ("starting" if policy_pending else "idle"))
         )
         recording_enabled = bool(
             hasattr(self, "enable_dataset_var") and self.enable_dataset_var.get()
@@ -1268,7 +1327,7 @@ class TelerobotLauncher(ctk.CTk):
                 ),
                 "backend_session_id": self._backend_session_id,
                 "active_operation": (
-                    "policy" if policy_live else ("reset" if self._reset_executing else None)
+                    "policy" if (policy_live or policy_pending) else ("reset" if self._reset_executing else None)
                 ),
             },
             "cameras": cameras,
@@ -1330,7 +1389,22 @@ class TelerobotLauncher(ctk.CTk):
             },
             "policy": {
                 "status": policy_status,
-                "phase": "rollout" if policy_live else None,
+                "phase": (
+                    "rollout"
+                    if policy_live
+                    else (
+                        "backend_start"
+                        if policy_pending_backend
+                        else (
+                            "dataset_start_pose"
+                            if (policy_pending_pose or dataset_pose_executing)
+                            else None
+                        )
+                    )
+                ),
+                "stop_available": bool(
+                    policy_live or policy_pending_backend or policy_pending_pose
+                ),
             },
             "settings": {
                 "desired": {

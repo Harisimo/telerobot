@@ -326,6 +326,56 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._execute_supervisor_command(self._command("validation.deep.cancel"))
         app.cancel_deep_validation.assert_called_once_with()
 
+    def test_web_policy_controls_reuse_existing_launcher_motion_paths(self):
+        app = self._app()
+        app._policy_process = None
+        app._policy_start_after_backend = False
+        app._policy_start_after_pose = False
+        app._dataset_pose_executing = False
+        app._ckpt_valid = True
+        app._dataset_validation_state = "valid"
+        app.start_policy_rollout = Mock()
+        app.move_to_dataset_start_pose = Mock(return_value=True)
+        app.log_ai = Mock()
+
+        app._execute_supervisor_command(
+            {
+                **self._command("policy.start"),
+                "payload": {"pose_notice_acknowledged": True},
+            }
+        )
+        app.start_policy_rollout.assert_called_once_with()
+        self.assertTrue(app._inference_pose_notice_acknowledged)
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
+        app._execute_supervisor_command(
+            {
+                **self._command("policy.pose"),
+                "payload": {"pose_notice_acknowledged": True},
+            }
+        )
+        app.move_to_dataset_start_pose.assert_called_once_with(auto_confirm=True)
+        self.assertTrue(app._manual_pose_notice_acknowledged)
+
+    def test_web_policy_stop_cancels_pending_start_without_new_motion(self):
+        app = self._app()
+        app._policy_process = None
+        app._policy_start_after_backend = False
+        app._policy_start_after_pose = True
+        app.log_ai = Mock()
+
+        app._execute_supervisor_command(self._command("policy.stop"))
+
+        self.assertFalse(app._policy_start_after_pose)
+        app.log_ai.assert_called_once()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
     def test_web_dataset_selection_is_confined_to_project_library_and_validates(self):
         app = self._app()
         app._deep_validation_active = False

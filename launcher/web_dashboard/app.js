@@ -4,7 +4,7 @@
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
   const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -47,7 +47,7 @@
     renderRecordingConfig(desired.recording_config || {}, server.status);
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderTraining(desired.training_config || {}, training, validation);
-    renderPolicy(desired.trained_runs || {}, checkpoint, policy, server);
+    renderPolicy(desired.trained_runs || {}, checkpoint, policy, server, dataset);
     renderHealth(desired.system_health || {}, server.status);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
   }
@@ -209,20 +209,22 @@
     byId("training-output-open").disabled = running || !config.output_available;
     byId("training-progress").textContent = running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "";
   }
-  function renderPolicy(runs, checkpoint, policy, server) {
+  function renderPolicy(runs, checkpoint, policy, server, dataset) {
     const select = byId("trained-run");
     const choices = runs.choices || [];
+    const active = ["starting", "running", "stopping"].includes(policy.status);
     setOptions(select, choices.map((item) => item.label));
     if (!state.checkpointPending && choices.some((item) => item.label === runs.selected)) select.value = runs.selected;
-    select.disabled = !choices.length || state.checkpointPending || policy.status === "running";
+    select.disabled = !choices.length || state.checkpointPending || active;
     byId("checkpoint-presentation").textContent = runs.checkpoint_details || "Checkpoint Status: Not selected";
-    // Browser policy writes remain deliberately disabled until the user grants
-    // explicit approval for the new network-reachable hardware-control route.
-    byId("policy-action").disabled = true;
-    byId("policy-pose").disabled = true;
-    byId("policy-browser-status").textContent = policy.status === "running"
-      ? "Policy is running from the desktop launcher."
-      : (runs.start_pose_status || "Policy controls require explicit browser hardware-control approval.");
+    const action = byId("policy-action");
+    action.dataset.action = active ? "stop" : "start";
+    action.textContent = policy.status === "starting" ? "Stop Policy Startup" : (policy.status === "stopping" ? "Stopping Policy..." : (active ? "Stop Autonomous Policy" : "Start Autonomous Policy"));
+    action.disabled = state.policyPending || (active ? policy.status === "stopping" || !policy.stop_available : checkpoint.status !== "succeeded" || dataset.status !== "succeeded");
+    byId("policy-pose").disabled = state.policyPending || active || !server.ready || dataset.status !== "succeeded";
+    byId("policy-browser-status").textContent = policy.phase
+      ? `Policy: ${text(policy.phase)}`
+      : (runs.start_pose_status || "Select a valid dataset and checkpoint to run a policy.");
   }
   function renderHealth(health, serverStatus) {
     const list = byId("health-list");
@@ -596,6 +598,34 @@
     try { await postCommand("/api/v1/training/output/open", {}, () => true); }
     catch (error) { byId("training-progress").textContent = `Could not open output: ${error.message}`; }
   }
+  async function togglePolicy() {
+    const button = byId("policy-action");
+    if (button.disabled || state.policyPending) return;
+    const action = button.dataset.action;
+    if (action === "start" && !window.confirm("The robot will first move to the dataset-derived starting pose, then begin autonomous full-arm motion. Clear the workspace and remove anything held by the gripper. Continue?")) return;
+    state.policyPending = true;
+    button.disabled = true;
+    try {
+      const payload = action === "start" ? { pose_notice_acknowledged: true } : {};
+      await postCommand(`/api/v1/policy/${action}`, payload, () => true);
+      byId("policy-browser-status").textContent = action === "start" ? "Starting policy..." : "Stopping policy...";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("policy-browser-status").textContent = `Policy command rejected: ${error.message}`;
+    } finally { state.policyPending = false; }
+  }
+  async function moveToDatasetPose() {
+    if (byId("policy-pose").disabled || state.policyPending) return;
+    if (!window.confirm("The robot will slowly move all six joints, including the gripper, to the dataset-derived starting pose. Clear the workspace and remove anything held by the gripper. Continue?")) return;
+    state.policyPending = true;
+    try {
+      await postCommand("/api/v1/policy/pose", { pose_notice_acknowledged: true }, () => true);
+      byId("policy-browser-status").textContent = "Moving to dataset-derived starting pose...";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("policy-browser-status").textContent = `Dataset pose command rejected: ${error.message}`;
+    } finally { state.policyPending = false; }
+  }
   async function runHealthAction(action) {
     const statusNode = byId("health-command-status");
     statusNode.textContent = action === "refresh" ? "Checking system health..." : "Running maintenance action...";
@@ -634,7 +664,7 @@
       byId("connection-status").textContent = action === "restart" ? "Restarting Telerobot..." : "Closing Telerobot...";
     } catch (error) { byId("connection-status").textContent = `Launcher command rejected: ${error.message}`; }
   }
-  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); const aiLogs = await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`); renderLogs(aiLogs, "ai"); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
+  async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); const aiLogs = await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`); renderLogs(aiLogs, "ai"); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "policy-action", "policy-pose"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
     else sendServerCommand();
@@ -659,6 +689,8 @@
   byId("training-action").addEventListener("click", toggleTraining);
   byId("training-output-open").addEventListener("click", openTrainingOutput);
   byId("trained-run").addEventListener("change", selectTrainedRun);
+  byId("policy-action").addEventListener("click", togglePolicy);
+  byId("policy-pose").addEventListener("click", moveToDatasetPose);
   byId("health-refresh").addEventListener("click", () => runHealthAction("refresh"));
   byId("health-repair").addEventListener("click", () => runHealthAction("repair"));
   byId("health-certificates").addEventListener("click", () => runHealthAction("certificates"));

@@ -461,6 +461,29 @@ class SupervisorAPITests(unittest.TestCase):
                 self.assertEqual(response.code, 400)
                 self.assertEqual(body["error"]["code"], "invalid_payload")
 
+    def test_policy_motion_routes_require_explicit_notice_acknowledgement(self):
+        for path, action in (
+            ("/api/v1/policy/start", "policy.start"),
+            ("/api/v1/policy/pose", "policy.pose"),
+        ):
+            with self.subTest(path=path):
+                response, body = self.post(
+                    path,
+                    self.envelope(payload={"pose_notice_acknowledged": True}),
+                )
+                self.assertEqual(response.code, 202)
+                self.assertEqual(body["status"], "accepted")
+                self.assertEqual(self.dispatched[-1][0], action)
+
+                rejected, error = self.post(path, self.envelope(payload={}))
+                self.assertEqual(rejected.code, 400)
+                self.assertEqual(error["error"]["code"], "invalid_payload")
+
+        response, body = self.post("/api/v1/policy/stop", self.envelope())
+        self.assertEqual(response.code, 202)
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual(self.dispatched[-1][0], "policy.stop")
+
     def test_command_cookie_authentication_works_without_exposing_header_token(self):
         envelope = self.envelope()
         request = Request(

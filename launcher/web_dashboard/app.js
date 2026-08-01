@@ -4,7 +4,7 @@
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
   const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, logs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -46,6 +46,8 @@
     state.recordingTarget = desired.recording_target || {};
     renderRecordingConfig(desired.recording_config || {}, server.status);
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
+    renderTraining(desired.training_config || {}, training, validation);
+    renderPolicy(desired.trained_runs || {}, checkpoint, policy, server);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
   }
   function renderLauncherToggles(toggles, serverStatus) {
@@ -186,6 +188,40 @@
     const lines = Array.isArray(presentation.lines) ? presentation.lines : [];
     byId("dataset-summary").textContent = lines.length ? lines.join("\n") : "None selected";
     byId("dataset-status").textContent = presentation.status_text || "Dataset Status: Not selected";
+  }
+  function renderTraining(config, training, validation) {
+    const running = ["running", "starting", "stopping"].includes(training.status);
+    const fields = [["training-policy", config.policy_options], ["training-batch", config.batch_size_options], ["training-preset", config.preset_options]];
+    for (const [id, values] of fields) setOptions(byId(id), values);
+    if (!state.trainingDirty && !state.trainingPending) {
+      byId("training-policy").value = config.policy || "";
+      byId("training-batch").value = String(config.batch_size || "");
+      byId("training-preset").value = config.preset || "";
+      byId("training-resume").checked = Boolean(config.resume);
+      byId("training-output-name").value = config.output_name || "";
+    }
+    for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).disabled = running || state.trainingPending;
+    const action = byId("training-action");
+    action.dataset.action = running ? "stop" : "start";
+    action.textContent = training.status === "stopping" ? "Stopping Training..." : (running ? "Stop Training" : "Train Policy");
+    action.disabled = state.trainingPending || (!running && (validation.status !== "succeeded" || state.trainingDirty));
+    byId("training-output-open").disabled = running || !config.output_available;
+    byId("training-progress").textContent = running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "";
+  }
+  function renderPolicy(runs, checkpoint, policy, server) {
+    const select = byId("trained-run");
+    const choices = runs.choices || [];
+    setOptions(select, choices.map((item) => item.label));
+    if (!state.checkpointPending && choices.some((item) => item.label === runs.selected)) select.value = runs.selected;
+    select.disabled = !choices.length || state.checkpointPending || policy.status === "running";
+    byId("checkpoint-presentation").textContent = runs.checkpoint_details || "Checkpoint Status: Not selected";
+    // Browser policy writes remain deliberately disabled until the user grants
+    // explicit approval for the new network-reachable hardware-control route.
+    byId("policy-action").disabled = true;
+    byId("policy-pose").disabled = true;
+    byId("policy-browser-status").textContent = policy.status === "running"
+      ? "Policy is running from the desktop launcher."
+      : (runs.start_pose_status || "Policy controls require explicit browser hardware-control approval.");
   }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
@@ -492,6 +528,61 @@
       byId("dataset-library-status").textContent = `Deep validation rejected: ${error.message}`;
     } finally { state.validationPending = false; }
   }
+  function trainingChanged() {
+    if (state.trainingPending) return;
+    state.trainingDirty = true;
+    byId("training-progress").textContent = "Saving training settings...";
+    void saveTrainingConfig();
+  }
+  async function saveTrainingConfig() {
+    if (!state.trainingDirty || state.trainingPending) return;
+    const payload = {
+      policy: byId("training-policy").value,
+      batch_size: byId("training-batch").value,
+      preset: byId("training-preset").value,
+      resume: byId("training-resume").checked,
+      output_name: byId("training-output-name").value.trim()
+    };
+    state.trainingPending = true;
+    try {
+      await postCommand("/api/v1/training/config", payload, (snapshot) => !["running", "starting", "stopping"].includes(snapshot.training?.status));
+      state.trainingDirty = false;
+      byId("training-progress").textContent = "";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("training-progress").textContent = `Training settings rejected: ${error.message}`;
+    } finally { state.trainingPending = false; }
+  }
+  async function toggleTraining() {
+    const button = byId("training-action");
+    if (button.disabled || state.trainingPending) return;
+    const action = button.dataset.action;
+    const payload = action === "start" && byId("training-resume").checked
+      ? { confirm_batch_change: window.confirm("Resume the selected checkpoint with these settings? If the batch size changed, the run will not be sample-for-sample identical.") }
+      : {};
+    if (action === "start" && byId("training-resume").checked && !payload.confirm_batch_change) return;
+    state.trainingPending = true;
+    try {
+      await postCommand(`/api/v1/training/${action}`, payload, () => true);
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("training-progress").textContent = `Training command rejected: ${error.message}`;
+    } finally { state.trainingPending = false; }
+  }
+  async function selectTrainedRun() {
+    if (state.checkpointPending || !byId("trained-run").value) return;
+    state.checkpointPending = true;
+    try {
+      await postCommand("/api/v1/checkpoints/select", { label: byId("trained-run").value }, () => true);
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("policy-browser-status").textContent = `Checkpoint selection rejected: ${error.message}`;
+    } finally { state.checkpointPending = false; }
+  }
+  async function openTrainingOutput() {
+    try { await postCommand("/api/v1/training/output/open", {}, () => true); }
+    catch (error) { byId("training-progress").textContent = `Could not open output: ${error.message}`; }
+  }
   async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
@@ -513,6 +604,10 @@
   byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
   byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
   byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
+  for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
+  byId("training-action").addEventListener("click", toggleTraining);
+  byId("training-output-open").addEventListener("click", openTrainingOutput);
+  byId("trained-run").addEventListener("change", selectTrainedRun);
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
     byId(tabId).addEventListener("click", () => {
       for (const [otherTab, otherPanel] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {

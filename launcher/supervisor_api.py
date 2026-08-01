@@ -260,6 +260,11 @@ class SupervisorAPIServer:
                         "/api/v1/datasets/select": "dataset.select",
                         "/api/v1/validation/deep/start": "validation.deep.start",
                         "/api/v1/validation/deep/cancel": "validation.deep.cancel",
+                        "/api/v1/training/config": "training.config",
+                        "/api/v1/training/start": "training.start",
+                        "/api/v1/training/stop": "training.stop",
+                        "/api/v1/training/output/open": "training.output.open",
+                        "/api/v1/checkpoints/select": "checkpoint.select",
                     }
                     action = actions.get(parsed.path)
                     if action is None:

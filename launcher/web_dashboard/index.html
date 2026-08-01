@@ -90,7 +90,26 @@
             <p id="dataset-library-status" class="hint" role="status"></p>
           </section>
         </div>
-        <aside class="unavailable-panel"><h2>Training &amp; Policy Evaluation</h2><p>These desktop controls are not available in the browser yet.</p></aside>
+        <div>
+          <section class="panel">
+            <h2>Training</h2>
+            <label>Policy:<select id="training-policy" disabled></select></label>
+            <label>Batch Size:<select id="training-batch" disabled></select></label>
+            <label>Preset:<select id="training-preset" disabled></select></label>
+            <label class="check"><input id="training-resume" type="checkbox" disabled> Resume Selected Checkpoint</label>
+            <p class="hint">Preset is the final total step; checkpoints save every 5,000 steps.</p>
+            <label>Output Name:<input id="training-output-name" maxlength="120" disabled></label>
+            <div class="button-row"><button id="training-action" type="button" disabled>Train Policy</button><button id="training-output-open" type="button" disabled>Open Output Folder</button></div>
+            <p id="training-progress" class="status-line" role="status" aria-live="polite"></p>
+          </section>
+          <section class="panel">
+            <h2>Policy Evaluation</h2>
+            <label>Available Trained Runs:<select id="trained-run" disabled></select></label>
+            <pre id="checkpoint-presentation" class="dataset-summary">Checkpoint Status: Not selected</pre>
+            <div class="button-row"><button id="policy-action" type="button" disabled>Start Autonomous Policy</button><button id="policy-pose" type="button" disabled>Move to Dataset Start Pose</button></div>
+            <p id="policy-browser-status" class="status-line" role="status" aria-live="polite">Policy controls require explicit browser hardware-control approval.</p>
+          </section>
+        </div>
       </div>
       <section class="log-panel">
         <div class="log-heading"><h2>System Log</h2><button id="ai-logs-toggle" class="text-button" type="button">Hide System Log</button></div>

@@ -972,6 +972,56 @@ class TelerobotLauncher(ctk.CTk):
                 else:
                     self.cancel_deep_validation()
                     result = {"status": "succeeded"}
+            elif command_type == "training.config":
+                payload = command.get("payload", {})
+                expected = {"policy", "batch_size", "preset", "resume", "output_name"}
+                output_name = str(payload.get("output_name", "")).strip()
+                if set(payload) != expected or (
+                    payload.get("policy") not in TRAINING_POLICIES
+                    or str(payload.get("batch_size")) not in TRAINING_BATCH_SIZES
+                    or payload.get("preset") not in TRAINING_PRESETS
+                    or not isinstance(payload.get("resume"), bool)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", output_name)
+                ):
+                    result = {"status": "rejected", "reason_code": "invalid_training_config"}
+                elif self._process_is_live(getattr(self, "_train_process", None)):
+                    result = {"status": "rejected", "reason_code": "training_active"}
+                else:
+                    self.train_policy_var.set(payload["policy"])
+                    self.train_batch_var.set(str(payload["batch_size"]))
+                    self.train_preset_var.set(payload["preset"])
+                    self.train_resume_var.set(payload["resume"])
+                    self.train_output_var.set(output_name)
+                    result = {"status": "succeeded"}
+            elif command_type == "training.start":
+                if self._process_is_live(getattr(self, "_train_process", None)):
+                    result = {"status": "rejected", "reason_code": "training_active"}
+                else:
+                    self._browser_resume_batch_confirmed = bool(
+                        command.get("payload", {}).get("confirm_batch_change", False)
+                    )
+                    self.start_training()
+                    result = {
+                        "status": "succeeded"
+                        if self._process_is_live(getattr(self, "_train_process", None))
+                        else "failed"
+                    }
+            elif command_type == "training.stop":
+                if not self._process_is_live(getattr(self, "_train_process", None)):
+                    result = {"status": "rejected", "reason_code": "training_not_running"}
+                else:
+                    self.stop_training()
+                    result = {"status": "succeeded"}
+            elif command_type == "training.output.open":
+                self.open_training_output_folder()
+                result = {"status": "succeeded"}
+            elif command_type == "checkpoint.select":
+                label = command.get("payload", {}).get("label")
+                if label not in getattr(self, "_trained_run_choices", {}):
+                    result = {"status": "rejected", "reason_code": "unknown_trained_run"}
+                else:
+                    self._select_trained_run(label)
+                    result = {"status": "succeeded"}
             else:
                 result = {"status": "rejected", "reason_code": "unknown_command"}
         except Exception as exc:
@@ -1082,6 +1132,16 @@ class TelerobotLauncher(ctk.CTk):
                 deep_progress = "Deep validation is running"
         training_live = self._process_is_live(getattr(self, "_train_process", None))
         policy_live = self._process_is_live(getattr(self, "_policy_process", None))
+        training_status = (
+            "stopping"
+            if training_live and getattr(self, "_train_stop_requested", False)
+            else ("running" if training_live else "idle")
+        )
+        policy_status = (
+            "stopping"
+            if policy_live and getattr(self, "_policy_stop_requested", False)
+            else ("running" if policy_live else "idle")
+        )
         recording_enabled = bool(
             hasattr(self, "enable_dataset_var") and self.enable_dataset_var.get()
         )
@@ -1177,7 +1237,7 @@ class TelerobotLauncher(ctk.CTk):
                 "dataset_id": dataset_path or None,
             },
             "training": {
-                "status": "running" if training_live else "idle",
+                "status": training_status,
                 "run_id": self._train_run_id,
                 "policy_type": (
                     self.train_policy_var.get()
@@ -1202,7 +1262,7 @@ class TelerobotLauncher(ctk.CTk):
                 ),
             },
             "policy": {
-                "status": "running" if policy_live else "idle",
+                "status": policy_status,
                 "phase": "rollout" if policy_live else None,
             },
             "settings": {
@@ -1240,6 +1300,59 @@ class TelerobotLauncher(ctk.CTk):
                     },
                     "recording_target": self._browser_recording_target(),
                     "dataset_library": dataset_library,
+                    "training_config": {
+                        "policy": (
+                            self.train_policy_var.get()
+                            if hasattr(self, "train_policy_var")
+                            else "ACT (Recommended)"
+                        ),
+                        "policy_options": list(TRAINING_POLICIES),
+                        "batch_size": (
+                            self.train_batch_var.get()
+                            if hasattr(self, "train_batch_var")
+                            else "8"
+                        ),
+                        "batch_size_options": list(TRAINING_BATCH_SIZES),
+                        "preset": (
+                            self.train_preset_var.get()
+                            if hasattr(self, "train_preset_var")
+                            else "Quick Test: 200 steps"
+                        ),
+                        "preset_options": list(TRAINING_PRESETS),
+                        "resume": bool(
+                            hasattr(self, "train_resume_var")
+                            and self.train_resume_var.get()
+                        ),
+                        "output_name": (
+                            self.train_output_var.get().strip()
+                            if hasattr(self, "train_output_var")
+                            else "telerobot_training_run"
+                        ),
+                        "output_available": bool(getattr(self, "_actual_output_dir", None)),
+                    },
+                    "trained_runs": {
+                        "selected": (
+                            self.trained_run_var.get()
+                            if hasattr(self, "trained_run_var")
+                            else ""
+                        ),
+                        "choices": [
+                            {"label": label, "checkpoint": checkpoint}
+                            for label, checkpoint in getattr(
+                                self, "_trained_run_choices", {}
+                            ).items()
+                        ],
+                        "checkpoint_details": (
+                            self.ckpt_status_label.cget("text")
+                            if hasattr(self, "ckpt_status_label")
+                            else "Checkpoint Status: Not selected"
+                        ),
+                        "start_pose_status": (
+                            self.dataset_pose_status_label.cget("text")
+                            if hasattr(self, "dataset_pose_status_label")
+                            else "Dataset start pose: not prepared"
+                        ),
+                    },
                     "camera_profile": {
                         "resolution": desired_resolution,
                         "fps": desired_fps,
@@ -5007,7 +5120,9 @@ class TelerobotLauncher(ctk.CTk):
                     )
                 saved_batch = int(resume_report["batch_size"])
                 if batch_size != saved_batch:
-                    confirmed = messagebox.askyesno(
+                    confirmed = bool(
+                        getattr(self, "_browser_resume_batch_confirmed", False)
+                    ) or messagebox.askyesno(
                         "Resume with a different batch size?",
                         (
                             f"This checkpoint used batch size {saved_batch}, but "
@@ -5029,6 +5144,8 @@ class TelerobotLauncher(ctk.CTk):
                 )
                 self.log_ai(f"Training Resume: BLOCKED — {error}\n")
                 return
+            finally:
+                self._browser_resume_batch_confirmed = False
 
         output_name = self.train_output_var.get().strip()
         if not output_name:

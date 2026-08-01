@@ -36,6 +36,11 @@ class SupervisorCommandQueue:
             "dataset.select",
             "validation.deep.start",
             "validation.deep.cancel",
+            "training.config",
+            "training.start",
+            "training.stop",
+            "training.output.open",
+            "checkpoint.select",
         }
     )
 

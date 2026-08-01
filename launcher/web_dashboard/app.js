@@ -180,7 +180,6 @@
     byId("dataset-choose-open").disabled = !library.length || validationActive || state.datasetPending;
     byId("dataset-select").disabled = !select.value || validationActive || state.datasetPending;
     byId("dataset-manual-path").disabled = validationActive || state.datasetPending;
-    byId("dataset-select-path").disabled = validationActive || state.datasetPending;
     byId("dataset-import-path").disabled = validationActive || state.datasetPending;
     const deep = byId("deep-validation-action");
     const deepActive = validation.status === "running" && validation.mode === "deep";
@@ -552,13 +551,13 @@
       byId("dataset-library-status").textContent = `Dataset selection rejected: ${error.message}`;
     } finally { state.datasetPending = false; }
   }
-  async function selectDatasetPath(importing) {
+  async function importDatasetPath() {
     const path = byId("dataset-manual-path").value.trim();
     if (!path || state.datasetPending) { byId("dataset-dialog-status").textContent = "Enter an existing folder path."; return; }
     state.datasetPending = true;
-    byId("dataset-dialog-status").textContent = importing ? "Importing dataset..." : "Selecting dataset...";
+    byId("dataset-dialog-status").textContent = "Importing dataset...";
     try {
-      await postCommand(importing ? "/api/v1/datasets/import-path" : "/api/v1/datasets/select-path", { path }, () => true);
+      await postCommand("/api/v1/datasets/import-path", { path }, () => true);
       closeDatasetDialog();
       byId("dataset-library-status").textContent = "Dataset selected; automatic validation is starting.";
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
@@ -792,8 +791,7 @@
   byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
   byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
   byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
-  byId("dataset-select-path").addEventListener("click", () => selectDatasetPath(false));
-  byId("dataset-import-path").addEventListener("click", () => selectDatasetPath(true));
+  byId("dataset-import-path").addEventListener("click", importDatasetPath);
   byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
   byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
   for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);

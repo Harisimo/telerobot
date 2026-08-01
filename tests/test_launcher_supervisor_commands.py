@@ -399,12 +399,13 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             "succeeded",
         )
 
-    def test_web_can_select_or_import_an_existing_host_dataset(self):
+    def test_web_can_import_an_existing_host_dataset(self):
         app = self._app()
         app._deep_validation_active = False
         app._validate_thread = None
         app.dataset_path_var = Mock()
         app.validate_selected_dataset = Mock()
+        app._select_latest_trained_run_for_current_dataset = Mock()
         app.log_ai = Mock()
         app._supervisor_dataset_library_refresh_at = 10.0
         with tempfile.TemporaryDirectory() as temp_root:
@@ -417,19 +418,25 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             app._ensure_datasets_folders = Mock(return_value=datasets)
 
             app._execute_supervisor_command(
-                {**self._command("dataset.select_path"), "payload": {"path": str(source)}}
-            )
-            self.assertEqual(
-                app._supervisor_commands.complete.call_args.args[1]["status"],
-                "succeeded",
-            )
-
-            app._execute_supervisor_command(
                 {**self._command("dataset.import_path"), "payload": {"path": str(source)}}
             )
             imported = datasets / "imported" / "run_a"
             self.assertTrue((imported / "marker.txt").is_file())
             self.assertEqual(app._supervisor_dataset_library_refresh_at, 0.0)
+            app._select_latest_trained_run_for_current_dataset.assert_called_once_with()
+
+    def test_dataset_selection_prefers_latest_remembered_training(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._refresh_trained_run_choices = Mock()
+        app._trained_run_choices = {
+            "latest / 100000": "/home/pavlo/latest/checkpoints/100000",
+            "older / 050000": "/home/pavlo/older/checkpoints/050000",
+        }
+        app._select_trained_run = Mock()
+
+        app._select_latest_trained_run_for_current_dataset()
+
+        app._select_trained_run.assert_called_once_with("latest / 100000")
 
     def test_web_manual_checkpoint_path_reuses_checkpoint_inspection(self):
         app = self._app()

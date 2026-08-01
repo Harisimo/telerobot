@@ -304,7 +304,6 @@ class SupervisorAPIServer:
                         "/api/v1/teleop/settings": "teleop.settings",
                         "/api/v1/recording/config": "recording.config",
                         "/api/v1/datasets/select": "dataset.select",
-                        "/api/v1/datasets/select-path": "dataset.select_path",
                         "/api/v1/datasets/import-path": "dataset.import_path",
                         "/api/v1/validation/deep/start": "validation.deep.start",
                         "/api/v1/validation/deep/cancel": "validation.deep.cancel",
@@ -672,7 +671,7 @@ class SupervisorAPIServer:
                 or (payload["push_to_hub"] and not payload["repository_id"].strip())
             ):
                 raise _RequestError("invalid_payload", "Recording configuration is invalid")
-        elif action in {"dataset.select", "dataset.select_path", "dataset.import_path"}:
+        elif action in {"dataset.select", "dataset.import_path"}:
             if (
                 not isinstance(payload, dict)
                 or set(payload) != {"path"}

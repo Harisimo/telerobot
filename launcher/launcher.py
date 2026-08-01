@@ -1162,23 +1162,10 @@ class TelerobotLauncher(ctk.CTk):
                         }
                     else:
                         self.dataset_path_var.set(str(selected))
+                        self._select_latest_trained_run_for_current_dataset()
                         self._dataset_validation_state = "not_validated"
                         self.validate_selected_dataset()
                         result = {"status": "succeeded"}
-            elif command_type == "dataset.select_path":
-                requested = Path(command.get("payload", {}).get("path", "")).expanduser()
-                if not requested.is_absolute() or not requested.is_dir():
-                    result = {"status": "rejected", "reason_code": "dataset_not_found"}
-                elif getattr(self, "_deep_validation_active", False) or (
-                    getattr(self, "_validate_thread", None) is not None
-                    and self._validate_thread.is_alive()
-                ):
-                    result = {"status": "rejected", "reason_code": "validation_active"}
-                else:
-                    self.dataset_path_var.set(str(requested.resolve()))
-                    self._dataset_validation_state = "not_validated"
-                    self.validate_selected_dataset()
-                    result = {"status": "succeeded"}
             elif command_type == "dataset.import_path":
                 requested = Path(command.get("payload", {}).get("path", "")).expanduser()
                 if not requested.is_absolute() or not requested.is_dir():
@@ -1205,6 +1192,7 @@ class TelerobotLauncher(ctk.CTk):
                         shutil.copytree(source, destination)
                         self._supervisor_dataset_library_refresh_at = 0.0
                         self.dataset_path_var.set(str(destination))
+                        self._select_latest_trained_run_for_current_dataset()
                         self._dataset_validation_state = "not_validated"
                         self.log_ai(f"Imported dataset to: {destination}\n")
                         self.validate_selected_dataset()
@@ -5973,8 +5961,6 @@ class TelerobotLauncher(ctk.CTk):
 
     def _refresh_trained_run_choices(self):
         menu = getattr(self, "trained_run_menu", None)
-        if menu is None:
-            return
         runs = self._trained_runs_for_dataset(self.dataset_path_var.get().strip())
         choices = {}
         for label, checkpoint, _step in runs:
@@ -5991,10 +5977,14 @@ class TelerobotLauncher(ctk.CTk):
                 if self.dataset_path_var.get().strip()
                 else "Select a dataset first"
             )
-            self.trained_run_var.set(text)
-            menu.configure(values=[text], state="disabled")
+            if hasattr(self, "trained_run_var"):
+                self.trained_run_var.set(text)
+            if menu is not None:
+                menu.configure(values=[text], state="disabled")
             return
-        current = self._to_wsl_path(self.ckpt_path_var.get().strip()).rstrip("/")
+        current = self._to_wsl_path(
+            self.ckpt_path_var.get().strip() if hasattr(self, "ckpt_path_var") else ""
+        ).rstrip("/")
         selected = next(
             (label for label, checkpoint in choices.items() if checkpoint == current),
             None,
@@ -6002,8 +5992,10 @@ class TelerobotLauncher(ctk.CTk):
         should_load = selected is None
         if selected is None:
             selected = next(iter(choices))
-        self.trained_run_var.set(selected)
-        menu.configure(values=list(choices), state="normal")
+        if hasattr(self, "trained_run_var"):
+            self.trained_run_var.set(selected)
+        if menu is not None:
+            menu.configure(values=list(choices), state="normal")
         if should_load:
             self.after(0, lambda value=selected: self._select_trained_run(value))
 
@@ -6014,6 +6006,13 @@ class TelerobotLauncher(ctk.CTk):
         self._checkpoint_last_inspected = None
         self.ckpt_path_var.set(checkpoint)
         self.inspect_checkpoint_basic()
+
+    def _select_latest_trained_run_for_current_dataset(self):
+        """Select the highest-step remembered checkpoint for the chosen dataset."""
+        self._refresh_trained_run_choices()
+        latest = next(iter(getattr(self, "_trained_run_choices", {})), None)
+        if latest:
+            self._select_trained_run(latest)
 
     def _remember_training_run(self, checkpoint_path, dataset_path, **metadata):
         """Persist the local dataset associated with one trained checkpoint."""

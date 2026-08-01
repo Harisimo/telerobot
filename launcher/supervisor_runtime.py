@@ -34,7 +34,6 @@ class SupervisorCommandQueue:
             "teleop.settings",
             "recording.config",
             "dataset.select",
-            "dataset.select_path",
             "dataset.import_path",
             "validation.deep.start",
             "validation.deep.cancel",

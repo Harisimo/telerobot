@@ -487,7 +487,6 @@ class SupervisorAPITests(unittest.TestCase):
 
     def test_manual_dataset_and_checkpoint_paths_are_bounded_strings(self):
         for path, action in (
-            ("/api/v1/datasets/select-path", "dataset.select_path"),
             ("/api/v1/datasets/import-path", "dataset.import_path"),
             ("/api/v1/checkpoints/select-path", "checkpoint.select_path"),
         ):

@@ -169,7 +169,6 @@ class WebDashboardAssetTests(unittest.TestCase):
         for element_id in (
             "server-reset-pose",
             "dataset-manual-path",
-            "dataset-select-path",
             "dataset-import-path",
             "checkpoint-search-open",
             "checkpoint-manual-path",
@@ -177,6 +176,5 @@ class WebDashboardAssetTests(unittest.TestCase):
         ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("/api/v1/server/reset-pose", script)
-        self.assertIn("/api/v1/datasets/select-path", script)
         self.assertIn("/api/v1/datasets/import-path", script)
         self.assertIn("/api/v1/checkpoints/select-path", script)

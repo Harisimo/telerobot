@@ -194,9 +194,10 @@ the proven desktop launcher.
 
 ## Phase 4 — Web UI Workflow Migration
 
-Status: in progress. The foundation already provides system status, filtered
-logs, and authenticated server lifecycle control. The remaining migration is
-organized as four complete, independently reversible workflow checkpoints:
+Status: final integration and regression gate. The foundation provides
+structured status, separate Control/AI logs, authenticated server lifecycle
+control, HTTPS LAN pairing, and browser-first startup. The migration is
+organized as four independently reversible workflow checkpoints:
 
 1. Cameras and teleoperation. **Complete.** Browser controls reuse the existing
    camera profile, controlled restart, persistent role assignment, still-image
@@ -206,11 +207,16 @@ organized as four complete, independently reversible workflow checkpoints:
    quick validation, and deep-validation start/cancel are complete. Episode
    save/discard/finalize controls remain intentionally on the existing WebXR
    path where recording occurs, preserving their reset and shutdown semantics.
-3. Training and policies. Migrate training configuration, progress, resume,
-   outputs, checkpoint selection, policy preparation, execution, and stopping.
-4. System completion. Migrate calibration, health, repair, settings, and
-   diagnostics; provide browser-first startup and retire Tkinter as the primary
-   interface after final regression testing.
+3. Training and policies. **Training complete.** Browser controls cover training
+   configuration, progress, resume, outputs, trained-run discovery, and
+   checkpoint selection. Browser policy motion remains gated until the LAN
+   hardware-control route receives explicit operator authorization.
+4. System completion. **Substantially complete.** Health, repair, certificates,
+   settings, diagnostics, separate logs, authenticated LAN pairing, and
+   browser-first startup are complete. Calibration file import/export/deletion
+   remains in the desktop fallback because it depends on Windows-local file
+   selection. Final regression testing and the portable installer checkpoint
+   close the phase.
 
 The dashboard continues to reuse launcher-owned configuration, process
 lifecycle, hardware ownership, and interlocks rather than duplicating them.

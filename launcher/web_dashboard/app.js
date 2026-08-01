@@ -606,6 +606,34 @@
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 250);
     } catch (error) { statusNode.textContent = `Health command rejected: ${error.message}`; }
   }
+  async function establishFragmentSession() {
+    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const token = params.get("token");
+    if (!token) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    const response = await fetch("/api/v1/session", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "X-Telerobot-Supervisor-Token": token }
+    });
+    if (!response.ok) throw new Error("Remote dashboard link is invalid or expired.");
+  }
+  async function copyRemoteLink() {
+    try {
+      const payload = await getJson("/api/v1/remote-link");
+      await navigator.clipboard.writeText(payload.url);
+      byId("connection-status").textContent = "Remote dashboard link copied. Open it only on a trusted device on this network.";
+    } catch (error) {
+      byId("connection-status").textContent = `Could not copy remote link: ${error.message}`;
+    }
+  }
+  async function runLauncherAction(action) {
+    const label = action === "restart" ? "restart the Telerobot program" : "exit Telerobot and stop its server";
+    if (!window.confirm(`Do you want to ${label}?`)) return;
+    try {
+      await postCommand(`/api/v1/launcher/${action}`, {}, () => true);
+      byId("connection-status").textContent = action === "restart" ? "Restarting Telerobot..." : "Closing Telerobot...";
+    } catch (error) { byId("connection-status").textContent = `Launcher command rejected: ${error.message}`; }
+  }
   async function refresh() { try { const snapshot = await getJson("/api/v1/snapshot"); renderSnapshot(snapshot); const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`); renderLogs(logs); const aiLogs = await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`); renderLogs(aiLogs, "ai"); byId("connection-status").textContent = "Connected — monitoring and controls available"; state.retryMs = POLL_MS; } catch (error) { byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`; status("supervisor", "unavailable"); const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable"; for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run"]) byId(id).disabled = true; state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS); } finally { window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, state.retryMs); } }
   byId("server-action").addEventListener("click", () => {
     if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
@@ -634,6 +662,9 @@
   byId("health-refresh").addEventListener("click", () => runHealthAction("refresh"));
   byId("health-repair").addEventListener("click", () => runHealthAction("repair"));
   byId("health-certificates").addEventListener("click", () => runHealthAction("certificates"));
+  byId("copy-remote-link").addEventListener("click", copyRemoteLink);
+  byId("restart-program").addEventListener("click", () => runLauncherAction("restart"));
+  byId("exit-program").addEventListener("click", () => runLauncherAction("exit"));
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
     byId(tabId).addEventListener("click", () => {
       for (const [otherTab, otherPanel] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
@@ -651,5 +682,7 @@
       byId(buttonId).textContent = body.hidden ? "Show System Log" : "Hide System Log";
     });
   }
-  refresh();
+  establishFragmentSession().then(refresh).catch((error) => {
+    byId("connection-status").textContent = error.message;
+  });
 })();

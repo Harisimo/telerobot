@@ -44,6 +44,8 @@ class SupervisorCommandQueue:
             "health.refresh",
             "health.repair",
             "health.certificates",
+            "launcher.restart",
+            "launcher.exit",
         }
     )
 

@@ -14,10 +14,12 @@ class WebDashboardAssetTests(unittest.TestCase):
         for name in ("styles.css", "app.js"):
             self.assertTrue((DASHBOARD / name).is_file())
 
-    def test_dashboard_uses_read_only_endpoints_without_browser_storage(self):
+    def test_dashboard_uses_session_exchange_without_browser_storage(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://", "X-Telerobot-Supervisor-Token"):
+        for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://"):
             self.assertNotIn(forbidden, script)
+        self.assertIn('"X-Telerobot-Supervisor-Token": token', script)
+        self.assertIn('history.replaceState(null, "", location.pathname + location.search)', script)
         self.assertIn("/api/v1/snapshot", script)
         self.assertIn("/api/v1/logs", script)
         self.assertIn("/api/v1/server/", script)

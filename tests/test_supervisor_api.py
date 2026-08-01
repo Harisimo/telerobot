@@ -49,12 +49,21 @@ class SupervisorAPITests(unittest.TestCase):
         self.api.stop()
 
     def get(self, path):
-        with urlopen(self.base + path, timeout=3) as response:
+        request = Request(
+            self.base + path,
+            headers={"X-Telerobot-Supervisor-Token": "test-supervisor-token"},
+        )
+        with urlopen(request, timeout=3) as response:
             return response, json.loads(response.read())
 
-    def error(self, path, *, method="GET"):
+    def error(self, path, *, method="GET", token=None):
+        headers = (
+            {"X-Telerobot-Supervisor-Token": token}
+            if token is not None
+            else {}
+        )
         with self.assertRaises(HTTPError) as caught:
-            urlopen(Request(self.base + path, method=method), timeout=3)
+            urlopen(Request(self.base + path, method=method, headers=headers), timeout=3)
         response = caught.exception
         return response, json.loads(response.read())
 
@@ -96,21 +105,80 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(snapshot_response.headers["Cache-Control"], "no-store")
         self.assertEqual(health_response.headers["Cache-Control"], "no-store")
 
-    def test_dashboard_assets_set_strict_http_only_command_cookie(self):
+    def test_dashboard_assets_require_explicit_strict_session_cookie(self):
         with urlopen(self.base + "/", timeout=3) as response:
             page = response.read().decode("utf-8")
-            cookie = response.headers["Set-Cookie"]
             self.assertIn("Telerobot VR Control Center", page)
-            self.assertIn("telerobot_supervisor=test-supervisor-token", cookie)
-            self.assertIn("HttpOnly", cookie)
-            self.assertIn("SameSite=Strict", cookie)
+            self.assertIsNone(response.headers["Set-Cookie"])
             self.assertIn(
                 "default-src 'self'", response.headers["Content-Security-Policy"]
             )
 
+        session = Request(
+            self.base + "/api/v1/session",
+            data=b"",
+            method="POST",
+            headers={"X-Telerobot-Supervisor-Token": "test-supervisor-token"},
+        )
+        with urlopen(session, timeout=3) as response:
+            cookie = response.headers["Set-Cookie"]
+            self.assertIn("telerobot_supervisor=test-supervisor-token", cookie)
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+
         with urlopen(self.base + "/app.js", timeout=3) as script_response:
             script = script_response.read().decode("utf-8")
         self.assertIn("/api/v1/snapshot", script)
+
+    def test_secure_session_cookie_and_protected_read_endpoints(self):
+        secure_api = SupervisorAPIServer(
+            self.store,
+            command_token="secure-token",
+            command_dispatch=lambda _action, _envelope: {"status": "accepted"},
+            secure_cookie=True,
+        )
+        host, port = secure_api.start()
+        base = f"http://{host}:{port}"
+        try:
+            for path in ("/api/v1/snapshot", "/api/v1/logs", "/api/v1/logs/ai"):
+                with self.subTest(path=path), self.assertRaises(HTTPError) as caught:
+                    urlopen(base + path, timeout=3)
+                self.assertEqual(caught.exception.code, 401)
+
+            session = Request(
+                base + "/api/v1/session",
+                data=b"",
+                method="POST",
+                headers={"X-Telerobot-Supervisor-Token": "secure-token"},
+            )
+            with urlopen(session, timeout=3) as response:
+                cookie = response.headers["Set-Cookie"]
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertIn("Secure", cookie)
+        finally:
+            secure_api.stop()
+
+    def test_ai_logs_and_remote_pairing_link_are_authenticated_and_separate(self):
+        ai_logs = FilteredLogBuffer()
+        ai_logs.append("ai-only")
+        self.logs.append("control-only")
+        self.api.ai_log_buffer = ai_logs
+        self.api._public_base_url = "https://192.168.1.10:8770"
+
+        _response, control = self.get("/api/v1/logs")
+        _response, ai = self.get("/api/v1/logs/ai")
+        _response, remote = self.get("/api/v1/remote-link")
+
+        self.assertEqual([entry["line"] for entry in control["entries"]], ["control-only"])
+        self.assertEqual([entry["line"] for entry in ai["entries"]], ["ai-only"])
+        self.assertEqual(
+            remote["url"],
+            "https://192.168.1.10:8770/#token=test-supervisor-token",
+        )
+        unauthenticated, body = self.error("/api/v1/remote-link")
+        self.assertEqual(unauthenticated.code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
 
     def test_recording_start_requires_an_explicit_bounded_decision_payload(self):
         invalid, body = self.post(
@@ -152,7 +220,7 @@ class SupervisorAPITests(unittest.TestCase):
         unauthenticated, body = self.error(
             f"/api/v1/cameras/previews/{preview_id}.jpg"
         )
-        self.assertEqual(unauthenticated.code, 400)
+        self.assertEqual(unauthenticated.code, 401)
         self.assertEqual(body["error"]["code"], "unauthorized")
 
         request = Request(
@@ -200,7 +268,10 @@ class SupervisorAPITests(unittest.TestCase):
             "?after=1&after=2",
         ):
             with self.subTest(query=query):
-                response, body = self.error("/api/v1/logs" + query)
+                response, body = self.error(
+                    "/api/v1/logs" + query,
+                    token="test-supervisor-token",
+                )
                 self.assertEqual(response.code, 400)
                 self.assertIn("code", body["error"])
                 self.assertNotIn("traceback", json.dumps(body).lower())
@@ -242,8 +313,9 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(payload["latest_cursor"], 200)
         self.assertEqual(len(payload["entries"]), 200)
 
-    def test_loopback_only_and_clean_repeated_start_stop(self):
-        for host in ("0.0.0.0", "::1", "localhost"):
+    def test_supported_bind_hosts_and_clean_repeated_start_stop(self):
+        SupervisorAPIServer(self.store, host="0.0.0.0")
+        for host in ("::1", "localhost"):
             with self.subTest(host=host):
                 with self.assertRaises(ValueError):
                     SupervisorAPIServer(self.store, host=host)

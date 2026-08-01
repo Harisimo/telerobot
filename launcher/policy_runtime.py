@@ -4,10 +4,16 @@ import json
 import re
 
 
-def build_dataset_pose_helper_argv(script, target, digest, preview=False):
+def build_dataset_pose_helper_argv(
+    script,
+    target,
+    digest,
+    preview=False,
+    venv_python="/home/pavlo/telerobot-venv-0.6/bin/python",
+):
     argv = [
         "wsl.exe",
-        "/home/pavlo/telerobot-venv-0.6/bin/python",
+        venv_python,
         "-u",
         script,
         "--target-json",

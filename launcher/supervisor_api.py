@@ -128,9 +128,11 @@ class SupervisorAPIServer:
         clock: Callable[[], datetime] | None = None,
         asset_dir: str | Path | None = None,
         secure_cookie: bool = False,
+        ssl_context=None,
+        public_base_url: str | None = None,
     ):
-        if host != "127.0.0.1":
-            raise ValueError("Phase 3.3a API must bind to 127.0.0.1")
+        if host not in {"127.0.0.1", "0.0.0.0"}:
+            raise ValueError("Supervisor API host is not supported")
         if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
             raise ValueError("Port must be an integer from 0 to 65535")
         self.state_store = state_store
@@ -148,6 +150,8 @@ class SupervisorAPIServer:
             else Path(__file__).resolve().parent / "web_dashboard"
         )
         self._secure_cookie = bool(secure_cookie)
+        self._ssl_context = ssl_context
+        self._public_base_url = public_base_url
         self._command_lock = threading.RLock()
         self._replay_cache: OrderedDict[str, tuple[str, dict, datetime]] = (
             OrderedDict()
@@ -170,6 +174,10 @@ class SupervisorAPIServer:
                 return self.address
             handler = self._handler_type()
             server = _LoopbackHTTPServer((self.host, self.port), handler)
+            if self._ssl_context is not None:
+                server.socket = self._ssl_context.wrap_socket(
+                    server.socket, server_side=True
+                )
             thread = threading.Thread(
                 target=server.serve_forever,
                 name="telerobot-supervisor-api",
@@ -207,7 +215,7 @@ class SupervisorAPIServer:
                 try:
                     self._handle_get()
                 except _RequestError as exc:
-                    self._json_error(400, exc.code, exc.message)
+                    self._json_error(exc.status, exc.code, exc.message)
                 except Exception:
                     self._json_error(500, "internal_error", "Request failed")
 
@@ -218,13 +226,23 @@ class SupervisorAPIServer:
                     self._json(200, {"status": "ok"})
                 elif parsed.path == "/api/v1/snapshot":
                     self._require_no_query(parsed.query)
+                    self._authenticate()
                     self._json(200, api.state_store.snapshot())
                 elif parsed.path == "/api/v1/logs":
+                    self._authenticate()
                     after, limit = self._parse_log_query(parsed.query)
                     self._json(200, api.log_buffer.read(after=after, limit=limit))
                 elif parsed.path == "/api/v1/logs/ai":
+                    self._authenticate()
                     after, limit = self._parse_log_query(parsed.query)
                     self._json(200, api.ai_log_buffer.read(after=after, limit=limit))
+                elif parsed.path == "/api/v1/remote-link":
+                    self._require_no_query(parsed.query)
+                    self._authenticate()
+                    if not api._public_base_url or not api._command_token:
+                        self._json_error(404, "remote_unavailable", "Remote access is unavailable")
+                    else:
+                        self._json(200, {"url": f"{api._public_base_url}/#token={api._command_token}"})
                 elif re.fullmatch(
                     r"/api/v1/cameras/previews/[0-9a-f]{16}\.jpg",
                     parsed.path,
@@ -252,6 +270,11 @@ class SupervisorAPIServer:
             def do_POST(self):
                 try:
                     parsed = urlsplit(self.path)
+                    if parsed.path == "/api/v1/session":
+                        self._require_no_query(parsed.query)
+                        self._authenticate()
+                        self._session_established()
+                        return
                     actions = {
                         "/api/v1/server/start": "start",
                         "/api/v1/server/stop": "stop",
@@ -273,6 +296,8 @@ class SupervisorAPIServer:
                         "/api/v1/health/refresh": "health.refresh",
                         "/api/v1/health/repair": "health.repair",
                         "/api/v1/health/certificates": "health.certificates",
+                        "/api/v1/launcher/restart": "launcher.restart",
+                        "/api/v1/launcher/exit": "launcher.exit",
                     }
                     action = actions.get(parsed.path)
                     if action is None:
@@ -338,6 +363,22 @@ class SupervisorAPIServer:
                         "Command dispatcher is unavailable",
                         status=503,
                     )
+
+            def _session_established(self):
+                body = b'{"status":"ok"}'
+                cookie = (
+                    "telerobot_supervisor=" + api._command_token
+                    + "; HttpOnly; SameSite=Strict; Path=/"
+                )
+                if api._secure_cookie:
+                    cookie += "; Secure"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Set-Cookie", cookie)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             def _read_command_envelope(self, action):
                 content_type = self.headers.get("Content-Type", "")
@@ -420,15 +461,6 @@ class SupervisorAPIServer:
                     "connect-src 'self'; img-src 'self'; object-src 'none'; "
                     "base-uri 'none'; frame-ancestors 'none'",
                 )
-                if path.name == "index.html" and api._command_token:
-                    cookie = (
-                        "telerobot_supervisor="
-                        + api._command_token
-                        + "; HttpOnly; SameSite=Strict; Path=/"
-                    )
-                    if api._secure_cookie:
-                        cookie += "; Secure"
-                    self.send_header("Set-Cookie", cookie)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -624,6 +656,41 @@ class SupervisorAPIServer:
         elif action in {"validation.deep.start", "validation.deep.cancel"}:
             if payload != {}:
                 raise _RequestError("invalid_payload", "Validation command payload must be empty")
+        elif action == "training.config":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"policy", "batch_size", "preset", "resume", "output_name"}
+                or not all(isinstance(payload[key], str) for key in ("policy", "batch_size", "preset", "output_name"))
+                or not isinstance(payload["resume"], bool)
+                or not 1 <= len(payload["output_name"].strip()) <= 120
+            ):
+                raise _RequestError("invalid_payload", "Training configuration is invalid")
+        elif action == "training.start":
+            if payload != {} and (
+                not isinstance(payload, dict)
+                or set(payload) != {"confirm_batch_change"}
+                or not isinstance(payload["confirm_batch_change"], bool)
+            ):
+                raise _RequestError("invalid_payload", "Training start payload is invalid")
+        elif action == "checkpoint.select":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"label"}
+                or not isinstance(payload["label"], str)
+                or not 1 <= len(payload["label"]) <= 255
+            ):
+                raise _RequestError("invalid_payload", "Checkpoint selection is invalid")
+        elif action in {
+            "training.stop",
+            "training.output.open",
+            "health.refresh",
+            "health.repair",
+            "health.certificates",
+            "launcher.restart",
+            "launcher.exit",
+        }:
+            if payload != {}:
+                raise _RequestError("invalid_payload", "Command payload must be empty")
         elif payload != {}:
             raise _RequestError("invalid_payload", "Start/Stop payload must be empty")
 

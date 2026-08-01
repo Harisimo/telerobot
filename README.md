@@ -91,10 +91,31 @@ Replace `<YOUR_IP>` with your laptop's local IP.
 
 ## Updated Launcher Workflow
 
-For the current Windows + WSL setup, the recommended way to start TeLeRobot is:
+For the current Windows + WSL setup, first run the one-time installer:
+
+```text
+Setup_TeLeRobot.bat
+```
+
+It installs the Windows launcher packages, selects a compatible Ubuntu WSL
+distribution, creates the locked LeRobot 0.6 environment under the current
+WSL user's home directory, installs TeLeRobot, configures the required firewall
+ports, and generates local HTTPS certificates. It is safe to rerun after moving
+the project folder to another Windows computer.
+
+After setup, the recommended way to start TeLeRobot is:
 
 ```text
 Run_UI.bat
+```
+
+`Run_UI.bat` starts the Windows supervisor in the background and opens the
+browser interface automatically. If the browser dashboard cannot start, the
+desktop interface is shown as a fallback. You can also open the fallback
+directly with:
+
+```text
+Run_Desktop_UI.bat
 ```
 
 or directly:
@@ -189,19 +210,27 @@ updates it before starting the backend.
 
 The running backend polls this file and applies changes without reconnecting the robot or cameras.
 
-### Local Web dashboard
+### Browser dashboard
 
-The Windows launcher also starts a loopback-only management dashboard and
-shows its address in the System Log. Use **Open Web Dashboard** in the launcher
-to open it.
+The Windows supervisor hosts the browser interface at
+`https://127.0.0.1:8770`. It provides the Control Center and Training & AI
+workflows while continuing to route process lifecycle, hardware ownership, and
+interlocks through the existing launcher. Their System Logs are kept separate,
+matching the desktop interface.
 
-The Phase 3 dashboard mirrors filtered logs and structured status for the
-server, robot, cameras, recording, datasets, validation, training, checkpoints,
-policies, and interlocks. Its only write controls are authenticated
-**Start Server** and **Stop Server**, which are queued back onto the existing
-launcher lifecycle. Starting a recording-enabled server still requires the
-desktop dataset confirmation.
+Use **Copy Remote Link** to pair one trusted phone, headset, or laptop on the
+same local network. The one-time link contains a short-lived-in-the-address-bar
+session credential: open it only on a trusted device and do not share it. The
+browser removes the credential from its address immediately and keeps the
+authenticated session in a secure, HTTP-only cookie. Because TeLeRobot uses a
+self-signed local certificate, each new device may require accepting its
+browser's certificate warning once.
 
-The dashboard is intentionally restricted to the local Windows computer during
-this foundation phase. Remote/mobile access will be enabled only after its TLS
-and operator-authentication deployment is finalized.
+Calibration import/export/deletion remains available through
+`Run_Desktop_UI.bat`, because those maintenance actions use Windows-local file
+selection. Normal teleoperation, recording, datasets, validation, training,
+checkpoints, camera roles/settings, health checks, and repair are available in
+the browser.
+
+To remove the installed environment, run `Uninstall_TeLeRobot.bat`. Existing
+datasets and WSL training-output folders are not deleted by the uninstaller.

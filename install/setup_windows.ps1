@@ -342,7 +342,7 @@ Ensure-WslCommandAvailable
 
 if (-not (Get-Command usbipd -ErrorAction SilentlyContinue)) {
     Write-Warn "usbipd-win is missing."
-    Write-Host "usbipd-win is required for attaching the robot arm and cameras to WSL." -ForegroundColor Yellow
+    Write-Host "usbipd-win is required for attaching the robot arm to WSL. Cameras remain Windows-native." -ForegroundColor Yellow
 
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Host "Attempting to install usbipd-win using winget..." -ForegroundColor Cyan
@@ -388,6 +388,7 @@ Write-Ok "Default WSL distro set to: $script:WslDistro"
 Ensure-WslMirroredNetworking
 Ensure-FirewallPort -Port 8765 -RuleName "TeLeRobot 8765"
 Ensure-FirewallPort -Port 8080 -RuleName "TeLeRobot 8080"
+Ensure-FirewallPort -Port 8770 -RuleName "TeLeRobot Dashboard 8770"
 
 Write-Step "Installing Windows launcher Python packages"
 
@@ -523,13 +524,25 @@ cd /d "%~dp0"
 
 where pyw >nul 2>nul
 if %errorlevel%==0 (
-    start "" pyw -3 "%~dp0launcher\launcher.py"
+    start "" pyw -3 "%~dp0launcher\launcher.py" --browser-only
     exit /b
 )
 
 where pythonw >nul 2>nul
 if %errorlevel%==0 (
-    start "" pythonw "%~dp0launcher\launcher.py"
+    start "" pythonw "%~dp0launcher\launcher.py" --browser-only
+    exit /b
+)
+
+where py >nul 2>nul
+if %errorlevel%==0 (
+    start "" py -3 "%~dp0launcher\launcher.py" --browser-only
+    exit /b
+)
+
+where python >nul 2>nul
+if %errorlevel%==0 (
+    start "" python "%~dp0launcher\launcher.py" --browser-only
     exit /b
 )
 
@@ -540,6 +553,36 @@ exit /b 1
 '@ | Set-Content -Encoding ASCII $batPath
 
 Write-Ok "Updated Run_UI.bat"
+
+$desktopBatPath = Join-Path $ProjectRootWin "Run_Desktop_UI.bat"
+@'
+@echo off
+cd /d "%~dp0"
+where pyw >nul 2>nul
+if %errorlevel%==0 (
+    start "" pyw -3 "%~dp0launcher\launcher.py"
+    exit /b
+)
+where pythonw >nul 2>nul
+if %errorlevel%==0 (
+    start "" pythonw "%~dp0launcher\launcher.py"
+    exit /b
+)
+where py >nul 2>nul
+if %errorlevel%==0 (
+    start "" py -3 "%~dp0launcher\launcher.py"
+    exit /b
+)
+where python >nul 2>nul
+if %errorlevel%==0 (
+    start "" python "%~dp0launcher\launcher.py"
+    exit /b
+)
+echo Python launcher not found.
+pause
+exit /b 1
+'@ | Set-Content -Encoding ASCII $desktopBatPath
+Write-Ok "Updated Run_Desktop_UI.bat fallback"
 
 Write-Step "Verifying runtime imports"
 
@@ -558,9 +601,9 @@ Write-Step "Setup complete"
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Green
 Write-Host "1. Plug in the robot arm and cameras."
-Write-Host "2. Run Run_UI.bat."
-Write-Host "3. Click LAUNCH SERVER."
-Write-Host "4. Open the printed https://<PC-IP>:8765 address in the Meta Quest browser."
+Write-Host "2. Run Run_UI.bat; the browser dashboard opens automatically."
+Write-Host "3. Use Copy Remote Link to open the dashboard on a trusted device."
+Write-Host "4. Launch the server, then open the printed https://<PC-IP>:8765 WebXR address."
 Write-Host ""
 
 

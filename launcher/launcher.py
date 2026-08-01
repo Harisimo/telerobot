@@ -16,6 +16,8 @@ import math
 import secrets
 import uuid
 import webbrowser
+import socket
+import ssl
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -93,7 +95,31 @@ RUNTIME_DIR = ROOT_DIR / "_runtime"
 RUNTIME_DIR.mkdir(exist_ok=True)
 TRAINING_RUN_LINKS_PATH = RUNTIME_DIR / "training_run_links.json"
 CAMERA_ROLES_PATH = RUNTIME_DIR / "camera_roles.json"
-WSL_VENV_PATH = "/home/pavlo/telerobot-venv-0.6"
+
+
+def _detect_wsl_home():
+    configured = os.environ.get("TELEROBOT_WSL_HOME", "").strip()
+    if re.fullmatch(r"/[A-Za-z0-9_./-]+", configured):
+        return configured.rstrip("/")
+    try:
+        result = subprocess.run(
+            ["wsl.exe", "--", "bash", "-lc", 'printf %s "$HOME"'],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        detected = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"/[A-Za-z0-9_./-]+", detected):
+            return detected.rstrip("/")
+    except Exception:
+        pass
+    return "/home/pavlo"
+
+
+WSL_HOME = _detect_wsl_home()
+WSL_VENV_PATH = f"{WSL_HOME}/telerobot-venv-0.6"
+WSL_OUTPUT_ROOT = f"{WSL_HOME}/telerobot_outputs"
 GRIPPER_JOINT_ORDER = (
     "shoulder_pan.pos",
     "shoulder_lift.pos",
@@ -138,8 +164,9 @@ ctk.set_default_color_theme("blue")
 
 
 class TelerobotLauncher(ctk.CTk):
-    def __init__(self):
+    def __init__(self, browser_only=False):
         super().__init__()
+        self._browser_only = bool(browser_only)
         self.title("Telerobot VR Control Center")
         self.geometry("750x900")
         self.server_process = None
@@ -473,32 +500,32 @@ class TelerobotLauncher(ctk.CTk):
         }
 
     def _start_supervisor_web_ui(self):
-        """Start the loopback management dashboard without touching hardware."""
+        """Start the authenticated HTTPS management dashboard without hardware."""
         try:
+            cert_path = ROOT_DIR / "ssl_cert" / "server.crt"
+            key_path = ROOT_DIR / "ssl_cert" / "server.key"
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            lan_ip = self._local_lan_ip()
+            public_base_url = f"https://{lan_ip}:8770"
             self._supervisor_api = SupervisorAPIServer(
                 self._supervisor_state,
                 log_buffer=self._supervisor_logs,
                 ai_log_buffer=self._supervisor_ai_logs,
+                host="0.0.0.0",
                 port=8770,
                 command_token=self._supervisor_command_token,
                 command_dispatch=self._dispatch_supervisor_command,
                 camera_preview_provider=self._read_supervisor_camera_preview,
+                secure_cookie=True,
+                ssl_context=tls,
+                public_base_url=public_base_url,
             )
-            try:
-                host, port = self._supervisor_api.start()
-            except OSError:
-                self._supervisor_api = SupervisorAPIServer(
-                    self._supervisor_state,
-                    log_buffer=self._supervisor_logs,
-                    ai_log_buffer=self._supervisor_ai_logs,
-                    port=0,
-                    command_token=self._supervisor_command_token,
-                    command_dispatch=self._dispatch_supervisor_command,
-                    camera_preview_provider=self._read_supervisor_camera_preview,
-                )
-                host, port = self._supervisor_api.start()
-            self.log_to_terminal(f"Web dashboard: http://{host}:{port}\n")
-            self._supervisor_url = f"http://{host}:{port}/"
+            _host, port = self._supervisor_api.start()
+            self.log_to_terminal(f"Web dashboard: https://127.0.0.1:{port}\n")
+            self._supervisor_url = (
+                f"https://127.0.0.1:{port}/#token={self._supervisor_command_token}"
+            )
             self.after(100, self._poll_supervisor_runtime)
         except Exception as exc:
             self._supervisor_api = None
@@ -507,10 +534,29 @@ class TelerobotLauncher(ctk.CTk):
                 f"Web dashboard unavailable: {type(exc).__name__}: {exc}\n"
             )
 
+    @staticmethod
+    def _local_lan_ip():
+        probe = None
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.connect(("10.255.255.255", 1))
+            return probe.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+        finally:
+            try:
+                if probe is not None:
+                    probe.close()
+            except Exception:
+                pass
+
     def open_web_dashboard(self):
         url = getattr(self, "_supervisor_url", None)
         if not url:
             self.log_to_terminal("Web dashboard is not available.\n")
+            if self._browser_only:
+                self.deiconify()
+                self.lift()
             return
         webbrowser.open(url)
 
@@ -1037,6 +1083,12 @@ class TelerobotLauncher(ctk.CTk):
                 else:
                     self.generate_ssl_certificates()
                     result = {"status": "succeeded"}
+            elif command_type == "launcher.restart":
+                self.after(200, self.restart_program)
+                result = {"status": "succeeded"}
+            elif command_type == "launcher.exit":
+                self.after(200, self.on_closing)
+                result = {"status": "succeeded"}
             else:
                 result = {"status": "rejected", "reason_code": "unknown_command"}
         except Exception as exc:
@@ -3208,7 +3260,7 @@ class TelerobotLauncher(ctk.CTk):
             project_root = Path(__file__).resolve().parent.parent
             argv = [
                 "wsl.exe",
-                "/home/pavlo/telerobot-venv-0.6/bin/python",
+                f"{WSL_VENV_PATH}/bin/python",
                 self._to_wsl_path(
                     str(project_root / "scripts" / "audit_dataset_motion.py")
                 ),
@@ -3391,7 +3443,7 @@ class TelerobotLauncher(ctk.CTk):
             script_wsl = self._to_wsl_path(
                 str(project_root / "scripts" / "validate_dataset.py")
             )
-            venv_python = "/home/pavlo/telerobot-venv-0.6/bin/python"
+            venv_python = f"{WSL_VENV_PATH}/bin/python"
 
             argv = ["wsl.exe", venv_python, script_wsl, ds_path_wsl, "--json"]
 
@@ -3401,7 +3453,7 @@ class TelerobotLauncher(ctk.CTk):
             )
 
             # Create log directory for raw validation output
-            log_dir_wsl = "/home/pavlo/telerobot_outputs/validation/logs"
+            log_dir_wsl = f"{WSL_OUTPUT_ROOT}/validation/logs"
             import datetime
 
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -3758,7 +3810,7 @@ class TelerobotLauncher(ctk.CTk):
             # Fallback to training output root
             if not start_dir:
                 result = subprocess.run(
-                    ["wsl.exe", "wslpath", "-w", "/home/pavlo/telerobot_outputs/train"],
+                    ["wsl.exe", "wslpath", "-w", f"{WSL_OUTPUT_ROOT}/train"],
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -3990,7 +4042,7 @@ class TelerobotLauncher(ctk.CTk):
         )
         argv = [
             "wsl.exe",
-            "/home/pavlo/telerobot-venv-0.6/bin/python",
+            f"{WSL_VENV_PATH}/bin/python",
             "-u",
             script,
         ]
@@ -4203,7 +4255,13 @@ class TelerobotLauncher(ctk.CTk):
                 / "_request_dataset_pose.py"
             )
         )
-        return build_dataset_pose_helper_argv(script, target, digest, preview=preview)
+        return build_dataset_pose_helper_argv(
+            script,
+            target,
+            digest,
+            preview=preview,
+            venv_python=f"{WSL_VENV_PATH}/bin/python",
+        )
 
     @staticmethod
     def _parse_dataset_pose_output(output):
@@ -5169,8 +5227,8 @@ class TelerobotLauncher(ctk.CTk):
         output_name = self.train_output_var.get().strip()
         if not output_name:
             output_name = "telerobot_training_run"
-        output_dir = f"/home/pavlo/telerobot_outputs/train/{output_name}"
-        log_dir = "/home/pavlo/telerobot_outputs/train/logs"
+        output_dir = f"{WSL_OUTPUT_ROOT}/train/{output_name}"
+        log_dir = f"{WSL_OUTPUT_ROOT}/train/logs"
 
         # Check if output dir already exists — append timestamp if so
         import datetime
@@ -5183,7 +5241,7 @@ class TelerobotLauncher(ctk.CTk):
         if check.returncode == 0:
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             output_name = f"{output_name}_{ts}"
-            output_dir = f"/home/pavlo/telerobot_outputs/train/{output_name}"
+            output_dir = f"{WSL_OUTPUT_ROOT}/train/{output_name}"
             self.log_ai(
                 f"⚠️ Output folder already exists; using {output_dir}\n"
             )
@@ -5465,7 +5523,7 @@ class TelerobotLauncher(ctk.CTk):
             output_name = self.train_output_var.get().strip()
             if not output_name:
                 return
-            wsl_path = f"/home/pavlo/telerobot_outputs/train/{output_name}"
+            wsl_path = f"{WSL_OUTPUT_ROOT}/train/{output_name}"
         self.log_ai(f"📂 Opening training output via WSL: {wsl_path}\n")
         try:
             subprocess.run(
@@ -6288,7 +6346,8 @@ class TelerobotLauncher(ctk.CTk):
         self._stop_supervisor_web_ui()
         try:
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve())],
+                [sys.executable, str(Path(__file__).resolve())]
+                + (["--browser-only"] if self._browser_only else []),
                 cwd=str(ROOT_DIR),
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
@@ -7772,5 +7831,9 @@ class TelerobotLauncher(ctk.CTk):
 
 
 if __name__ == "__main__":
-    app = TelerobotLauncher()
+    browser_only = "--browser-only" in sys.argv[1:]
+    app = TelerobotLauncher(browser_only=browser_only)
+    if browser_only:
+        app.withdraw()
+        app.after(300, app.open_web_dashboard)
     app.mainloop()

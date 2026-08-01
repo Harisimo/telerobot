@@ -424,10 +424,11 @@ Write-Step "Optional network cleanup"
 
 $firewallRules = @(
     "TeLeRobot 8765",
-    "TeLeRobot 8080"
+    "TeLeRobot 8080",
+    "TeLeRobot Dashboard 8770"
 )
 
-if (Ask-YesNo "Remove TeLeRobot Windows firewall rules for ports 8765 and 8080?") {
+if (Ask-YesNo "Remove TeLeRobot Windows firewall rules for ports 8765, 8080, and 8770?") {
     foreach ($ruleName in $firewallRules) {
         if (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue) {
             try {

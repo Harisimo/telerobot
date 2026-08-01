@@ -60,7 +60,14 @@
 
       <details class="panel">
         <summary>Show Calibration Settings</summary>
-        <p class="hint">Calibration import, export, and deletion remain local desktop maintenance actions because they use Windows folder selection or remove calibration files.</p>
+        <p class="hint">Import or export the small LeRobot calibration JSON file. Stop the server before importing or deleting calibration.</p>
+        <input id="calibration-file" type="file" accept=".json,application/json" hidden>
+        <div class="button-row">
+          <button id="calibration-import" type="button">Import Calibration</button>
+          <button id="calibration-export" type="button">Export Calibration</button>
+          <button id="calibration-delete" class="danger-button" type="button">Delete Calibration</button>
+        </div>
+        <p id="calibration-status" class="status-line" role="status" aria-live="polite">Calibration maintenance is ready.</p>
       </details>
 
       <details class="panel">

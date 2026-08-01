@@ -4,7 +4,7 @@
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
   const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -49,6 +49,7 @@
     renderTraining(desired.training_config || {}, training, validation);
     renderPolicy(desired.trained_runs || {}, checkpoint, policy, server, dataset);
     renderHealth(desired.system_health || {}, server.status);
+    renderCalibration(desired.calibration || {}, server.status);
     renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
   }
   function renderLauncherToggles(toggles, serverStatus) {
@@ -237,6 +238,13 @@
     const stopped = serverIsStopped(serverStatus);
     byId("health-repair").disabled = !stopped;
     byId("health-certificates").disabled = !stopped;
+  }
+  function renderCalibration(calibration, serverStatus) {
+    const stopped = serverIsStopped(serverStatus);
+    byId("calibration-import").disabled = !stopped || state.calibrationPending;
+    byId("calibration-delete").disabled = !stopped || state.calibrationPending;
+    byId("calibration-export").disabled = state.calibrationPending;
+    if (!state.calibrationPending) byId("calibration-status").textContent = calibration.message || "Calibration maintenance is ready.";
   }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
@@ -636,6 +644,55 @@
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 250);
     } catch (error) { statusNode.textContent = `Health command rejected: ${error.message}`; }
   }
+  async function importCalibration(file) {
+    if (!file || state.calibrationPending || !serverIsStopped(state.serverStatus)) return;
+    const statusNode = byId("calibration-status");
+    if (file.size < 1 || file.size > 4096) { statusNode.textContent = "Calibration JSON must be between 1 byte and 4 KB."; return; }
+    let content;
+    try {
+      content = JSON.parse(await file.text());
+      if (!content || typeof content !== "object" || Array.isArray(content)) throw new Error("expected a JSON object");
+    } catch (error) { statusNode.textContent = `Calibration file is invalid: ${error.message}`; return; }
+    state.calibrationPending = true;
+    statusNode.textContent = "Importing calibration...";
+    renderCalibration({}, state.serverStatus);
+    try {
+      await postCommand("/api/v1/calibration/import", { filename: file.name, content }, (snapshot) => serverIsStopped(snapshot.server?.status));
+      statusNode.textContent = "Calibration imported. WSL was restarted.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) { statusNode.textContent = `Calibration import rejected: ${error.message}`; }
+    finally { state.calibrationPending = false; byId("calibration-file").value = ""; }
+  }
+  async function exportCalibration() {
+    if (state.calibrationPending) return;
+    const statusNode = byId("calibration-status");
+    state.calibrationPending = true;
+    statusNode.textContent = "Preparing calibration download...";
+    renderCalibration({}, state.serverStatus);
+    try {
+      const exported = await getJson("/api/v1/calibration/export");
+      const blob = new Blob([JSON.stringify(exported.content, null, 4) + "\n"], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url; link.download = exported.filename || "telerobot_calibration.json";
+      document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+      statusNode.textContent = `Calibration exported as ${link.download}.`;
+    } catch (error) { statusNode.textContent = `Calibration export failed: ${error.message}`; }
+    finally { state.calibrationPending = false; }
+  }
+  async function deleteCalibration() {
+    if (state.calibrationPending || !serverIsStopped(state.serverStatus)) return;
+    if (!window.confirm("Delete the saved robot calibration? The next robot launch will require calibration again.")) return;
+    state.calibrationPending = true;
+    byId("calibration-status").textContent = "Deleting calibration...";
+    renderCalibration({}, state.serverStatus);
+    try {
+      await postCommand("/api/v1/calibration/delete", { confirmed: true }, (snapshot) => serverIsStopped(snapshot.server?.status));
+      byId("calibration-status").textContent = "Calibration deleted. The next robot launch will recalibrate.";
+      window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+    } catch (error) { byId("calibration-status").textContent = `Calibration deletion rejected: ${error.message}`; }
+    finally { state.calibrationPending = false; }
+  }
   async function establishFragmentSession() {
     const params = new URLSearchParams(location.hash.replace(/^#/, ""));
     const token = params.get("token");
@@ -694,6 +751,10 @@
   byId("health-refresh").addEventListener("click", () => runHealthAction("refresh"));
   byId("health-repair").addEventListener("click", () => runHealthAction("repair"));
   byId("health-certificates").addEventListener("click", () => runHealthAction("certificates"));
+  byId("calibration-import").addEventListener("click", () => byId("calibration-file").click());
+  byId("calibration-file").addEventListener("change", () => importCalibration(byId("calibration-file").files[0]));
+  byId("calibration-export").addEventListener("click", exportCalibration);
+  byId("calibration-delete").addEventListener("click", deleteCalibration);
   byId("copy-remote-link").addEventListener("click", copyRemoteLink);
   byId("restart-program").addEventListener("click", () => runLauncherAction("restart"));
   byId("exit-program").addEventListener("click", () => runLauncherAction("exit"));

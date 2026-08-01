@@ -376,6 +376,69 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             "succeeded",
         )
 
+    def test_web_calibration_import_and_delete_require_a_stopped_server(self):
+        content = {
+            name: {
+                "id": index,
+                "drive_mode": 0,
+                "homing_offset": 0,
+                "range_min": 100,
+                "range_max": 3900,
+            }
+            for index, name in enumerate(launcher_module.CALIBRATION_JOINT_ORDER, start=1)
+        }
+        app = self._app()
+        app._camera_server_running = Mock(return_value=False)
+        app._import_supervisor_calibration = Mock()
+        app._delete_supervisor_calibration = Mock()
+
+        app._execute_supervisor_command(
+            {
+                **self._command("calibration.import"),
+                "payload": {"filename": "single_arm_right.json", "content": content},
+            }
+        )
+        app._import_supervisor_calibration.assert_called_once_with(
+            "single_arm_right.json", content
+        )
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
+        app._execute_supervisor_command(self._command("calibration.delete"))
+        app._delete_supervisor_calibration.assert_called_once_with()
+
+        app._camera_server_running.return_value = True
+        app._execute_supervisor_command(
+            {
+                **self._command("calibration.import"),
+                "payload": {"filename": "single_arm_right.json", "content": content},
+            }
+        )
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+            "server_must_be_stopped",
+        )
+
+    def test_calibration_document_requires_exact_six_joint_structure(self):
+        valid = {
+            name: {
+                "id": index,
+                "drive_mode": 0,
+                "homing_offset": 0,
+                "range_min": 100,
+                "range_max": 3900,
+            }
+            for index, name in enumerate(launcher_module.CALIBRATION_JOINT_ORDER, start=1)
+        }
+        normalized = launcher_module.TelerobotLauncher._validate_calibration_document(valid)
+        self.assertEqual(normalized, valid)
+        invalid = dict(valid)
+        invalid["gripper"] = {**valid["gripper"], "id": True}
+        with self.assertRaises(ValueError):
+            launcher_module.TelerobotLauncher._validate_calibration_document(invalid)
+
     def test_web_dataset_selection_is_confined_to_project_library_and_validates(self):
         app = self._app()
         app._deep_validation_active = False

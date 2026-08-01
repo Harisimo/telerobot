@@ -44,6 +44,8 @@ class SupervisorCommandQueue:
             "policy.start",
             "policy.stop",
             "policy.pose",
+            "calibration.import",
+            "calibration.delete",
             "health.refresh",
             "health.repair",
             "health.certificates",

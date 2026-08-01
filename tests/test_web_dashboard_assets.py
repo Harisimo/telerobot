@@ -122,6 +122,23 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("renderTeleop", script)
         self.assertIn("window.confirm", script)
 
+    def test_dashboard_exposes_browser_calibration_maintenance(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for element_id in (
+            "calibration-file",
+            "calibration-import",
+            "calibration-export",
+            "calibration-delete",
+            "calibration-status",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("/api/v1/calibration/import", script)
+        self.assertIn("/api/v1/calibration/export", script)
+        self.assertIn("/api/v1/calibration/delete", script)
+        self.assertIn("new Blob", script)
+        self.assertIn("file.text()", script)
+
     def test_dashboard_exposes_recording_setup_and_dataset_validation_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")

@@ -125,6 +125,7 @@ class SupervisorAPIServer:
         command_token: str | None = None,
         command_dispatch: Callable[[str, dict], Mapping] | None = None,
         camera_preview_provider: Callable[[str], bytes | None] | None = None,
+        calibration_export_provider: Callable[[], Mapping | None] | None = None,
         clock: Callable[[], datetime] | None = None,
         asset_dir: str | Path | None = None,
         secure_cookie: bool = False,
@@ -143,6 +144,7 @@ class SupervisorAPIServer:
         self._command_token = command_token
         self._command_dispatch = command_dispatch
         self._camera_preview_provider = camera_preview_provider
+        self._calibration_export_provider = calibration_export_provider
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._asset_dir = (
             Path(asset_dir)
@@ -243,6 +245,22 @@ class SupervisorAPIServer:
                         self._json_error(404, "remote_unavailable", "Remote access is unavailable")
                     else:
                         self._json(200, {"url": f"{api._public_base_url}/#token={api._command_token}"})
+                elif parsed.path == "/api/v1/calibration/export":
+                    self._require_no_query(parsed.query)
+                    self._authenticate()
+                    exported = (
+                        api._calibration_export_provider()
+                        if api._calibration_export_provider is not None
+                        else None
+                    )
+                    if exported is None:
+                        self._json_error(
+                            404,
+                            "calibration_unavailable",
+                            "No calibration file is available",
+                        )
+                    else:
+                        self._json(200, dict(exported))
                 elif re.fullmatch(
                     r"/api/v1/cameras/previews/[0-9a-f]{16}\.jpg",
                     parsed.path,
@@ -296,6 +314,8 @@ class SupervisorAPIServer:
                         "/api/v1/policy/start": "policy.start",
                         "/api/v1/policy/stop": "policy.stop",
                         "/api/v1/policy/pose": "policy.pose",
+                        "/api/v1/calibration/import": "calibration.import",
+                        "/api/v1/calibration/delete": "calibration.delete",
                         "/api/v1/health/refresh": "health.refresh",
                         "/api/v1/health/repair": "health.repair",
                         "/api/v1/health/certificates": "health.certificates",
@@ -692,6 +712,23 @@ class SupervisorAPIServer:
                 raise _RequestError(
                     "invalid_payload",
                     "Robot movement notice must be explicitly acknowledged",
+                )
+        elif action == "calibration.import":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"filename", "content"}
+                or not isinstance(payload["filename"], str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.json", payload["filename"])
+                is None
+                or not isinstance(payload["content"], dict)
+                or len(json.dumps(payload["content"], separators=(",", ":"))) > 4096
+            ):
+                raise _RequestError("invalid_payload", "Calibration file is invalid")
+        elif action == "calibration.delete":
+            if payload != {"confirmed": True}:
+                raise _RequestError(
+                    "invalid_payload",
+                    "Calibration deletion must be explicitly confirmed",
                 )
         elif action in {
             "training.stop",

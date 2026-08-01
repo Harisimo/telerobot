@@ -484,6 +484,51 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(body["status"], "accepted")
         self.assertEqual(self.dispatched[-1][0], "policy.stop")
 
+    def test_calibration_export_and_maintenance_routes_are_authenticated_and_strict(self):
+        calibration = {
+            name: {
+                "id": index,
+                "drive_mode": 0,
+                "homing_offset": 0,
+                "range_min": 100,
+                "range_max": 3900,
+            }
+            for index, name in enumerate(
+                ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"),
+                start=1,
+            )
+        }
+        self.api._calibration_export_provider = lambda: {
+            "filename": "single_arm_right.json",
+            "content": calibration,
+        }
+        _response, exported = self.get("/api/v1/calibration/export")
+        self.assertEqual(exported["content"], calibration)
+        unauthenticated, body = self.error("/api/v1/calibration/export")
+        self.assertEqual(unauthenticated.code, 401)
+        self.assertEqual(body["error"]["code"], "unauthorized")
+
+        response, _body = self.post(
+            "/api/v1/calibration/import",
+            self.envelope(payload={"filename": "single_arm_right.json", "content": calibration}),
+        )
+        self.assertEqual(response.code, 202)
+        self.assertEqual(self.dispatched[-1][0], "calibration.import")
+        response, body = self.post(
+            "/api/v1/calibration/delete",
+            self.envelope(payload={"confirmed": True}),
+        )
+        self.assertEqual(response.code, 202)
+        self.assertEqual(self.dispatched[-1][0], "calibration.delete")
+
+        for path, payload in (
+            ("/api/v1/calibration/import", {"filename": "../bad.json", "content": calibration}),
+            ("/api/v1/calibration/delete", {"confirmed": False}),
+        ):
+            response, body = self.post(path, self.envelope(payload=payload))
+            self.assertEqual(response.code, 400)
+            self.assertEqual(body["error"]["code"], "invalid_payload")
+
     def test_command_cookie_authentication_works_without_exposing_header_token(self):
         envelope = self.envelope()
         request = Request(

@@ -128,6 +128,21 @@ GRIPPER_JOINT_ORDER = (
     "wrist_roll.pos",
     "gripper.pos",
 )
+CALIBRATION_JOINT_ORDER = (
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+)
+CALIBRATION_FIELDS = {
+    "id",
+    "drive_mode",
+    "homing_offset",
+    "range_min",
+    "range_max",
+}
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_JPEG_QUALITY = 50
 WINDOWS_CAMERA_CAPTURE_FPS = 60
@@ -180,6 +195,10 @@ class TelerobotLauncher(ctk.CTk):
         self.camera_bridge_tokens = {}
         self.camera_bridge_ports = {}
         self.health_rows = {}
+        self._supervisor_calibration_state = {
+            "status": "idle",
+            "message": "Calibration maintenance is ready.",
+        }
         self.show_health = False
         self._validate_thread = None
         self.btn_deep_validate = None
@@ -517,6 +536,7 @@ class TelerobotLauncher(ctk.CTk):
                 command_token=self._supervisor_command_token,
                 command_dispatch=self._dispatch_supervisor_command,
                 camera_preview_provider=self._read_supervisor_camera_preview,
+                calibration_export_provider=self._read_supervisor_calibration,
                 secure_cookie=True,
                 ssl_context=tls,
                 public_base_url=public_base_url,
@@ -569,6 +589,155 @@ class TelerobotLauncher(ctk.CTk):
         except OSError:
             return None
         return body if 0 < len(body) <= 5_000_000 else None
+
+    @staticmethod
+    def _validate_calibration_document(content):
+        if not isinstance(content, dict) or set(content) != set(
+            CALIBRATION_JOINT_ORDER
+        ):
+            raise ValueError("Calibration must contain the six SO-101 joints")
+        normalized = {}
+        for expected_id, joint in enumerate(CALIBRATION_JOINT_ORDER, start=1):
+            values = content.get(joint)
+            if not isinstance(values, dict) or set(values) != CALIBRATION_FIELDS:
+                raise ValueError(f"Calibration fields are invalid for {joint}")
+            if any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in values.values()
+            ):
+                raise ValueError(f"Calibration values must be integers for {joint}")
+            if values["id"] != expected_id or values["drive_mode"] not in {0, 1}:
+                raise ValueError(f"Calibration motor identity is invalid for {joint}")
+            if not 0 <= values["range_min"] < values["range_max"] <= 4095:
+                raise ValueError(f"Calibration range is invalid for {joint}")
+            if not -8192 <= values["homing_offset"] <= 8192:
+                raise ValueError(f"Calibration homing offset is invalid for {joint}")
+            normalized[joint] = {field: values[field] for field in CALIBRATION_FIELDS}
+        return normalized
+
+    def _read_supervisor_calibration(self):
+        calibration_root = (
+            f"{WSL_HOME}/.cache/huggingface/lerobot/calibration/robots/so_follower"
+        )
+        try:
+            found = subprocess.run(
+                [
+                    "wsl.exe",
+                    "--",
+                    "bash",
+                    "-lc",
+                    "find ~/.cache/huggingface/lerobot/calibration/robots/so_follower "
+                    "-maxdepth 1 -type f -name '*.json' -print -quit 2>/dev/null",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            path = (found.stdout or "").strip()
+            if (
+                found.returncode != 0
+                or not path.startswith(calibration_root + "/")
+                or re.fullmatch(r"/[A-Za-z0-9_./-]+\.json", path) is None
+            ):
+                return None
+            filename = path.rsplit("/", 1)[-1]
+            loaded = subprocess.run(
+                ["wsl.exe", "--", "cat", "--", path],
+                capture_output=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if loaded.returncode != 0 or not 1 <= len(loaded.stdout) <= 4096:
+                return None
+            content = json.loads(loaded.stdout.decode("utf-8"))
+            return {
+                "filename": filename,
+                "content": self._validate_calibration_document(content),
+            }
+        except Exception as exc:
+            self.log_to_terminal(
+                f"Calibration export failed: {type(exc).__name__}: {exc}\n"
+            )
+            return None
+
+    def _import_supervisor_calibration(self, filename, content):
+        normalized = self._validate_calibration_document(content)
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.json", filename) is None:
+            raise ValueError("Calibration filename is invalid")
+        temporary = RUNTIME_DIR / f"calibration_import_{uuid.uuid4().hex}.json"
+        temporary.write_text(
+            json.dumps(normalized, indent=4, allow_nan=False), encoding="utf-8"
+        )
+        source_wsl = self._to_wsl_path(str(temporary))
+        try:
+            command = (
+                "set -e; "
+                "mkdir -p ~/.cache/huggingface/lerobot/calibration/robots/so_follower; "
+                f"install -m 600 '{source_wsl}' "
+                f"~/.cache/huggingface/lerobot/calibration/robots/so_follower/'{filename}'; "
+                "echo CALIBRATION_IMPORTED"
+            )
+            completed = subprocess.run(
+                ["wsl.exe", "--", "bash", "-lc", command],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+            if completed.returncode != 0 or "CALIBRATION_IMPORTED" not in output:
+                raise RuntimeError(output or "WSL calibration import failed")
+            subprocess.run(
+                ["wsl.exe", "--shutdown"],
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self._supervisor_calibration_state = {
+                "status": "succeeded",
+                "message": f"Imported {filename}. WSL was restarted.",
+                "filename": filename,
+            }
+            self.log_to_terminal(
+                f"Calibration imported from Web UI: {filename}. WSL shut down.\n"
+            )
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _delete_supervisor_calibration(self):
+        completed = subprocess.run(
+            [
+                "wsl.exe",
+                "--",
+                "bash",
+                "-lc",
+                "set -e; rm -rf ~/.cache/huggingface/lerobot/calibration; "
+                "mkdir -p ~/.cache/huggingface/lerobot/calibration; "
+                "echo CALIBRATION_DELETED",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+        if completed.returncode != 0 or "CALIBRATION_DELETED" not in output:
+            raise RuntimeError(output or "WSL calibration deletion failed")
+        subprocess.run(
+            ["wsl.exe", "--shutdown"],
+            timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self._supervisor_calibration_state = {
+            "status": "succeeded",
+            "message": "Calibration deleted. The next robot launch will recalibrate.",
+        }
+        self.log_to_terminal(
+            "Calibration deleted from Web UI. The next launch will recalibrate.\n"
+        )
 
     def _stop_supervisor_camera_preview(self):
         process = getattr(self, "_supervisor_camera_preview_process", None)
@@ -1118,6 +1287,49 @@ class TelerobotLauncher(ctk.CTk):
                             "status": "rejected",
                             "reason_code": "dataset_pose_not_started",
                         }
+            elif command_type == "calibration.import":
+                if self._camera_server_running() or self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                else:
+                    payload = command.get("payload", {})
+                    self._supervisor_calibration_state = {
+                        "status": "running",
+                        "message": "Importing calibration...",
+                    }
+                    try:
+                        self._import_supervisor_calibration(
+                            payload.get("filename", ""), payload.get("content")
+                        )
+                        result = {"status": "succeeded"}
+                    except Exception as exc:
+                        self._supervisor_calibration_state = {
+                            "status": "failed",
+                            "message": f"Import failed: {type(exc).__name__}: {exc}",
+                        }
+                        raise
+            elif command_type == "calibration.delete":
+                if self._camera_server_running() or self._shutdown_in_progress:
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "server_must_be_stopped",
+                    }
+                else:
+                    self._supervisor_calibration_state = {
+                        "status": "running",
+                        "message": "Deleting calibration...",
+                    }
+                    try:
+                        self._delete_supervisor_calibration()
+                        result = {"status": "succeeded"}
+                    except Exception as exc:
+                        self._supervisor_calibration_state = {
+                            "status": "failed",
+                            "message": f"Delete failed: {type(exc).__name__}: {exc}",
+                        }
+                        raise
             elif command_type == "health.refresh":
                 self.refresh_health_status()
                 result = {"status": "succeeded"}
@@ -1498,6 +1710,16 @@ class TelerobotLauncher(ctk.CTk):
                         label: widget.cget("text")
                         for label, widget in getattr(self, "health_rows", {}).items()
                     },
+                    "calibration": dict(
+                        getattr(
+                            self,
+                            "_supervisor_calibration_state",
+                            {
+                                "status": "idle",
+                                "message": "Calibration maintenance is ready.",
+                            },
+                        )
+                    ),
                     "camera_profile": {
                         "resolution": desired_resolution,
                         "fps": desired_fps,

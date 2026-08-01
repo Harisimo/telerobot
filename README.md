@@ -226,11 +226,12 @@ authenticated session in a secure, HTTP-only cookie. Because TeLeRobot uses a
 self-signed local certificate, each new device may require accepting its
 browser's certificate warning once.
 
-Calibration import/export/deletion remains available through
-`Run_Desktop_UI.bat`, because those maintenance actions use Windows-local file
-selection. Normal teleoperation, recording, datasets, validation, training,
+Calibration JSON import, export, and deletion are available under **Show
+Calibration Settings** in the browser. Stop the robot server before importing
+or deleting calibration; export is read-only and remains available while it is
+running. Normal teleoperation, recording, datasets, validation, training,
 checkpoints, camera roles/settings, health checks, repair, dataset-derived pose
-movement, and autonomous policy start/stop are available in the browser.
+movement, and autonomous policy start/stop are also available in the browser.
 Robot-motion actions show an explicit workspace-clearance confirmation and
 then reuse the same launcher-owned backend, interlocks, and stop paths as the
 desktop UI.

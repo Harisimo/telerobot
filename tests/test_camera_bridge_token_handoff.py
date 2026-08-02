@@ -119,6 +119,152 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
         )
         self.assertIn((camera_bridge.cv2.CAP_PROP_FPS, 60), capture.settings)
 
+    def test_fourcc_formatting_keeps_logs_printable(self):
+        self.assertEqual(
+            camera_bridge.format_fourcc(
+                camera_bridge.cv2.VideoWriter_fourcc(*"MJPG")
+            ),
+            "MJPG",
+        )
+        self.assertEqual(camera_bridge.format_fourcc(0x16), "0x00000016")
+
+    def test_open_resets_throughput_measurement_after_warmup(self):
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
+        state.capture_fps = 22.3
+        state._capture_window_count = 17
+        capture = object()
+
+        with patch.object(
+            state, "_try_open_with_backend", return_value=capture
+        ), patch.object(camera_bridge.time, "perf_counter", return_value=123.5):
+            self.assertIs(state._open_camera(), capture)
+
+        self.assertEqual(state.capture_fps, 0.0)
+        self.assertEqual(state._capture_window_count, 0)
+        self.assertEqual(state._capture_window_start, 123.5)
+        self.assertEqual(state._published_measurement_started_at, 123.5)
+
+    def test_health_reports_sustained_jpeg_delivery_rate_not_negotiated_fps(self):
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
+        with state.lock:
+            state.latest_ok = True
+            state.frame_count = 31
+            state._capture_window_start = 100.0
+            state._published_measurement_started_at = 100.0
+            state._published_frame_times.extend(100.0 + step / 30 for step in range(31))
+            state._last_published_frame_at = 101.0
+
+        with patch.object(camera_bridge.time, "perf_counter", return_value=101.0):
+            health = state.health_snapshot()
+
+        self.assertTrue(health["ok"])
+        self.assertTrue(health["capture_measurement_ready"])
+        self.assertAlmostEqual(health["capture_fps"], 30.0)
+
+    def test_health_accepts_repeated_fresh_delivery_before_full_rate_window(self):
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
+        with state.lock:
+            state.latest_ok = True
+            state.frame_count = 4
+            state._capture_window_start = 100.0
+            state._published_measurement_started_at = 100.0
+            state._published_frame_times.extend((100.0, 100.05, 100.10, 100.15))
+            state._last_published_frame_at = 100.15
+
+        with patch.object(camera_bridge.time, "perf_counter", return_value=100.16):
+            health = state.health_snapshot()
+
+        self.assertTrue(health["ok"])
+        self.assertTrue(health["stream_active"])
+        self.assertFalse(health["capture_measurement_ready"])
+        self.assertEqual(health["capture_fps"], 0.0)
+
+    def test_bridge_encodes_every_fresh_frame_after_30fps_negotiation(self):
+        """A second deadline must not drop fresh frames due to phase jitter."""
+
+        class Frame:
+            shape = (480, 640, 3)
+
+        class FakeCapture:
+            def __init__(self):
+                self.reads = 0
+
+            def read(self):
+                self.reads += 1
+                if self.reads > 6:
+                    state.running = False
+                    return False, None
+                return True, Frame()
+
+            def release(self):
+                return None
+
+        class FakeBuffer:
+            def tobytes(self):
+                return b"jpeg"
+
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
+        capture = FakeCapture()
+        with (
+            patch.object(state, "_open_camera", return_value=capture),
+            patch.object(camera_bridge.cv2, "imencode", return_value=(True, FakeBuffer())) as encode,
+            patch.object(camera_bridge.time, "sleep"),
+        ):
+            state._loop()
+
+        self.assertEqual(encode.call_count, 6)
+
+    def test_health_measurement_survives_raw_estimator_window_rollover(self):
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
+        with state.lock:
+            state.latest_ok = True
+            state.frame_count = 31
+            # The raw-capture estimator rolls each second. It may have reset
+            # 0.2s ago, while published delivery has been stable for 1s.
+            state._capture_window_start = 100.8
+            state._published_measurement_started_at = 100.0
+            state._published_frame_times.extend(100.0 + step / 30 for step in range(31))
+            state._last_published_frame_at = 101.0
+
+        with patch.object(camera_bridge.time, "perf_counter", return_value=101.0):
+            health = state.health_snapshot()
+
+        self.assertTrue(health["capture_measurement_ready"])
+        self.assertAlmostEqual(health["capture_measurement_seconds"], 1.0)
+        self.assertAlmostEqual(health["capture_fps"], 30.0)
+
+    def test_health_rejects_a_stale_warmup_burst(self):
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
+        with state.lock:
+            state.latest_ok = True
+            state.frame_count = 30
+            state._capture_window_start = 100.0
+            state._published_measurement_started_at = 100.0
+            state._published_frame_times.extend(100.0 + step / 30 for step in range(30))
+            state._last_published_frame_at = 100.0 + 29 / 30
+
+        with patch.object(camera_bridge.time, "perf_counter", return_value=102.0):
+            health = state.health_snapshot()
+
+        self.assertFalse(health["ok"])
+        self.assertFalse(health["capture_measurement_ready"])
+        self.assertEqual(health["capture_fps"], 0.0)
+        self.assertGreater(health["last_frame_age_seconds"], 1.0)
+
+    def test_auto_backend_never_selects_directshow(self):
+        state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="auto")
+
+        with patch.object(state, "_try_open_with_backend", return_value=None) as attempt:
+            self.assertIsNone(state._open_camera())
+
+        self.assertEqual(
+            [call.args for call in attempt.call_args_list],
+            [
+                ("MSMF", camera_bridge.cv2.CAP_MSMF),
+                ("ANY", camera_bridge.cv2.CAP_ANY),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

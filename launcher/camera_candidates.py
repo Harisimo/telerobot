@@ -3,6 +3,13 @@ import re
 
 def camera_role_key(camera):
     """Return the stable persisted-role key for a Windows camera candidate."""
+    windows_index = camera.get("windows_index")
+    if (
+        isinstance(windows_index, int)
+        and not isinstance(windows_index, bool)
+        and windows_index >= 0
+    ):
+        return f"windows-index:{windows_index}"
     return "|".join(
         [
             str(camera.get("vidpid", "")).strip().lower(),

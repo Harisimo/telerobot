@@ -409,7 +409,7 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Step "Checking Windows Camera Bridge dependency"
 
-cmd /c "$PythonCmd -c \"import cv2; print('opencv-python/cv2 OK')\""
+cmd /c "$PythonCmd -c `"import cv2`""
 
 if ($LASTEXITCODE -eq 0) {
     Write-Ok "opencv-python is available for Windows Camera Bridge"
@@ -558,27 +558,33 @@ $desktopBatPath = Join-Path $ProjectRootWin "Run_Desktop_UI.bat"
 @'
 @echo off
 cd /d "%~dp0"
+
 where pyw >nul 2>nul
 if %errorlevel%==0 (
     start "" pyw -3 "%~dp0launcher\launcher.py"
     exit /b
 )
+
 where pythonw >nul 2>nul
 if %errorlevel%==0 (
     start "" pythonw "%~dp0launcher\launcher.py"
     exit /b
 )
+
 where py >nul 2>nul
 if %errorlevel%==0 (
     start "" py -3 "%~dp0launcher\launcher.py"
     exit /b
 )
+
 where python >nul 2>nul
 if %errorlevel%==0 (
     start "" python "%~dp0launcher\launcher.py"
     exit /b
 )
+
 echo Python launcher not found.
+echo Install Python 3.11+ and make sure it is available from PATH.
 pause
 exit /b 1
 '@ | Set-Content -Encoding ASCII $desktopBatPath

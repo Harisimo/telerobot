@@ -20,6 +20,21 @@ ALWAYS_HIDDEN_KEYWORDS = [
 ]
 
 
+# The backend emits this line frequently while teleoperation is running.  It
+# contains the current camera estimate and loop throughput, so it is a status
+# display rather than historical output.  Keep the recognizer deliberately
+# narrow: ordinary log lines mentioning FPS must remain in the log history.
+_LIVE_TELEMETRY_LINE = re.compile(
+    r"^(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*",
+    re.IGNORECASE,
+)
+
+
+def is_live_telemetry_line(clean_text):
+    """Return whether *clean_text* is the replaceable teleop status line."""
+    return bool(_LIVE_TELEMETRY_LINE.match(clean_text))
+
+
 NORMAL_MODE_HIDDEN_KEYWORDS = [
     # Routine handoff/recording implementation details.
     "Released Camera BUSID",

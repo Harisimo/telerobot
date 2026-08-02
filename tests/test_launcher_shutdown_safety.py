@@ -1,6 +1,7 @@
 import sys
 import io
 import subprocess
+import tempfile
 import threading
 import types
 import unittest
@@ -31,6 +32,18 @@ class ImmediateThread:
 
     def start(self):
         self.target(*self.args)
+
+
+class CapturedThread:
+    instances = []
+
+    def __init__(self, target, args=(), **_kwargs):
+        self.target = target
+        self.args = args
+        self.__class__.instances.append(self)
+
+    def start(self):
+        return None
 
 
 class Result:
@@ -71,6 +84,76 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app.stop_camera_bridge = stage("bridge")
         app.server_process.kill = stage("kill")
         return app, calls
+
+    def test_existing_instance_exits_before_constructing_launcher(self):
+        launcher_module._launcher_instance_guard = None
+        with (
+            patch.object(launcher_module, "acquire_launcher_instance", return_value=None),
+            patch.object(launcher_module, "_show_existing_launcher_message") as show,
+            patch.object(launcher_module, "TelerobotLauncher") as launcher_class,
+        ):
+            result = launcher_module.run_launcher([])
+
+        self.assertEqual(result, 2)
+        show.assert_called_once_with()
+        launcher_class.assert_not_called()
+
+    def test_successful_dashboard_handoff_does_not_open_a_second_browser_tab(self):
+        token = "a" * 43
+        app = Mock()
+        guard = Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime_dir = Path(temporary)
+            from restart_handoff import create_restart_handoff
+
+            handoff_id = create_restart_handoff(runtime_dir, token)
+            launcher_module._launcher_instance_guard = None
+            with (
+                patch.object(launcher_module, "RUNTIME_DIR", runtime_dir),
+                patch.object(
+                    launcher_module,
+                    "acquire_launcher_instance",
+                    return_value=guard,
+                ),
+                patch.object(
+                    launcher_module, "TelerobotLauncher", return_value=app
+                ) as launcher_class,
+            ):
+                result = launcher_module.run_launcher(
+                    ["--browser-only", f"--dashboard-handoff={handoff_id}"]
+                )
+
+        self.assertEqual(result, 0)
+        launcher_class.assert_called_once_with(
+            browser_only=True, supervisor_command_token=token
+        )
+        app.withdraw.assert_called_once_with()
+        app.after.assert_not_called()
+        app.mainloop.assert_called_once_with()
+        guard.close.assert_called_once_with()
+
+    def test_regular_browser_only_launch_still_opens_the_dashboard(self):
+        app = Mock()
+        guard = Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            launcher_module._launcher_instance_guard = None
+            with (
+                patch.object(launcher_module, "RUNTIME_DIR", Path(temporary)),
+                patch.object(
+                    launcher_module,
+                    "acquire_launcher_instance",
+                    return_value=guard,
+                ),
+                patch.object(
+                    launcher_module, "TelerobotLauncher", return_value=app
+                ),
+            ):
+                result = launcher_module.run_launcher(["--browser-only"])
+
+        self.assertEqual(result, 0)
+        app.withdraw.assert_called_once_with()
+        app.after.assert_called_once_with(300, app.open_web_dashboard)
+        app.mainloop.assert_called_once_with()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows process-tree behavior")
     def test_output_deadline_terminates_tree_and_unregisters_process(self):
@@ -134,6 +217,231 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app.start_camera_bridges.assert_called_once_with(
             [("overhead", 0), ("right_wrist", 2)]
         )
+
+    def test_browser_bridge_uses_explicit_index_without_releasing_usb_buses(self):
+        app, _calls = self._launcher()
+        app._browser_only = True
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.camera_bridge_var = Mock()
+        app.camera_bridge_var.get.return_value = True
+        app.camera_roles_prompted_before_attach = True
+        app.pending_camera_roles = [
+            {"role": "overhead", "windows_index": 4},
+            {"role": "right_wrist", "windows_index": 1},
+        ]
+        app.release_camera_buses_to_windows = Mock()
+        app.start_camera_bridges = Mock(
+            return_value={
+                "overhead": "http://127.0.0.1:8766/video.mjpg?token=one",
+                "right_wrist": "http://127.0.0.1:8767/video.mjpg?token=two",
+            }
+        )
+
+        ready = app.setup_physical_cameras("unrelated usbipd output")
+
+        self.assertTrue(ready)
+        app.release_camera_buses_to_windows.assert_not_called()
+        app.start_camera_bridges.assert_called_once_with(
+            [("overhead", 4), ("right_wrist", 1)]
+        )
+
+    def test_bridge_mode_keeps_healthy_camera_when_another_bridge_fails(self):
+        app, calls = self._launcher()
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.camera_bridge_var = Mock()
+        app.camera_bridge_var.get.return_value = True
+        app.camera_roles_prompted_before_attach = True
+        app.pending_camera_roles = [
+            {"busid": "1-2", "role": "overhead"},
+            {"busid": "5-6", "role": "right_wrist"},
+        ]
+        app.release_camera_buses_to_windows = Mock(return_value=True)
+        app.start_camera_bridges = Mock(
+            return_value={
+                "overhead": "http://127.0.0.1:8766/video.mjpg?token=one",
+            }
+        )
+        app.abort_launch = Mock()
+
+        ready = app.setup_physical_cameras("unused usbipd output")
+
+        self.assertTrue(ready)
+        self.assertNotIn("bridge", calls)
+        app.abort_launch.assert_not_called()
+        self.assertEqual(
+            [camera["name"] for camera in app.detected_cameras], ["overhead"]
+        )
+        message = "".join(call.args[0] for call in app.log_to_terminal.call_args_list)
+        self.assertIn("skipped failed roles: right_wrist", message)
+        self.assertIn("Continuing with ready roles: overhead", message)
+
+    def test_bridge_launch_uses_msmf_without_directshow_fallback(self):
+        app, _calls = self._launcher()
+        app.stop_camera_bridge = Mock()
+        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
+        with tempfile.TemporaryDirectory() as parent:
+            app.runtime_dir = Path(parent)
+            with patch.object(
+                launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+            ), patch.object(
+                launcher_module.subprocess,
+                "Popen",
+                side_effect=OSError("test bridge startup failure"),
+            ) as popen:
+                urls = app.start_camera_bridges([("workspace", 0)])
+
+        self.assertEqual(urls, {})
+        command = popen.call_args.args[0]
+        backend_index = command.index("--backend")
+        self.assertEqual(command[backend_index + 1], "msmf")
+        capture_fps_index = command.index("--capture-fps")
+        self.assertEqual(command[capture_fps_index + 1], "30")
+
+    def test_bridge_handoff_skips_settle_after_an_old_preview_release(self):
+        app, _calls = self._launcher()
+        app._supervisor_camera_preview_process = None
+        app._supervisor_camera_preview_released_at = 10.0
+
+        with patch.object(launcher_module.time, "monotonic", return_value=20.0), patch.object(
+            launcher_module.time, "sleep"
+        ) as sleep:
+            app._settle_windows_camera_preview_handoff()
+
+        sleep.assert_not_called()
+
+    def test_bridge_retries_once_when_health_never_receives_a_frame(self):
+        app, _calls = self._launcher()
+        app.stop_camera_bridge = Mock()
+        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
+        app.camera_bridge_processes = {}
+        app.camera_bridge_tokens = {}
+        app.camera_bridge_ports = {}
+        first = Mock()
+        first.poll.return_value = None
+        second = Mock()
+        second.poll.return_value = None
+        no_frame = Mock()
+        no_frame.read.return_value = (
+            b'{"ok": false, "frames": 0, "error": "Opening Windows camera index 0 (attempt 1)", '
+            b'"backend": "MSMF", "width": 640, "height": 480, "fps_target": 30, '
+            b'"capture_fps_target": 60}'
+        )
+        ready = Mock()
+        ready.read.return_value = (
+            b'{"ok": true, "frames": 31, "capture_fps": 30.0, "backend": "MSMF", '
+            b'"width": 640, "height": 480, "fps_target": 30, "capture_fps_target": 60}'
+        )
+        first_response = Mock()
+        first_response.__enter__ = Mock(return_value=no_frame)
+        first_response.__exit__ = Mock(return_value=False)
+        second_response = Mock()
+        second_response.__enter__ = Mock(return_value=ready)
+        second_response.__exit__ = Mock(return_value=False)
+
+        with tempfile.TemporaryDirectory() as parent, patch.object(
+            launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+        ), patch.object(
+            launcher_module.subprocess, "Popen", side_effect=[first, second]
+        ) as popen, patch(
+            "urllib.request.urlopen", side_effect=[first_response, second_response]
+        ), patch.object(
+            launcher_module.time,
+            "time",
+            side_effect=[0.0, 0.0, 11.0, 20.0, 20.0],
+        ), patch.object(launcher_module.time, "sleep"):
+            app.runtime_dir = Path(parent)
+            urls = app.start_camera_bridges([("workspace", 0)])
+
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(set(urls), {"workspace"})
+        first.terminate.assert_called_once()
+        self.assertIn("retrying once", "".join(call.args[0] for call in app.log_to_terminal.call_args_list))
+
+    def test_bridge_starts_when_repeated_fresh_frames_precede_rate_measurement(self):
+        app, _calls = self._launcher()
+        app.stop_camera_bridge = Mock()
+        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
+        app.camera_bridge_processes = {}
+        app.camera_bridge_tokens = {}
+        app.camera_bridge_ports = {}
+        first = Mock()
+        first.poll.return_value = None
+        second = Mock()
+        second.poll.return_value = None
+        unverified = Mock()
+        unverified.read.return_value = (
+            b'{"ok": true, "frames": 4, "capture_fps": 0.0, '
+            b'"capture_measurement_ready": false, "last_frame_age_seconds": 0.1, '
+            b'"stream_active": true, '
+            b'"backend": "MSMF", "width": 640, "height": 480, "fps_target": 30, '
+            b'"capture_fps_target": 30}'
+        )
+        ready = Mock()
+        ready.read.return_value = (
+            b'{"ok": true, "frames": 31, "capture_fps": 30.0, '
+            b'"capture_measurement_ready": true, "last_frame_age_seconds": 0.02, '
+            b'"backend": "MSMF", "width": 640, "height": 480, "fps_target": 30, '
+            b'"capture_fps_target": 60}'
+        )
+        first_response = Mock()
+        first_response.__enter__ = Mock(return_value=unverified)
+        first_response.__exit__ = Mock(return_value=False)
+        second_response = Mock()
+        second_response.__enter__ = Mock(return_value=ready)
+        second_response.__exit__ = Mock(return_value=False)
+
+        with tempfile.TemporaryDirectory() as parent, patch.object(
+            launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+        ), patch.object(
+            launcher_module.subprocess, "Popen", side_effect=[first, second]
+        ) as popen, patch(
+            "urllib.request.urlopen", side_effect=[first_response, second_response]
+        ), patch.object(
+            launcher_module.time,
+            "time",
+            side_effect=[0.0, 0.0, 11.0, 20.0, 20.0],
+        ), patch.object(launcher_module.time, "sleep"):
+            app.runtime_dir = Path(parent)
+            urls = app.start_camera_bridges([("workspace", 0)])
+
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(set(urls), {"workspace"})
+        first.terminate.assert_not_called()
+
+    def test_stale_browser_camera_scan_worker_cannot_publish_over_newer_scan(self):
+        app, _calls = self._launcher()
+        app._supervisor_camera_preview_process = None
+        app._supervisor_camera_candidates = [{"key": "newer-scan"}]
+        app._supervisor_camera_scan_status = "running"
+        app._selected_camera_profile = Mock(return_value=(640, 480, 30))
+        app.after = lambda _delay, callback: callback()
+        CapturedThread.instances = []
+        stale_process = Mock()
+        stale_process.wait.return_value = None
+
+        with tempfile.TemporaryDirectory() as parent, patch.object(
+            launcher_module, "RUNTIME_DIR", Path(parent)
+        ), patch.object(
+            launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+        ), patch.object(
+            launcher_module.subprocess, "Popen", return_value=stale_process
+        ), patch.object(
+            launcher_module.threading, "Thread", CapturedThread
+        ):
+            app._start_supervisor_windows_camera_scan()
+            self.assertIs(app._supervisor_camera_preview_process, stale_process)
+
+            # Simulate a newer scan replacing this process before its worker
+            # gets back onto the Tk thread.
+            newer_process = object()
+            app._supervisor_camera_preview_process = newer_process
+            CapturedThread.instances[0].target(*CapturedThread.instances[0].args)
+
+        self.assertIs(app._supervisor_camera_preview_process, newer_process)
+        self.assertEqual(app._supervisor_camera_candidates, [{"key": "newer-scan"}])
+        self.assertEqual(app._supervisor_camera_scan_status, "running")
 
     def test_output_collection_drains_both_streams(self):
         app, _calls = self._launcher()

@@ -27,6 +27,11 @@ try:
 except ImportError:  # Support direct imports with launcher/ on sys.path.
     from supervisor_state import SupervisorStateStore
 
+try:
+    from .log_filters import is_live_telemetry_line
+except ImportError:  # Support direct imports with launcher/ on sys.path.
+    from log_filters import is_live_telemetry_line
+
 
 DEFAULT_LOG_LIMIT = 100
 MAX_LOG_LIMIT = 200
@@ -77,6 +82,19 @@ class FilteredLogBuffer:
             raise TypeError("Log filter must return a string or None")
         filtered = filtered[: self._max_line_length]
         with self._lock:
+            # Loop/camera throughput is a live status, not a growing history.
+            # Remove an earlier sample even if normal logs arrived after it,
+            # then append the current one with a new cursor so connected
+            # clients reliably receive the update.
+            if is_live_telemetry_line(filtered):
+                self._entries = deque(
+                    (
+                        entry
+                        for entry in self._entries
+                        if not is_live_telemetry_line(entry[1])
+                    ),
+                    maxlen=self._capacity,
+                )
             self._cursor += 1
             self._entries.append((self._cursor, filtered))
             return self._cursor
@@ -108,7 +126,9 @@ class FilteredLogBuffer:
 
 class _LoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # A second supervisor must never be allowed to share or replace the
+    # management port while the owning process is still alive.
+    allow_reuse_address = False
 
 
 class SupervisorAPIServer:
@@ -300,6 +320,7 @@ class SupervisorAPIServer:
                         "/api/v1/cameras/profile/restart": "camera.profile.restart",
                         "/api/v1/cameras/scan": "camera.scan",
                         "/api/v1/cameras/roles": "camera.roles",
+                        "/api/v1/cameras/assignment/cancel": "camera.assignment.cancel",
                         "/api/v1/launcher/toggles": "launcher.toggles",
                         "/api/v1/teleop/settings": "teleop.settings",
                         "/api/v1/recording/config": "recording.config",
@@ -582,6 +603,16 @@ class SupervisorAPIServer:
         elif action == "camera.scan":
             if payload != {}:
                 raise _RequestError("invalid_payload", "Camera scan payload must be empty")
+        elif action == "camera.assignment.cancel":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"launch_id"}
+                or not isinstance(payload["launch_id"], str)
+                or re.fullmatch(r"[0-9a-f]{32}", payload["launch_id"]) is None
+            ):
+                raise _RequestError(
+                    "invalid_payload", "Camera assignment cancel requires its launch id"
+                )
         elif action == "camera.roles":
             assignments = payload.get("assignments") if isinstance(payload, dict) else None
             valid_roles = {
@@ -594,7 +625,15 @@ class SupervisorAPIServer:
             }
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"assignments"}
+                or set(payload) not in ({"assignments"}, {"assignments", "launch_id"})
+                or (
+                    "launch_id" in payload
+                    and (
+                        not isinstance(payload["launch_id"], str)
+                        or re.fullmatch(r"[0-9a-f]{32}", payload["launch_id"])
+                        is None
+                    )
+                )
                 or not isinstance(assignments, list)
                 or not 1 <= len(assignments) <= 8
                 or any(

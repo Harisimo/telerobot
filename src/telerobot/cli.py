@@ -263,8 +263,16 @@ def update_recording_camera_cadence(
     camera_stats: dict,
     camera_readers: dict,
     sampled_frame_ids: dict | None = None,
+    *,
+    recorded_at: float | None = None,
 ) -> None:
-    """Track whether each recorded camera sample came from a fresh source frame."""
+    """Track the actual frames successfully handed to ``dataset.add_frame``.
+
+    This deliberately runs *after* ``record_step``.  Its ``samples`` count is
+    therefore the number of camera values stored in the episode buffer, not a
+    camera property, a bridge target, or a display-rate estimate.
+    """
+    now = time.perf_counter() if recorded_at is None else float(recorded_at)
     for camera_name, reader in camera_readers.items():
         frame_id = (
             sampled_frame_ids.get(camera_name)
@@ -273,9 +281,17 @@ def update_recording_camera_cadence(
         )
         stat = camera_stats.setdefault(
             camera_name,
-            {"samples": 0, "fresh": 0, "repeated": 0, "last_frame_id": None},
+            {
+                "samples": 0,
+                "fresh": 0,
+                "repeated": 0,
+                "last_frame_id": None,
+                "first_recorded_at": now,
+                "last_recorded_at": now,
+            },
         )
         stat["samples"] += 1
+        stat["last_recorded_at"] = now
         if stat["last_frame_id"] is None or frame_id != stat["last_frame_id"]:
             stat["fresh"] += 1
         else:
@@ -285,6 +301,31 @@ def update_recording_camera_cadence(
         if source_fps > 0:
             stat["source_fps_sum"] = stat.get("source_fps_sum", 0.0) + source_fps
             stat["source_fps_samples"] = stat.get("source_fps_samples", 0) + 1
+        saved_fps, fresh_fps, fresh_pct, repeated_pct = recording_camera_metrics(stat)
+        stat["saved_fps"] = saved_fps
+        stat["fresh_fps"] = fresh_fps
+        stat["fresh_pct"] = fresh_pct
+        stat["repeated_pct"] = repeated_pct
+
+
+def recording_camera_metrics(stat: dict) -> tuple[float | None, float | None, float, float]:
+    """Return saved/fresh cadence plus fresh and repeat sample percentages.
+
+    Saved cadence is derived from timestamps surrounding successful
+    ``dataset.add_frame`` calls: it is not the requested 30 FPS.  A one-frame
+    sample has no measurable cadence yet, so that value is ``None``.
+    """
+    samples = int(stat.get("samples", 0))
+    fresh = int(stat.get("fresh", 0))
+    repeated = int(stat.get("repeated", 0))
+    elapsed = float(stat.get("last_recorded_at", 0.0)) - float(
+        stat.get("first_recorded_at", 0.0)
+    )
+    saved_fps = (samples - 1) / elapsed if samples >= 2 and elapsed > 0 else None
+    fresh_pct = 100.0 * fresh / samples if samples else 0.0
+    repeated_pct = 100.0 * repeated / samples if samples else 0.0
+    fresh_fps = saved_fps * fresh_pct / 100.0 if saved_fps is not None else None
+    return saved_fps, fresh_fps, fresh_pct, repeated_pct
 
 
 def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> str:
@@ -294,18 +335,19 @@ def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> st
         samples = int(stat.get("samples", 0))
         if samples <= 0:
             continue
-        fresh = int(stat.get("fresh", 0))
-        repeated = int(stat.get("repeated", 0))
-        fresh_fps = float(target_fps) * fresh / samples
-        repeated_pct = 100.0 * repeated / samples
+        saved_fps, fresh_fps, fresh_pct, repeated_pct = recording_camera_metrics(stat)
+        saved_note = (
+            f"saved {saved_fps:.1f} FPS" if saved_fps is not None else "saved cadence pending"
+        )
+        fresh_note = f", {fresh_fps:.1f} fresh FPS" if fresh_fps is not None else ""
         source_samples = int(stat.get("source_fps_samples", 0))
         source_note = ""
         if source_samples > 0:
             source_fps = float(stat.get("source_fps_sum", 0.0)) / source_samples
             source_note = f", source {source_fps:.1f} FPS"
         summaries.append(
-            f"{camera_name} {fresh_fps:.1f}/{float(target_fps):g} fresh FPS "
-            f"({repeated_pct:.1f}% repeated{source_note})"
+            f"{camera_name} {saved_note} "
+            f"({fresh_pct:.1f}% fresh{fresh_note}, {repeated_pct:.1f}% repeated{source_note})"
         )
     return "Camera cadence: " + ", ".join(summaries) if summaries else ""
 
@@ -403,8 +445,32 @@ class _NativeMjpegReader:
         self._min_frame_interval = 1.0 / max(1, expected_fps) if expected_fps else 0.0
         self._last_accept_time = 0.0
         self.frame_id = 0
+        # This is the rate of successfully decoded MJPEG images.  It is the
+        # only ingress rate that matters for the dataset: negotiated camera
+        # FPS and HTTP byte reads do not establish that WSL received an image.
+        self.reader_fps = 0.0
+        self._fps_window_start = time.perf_counter()
+        self._fps_window_count = 0
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
+
+    def _publish_decoded_frame(self, frame, accepted_at=None):
+        """Publish one decoded MJPEG frame and update its measured cadence."""
+        now = time.perf_counter() if accepted_at is None else float(accepted_at)
+        with self.lock:
+            self.latest_frame = frame
+            self.frame_id += 1
+            self._fps_window_count += 1
+            elapsed = now - self._fps_window_start
+            if elapsed >= 1.0:
+                instant_fps = self._fps_window_count / elapsed
+                self.reader_fps = (
+                    instant_fps
+                    if self.reader_fps <= 0
+                    else self.reader_fps * 0.8 + instant_fps * 0.2
+                )
+                self._fps_window_start = now
+                self._fps_window_count = 0
 
     def _loop(self):
         while self.running:
@@ -437,16 +503,14 @@ class _NativeMjpegReader:
                                 np.frombuffer(jpeg_data, np.uint8), cv2.IMREAD_COLOR
                             )
                             if frame is not None:
-                                now = time.time()
+                                now = time.perf_counter()
                                 if (
                                     now - self._last_accept_time
                                     < self._min_frame_interval
                                 ):
                                     continue
                                 self._last_accept_time = now
-                                with self.lock:
-                                    self.latest_frame = frame
-                                    self.frame_id += 1
+                                self._publish_decoded_frame(frame, accepted_at=now)
                 resp.close()
             except Exception:
                 pass
@@ -465,9 +529,27 @@ class _NativeMjpegReader:
                 return None, self.frame_id
             return self.latest_frame.copy(), self.frame_id
 
+    def read_latest_after(self, previous_frame_id):
+        """Copy a frame only when the MJPEG worker has decoded a newer one.
+
+        The teleop loop runs much faster than a 30 FPS camera.  Returning a
+        copy on every poll made two 640x480 streams contend with their own
+        decoder/GIL work hundreds of times per second, even though the image
+        had not changed.  Check the id while holding the same lock as the
+        frame so duplicate polls are essentially free.
+        """
+        with self.lock:
+            if self.latest_frame is None or self.frame_id == previous_frame_id:
+                return None, self.frame_id
+            return self.latest_frame.copy(), self.frame_id
+
     def get_frame_id(self):
         with self.lock:
             return self.frame_id
+
+    def get_reader_fps(self):
+        with self.lock:
+            return float(self.reader_fps or 0.0)
 
     def release(self):
         self.running = False
@@ -531,10 +613,7 @@ class LatestUrlCameraReader:
 
         if self.running and self.cap is not None:
             self._diagnose_opening(label="open")
-        self.thread = threading.Thread(target=self._loop, daemon=True)
-
         if self.running:
-            self.thread.start()
             if (
                 self._reader is not None
                 and is_url_camera_source(self.source)
@@ -544,6 +623,16 @@ class LatestUrlCameraReader:
                     target=self._bridge_health_loop, daemon=True
                 )
                 self._health_thread.start()
+                # ``_NativeMjpegReader`` already owns a worker that reads,
+                # decodes, and timestamps this URL.  Starting this class's
+                # second polling worker adds a redundant frame copy and makes
+                # its lagging polling estimate look like ingress.
+                self.thread = None
+            else:
+                self.thread = threading.Thread(target=self._loop, daemon=True)
+                self.thread.start()
+        else:
+            self.thread = None
 
     def _bridge_health_loop(self):
         import json
@@ -591,13 +680,13 @@ class LatestUrlCameraReader:
     def _loop(self):
         while self.running and not self.disabled:
             if getattr(self, "_reader", None) is not None:
-                frame = self._reader.read_latest()
+                frame, current_id = self._reader.read_latest_after(
+                    self._last_native_frame_id
+                )
                 if frame is not None:
-                    current_id = self._reader.get_frame_id()
-                    if current_id != self._last_native_frame_id:
-                        self._last_native_frame_id = current_id
-                        self._record_frame(frame)
-                        self.healthy = True
+                    self._last_native_frame_id = current_id
+                    self._record_frame(frame)
+                    self.healthy = True
                 if time.perf_counter() - self._last_frame_time >= 5.0:
                     self._check_health_and_recover()
                 time.sleep(0.005)
@@ -806,6 +895,17 @@ class LatestUrlCameraReader:
                 return None, self.frame_count
             return self.latest_frame.copy(), self.frame_count
 
+    def read_latest_after(self, previous_frame_id):
+        """Return a copy only if this reader has published a newer frame."""
+        if self.disabled:
+            return None, self.get_frame_id()
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.read_latest_after(previous_frame_id)
+        with self.lock:
+            if self.latest_frame is None or self.frame_count == previous_frame_id:
+                return None, self.frame_count
+            return self.latest_frame.copy(), self.frame_count
+
     def read_fresh_after(self, previous_frame_id, timeout_s=0.02):
         """Briefly wait for a frame newer than the last dataset sample."""
         deadline = time.perf_counter() + max(0.0, float(timeout_s))
@@ -824,6 +924,8 @@ class LatestUrlCameraReader:
             time.sleep(0.001)
 
     def get_reader_fps(self):
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.get_reader_fps()
         with self.lock:
             return float(self.reader_fps or 0.0)
 
@@ -943,6 +1045,11 @@ def main():
     # (after arm/camera setup) and will be visible to the server via the shared
     # reference, since get_observation reads camera_readers lazily at request time.
     url_camera_readers = {}
+    # Last source-frame forwarded to WebRTC for each manual reader.  The
+    # control loop is intentionally much faster than the camera; retain the
+    # latest frame in WebRTC instead of copying/converting the same image on
+    # every control iteration.
+    streamed_camera_frame_ids = {}
     inference_only = os.getenv("TELEROBOT_INFERENCE_ONLY", "0") == "1"
 
     camera_server = setup_webxr_server(
@@ -1687,11 +1794,17 @@ def main():
                     try:
                         if cam_name in url_camera_readers:
                             reader = url_camera_readers[cam_name]
-                            frame = reader.read_latest()
+                            frame, frame_id = reader.read_latest_after(
+                                streamed_camera_frame_ids.get(cam_name)
+                            )
                             if frame is not None:
+                                streamed_camera_frame_ids[cam_name] = frame_id
                                 update_camera_fps_estimate(
                                     camera_fps_stats, cam_name, frame
                                 )
+                                # This is the measured WSL ingress rate from
+                                # the bridge.  It is intentionally not capped
+                                # to the configured recording profile.
                                 camera_fps_stats.setdefault(cam_name, {})[
                                     "reader_fps"
                                 ] = reader.get_reader_fps()
@@ -1759,6 +1872,9 @@ def main():
                 t_camera,
                 camera_fps_stats,
                 manual_camera_names=manual_camera_names,
+                recording_camera_stats=(
+                    recording_camera_cadence if recording else None
+                ),
             )
 
             precise_sleep(max(1.0 / cfg.fps - (time.perf_counter() - t0), 0.0))

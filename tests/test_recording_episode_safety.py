@@ -1,8 +1,12 @@
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from telerobot.cli import (
     LatestUrlCameraReader,
+    _NativeMjpegReader,
     _close_episode_before_reset,
     _finalize_request_allowed,
     _move_controller_to_dataset_pose,
@@ -15,6 +19,7 @@ from telerobot.cli import (
 )
 from telerobot.controller.controller import SingleController
 from telerobot.dataset import discard_active_episode
+from telerobot.logger import maybe_log_loop_timing
 
 
 class FakeDataset:
@@ -80,15 +85,17 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         reader.get_source_capture_fps.return_value = 24.0
         stats = {}
 
-        for _ in range(4):
-            update_recording_camera_cadence(stats, {"right_wrist": reader})
+        for recorded_at in (10.0, 10.0 + 1 / 30, 10.0 + 2 / 30, 10.0 + 3 / 30):
+            update_recording_camera_cadence(
+                stats, {"right_wrist": reader}, recorded_at=recorded_at
+            )
 
         self.assertEqual(stats["right_wrist"]["fresh"], 3)
         self.assertEqual(stats["right_wrist"]["repeated"], 1)
         self.assertEqual(
             format_recording_camera_cadence(stats, 30),
-            "Camera cadence: right_wrist 22.5/30 fresh FPS "
-            "(25.0% repeated, source 24.0 FPS)",
+            "Camera cadence: right_wrist saved 30.0 FPS "
+            "(75.0% fresh, 22.5 fresh FPS, 25.0% repeated, source 24.0 FPS)",
         )
 
     def test_recording_cadence_uses_the_frame_id_actually_sampled(self):
@@ -106,6 +113,34 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(stats["right_wrist"]["last_frame_id"], 42)
         reader.get_frame_id.assert_not_called()
 
+    @patch("telerobot.logger.time.perf_counter", return_value=10.0)
+    def test_live_telemetry_labels_saved_and_uncapped_ingress_rates(self, _clock):
+        logger = Mock()
+        maybe_log_loop_timing(
+            logger,
+            100,
+            9.9,
+            None,
+            None,
+            9.95,
+            {"right_wrist": {"reader_fps": 44.5}},
+            recording_camera_stats={
+                "right_wrist": {
+                    "saved_fps": 28.6,
+                    "fresh_fps": 25.0,
+                    "fresh_pct": 87.4,
+                    "source_fps_sum": 29.7,
+                    "source_fps_samples": 1,
+                }
+            },
+        )
+
+        message = logger.info.call_args.args[0]
+        self.assertIn("saved 28.6fps", message)
+        self.assertIn("25.0 fresh fps", message)
+        self.assertIn("ingress 44.5fps", message)
+        self.assertIn("bridge 29.7fps", message)
+
     def test_recording_reader_waits_briefly_for_a_fresh_frame(self):
         reader = object.__new__(LatestUrlCameraReader)
         fresh_frame = object()
@@ -117,6 +152,62 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
 
         self.assertIs(frame, fresh_frame)
         self.assertEqual(frame_id, 8)
+
+    def test_native_mjpeg_reader_does_not_copy_a_duplicate_frame(self):
+        reader = object.__new__(_NativeMjpegReader)
+        reader.lock = threading.Lock()
+        reader.latest_frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        reader.frame_id = 7
+
+        duplicate, duplicate_id = reader.read_latest_after(7)
+        fresh, fresh_id = reader.read_latest_after(6)
+
+        self.assertIsNone(duplicate)
+        self.assertEqual(duplicate_id, 7)
+        self.assertEqual(fresh_id, 7)
+        self.assertIsNot(fresh, reader.latest_frame)
+        np.testing.assert_array_equal(fresh, reader.latest_frame)
+
+    def test_url_reader_delegates_fresh_frame_and_rate_to_native_decoder(self):
+        reader = object.__new__(LatestUrlCameraReader)
+        reader.disabled = False
+        reader._reader = Mock()
+        reader._reader.read_latest_after.return_value = ("frame", 9)
+        reader._reader.get_reader_fps.return_value = 29.7
+
+        self.assertEqual(reader.read_latest_after(8), ("frame", 9))
+        self.assertEqual(reader.get_reader_fps(), 29.7)
+        reader._reader.read_latest_after.assert_called_once_with(8)
+
+    def test_native_mjpeg_rate_counts_decoded_published_frames(self):
+        reader = object.__new__(_NativeMjpegReader)
+        reader.lock = threading.Lock()
+        reader.latest_frame = None
+        reader.frame_id = 0
+        reader.reader_fps = 0.0
+        reader._fps_window_start = 10.0
+        reader._fps_window_count = 0
+
+        reader._publish_decoded_frame("frame", accepted_at=11.0)
+
+        self.assertEqual(reader.frame_id, 1)
+        self.assertEqual(reader.get_reader_fps(), 1.0)
+
+    def test_url_reader_does_not_copy_a_duplicate_published_frame(self):
+        reader = object.__new__(LatestUrlCameraReader)
+        reader.disabled = False
+        reader._reader = None
+        reader.lock = threading.Lock()
+        reader.latest_frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        reader.frame_count = 11
+
+        duplicate, duplicate_id = reader.read_latest_after(11)
+        fresh, fresh_id = reader.read_latest_after(10)
+
+        self.assertIsNone(duplicate)
+        self.assertEqual(duplicate_id, 11)
+        self.assertEqual(fresh_id, 11)
+        self.assertIsNot(fresh, reader.latest_frame)
 
     def test_soft_reset_stops_when_one_joint_stalls(self):
         controller = object.__new__(SingleController)

@@ -52,6 +52,22 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("supervisor_instance_id", script)
         self.assertIn("snapshot.revision < state.revision", script)
 
+    def test_dashboard_log_rendering_avoids_rewrites_and_coalesces_live_telemetry(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        # Polling an unchanged API response must leave the <pre> alone, so a
+        # user can select and copy older output without the poll clearing it.
+        self.assertIn("function replaceLogText", script)
+        self.assertIn("if (currentText === nextText) return false", script)
+        self.assertIn("textNode.appendData", script)
+        self.assertIn("logSelectionOffsets", script)
+        self.assertIn("wasAtBottom", script)
+        # The rapidly updated loop/camera FPS line occupies one live slot;
+        # ordinary camera lifecycle lines remain part of the history.
+        self.assertIn("function isLiveTelemetry", script)
+        self.assertIn("telemetryKey", script)
+        self.assertIn("visibleLogText", script)
+        self.assertNotIn('byId(ai ? "ai-log-output" : "log-output").textContent = state[linesKey].join("\\n")', script)
+
     def test_exit_is_explicit_and_tab_close_is_non_destructive(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
@@ -80,6 +96,9 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertNotIn('state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)', script)
         self.assertIn('"LAUNCH SERVER"', script)
         self.assertIn('button.textContent = action === "start" ? "STARTING SERVER..."', script)
+        self.assertIn("const starting = serverStatus === \"starting\"", script)
+        self.assertIn("const stoppingOrLive = running || starting || stopping", script)
+        self.assertIn('button.dataset.action = stoppingOrLive ? "stop" : "start"', script)
 
     def test_control_center_has_only_launcher_owned_system_toggle_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
@@ -131,6 +150,51 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("renderCameraRoles", script)
         self.assertIn("renderTeleop", script)
         self.assertIn("window.confirm", script)
+
+    def test_dashboard_guides_an_automatic_camera_assignment_before_launch(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        for element_id in (
+            "camera-assignment-dialog",
+            "camera-assignment-role-list",
+            "camera-assignment-continue",
+            "camera-assignment-rescan",
+            "camera-assignment-cancel",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("cameraAssignmentWaiting", script)
+        self.assertIn("resume_pending", script)
+        self.assertIn("workflow_state", script)
+        self.assertIn("launch_id", script)
+        self.assertIn("/api/v1/cameras/assignment/cancel", script)
+
+    def test_camera_assignment_polling_preserves_active_role_controls(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        # Camera-role cards are reconciled by identity instead of being
+        # recreated on every dashboard snapshot, which keeps native selects
+        # open while the user is choosing a role.
+        self.assertIn("function createCameraRoleCard", script)
+        self.assertIn("function updateCameraRoleCard", script)
+        self.assertIn("const existing = new Map", script)
+        self.assertNotIn('list.replaceChildren();\n    for (const camera of assignment.candidates || [])', script)
+        self.assertIn("document.activeElement !== select", script)
+
+    def test_camera_assignment_continue_waits_for_supervisor_transition(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("cameraAssignmentSubmitting", script)
+        self.assertIn("if (fromDialog) state.cameraAssignmentSubmitting = true", script)
+        self.assertIn("Waiting for the server launch to continue", script)
+        # Closing remains in the snapshot-driven dialog renderer, after the
+        # supervisor reports that it is no longer awaiting role assignment.
+        self.assertIn("state.cameraAssignmentDialogActive && !waiting", script)
+        self.assertNotIn("state.cameraAssignmentDialogActive = false;\n        const dialog = byId(\"camera-assignment-dialog\")", script)
+
+    def test_camera_assignment_ignores_late_scanning_snapshots_after_resume(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("cameraAssignmentOpenLaunchId", script)
+        self.assertIn("cameraAssignmentClosedLaunchId", script)
+        self.assertIn("snapshot.revision < state.revision) return", script)
+        self.assertIn("launchId !== state.cameraAssignmentClosedLaunchId", script)
 
     def test_dashboard_exposes_browser_calibration_maintenance(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")

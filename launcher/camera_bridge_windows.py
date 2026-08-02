@@ -2,11 +2,77 @@ import argparse
 import json
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import cv2
+
+
+# A camera can return a short burst of frames left in a driver buffer and then
+# stop producing new ones.  Startup only needs to establish that MSMF is
+# actively delivering frames; the actual rate belongs in runtime/recording
+# telemetry once a full measurement window is available.
+CAPTURE_RATE_WINDOW_SECONDS = 1.0
+CAPTURE_RATE_MIN_SAMPLE_SECONDS = 0.9
+CAPTURE_RATE_STARTUP_SECONDS = 1.0
+CAPTURE_RATE_MAX_LAST_FRAME_AGE_SECONDS = 0.5
+CAPTURE_ACTIVE_MIN_FRAMES = 3
+CAPTURE_ACTIVE_MIN_SAMPLE_SECONDS = 0.1
+
+
+class _UnavailableCapture:
+    """Minimal closed capture used only when a non-Windows cv2 stub is imported."""
+
+    def isOpened(self):
+        return False
+
+    def release(self):
+        return None
+
+
+def _ensure_capture_api():
+    """Keep Windows-only modules importable under minimal OpenCV test builds.
+
+    Some WSL OpenCV packages expose image helpers but omit the Windows capture
+    constants and ``VideoCapture`` entirely.  They cannot capture Windows
+    cameras, but the launcher must remain testable there.  A normal Windows
+    OpenCV build already provides every one of these values unchanged.
+    """
+    constants = {
+        "CAP_MSMF": 1400,
+        "CAP_ANY": 0,
+        "CAP_PROP_FRAME_WIDTH": 3,
+        "CAP_PROP_FRAME_HEIGHT": 4,
+        "CAP_PROP_FPS": 5,
+        "CAP_PROP_FOURCC": 6,
+        "CAP_PROP_BUFFERSIZE": 38,
+        "IMWRITE_JPEG_QUALITY": 1,
+    }
+    for name, value in constants.items():
+        if not hasattr(cv2, name):
+            setattr(cv2, name, value)
+    if not callable(getattr(cv2, "VideoCapture", None)):
+        cv2.VideoCapture = lambda *_args, **_kwargs: _UnavailableCapture()
+    if not callable(getattr(cv2, "VideoWriter_fourcc", None)):
+        cv2.VideoWriter_fourcc = lambda *_args: 0
+
+
+_ensure_capture_api()
+
+
+def format_fourcc(fourcc_value):
+    """Return a log-safe FourCC description from an OpenCV property value."""
+    try:
+        fourcc_int = int(fourcc_value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return "unknown"
+
+    text = "".join(chr((fourcc_int >> 8 * i) & 0xFF) for i in range(4))
+    if all(" " <= char <= "~" for char in text):
+        return text
+    return f"0x{fourcc_int & 0xFFFFFFFF:08X}"
 
 
 def consume_token_file(token_file):
@@ -50,6 +116,7 @@ class CameraState:
         self.running = True
         self.frame_count = 0
         self.error = ""
+        self.open_attempts = 0
         self.backend_name = ""
         self.actual_width = 0
         self.actual_height = 0
@@ -57,11 +124,122 @@ class CameraState:
         self.capture_fps = 0.0
         self._capture_window_start = time.perf_counter()
         self._capture_window_count = 0
+        # This must not follow the raw-frame estimator window below: it is
+        # the lifetime of the current published stream used by /health.
+        self._published_measurement_started_at = self._capture_window_start
+        self._published_frame_times = deque()
+        self._last_published_frame_at = None
         self.actual_fourcc = ""
         self.config_version = 0
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def _reset_capture_measurement(self):
+        """Start an FPS window after camera negotiation and warmup complete."""
+        with self.lock:
+            self.capture_fps = 0.0
+            self._capture_window_start = time.perf_counter()
+            self._capture_window_count = 0
+            self._published_measurement_started_at = self._capture_window_start
+            self._published_frame_times.clear()
+            self._last_published_frame_at = None
+
+    def _capture_health_unlocked(self, now):
+        """Return active-stream and measured-rate state under ``self.lock``.
+
+        ``CAP_PROP_FPS`` only says what MSMF negotiated.  It does not prove
+        that the bridge is receiving frames at that rate.  Likewise, a count
+        of early warm-up frames can be stale by the time a dataset is started.
+        Measure timestamps of successfully encoded JPEGs instead: these are
+        the source frames the MJPEG reader can actually receive.
+        """
+        started_for = max(0.0, now - self._published_measurement_started_at)
+        cutoff = now - CAPTURE_RATE_WINDOW_SECONDS
+        while self._published_frame_times and self._published_frame_times[0] < cutoff:
+            self._published_frame_times.popleft()
+
+        if not self._published_frame_times:
+            last_frame_age = (
+                None
+                if self._last_published_frame_at is None
+                else max(0.0, now - self._last_published_frame_at)
+            )
+            return 0.0, started_for, False, False, last_frame_age
+
+        last_frame_age = max(0.0, now - self._published_frame_times[-1])
+        sample_span = self._published_frame_times[-1] - self._published_frame_times[0]
+        stream_active = (
+            len(self._published_frame_times) >= CAPTURE_ACTIVE_MIN_FRAMES
+            and sample_span >= CAPTURE_ACTIVE_MIN_SAMPLE_SECONDS
+            and last_frame_age <= CAPTURE_RATE_MAX_LAST_FRAME_AGE_SECONDS
+        )
+        rate_measured = (
+            stream_active
+            and started_for >= CAPTURE_RATE_STARTUP_SECONDS
+            and sample_span >= CAPTURE_RATE_MIN_SAMPLE_SECONDS
+        )
+        if not rate_measured:
+            return 0.0, started_for, stream_active, False, last_frame_age
+
+        # Use inter-frame elapsed time rather than the requested/negotiated
+        # FPS.  This is the rate that can make it through to recording.
+        return (
+            (len(self._published_frame_times) - 1) / sample_span,
+            started_for,
+            stream_active,
+            True,
+            last_frame_age,
+        )
+
+    def health_snapshot(self):
+        """Return all health fields from one coherent camera-state snapshot."""
+        with self.lock:
+            now = time.perf_counter()
+            (
+                capture_fps,
+                measurement_seconds,
+                stream_active,
+                measurement_ready,
+                last_frame_age,
+            ) = (
+                self._capture_health_unlocked(now)
+            )
+            # ``latest_ok`` means the last read worked.  A stale last read is
+            # not a healthy live camera, even if it still has a JPEG cached.
+            # A bridge may start as soon as it has recent, repeated delivery;
+            # the full one-second rate is reported later instead of delaying
+            # or rejecting a working camera during startup.
+            ok = bool(self.latest_ok and stream_active)
+            error = self.error
+            if self.latest_ok and not stream_active:
+                if last_frame_age is not None and (
+                    last_frame_age > CAPTURE_RATE_MAX_LAST_FRAME_AGE_SECONDS
+                ):
+                    error = "Camera stream stalled after last delivered frame"
+                else:
+                    error = "Waiting for repeated delivered camera frames"
+            return {
+                "ok": ok,
+                "frames": self.frame_count,
+                "error": error,
+                "backend": self.backend_name,
+                "width": self.width,
+                "height": self.height,
+                "fps_target": self.fps,
+                "capture_fps_target": self.capture_target_fps,
+                "jpeg_quality": self.jpeg_quality,
+                "actual_width": self.actual_width,
+                "actual_height": self.actual_height,
+                "actual_fps": self.actual_fps,
+                "capture_fps": capture_fps,
+                "capture_measurement_seconds": measurement_seconds,
+                "capture_measurement_ready": measurement_ready,
+                "stream_active": stream_active,
+                "last_frame_age_seconds": last_frame_age,
+                "actual_fourcc": self.actual_fourcc,
+                "open_attempts": self.open_attempts,
+            }
 
     def _try_open_with_backend(self, backend_name, backend):
         cap = cv2.VideoCapture(self.index, backend)
@@ -73,8 +251,9 @@ class CameraState:
                 pass
             return None
 
-        # DirectShow can silently replace FOURCC when size/FPS changes. Match
-        # LeRobot's Windows ordering and enforce MJPG after those properties.
+        # Negotiate the requested media type first, then explicitly request
+        # MJPG.  Keeping MJPG last makes the final requested format visible to
+        # Media Foundation instead of accepting a raw fallback silently.
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.capture_target_fps)
@@ -102,9 +281,8 @@ class CameraState:
                     self.actual_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
                     self.actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
 
-                    fourcc_int = int(cap.get(cv2.CAP_PROP_FOURCC) or 0)
-                    self.actual_fourcc = "".join(
-                        chr((fourcc_int >> 8 * i) & 0xFF) for i in range(4)
+                    self.actual_fourcc = format_fourcc(
+                        cap.get(cv2.CAP_PROP_FOURCC)
                     )
 
                     # Log requested vs actual resolution
@@ -134,11 +312,9 @@ class CameraState:
 
     def _open_camera(self):
         backend_sets = {
-            "dshow": [("DSHOW", cv2.CAP_DSHOW)],
             "msmf": [("MSMF", cv2.CAP_MSMF)],
             "any": [("ANY", cv2.CAP_ANY)],
             "auto": [
-                ("DSHOW", cv2.CAP_DSHOW),
                 ("MSMF", cv2.CAP_MSMF),
                 ("ANY", cv2.CAP_ANY),
             ],
@@ -148,6 +324,7 @@ class CameraState:
             cap = self._try_open_with_backend(backend_name, backend)
 
             if cap is not None:
+                self._reset_capture_measurement()
                 return cap
 
         return None
@@ -156,13 +333,23 @@ class CameraState:
         while self.running:
             with self.lock:
                 local_version = self.config_version
+                self.open_attempts += 1
+                open_attempt = self.open_attempts
+                self.latest_ok = False
+                self.error = (
+                    f"Opening Windows camera index {self.index} "
+                    f"(attempt {open_attempt})"
+                )
 
             cap = self._open_camera()
 
             if cap is None:
                 with self.lock:
                     self.latest_ok = False
-                    self.error = f"Could not open Windows camera index {self.index}"
+                    self.error = (
+                        f"Could not open Windows camera index {self.index} "
+                        f"after attempt {open_attempt}"
+                    )
                 time.sleep(0.25)
                 continue
 
@@ -202,6 +389,9 @@ class CameraState:
                             self.latest_jpeg = buf.tobytes()
                             self.latest_ok = True
                             self.frame_count += 1
+                            published_at = time.perf_counter()
+                            self._published_frame_times.append(published_at)
+                            self._last_published_frame_at = published_at
                             self.error = ""
                             self.frame_available.notify_all()
                 else:
@@ -229,6 +419,11 @@ class CameraState:
                 self.actual_fps,
                 self.actual_fourcc,
             )
+
+    def startup_attempts(self):
+        """Return the number of bounded camera-open attempts so far."""
+        with self.lock:
+            return self.open_attempts
 
     def wait_for_frame(self, after_frame_count, timeout=1.0):
         """Wait for a capture newer than ``after_frame_count``."""
@@ -269,26 +464,7 @@ def make_handler(state, token):
                 return
 
             if parsed.path == "/health":
-                _jpg, ok, frames, error, backend, actual_width, actual_height, actual_fps, actual_fourcc = state.snapshot()
-
-                body = json.dumps(
-                    {
-                        "ok": ok,
-                        "frames": frames,
-                        "error": error,
-                        "backend": backend,
-                        "width": state.width,
-                        "height": state.height,
-                        "fps_target": state.fps,
-                        "capture_fps_target": state.capture_target_fps,
-                        "jpeg_quality": state.jpeg_quality,
-                        "actual_width": actual_width,
-                        "actual_height": actual_height,
-                        "actual_fps": actual_fps,
-                        "capture_fps": state.capture_fps,
-                        "actual_fourcc": actual_fourcc,
-                    }
-                ).encode("utf-8")
+                body = json.dumps(state.health_snapshot()).encode("utf-8")
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -344,9 +520,9 @@ def main():
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=30)
-    parser.add_argument("--capture-fps", type=int, default=60)
+    parser.add_argument("--capture-fps", type=int, default=None)
     parser.add_argument("--jpeg-quality", type=int, default=70)
-    parser.add_argument("--backend", choices=["auto", "dshow", "msmf", "any"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "msmf", "any"], default="auto")
 
     args = parser.parse_args()
     token = consume_token_file(args.token_file)

@@ -4,3 +4,4 @@
 .header-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .danger-button { background: #9d2929; }
 .device-hint { margin: 3px 0 0; color: #888; font-size: 11px; }
+.camera-assignment-dialog { width: min(48rem, calc(100% - 2rem)); max-height: min(90vh, 48rem); overflow: auto; }

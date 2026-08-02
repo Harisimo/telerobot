@@ -30,6 +30,7 @@ class SupervisorCommandQueue:
             "camera.profile.restart",
             "camera.scan",
             "camera.roles",
+            "camera.assignment.cancel",
             "launcher.toggles",
             "teleop.settings",
             "recording.config",

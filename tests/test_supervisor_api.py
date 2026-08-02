@@ -18,10 +18,14 @@ from supervisor_api import (  # noqa: E402
     FilteredLogBuffer,
     SupervisorAPIServer,
 )
+from supervisor_api import _LoopbackHTTPServer  # noqa: E402
 from supervisor_state import SupervisorStateStore  # noqa: E402
 
 
 class SupervisorAPITests(unittest.TestCase):
+    def test_management_listener_does_not_reuse_an_occupied_address(self):
+        self.assertFalse(_LoopbackHTTPServer.allow_reuse_address)
+
     def setUp(self):
         self.now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
         self.store = SupervisorStateStore(
@@ -252,6 +256,23 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertTrue(payload["has_more"])
         self.assertEqual(payload["latest_cursor"], 4)
 
+    def test_live_loop_telemetry_is_replaced_while_event_logs_are_retained(self):
+        first = self.logs.append("⏱ Loop 100 | camera: wrist reader 30.0fps | loop fps: 120.0")
+        self.logs.append("Camera ready for 'workspace' on port 8766.")
+        latest = self.logs.append("⏱ Loop 200 | camera: wrist reader 29.8fps | loop fps: 118.5")
+
+        payload = self.logs.read(after=first, limit=MAX_LOG_LIMIT)
+
+        self.assertEqual(latest, 3)
+        self.assertEqual(
+            [entry["line"] for entry in payload["entries"]],
+            [
+                "Camera ready for 'workspace' on port 8766.",
+                "⏱ Loop 200 | camera: wrist reader 29.8fps | loop fps: 118.5",
+            ],
+        )
+        self.assertEqual(payload["latest_cursor"], latest)
+
     def test_log_query_defaults_and_bounds(self):
         self.logs.append("one")
         _response, payload = self.get("/api/v1/logs")
@@ -386,6 +407,16 @@ class SupervisorAPITests(unittest.TestCase):
         cases = (
             ("/api/v1/cameras/scan", {}, "camera.scan"),
             ("/api/v1/cameras/roles", role_payload, "camera.roles"),
+            (
+                "/api/v1/cameras/roles",
+                {**role_payload, "launch_id": "a" * 32},
+                "camera.roles",
+            ),
+            (
+                "/api/v1/cameras/assignment/cancel",
+                {"launch_id": "a" * 32},
+                "camera.assignment.cancel",
+            ),
             ("/api/v1/teleop/settings", teleop_payload, "teleop.settings"),
             (
                 "/api/v1/cameras/profile/restart",
@@ -410,6 +441,10 @@ class SupervisorAPITests(unittest.TestCase):
             (
                 "/api/v1/cameras/roles",
                 {"assignments": [{"key": "a", "role": "disabled"}]},
+            ),
+            (
+                "/api/v1/cameras/assignment/cancel",
+                {"launch_id": "not-a-launch-id"},
             ),
             (
                 "/api/v1/teleop/settings",

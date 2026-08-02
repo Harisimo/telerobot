@@ -4,7 +4,7 @@
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
   const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -24,11 +24,17 @@
   const operation = (name, values) => { status(name, values.status); detail(byId(`${name}-details`), values.rows); };
   function renderSnapshot(snapshot) {
     const isNewInstance = state.instanceId && state.instanceId !== snapshot.supervisor_instance_id;
-    if (isNewInstance || (state.instanceId === snapshot.supervisor_instance_id && snapshot.revision < state.revision)) { state.cursor = 0; state.aiCursor = 0; state.logs = []; state.aiLogs = []; byId("log-output").textContent = ""; byId("ai-log-output").textContent = ""; }
+    // Polls and command completion requests can finish out of order. A stale
+    // scanning snapshot must never reopen a dialog already closed by a newer
+    // terminal assignment snapshot.
+    if (state.instanceId === snapshot.supervisor_instance_id && snapshot.revision < state.revision) return;
+    if (isNewInstance) { state.cursor = 0; state.aiCursor = 0; state.logs = []; state.aiLogs = []; state.logTelemetry = ""; state.aiLogTelemetry = ""; replaceLogText(byId("log-output"), ""); replaceLogText(byId("ai-log-output"), ""); }
     state.instanceId = snapshot.supervisor_instance_id; state.revision = snapshot.revision;
     byId("instance-id").textContent = text(snapshot.supervisor_instance_id); byId("revision").textContent = text(snapshot.revision); byId("generated-at").textContent = formatTime(snapshot.generated_at);
     operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
     const interlocks = snapshot.interlocks || [];
+    const desired = snapshot.settings?.desired || {};
+    state.cameraAssignment = desired.camera_assignment || {};
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
     const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server);
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
@@ -38,7 +44,6 @@
     const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", progressText(training.progress)]] });
     const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
     const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
-    const desired = snapshot.settings?.desired || {};
     renderLauncherToggles(desired.launcher_toggles || {}, server.status);
     renderCameraProfile(desired.camera_profile || {}, server.status);
     renderCameraRoles(desired.camera_assignment || {}, server.status);
@@ -89,50 +94,140 @@
     if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? "Select a new profile to perform a controlled restart." : "Changes apply on the next server launch.";
   }
   function renderCameraRoles(assignment, serverStatus) {
-    const stopped = ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus);
+    // Camera-role probing happens before any robot/WSL/backend work.  The
+    // server lifecycle correctly says "starting", but role selection remains
+    // safe and must stay interactive while that start is paused.
+    const stopped = ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) || cameraAssignmentWaiting(assignment);
     const scanning = assignment.scan_status === "running";
     const scan = byId("camera-scan");
     const save = byId("camera-roles-apply");
     scan.disabled = !stopped || state.cameraRolesPending || scanning;
     scan.textContent = scanning ? "Capturing previews..." : "Scan Cameras";
-    const list = byId("camera-role-list");
     const candidates = assignment.candidates || [];
-    const existingKeys = Array.from(list.querySelectorAll("select")).map((node) => node.dataset.key);
-    const newKeys = candidates.map((item) => item.key);
-    if (!state.cameraRolesDirty || existingKeys.join("\0") !== newKeys.join("\0")) {
-      list.replaceChildren();
-      for (const camera of candidates) {
-        const card = document.createElement("label");
-        card.className = "assignment-card";
-        const name = document.createElement("strong");
-        name.textContent = camera.name || camera.busid || "Camera";
-        const identity = document.createElement("span");
-        identity.textContent = camera.busid || "Windows camera";
-        const preview = document.createElement(camera.preview_url ? "img" : "div");
-        preview.className = camera.preview_url ? "camera-preview" : "camera-preview preview-placeholder";
-        if (camera.preview_url) {
-          preview.src = camera.preview_url;
-          preview.alt = `Preview from ${camera.name || camera.busid || "camera"}`;
-        } else {
-          preview.textContent = camera.preview_status === "pending" ? "Capturing preview..." : "Preview unavailable";
-        }
-        const select = document.createElement("select");
-        select.dataset.key = camera.key;
-        setOptions(select, assignment.role_options);
-        select.value = camera.role || "disabled";
-        select.disabled = !stopped || state.cameraRolesPending || scanning;
-        select.addEventListener("change", () => { state.cameraRolesDirty = true; renderCameraRoles(assignment, state.serverStatus); });
-        card.append(name, identity, preview, select);
-        list.append(card);
-      }
-    } else {
-      for (const select of list.querySelectorAll("select")) select.disabled = !stopped || state.cameraRolesPending || scanning;
+    const candidateKey = candidates.map((item) => item.key).join("\0");
+    if (state.cameraRoleSelectionKey !== candidateKey) {
+      state.cameraRoleSelectionKey = candidateKey;
+      state.cameraRoleSelections = Object.fromEntries(candidates.map((camera) => [camera.key, camera.role || "disabled"]));
+      state.cameraRolesDirty = false;
+    } else if (!state.cameraRolesDirty && !state.cameraRolesPending && !state.cameraAssignmentSubmitting) {
+      for (const camera of candidates) state.cameraRoleSelections[camera.key] = camera.role || "disabled";
     }
+    renderCameraRoleCards(byId("camera-role-list"), assignment, stopped, scanning);
     save.hidden = candidates.length === 0;
-    save.disabled = !stopped || !state.cameraRolesDirty || state.cameraRolesPending || scanning;
+    save.disabled = !stopped || !state.cameraRolesDirty || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning || !cameraRoleAssignmentsValid();
     if (!stopped) byId("camera-roles-status").textContent = "Stop the server before scanning or changing camera roles.";
+    else if (assignment.scan_status === "required") byId("camera-roles-status").textContent = "Assign and save camera roles before launching the server. Scan Cameras to capture identification previews.";
     else if (assignment.scan_status === "failed") byId("camera-roles-status").textContent = "No Windows cameras were found.";
     else if (!state.cameraRolesDirty && !state.cameraRolesPending) byId("camera-roles-status").textContent = candidates.length ? "Camera roles are ready." : "Scan to identify connected cameras.";
+    renderCameraAssignmentDialog(assignment, stopped, scanning);
+  }
+  function cameraRoleAssignments() {
+    return (state.cameraAssignment.candidates || []).map((camera) => ({ key: camera.key, role: state.cameraRoleSelections[camera.key] || "disabled" }));
+  }
+  function cameraRoleAssignmentsValid() {
+    const enabled = cameraRoleAssignments().filter((item) => item.role !== "disabled");
+    return enabled.length > 0 && new Set(enabled.map((item) => item.role)).size === enabled.length;
+  }
+  function createCameraRoleCard(camera) {
+    const card = document.createElement("label");
+    card.className = "assignment-card";
+    card.dataset.cameraKey = camera.key;
+    const name = document.createElement("strong"); name.className = "camera-role-name";
+    const identity = document.createElement("span"); identity.className = "camera-role-identity";
+    const preview = document.createElement("div"); preview.className = "camera-preview preview-placeholder"; preview.dataset.cameraPreview = "true";
+    const select = document.createElement("select"); select.className = "camera-role-select"; select.dataset.key = camera.key;
+    select.addEventListener("change", () => {
+      state.cameraRoleSelections[camera.key] = select.value;
+      state.cameraRolesDirty = true;
+      // This updates the buttons and the matching card in the other view,
+      // without replacing this select while its native menu is in use.
+      renderCameraRoles(state.cameraAssignment, state.serverStatus);
+    });
+    card.append(name, identity, preview, select);
+    return card;
+  }
+  function updateCameraRoleCard(card, camera, roleOptions, stopped, scanning) {
+    card.dataset.cameraKey = camera.key;
+    card.querySelector(".camera-role-name").textContent = camera.name || camera.busid || "Camera";
+    card.querySelector(".camera-role-identity").textContent = camera.busid || "Windows camera";
+    let preview = card.querySelector("[data-camera-preview]");
+    const previewIsImage = preview.tagName === "IMG";
+    if (Boolean(camera.preview_url) !== previewIsImage) {
+      const replacement = document.createElement(camera.preview_url ? "img" : "div");
+      replacement.dataset.cameraPreview = "true";
+      preview.replaceWith(replacement);
+      preview = replacement;
+    }
+    preview.className = camera.preview_url ? "camera-preview" : "camera-preview preview-placeholder";
+    if (camera.preview_url) {
+      if (preview.src !== new URL(camera.preview_url, location.href).href) preview.src = camera.preview_url;
+      preview.alt = `Preview from ${camera.name || camera.busid || "camera"}`;
+    } else {
+      preview.removeAttribute("src");
+      preview.textContent = camera.preview_status === "pending" ? "Capturing preview..." : "Preview unavailable";
+    }
+    const select = card.querySelector(".camera-role-select");
+    setOptions(select, roleOptions);
+    const selected = state.cameraRoleSelections[camera.key] || "disabled";
+    // Polling must never overwrite an open/focused native dropdown. Its
+    // change handler has already kept the shared selection state current.
+    if (select.value !== selected && document.activeElement !== select) select.value = selected;
+    const disabled = !stopped || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning;
+    if (select.disabled !== disabled) select.disabled = disabled;
+  }
+  function renderCameraRoleCards(list, assignment, stopped, scanning) {
+    const existing = new Map(Array.from(list.children).map((card) => [card.dataset.cameraKey, card]));
+    const retained = new Set();
+    let previous = null;
+    for (const camera of assignment.candidates || []) {
+      let card = existing.get(camera.key);
+      if (!card) card = createCameraRoleCard(camera);
+      updateCameraRoleCard(card, camera, assignment.role_options, stopped, scanning);
+      const expectedBefore = previous ? previous.nextSibling : list.firstChild;
+      if (card !== expectedBefore) list.insertBefore(card, expectedBefore);
+      previous = card;
+      retained.add(card);
+    }
+    for (const card of existing.values()) if (!retained.has(card)) card.remove();
+  }
+  function cameraAssignmentWaiting(assignment = state.cameraAssignment) {
+    return Boolean(assignment.resume_pending) || ["scanning", "awaiting_roles"].includes(assignment.workflow_state);
+  }
+  function renderCameraAssignmentDialog(assignment, stopped, scanning) {
+    const dialog = byId("camera-assignment-dialog");
+    const waiting = cameraAssignmentWaiting(assignment);
+    const launchId = assignment.launch_id || null;
+    // A launch ID is an authoritative, one-time assignment workflow. Once
+    // its terminal state is observed, ignore late poll responses that still
+    // describe that same scan or assignment.
+    if (waiting && launchId && launchId !== state.cameraAssignmentClosedLaunchId) {
+      state.cameraAssignmentDialogActive = true;
+      state.cameraAssignmentOpenLaunchId = launchId;
+    }
+    if (state.cameraAssignmentDialogActive && !waiting) {
+      state.cameraAssignmentDialogActive = false;
+      state.cameraAssignmentSubmitting = false;
+      state.cameraAssignmentClosedLaunchId = state.cameraAssignmentOpenLaunchId;
+      state.cameraAssignmentOpenLaunchId = null;
+      if (dialog.open) dialog.close();
+      return;
+    }
+    if (!state.cameraAssignmentDialogActive) return;
+    const workflow = assignment.workflow_state || assignment.scan_status;
+    const candidates = assignment.candidates || [];
+    const message = byId("camera-assignment-message");
+    if (workflow === "scanning" || scanning) message.textContent = "Scanning Windows cameras and capturing identification previews…";
+    else if (workflow === "failed" || assignment.scan_status === "failed") message.textContent = "No camera preview was found. Check the camera connections, then scan again.";
+    else if (candidates.length) message.textContent = "Choose a role for each connected camera, then continue the server launch.";
+    else message.textContent = "Waiting for camera previews…";
+    renderCameraRoleCards(byId("camera-assignment-role-list"), assignment, stopped, scanning);
+    const canContinue = stopped && !scanning && !state.cameraRolesPending && !state.cameraAssignmentSubmitting && candidates.length > 0 && cameraRoleAssignmentsValid();
+    byId("camera-assignment-continue").disabled = !canContinue;
+    byId("camera-assignment-rescan").disabled = !stopped || scanning || state.cameraRolesPending || state.cameraAssignmentSubmitting;
+    byId("camera-assignment-cancel").disabled = state.cameraAssignmentCancelPending || state.cameraAssignmentSubmitting;
+    if (state.cameraAssignmentSubmitting) byId("camera-assignment-status").textContent = "Camera roles saved. Waiting for the server launch to continue...";
+    else if (!state.cameraRolesPending && !state.cameraAssignmentCancelPending) byId("camera-assignment-status").textContent = canContinue ? "Roles are ready. Continue to launch the server." : (candidates.length ? "Enable at least one camera and use each active role only once." : "");
+    if (!dialog.open && typeof dialog.showModal === "function") dialog.showModal();
   }
   function renderTeleop(settings, options) {
     const fields = [
@@ -251,7 +346,52 @@
   }
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
-  function renderLogs(payload, channel = "control") { const ai = channel === "ai"; const linesKey = ai ? "aiLogs" : "logs"; const cursorKey = ai ? "aiCursor" : "cursor"; if (payload.resync_required || payload.truncated) { state[linesKey] = []; state[cursorKey] = 0; } for (const entry of payload.entries || []) { state[linesKey].push(text(entry.line)); state[cursorKey] = Math.max(state[cursorKey], Number(entry.cursor) || 0); } state[linesKey] = state[linesKey].slice(-MAX_VISIBLE_LOGS); byId(ai ? "ai-log-output" : "log-output").textContent = state[linesKey].join("\n"); if (!ai) byId("logs-status").textContent = payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`; }
+  function isLiveTelemetry(line) { return /^(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*/i.test(line); }
+  function visibleLogText(lines, telemetry) { return [...lines.slice(0, telemetry ? MAX_VISIBLE_LOGS - 1 : MAX_VISIBLE_LOGS), ...(telemetry ? [telemetry] : [])].join("\n"); }
+  function logSelectionOffsets(node) {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount !== 1 || !node.contains(selection.anchorNode) || !node.contains(selection.focusNode)) return null;
+    const range = selection.getRangeAt(0);
+    const beforeStart = document.createRange(); beforeStart.selectNodeContents(node); beforeStart.setEnd(range.startContainer, range.startOffset);
+    const beforeEnd = document.createRange(); beforeEnd.selectNodeContents(node); beforeEnd.setEnd(range.endContainer, range.endOffset);
+    return [beforeStart.toString().length, beforeEnd.toString().length];
+  }
+  function replaceLogText(node, nextText) {
+    const currentText = node.textContent || "";
+    if (currentText === nextText) return false;
+    const wasAtBottom = node.scrollHeight - node.scrollTop - node.clientHeight <= 2;
+    const scrollTop = node.scrollTop;
+    const textNode = node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE ? node.firstChild : null;
+    // Appending to the existing text node preserves a user selection in the
+    // log. Replacing is reserved for bounded-history trimming and telemetry.
+    if (textNode && nextText.startsWith(currentText)) textNode.appendData(nextText.slice(currentText.length));
+    else {
+      const selection = logSelectionOffsets(node);
+      const replacement = document.createTextNode(nextText);
+      node.replaceChildren(replacement);
+      if (selection) {
+        const [start, end] = selection.map((offset) => Math.min(offset, nextText.length));
+        const activeSelection = window.getSelection();
+        if (typeof activeSelection.setBaseAndExtent === "function") activeSelection.setBaseAndExtent(replacement, start, replacement, end);
+      }
+    }
+    node.scrollTop = wasAtBottom ? node.scrollHeight : scrollTop;
+    return true;
+  }
+  function setTextIfChanged(node, value) { if (node.textContent !== value) node.textContent = value; }
+  function renderLogs(payload, channel = "control") {
+    const ai = channel === "ai"; const linesKey = ai ? "aiLogs" : "logs"; const cursorKey = ai ? "aiCursor" : "cursor"; const telemetryKey = ai ? "aiLogTelemetry" : "logTelemetry";
+    if (payload.resync_required || payload.truncated) { state[linesKey] = []; state[telemetryKey] = ""; state[cursorKey] = 0; }
+    for (const entry of payload.entries || []) {
+      const line = text(entry.line);
+      if (isLiveTelemetry(line)) state[telemetryKey] = line;
+      else state[linesKey].push(line);
+      state[cursorKey] = Math.max(state[cursorKey], Number(entry.cursor) || 0);
+    }
+    state[linesKey] = state[linesKey].slice(-(state[telemetryKey] ? MAX_VISIBLE_LOGS - 1 : MAX_VISIBLE_LOGS));
+    replaceLogText(byId(ai ? "ai-log-output" : "log-output"), visibleLogText(state[linesKey], state[telemetryKey]));
+    if (!ai) setTextIfChanged(byId("logs-status"), payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length + (state.logTelemetry ? 1 : 0)} visible lines`);
+  }
   async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
   async function postCommand(path, payload, stillApplicable) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -287,12 +427,19 @@
     const button = byId("server-action");
     const serverStatus = server.status || "unknown";
     const running = serverStatus === "running";
+    const cameraAssignmentWaitingForRoles = cameraAssignmentWaiting();
+    // A Start includes role probing/scanning and native camera warmup before a
+    // backend PID exists.  It must remain cancellable throughout that period.
+    const starting = serverStatus === "starting" || state.pendingAction === "start" || cameraAssignmentWaitingForRoles;
     // A start is only pending while the launcher reports a transitional or live
     // server.  In particular, do not strand the primary button in "Starting"
     // after a robot/camera connection failure returns the launcher to idle.
     const hasNewStartError = server.last_error_code && server.last_error_code !== state.pendingStartErrorCode;
     const startTimedOut = Date.now() - state.pendingStartAt >= START_TRANSITION_TIMEOUT_MS;
-    if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError || startTimedOut)) {
+    if (state.pendingAction === "start" && cameraAssignmentWaitingForRoles) {
+      state.pendingAction = null;
+      byId("server-action-status").textContent = "Camera setup is waiting for your role selections.";
+    } else if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError || startTimedOut)) {
       state.pendingAction = null;
       byId("server-action-status").textContent = hasNewStartError || serverStatus === "failed"
         ? "Server failed to start. Check System Log and try again."
@@ -302,10 +449,12 @@
     } else if (state.pendingAction === "stop" && serverStatus === "idle") {
       state.pendingAction = null;
     }
-    const available = running || (["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked);
-    button.disabled = !available || state.pendingAction !== null || state.recordingPending;
-    button.dataset.action = running ? "stop" : "start";
-    button.textContent = state.pendingAction ? (state.pendingAction === "start" ? "STARTING SERVER..." : "STOPPING SERVER...") : (available ? (running ? "STOP SERVER" : "LAUNCH SERVER") : "SERVER UNAVAILABLE");
+    const stopping = state.pendingAction === "stop" || serverStatus === "stopping";
+    const stoppingOrLive = running || starting || stopping;
+    const available = stoppingOrLive || (["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked);
+    button.disabled = !available || stopping || state.recordingPending;
+    button.dataset.action = stoppingOrLive ? "stop" : "start";
+    button.textContent = stopping ? "STOPPING SERVER..." : (stoppingOrLive ? "STOP SERVER" : (available ? "LAUNCH SERVER" : "SERVER UNAVAILABLE"));
   }
   function renderResetAction(server, robot) {
     const button = byId("server-reset-pose");
@@ -445,42 +594,79 @@
     }
   }
   const CAMERA_OPTIONS = (id) => Array.from(byId(id).options).map((option) => option.value);
-  async function scanCameras() {
-    if (byId("camera-scan").disabled) return;
+  function setCameraRoleStatus(message) {
+    byId("camera-roles-status").textContent = message;
+    byId("camera-assignment-status").textContent = message;
+  }
+  async function scanCameras({ fromDialog = false } = {}) {
+    if (state.cameraRolesPending || (!fromDialog && byId("camera-scan").disabled)) return;
     state.cameraRolesPending = true;
-    byId("camera-roles-status").textContent = "Scanning Windows cameras...";
+    setCameraRoleStatus("Scanning Windows cameras...");
     try {
       await postCommand("/api/v1/cameras/scan", {}, (snapshot) => ["idle", "failed", "succeeded", "cancelled"].includes(snapshot.server?.status));
       state.cameraRolesDirty = false;
       window.clearTimeout(state.timer);
       state.timer = window.setTimeout(refresh, 150);
     } catch (error) {
-      byId("camera-roles-status").textContent = `Camera scan failed: ${error.message}`;
+      setCameraRoleStatus(`Camera scan failed: ${error.message}`);
     } finally {
       state.cameraRolesPending = false;
     }
   }
-  async function saveCameraRoles() {
-    const selects = Array.from(byId("camera-role-list").querySelectorAll("select"));
-    if (byId("camera-roles-apply").disabled || !selects.length) return;
-    const assignments = selects.map((select) => ({ key: select.dataset.key, role: select.value }));
-    const enabled = assignments.filter((item) => item.role !== "disabled");
-    if (!enabled.length || new Set(enabled.map((item) => item.role)).size !== enabled.length) {
-      byId("camera-roles-status").textContent = "Enable at least one camera and use each active role only once.";
+  async function saveCameraRoles({ fromDialog = false } = {}) {
+    const assignments = cameraRoleAssignments();
+    if (state.cameraRolesPending || !assignments.length || (!fromDialog && byId("camera-roles-apply").disabled)) return;
+    if (!cameraRoleAssignmentsValid()) {
+      setCameraRoleStatus("Enable at least one camera and use each active role only once.");
       return;
     }
     state.cameraRolesPending = true;
-    byId("camera-roles-status").textContent = "Saving camera roles...";
+    if (fromDialog) state.cameraAssignmentSubmitting = true;
+    // Disable the dialog immediately.  Keep its DOM and the user's selected
+    // values intact until the supervisor reports that the paused launch moved
+    // beyond the role-assignment workflow.
+    renderCameraRoles(state.cameraAssignment, state.serverStatus);
+    setCameraRoleStatus("Saving camera roles...");
+    let accepted = false;
     try {
-      await postCommand("/api/v1/cameras/roles", { assignments }, (snapshot) => ["idle", "failed", "succeeded", "cancelled"].includes(snapshot.server?.status));
+      const launchId = state.cameraAssignment.launch_id;
+      await postCommand("/api/v1/cameras/roles", launchId ? { assignments, launch_id: launchId } : { assignments }, (snapshot) => ["idle", "failed", "succeeded", "cancelled", "starting", "running"].includes(snapshot.server?.status));
+      accepted = true;
       state.cameraRolesDirty = false;
-      byId("camera-roles-status").textContent = "Camera roles saved for the next launch.";
+      setCameraRoleStatus(fromDialog ? "Camera roles saved. Waiting for the server launch to continue..." : "Camera roles saved for the next launch.");
       window.clearTimeout(state.timer);
       state.timer = window.setTimeout(refresh, 150);
     } catch (error) {
-      byId("camera-roles-status").textContent = `Camera roles rejected: ${error.message}`;
+      setCameraRoleStatus(`Camera roles rejected: ${error.message}`);
     } finally {
       state.cameraRolesPending = false;
+      if (!accepted && fromDialog) state.cameraAssignmentSubmitting = false;
+      if (!accepted) renderCameraRoles(state.cameraAssignment, state.serverStatus);
+    }
+  }
+  async function cancelCameraAssignment() {
+    if (state.cameraAssignmentCancelPending) return;
+    const dialog = byId("camera-assignment-dialog");
+    const launchId = state.cameraAssignment.launch_id;
+    if (!cameraAssignmentWaiting() || !launchId) {
+      state.cameraAssignmentDialogActive = false;
+      if (dialog.open) dialog.close();
+      return;
+    }
+    state.cameraAssignmentCancelPending = true;
+    byId("camera-assignment-status").textContent = "Cancelling server launch...";
+    try {
+      await postCommand("/api/v1/cameras/assignment/cancel", { launch_id: launchId }, (snapshot) => !cameraAssignmentWaiting(snapshot.settings?.desired?.camera_assignment || {}));
+      state.cameraAssignmentDialogActive = false;
+      state.pendingAction = null;
+      if (dialog.open) dialog.close();
+      byId("server-action-status").textContent = "Server launch cancelled.";
+      window.clearTimeout(state.timer);
+      state.timer = window.setTimeout(refresh, 150);
+    } catch (error) {
+      byId("camera-assignment-status").textContent = `Could not cancel server launch: ${error.message}`;
+    } finally {
+      state.cameraAssignmentCancelPending = false;
     }
   }
   function teleopChanged() {
@@ -822,6 +1008,10 @@
   byId("camera-profile-apply").addEventListener("click", saveCameraProfile);
   byId("camera-scan").addEventListener("click", scanCameras);
   byId("camera-roles-apply").addEventListener("click", saveCameraRoles);
+  byId("camera-assignment-rescan").addEventListener("click", () => scanCameras({ fromDialog: true }));
+  byId("camera-assignment-continue").addEventListener("click", () => saveCameraRoles({ fromDialog: true }));
+  byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
+  byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
   for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).addEventListener("change", teleopChanged);
   for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).addEventListener("change", recordingChanged);
   byId("dataset-choose-open").addEventListener("click", openDatasetDialog);

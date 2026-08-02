@@ -54,17 +54,118 @@ class LauncherUsabilityTests(unittest.TestCase):
         )
         app.after.assert_called_once_with(50, app._flush_ai_log_queue)
 
-    def test_windows_camera_requires_measured_30_fps_source(self):
+    def test_windows_camera_allows_one_frame_per_second_timing_tolerance(self):
         self.assertFalse(
             launcher_module.windows_camera_source_ready(
-                {"ok": True, "frames": 20, "capture_fps": 29.9}
+                {"ok": True, "frames": 20, "capture_fps": 28.9}
             )
         )
         self.assertTrue(
             launcher_module.windows_camera_source_ready(
-                {"ok": True, "frames": 40, "capture_fps": 45.0}
+                {"ok": True, "frames": 29, "capture_fps": 29.0}
             )
         )
+        self.assertFalse(
+            launcher_module.windows_camera_source_ready(
+                {"ok": True, "frames": 22, "capture_fps": 22.3}
+            )
+        )
+
+    def test_windows_camera_starts_on_fresh_delivery_without_waiting_for_rate(self):
+        self.assertFalse(
+            launcher_module.windows_camera_source_ready(
+                {
+                    "ok": True,
+                    "frames": 30,
+                    "capture_fps": 30.0,
+                    "capture_measurement_ready": False,
+                    "stream_active": False,
+                    "last_frame_age_seconds": 0.05,
+                }
+            )
+        )
+        self.assertTrue(
+            launcher_module.windows_camera_source_ready(
+                {
+                    "ok": True,
+                    "frames": 4,
+                    "capture_fps": 0.0,
+                    "capture_measurement_ready": False,
+                    "stream_active": True,
+                    "last_frame_age_seconds": 0.05,
+                }
+            )
+        )
+        self.assertFalse(
+            launcher_module.windows_camera_source_ready(
+                {
+                    "ok": True,
+                    "frames": 30,
+                    "capture_fps": 30.0,
+                    "capture_measurement_ready": True,
+                    "stream_active": True,
+                    "last_frame_age_seconds": 0.8,
+                }
+            )
+        )
+        self.assertTrue(
+            launcher_module.windows_camera_source_ready(
+                {
+                    "ok": True,
+                    "frames": 30,
+                    "capture_fps": 30.0,
+                    "capture_measurement_ready": True,
+                    "stream_active": True,
+                    "last_frame_age_seconds": 0.05,
+                }
+            )
+        )
+
+    def test_windows_camera_failure_detail_includes_negotiated_health_without_token(self):
+        detail = launcher_module.format_windows_camera_health(
+            {
+                "backend": "MSMF",
+                "width": 640,
+                "height": 480,
+                "fps_target": 30,
+                "capture_fps_target": 60,
+                "actual_width": 640,
+                "actual_height": 480,
+                "actual_fps": 60,
+                "actual_fourcc": "MJPG",
+                "capture_fps": 22.3,
+                "error": "token=should-not-appear",
+            },
+            30,
+        )
+
+        self.assertIn("backend=MSMF", detail)
+        self.assertIn("requested=640x480@30 FPS", detail)
+        self.assertIn("capture target=60 FPS", detail)
+        self.assertIn("actual=640x480@60.0 FPS MJPG", detail)
+        self.assertIn(
+            "published throughput=22.3 FPS; fresh recent frames required", detail
+        )
+        self.assertNotIn("should-not-appear", detail)
+
+    def test_zero_frame_camera_failure_includes_open_state(self):
+        detail = launcher_module.format_windows_camera_health(
+            {
+                "frames": 0,
+                "backend": "MSMF",
+                "width": 640,
+                "height": 480,
+                "fps_target": 30,
+                "capture_fps_target": 60,
+                "error": "Opening Windows camera index 0 (attempt 2)",
+                "open_attempts": 2,
+            },
+            30,
+        )
+
+        self.assertIn("frames=0", detail)
+        self.assertIn("capture status=Opening Windows camera index 0", detail)
+        self.assertIn("open attempts=2", detail)
 
     def test_windows_camera_backend_is_always_enabled(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -610,13 +711,466 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.prompt_camera_assignment_before_attach = Mock()
         app.log_to_terminal = Mock()
 
-        app.prepare_camera_role_selection("usbipd output")
+        self.assertTrue(app.prepare_camera_role_selection("usbipd output"))
 
         app.prompt_camera_assignment_before_attach.assert_not_called()
         self.assertEqual(
             [item["role"] for item in app.pending_camera_roles],
             ["right_wrist", "overhead"],
         )
+
+    def test_browser_only_missing_camera_roles_requires_dashboard_without_tk(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = True
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.pending_camera_roles = []
+        app._load_camera_roles = Mock(return_value={})
+        app.prompt_camera_assignment_before_attach = Mock()
+        app.log_to_terminal = Mock()
+
+        self.assertFalse(app.prepare_camera_role_selection("usbipd output"))
+
+        app.prompt_camera_assignment_before_attach.assert_not_called()
+        self.assertFalse(app.camera_roles_prompted_before_attach)
+        self.assertEqual(app.pending_camera_roles, [])
+        self.assertEqual(app._supervisor_camera_scan_status, "required")
+        self.assertIn("Manage Camera Roles", app.log_to_terminal.call_args.args[0])
+
+    def test_browser_only_reuses_explicit_windows_camera_roles_without_usb_mapping(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = True
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.pending_camera_roles = [
+            {"role": "right_wrist", "windows_index": 4},
+            {"role": "overhead", "windows_index": 1},
+        ]
+        app.log_to_terminal = Mock()
+
+        self.assertTrue(app.prepare_camera_role_selection("unrelated usbipd output"))
+
+        self.assertTrue(app.camera_roles_prompted_before_attach)
+        self.assertEqual(app.last_camera_buses, [])
+        app.log_to_terminal.assert_called_once_with(
+            "✨ Saved browser camera roles applied.\n"
+        )
+
+    def test_browser_only_restores_saved_windows_index_roles_after_restart(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = True
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.log_to_terminal = Mock()
+        app._load_camera_roles = Mock(
+            return_value={
+                "windows-index:1": "overhead",
+                "windows-index:4": "right_wrist",
+                "1234:5678|legacy camera|6-1": "workspace",
+            }
+        )
+
+        self.assertTrue(app.prepare_camera_role_selection("unrelated usbipd output"))
+
+        self.assertEqual(
+            app.pending_camera_roles,
+            [
+                {"role": "overhead", "windows_index": 1},
+                {"role": "right_wrist", "windows_index": 4},
+            ],
+        )
+        self.assertTrue(app.camera_roles_prompted_before_attach)
+
+    def test_desktop_missing_camera_roles_keeps_tk_assignment_fallback(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = False
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        camera = {
+            "vidpid": "1234:5678",
+            "usb_name": "Wrist Camera",
+            "busid": "6-1",
+        }
+        app.build_windows_camera_candidates = Mock(return_value=[camera])
+        app._load_camera_roles = Mock(return_value={})
+        app.prompt_camera_assignment_before_attach = Mock()
+        app.log_to_terminal = Mock()
+
+        self.assertTrue(app.prepare_camera_role_selection("usbipd output"))
+
+        app.prompt_camera_assignment_before_attach.assert_called_once_with([camera])
+
+    def test_browser_only_invalid_saved_camera_role_requires_dashboard(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = True
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.pending_camera_roles = [
+            {"role": "not-a-camera-role", "windows_index": 3}
+        ]
+        app.prompt_camera_assignment_before_attach = Mock()
+        app.log_to_terminal = Mock()
+
+        self.assertFalse(app.prepare_camera_role_selection("usbipd output"))
+
+        app.prompt_camera_assignment_before_attach.assert_not_called()
+        self.assertEqual(app.pending_camera_roles, [])
+
+    def _browser_camera_command_app(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = True
+        app._shutdown_in_progress = False
+        app._supervisor_camera_scan_status = "idle"
+        app._supervisor_camera_candidates = []
+        app._supervisor_pending_camera_start = None
+        app._supervisor_camera_assignment_workflow = "idle"
+        app._supervisor_camera_assignment_launch_id = None
+        app._supervisor_camera_scan_generation = 0
+        app._supervisor_camera_scan_completed_generation = None
+        app._supervisor_camera_scan_completed_at = None
+        app._camera_server_running = Mock(return_value=False)
+        app.enable_dataset_var = Mock()
+        app.enable_dataset_var.get.return_value = False
+        app.no_cameras_var = Mock()
+        app.no_cameras_var.get.return_value = False
+        app.prepare_camera_role_selection = Mock(return_value=False)
+        app._queue_browser_camera_start_for_assignment = Mock(return_value=True)
+        app._cancel_browser_camera_start = Mock()
+        app.launch_server = Mock(return_value=True)
+        app._publish_supervisor_observation = Mock()
+        app._supervisor_commands = Mock()
+        app.log_to_terminal = Mock()
+        return app
+
+    def test_browser_start_pauses_for_camera_roles_before_launching_hardware(self):
+        app = self._browser_camera_command_app()
+
+        app._execute_supervisor_command(
+            {"command_id": "start-1", "type": "server.start", "payload": {}}
+        )
+
+        app.prepare_camera_role_selection.assert_not_called()
+        app._queue_browser_camera_start_for_assignment.assert_called_once_with({})
+        app.launch_server.assert_not_called()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+            "camera_role_assignment_required",
+        )
+
+    def test_browser_start_defers_recording_mutation_until_camera_continue(self):
+        app = self._browser_camera_command_app()
+        app.enable_dataset_var.get.return_value = True
+        app._validate_browser_recording_target = Mock(return_value=True)
+        app._prepare_browser_recording_target = Mock()
+        decision = {"recording_mode": "new", "new_dataset_name": "fresh_demo"}
+
+        app._execute_supervisor_command(
+            {"command_id": "start-recording", "type": "server.start", "payload": decision}
+        )
+
+        app._validate_browser_recording_target.assert_called_once_with(decision)
+        app._prepare_browser_recording_target.assert_not_called()
+        app._queue_browser_camera_start_for_assignment.assert_called_once_with(decision)
+        app.launch_server.assert_not_called()
+
+    def test_browser_scan_prompts_when_any_camera_is_not_recognized(self):
+        complete = launcher_module.TelerobotLauncher._browser_camera_roles_are_complete
+        known_and_new = [
+            {"role": "right_wrist", "recognized": True},
+            {"role": "disabled", "recognized": False},
+        ]
+        known_with_saved_disabled = [
+            {"role": "right_wrist", "recognized": True},
+            {"role": "disabled", "recognized": True},
+        ]
+
+        self.assertFalse(complete(known_and_new))
+        self.assertTrue(complete(known_with_saved_disabled))
+
+    def test_saving_browser_roles_consumes_paused_start_and_resumes_once(self):
+        app = self._browser_camera_command_app()
+        app._supervisor_camera_scan_status = "succeeded"
+        launch_id = "a" * 32
+        app._supervisor_pending_camera_start = {
+            "recording_decision": {}, "launch_id": launch_id, "scan_generation": 3
+        }
+        app._supervisor_camera_scan_completed_generation = 3
+        app._supervisor_camera_scan_completed_at = launcher_module.time.monotonic()
+        app._supervisor_camera_candidates = [
+            {
+                "key": "windows-index:2",
+                "windows_index": 2,
+                "role": "disabled",
+                "preview_status": "ready",
+            }
+        ]
+        app._save_camera_roles = Mock()
+        app._resume_browser_camera_start = Mock(return_value=True)
+
+        app._execute_supervisor_command(
+            {
+                "command_id": "roles-1",
+                "type": "camera.roles",
+                "payload": {
+                    "assignments": [
+                        {"key": "windows-index:2", "role": "right_wrist"}
+                    ],
+                    "launch_id": launch_id,
+                },
+            }
+        )
+
+        app._save_camera_roles.assert_called_once()
+        app._resume_browser_camera_start.assert_called_once_with(launch_id)
+        app.launch_server.assert_not_called()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
+    def test_resuming_browser_camera_start_publishes_terminal_assignment_first(self):
+        app = self._browser_camera_command_app()
+        launch_id = "a" * 32
+        app._supervisor_pending_camera_start = {
+            "recording_decision": {}, "launch_id": launch_id
+        }
+        events = []
+        app._publish_supervisor_observation.side_effect = (
+            lambda: events.append("published")
+        )
+        app.launch_server.side_effect = lambda **_kwargs: events.append("launched") or True
+
+        resumed = app._resume_browser_camera_start(launch_id)
+
+        self.assertTrue(resumed)
+        self.assertEqual(events, ["published", "launched"])
+        self.assertIsNone(app._supervisor_pending_camera_start)
+        self.assertIsNone(app._supervisor_camera_assignment_launch_id)
+        self.assertEqual(app._supervisor_camera_assignment_workflow, "idle")
+
+    def test_browser_stop_cancels_paused_camera_start_without_server_process(self):
+        app = self._browser_camera_command_app()
+        app._supervisor_pending_camera_start = {
+            "recording_decision": {}, "launch_id": "a" * 32
+        }
+
+        app._execute_supervisor_command(
+            {"command_id": "stop-1", "type": "server.stop", "payload": {}}
+        )
+
+        app._cancel_browser_camera_start.assert_called_once_with(stop_scan=True)
+        app.launch_server.assert_not_called()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["status"],
+            "succeeded",
+        )
+
+    def test_dashboard_stop_latches_cancellation_during_pre_backend_start(self):
+        app = self._browser_camera_command_app()
+        app._startup_in_progress = True
+        app._startup_stop_event = launcher_module.threading.Event()
+        app._supervisor_state = Mock()
+        app._supervisor_state.instance_id = "supervisor"
+        app._supervisor_commands.submit.return_value = {"status": "accepted"}
+
+        result = app._dispatch_supervisor_command(
+            "stop", {"command_id": "stop-early", "payload": {}}
+        )
+
+        self.assertTrue(app._startup_stop_event.is_set())
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(
+            app._supervisor_commands.submit.call_args.args[0]["type"],
+            "server.stop",
+        )
+
+    def test_startup_cancellation_uses_normal_shutdown_at_safe_checkpoint(self):
+        app = self._browser_camera_command_app()
+        app._startup_in_progress = True
+        app._startup_stop_event = launcher_module.threading.Event()
+        app._startup_stop_event.set()
+        app._cancel_browser_camera_start = Mock()
+        app._request_shutdown = Mock()
+
+        cancelled = app._cancel_startup_if_requested()
+
+        self.assertTrue(cancelled)
+        self.assertFalse(app._startup_in_progress)
+        self.assertFalse(app._startup_stop_event.is_set())
+        app._cancel_browser_camera_start.assert_called_once_with(stop_scan=True)
+        app._request_shutdown.assert_called_once_with(close_after=False)
+
+    def test_browser_role_continue_rejects_a_stale_launch_id(self):
+        app = self._browser_camera_command_app()
+        app._supervisor_camera_scan_status = "succeeded"
+        app._supervisor_pending_camera_start = {
+            "recording_decision": {}, "launch_id": "a" * 32
+        }
+        app._supervisor_camera_candidates = [
+            {"key": "windows-index:2", "windows_index": 2, "role": "disabled"}
+        ]
+        app._save_camera_roles = Mock()
+
+        app._execute_supervisor_command(
+            {
+                "command_id": "roles-stale",
+                "type": "camera.roles",
+                "payload": {
+                    "assignments": [
+                        {"key": "windows-index:2", "role": "right_wrist"}
+                    ],
+                    "launch_id": "b" * 32,
+                },
+            }
+        )
+
+        app._save_camera_roles.assert_not_called()
+        app.launch_server.assert_not_called()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+            "stale_camera_assignment",
+        )
+
+    def test_assignment_pause_blocks_profile_toggles_and_recording_changes(self):
+        commands = (
+            ("camera.profile", {"resolution": "640x480", "fps": 30}),
+            ("launcher.toggles", {"dummy_mode": False, "no_cameras_mode": False, "debug_logs": False}),
+            ("recording.config", {"enabled": False, "dataset_name": "demo", "repository_id": "org/demo", "push_to_hub": False}),
+        )
+        for index, (command_type, payload) in enumerate(commands):
+            with self.subTest(command_type=command_type):
+                app = self._browser_camera_command_app()
+                app._supervisor_pending_camera_start = {"launch_id": "a" * 32}
+                app._execute_supervisor_command(
+                    {"command_id": f"blocked-{index}", "type": command_type, "payload": payload}
+                )
+                self.assertEqual(
+                    app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+                    "camera_assignment_active",
+                )
+
+    def test_failed_assignment_scan_keeps_pending_launch_recoverable(self):
+        app = self._browser_camera_command_app()
+        app._load_camera_roles = Mock(return_value={})
+        app._start_supervisor_windows_camera_scan = Mock(return_value=False)
+        app._queue_browser_camera_start_for_assignment = (
+            launcher_module.TelerobotLauncher._queue_browser_camera_start_for_assignment.__get__(app)
+        )
+
+        self.assertFalse(app._queue_browser_camera_start_for_assignment({}))
+
+        self.assertIsNotNone(app._supervisor_pending_camera_start)
+        self.assertIsNotNone(app._supervisor_camera_assignment_launch_id)
+        self.assertEqual(app._supervisor_camera_assignment_workflow, "failed")
+
+        app._execute_supervisor_command(
+            {"command_id": "rescan-fail", "type": "camera.scan", "payload": {}}
+        )
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+            "camera_scan_failed",
+        )
+
+    def test_saved_windows_roles_are_checked_before_preview_capture(self):
+        app = self._browser_camera_command_app()
+        app._load_camera_roles = Mock(
+            return_value={
+                "windows-index:0": "workspace",
+                "windows-index:1": "right_wrist",
+            }
+        )
+        app._start_supervisor_windows_camera_index_probe = Mock(return_value=True)
+        app._start_supervisor_windows_camera_scan = Mock(return_value=True)
+        app._queue_browser_camera_start_for_assignment = (
+            launcher_module.TelerobotLauncher._queue_browser_camera_start_for_assignment.__get__(app)
+        )
+
+        self.assertTrue(app._queue_browser_camera_start_for_assignment({}))
+
+        app._start_supervisor_windows_camera_index_probe.assert_called_once_with(
+            [
+                {"role": "workspace", "windows_index": 0},
+                {"role": "right_wrist", "windows_index": 1},
+            ]
+        )
+        app._start_supervisor_windows_camera_scan.assert_not_called()
+        self.assertIn(
+            "Checking saved Windows camera roles",
+            app.log_to_terminal.call_args.args[0],
+        )
+
+    def test_incomplete_saved_windows_roles_go_straight_to_preview_capture(self):
+        app = self._browser_camera_command_app()
+        app._load_camera_roles = Mock(
+            return_value={"windows-index:0": "not-a-camera-role"}
+        )
+        app._start_supervisor_windows_camera_index_probe = Mock(return_value=True)
+        app._start_supervisor_windows_camera_scan = Mock(return_value=True)
+        app._queue_browser_camera_start_for_assignment = (
+            launcher_module.TelerobotLauncher._queue_browser_camera_start_for_assignment.__get__(app)
+        )
+
+        self.assertTrue(app._queue_browser_camera_start_for_assignment({}))
+
+        app._start_supervisor_windows_camera_index_probe.assert_not_called()
+        app._start_supervisor_windows_camera_scan.assert_called_once_with()
+
+    def test_assignment_continue_rejects_expired_scan_without_launching(self):
+        app = self._browser_camera_command_app()
+        launch_id = "a" * 32
+        app._supervisor_camera_scan_status = "succeeded"
+        app._supervisor_pending_camera_start = {
+            "recording_decision": {}, "launch_id": launch_id, "scan_generation": 4
+        }
+        app._supervisor_camera_scan_completed_generation = 4
+        app._supervisor_camera_scan_completed_at = (
+            launcher_module.time.monotonic()
+            - launcher_module.CAMERA_ASSIGNMENT_TTL_SECONDS
+            - 1
+        )
+        app._supervisor_camera_candidates = [
+            {"key": "windows-index:2", "windows_index": 2, "role": "disabled"}
+        ]
+        app._save_camera_roles = Mock()
+
+        app._execute_supervisor_command(
+            {
+                "command_id": "roles-expired",
+                "type": "camera.roles",
+                "payload": {
+                    "assignments": [{"key": "windows-index:2", "role": "right_wrist"}],
+                    "launch_id": launch_id,
+                },
+            }
+        )
+
+        app._save_camera_roles.assert_not_called()
+        app.launch_server.assert_not_called()
+        self.assertEqual(app._supervisor_camera_assignment_workflow, "awaiting_roles")
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+            "camera_scan_expired",
+        )
+
+    def test_launch_aborts_before_hardware_when_browser_roles_are_required(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.confirm_recording_dataset_target = Mock(return_value=True)
+        app._selected_camera_profile = Mock(return_value=(640, 480, 30))
+        app.begin_launch = Mock()
+        app._refresh_camera_profile_controls = Mock()
+        app.scan_windows_usb_devices = Mock(return_value="usbipd output")
+        app.prepare_camera_role_selection = Mock(return_value=False)
+        app.abort_launch = Mock()
+        app.keep_wsl_alive_for_usbipd = Mock()
+        app.setup_robot_arm = Mock()
+        app.setup_physical_cameras = Mock()
+
+        self.assertFalse(app.launch_server())
+
+        app.abort_launch.assert_called_once()
+        app.keep_wsl_alive_for_usbipd.assert_not_called()
+        app.setup_robot_arm.assert_not_called()
+        app.setup_physical_cameras.assert_not_called()
 
     def _quick_validation_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -836,7 +1390,6 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertEqual((width, height), (640, 480))
         self.assertEqual((fps, quality), (30, 50))
         self.assertEqual(launcher_module.DEFAULT_BRIDGE_RESOLUTION, "640x480")
-        self.assertEqual(launcher_module.WINDOWS_CAMERA_CAPTURE_FPS, 60)
 
     def test_bridge_uses_selected_preset_profile_and_rejects_invalid_values(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

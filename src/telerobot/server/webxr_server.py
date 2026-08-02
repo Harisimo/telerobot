@@ -23,6 +23,9 @@ import av
 from telerobot import PACKAGE_DIR
 from telerobot.logger import log_message
 
+
+WEBXR_STARTUP_TIMEOUT_SECONDS = 10.0
+
 def get_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -107,6 +110,16 @@ class WebXRServer:
         self.terminal_lines = deque(maxlen=500)
         self.terminal_revision = 0
         self.terminal_last_progress = False
+        # ``setup_webxr_server`` starts this server in a background thread, but
+        # callers must not report it as ready until aiohttp has actually bound
+        # the listening socket.  Keep the cross-thread startup state here.
+        self._startup_event = threading.Event()
+        self._startup_error: Optional[BaseException] = None
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._shutdown_event: Optional[asyncio.Event] = None
+        self._runner: Optional[web.AppRunner] = None
+        self._stop_requested = threading.Event()
         
         cors = cors_setup(self.app, defaults={
             "*": ResourceOptions(
@@ -305,30 +318,117 @@ class WebXRServer:
         # duplicate access logger so terminal-mirror POSTs cannot echo back
         # into the terminal and create a feedback loop.
         runner = web.AppRunner(self.app, access_log=None)
-        await runner.setup()
-        
-        if self.ssl_context:
-            site = web.TCPSite(runner, self.host, self.port, ssl_context=self.ssl_context)
-            protocol = "https"
-        else:
-            site = web.TCPSite(runner, self.host, self.port)
-            protocol = "http"
-            
-        await site.start()
+        try:
+            await runner.setup()
+
+            if self.ssl_context:
+                site = web.TCPSite(
+                    runner, self.host, self.port, ssl_context=self.ssl_context
+                )
+                protocol = "https"
+            else:
+                site = web.TCPSite(runner, self.host, self.port)
+                protocol = "http"
+
+            # This is the point at which the socket has actually been bound.
+            # Do not let setup report success until it completes.
+            await site.start()
+        except BaseException:
+            await runner.cleanup()
+            raise
+
+        self._runner = runner
         self.logger.info(f"WebRTC Camera Server started on {protocol}://{self.host}:{self.port}")
-    
+
+    async def _cleanup_server(self):
+        if self._runner is not None:
+            runner, self._runner = self._runner, None
+            await runner.cleanup()
+
     def run_in_thread(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        
+
+        self._loop = loop
+
         async def run():
-            await self.start_server()
+            self._shutdown_event = asyncio.Event()
+            if self._stop_requested.is_set():
+                self._shutdown_event.set()
             try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                pass
-        
-        loop.run_until_complete(run())
+                await self.start_server()
+                # Signal only after ``site.start()`` has succeeded.
+                self._startup_event.set()
+                # Keep the existing daemon-server lifetime, while allowing
+                # explicit shutdown in tests and future callers.
+                await self._shutdown_event.wait()
+            finally:
+                await self._cleanup_server()
+
+        try:
+            loop.run_until_complete(run())
+        except BaseException as exc:
+            # Do not let an exception escape a daemon thread as an unhelpful
+            # "Exception in thread" traceback.  The setup caller re-raises it
+            # synchronously with bind context below.
+            self._startup_error = exc
+            self.logger.error(
+                "WebXR server startup failed on %s:%s: %s: %s",
+                self.host,
+                self.port,
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            self._startup_event.set()
+            self._loop = None
+            self._shutdown_event = None
+            loop.close()
+
+    def start_in_thread(self, timeout: float = WEBXR_STARTUP_TIMEOUT_SECONDS):
+        """Start the background server and wait until its socket is bound.
+
+        A bounded wait prevents launcher startup from hanging forever, and a
+        startup exception is returned to the caller instead of being lost in a
+        daemon thread.
+        """
+        if timeout <= 0:
+            raise ValueError("WebXR startup timeout must be greater than zero")
+        if self._thread is not None and self._thread.is_alive():
+            raise RuntimeError("WebXR server is already starting or running")
+
+        self._startup_event.clear()
+        self._startup_error = None
+        self._stop_requested.clear()
+        self._thread = threading.Thread(target=self.run_in_thread, daemon=True)
+        self._thread.start()
+
+        if not self._startup_event.wait(timeout):
+            # Do not leave a late-starting daemon server behind after the
+            # caller has already treated startup as failed.
+            self.stop(timeout=0)
+            raise TimeoutError(
+                "WebXR server did not become ready within "
+                f"{timeout:.1f}s while binding {self.host}:{self.port}."
+            )
+
+        if self._startup_error is not None:
+            error = self._startup_error
+            raise RuntimeError(
+                f"WebXR server failed to start on {self.host}:{self.port}: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+    def stop(self, timeout: float = 5.0):
+        """Request an orderly stop without blocking indefinitely."""
+        self._stop_requested.set()
+        loop = self._loop
+        shutdown_event = self._shutdown_event
+        if loop is not None and shutdown_event is not None and loop.is_running():
+            loop.call_soon_threadsafe(shutdown_event.set)
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
 def create_ssl_context(cert_file: str, key_file: str):
     ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -366,7 +466,8 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
                       cert_file: str = "ssl_cert/server.crt",
                       key_file: str = "ssl_cert/server.key",
                       action_secret: str | None = None,
-                      inference_only: bool = False):
+                      inference_only: bool = False,
+                      startup_timeout: float = WEBXR_STARTUP_TIMEOUT_SECONDS):
     use_https = True
 
     camera_server = create_webxr_server(
@@ -379,8 +480,9 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
         inference_only=inference_only,
     )
 
-    server_thread = threading.Thread(target=camera_server.run_in_thread, daemon=True)
-    server_thread.start()
+    # ``start_in_thread`` does not return until aiohttp has bound the port, so
+    # the success lines below can be trusted by the launcher and user.
+    camera_server.start_in_thread(timeout=startup_timeout)
 
     local_ip = get_local_ip()
 

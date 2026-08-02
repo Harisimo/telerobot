@@ -214,27 +214,25 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     def test_web_camera_scan_and_roles_reuse_launcher_persistence(self):
         app = self._app()
         app._camera_server_running = Mock(return_value=False)
-        app.scan_windows_usb_devices = Mock(return_value="usb listing")
         candidate = {
-            "busid": "6-1",
-            "vidpid": "1234:5678",
-            "usb_name": "Camera A",
+            "name": "Windows Camera 4",
+            "windows_index": 4,
+            "camera_key": "windows-index:4",
+            "preview_id": "0123456789abcdef",
+            "preview_status": "ready",
+            "key": "camera-key",
+            "role": "right_wrist",
         }
-        app.build_windows_camera_candidates = Mock(return_value=[candidate])
-        app._camera_role_key = Mock(return_value="camera-key")
-        app._load_camera_roles = Mock(return_value={"camera-key": "right_wrist"})
         app._save_camera_roles = Mock()
-        app._start_supervisor_camera_previews = Mock()
-        app._supervisor_camera_candidates = []
+        app._start_supervisor_windows_camera_scan = Mock()
+        app._supervisor_camera_candidates = [candidate]
         app._supervisor_camera_scan_status = "idle"
 
         app._execute_supervisor_command(self._command("camera.scan"))
 
         self.assertEqual(app._supervisor_camera_scan_status, "running")
-        app._start_supervisor_camera_previews.assert_called_once_with()
-        self.assertEqual(
-            app._supervisor_camera_candidates[0]["role"], "right_wrist"
-        )
+        app._start_supervisor_windows_camera_scan.assert_called_once_with()
+        app._supervisor_camera_candidates = [candidate]
         app._supervisor_camera_scan_status = "succeeded"
 
         roles = {
@@ -249,8 +247,23 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
         app._save_camera_roles.assert_called_once()
         self.assertEqual(app.pending_camera_roles[0]["role"], "overhead")
+        self.assertEqual(app.pending_camera_roles[0]["windows_index"], 4)
+        self.assertIsNone(app.pending_camera_roles[0]["busid"])
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
+
+    def test_web_camera_scan_rejects_an_overlapping_scan(self):
+        app = self._app()
+        app._camera_server_running = Mock(return_value=False)
+        app._supervisor_camera_scan_status = "running"
+        app._start_supervisor_windows_camera_scan = Mock()
+
+        app._execute_supervisor_command(self._command("camera.scan"))
+
+        app._start_supervisor_windows_camera_scan.assert_not_called()
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason_code"], "camera_scan_active")
 
     def test_web_teleop_settings_use_existing_live_runtime_path(self):
         app = self._app()

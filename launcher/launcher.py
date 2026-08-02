@@ -28,12 +28,24 @@ from usb import (
     release_usbipd_devices_to_windows,
     is_usbipd_busid,
 )
-from log_filters import NormalModeLogCompactor, should_hide_log_line
+from log_filters import (
+    NormalModeLogCompactor,
+    is_live_telemetry_line,
+    should_hide_log_line,
+)
 from path_utils import to_wsl_path
 from camera_candidates import (
     clean_camera_friendly_name,
     camera_role_key,
     build_windows_camera_candidates,
+)
+from windows_camera_indices import (
+    MAX_WINDOWS_CAMERA_INDICES,
+    require_windows_index,
+    parse_available_windows_indices,
+    saved_windows_role_assignments,
+    windows_camera_preview_id,
+    windows_index_candidates,
 )
 from config_writer import (
     save_launcher_config,
@@ -85,6 +97,12 @@ from process_runtime import (
 from supervisor_api import FilteredLogBuffer, SupervisorAPIServer
 from supervisor_runtime import LauncherStateBridge, SupervisorCommandQueue
 from supervisor_state import SupervisorStateStore
+from instance_guard import acquire_launcher_instance
+from restart_handoff import (
+    consume_restart_handoff,
+    create_restart_handoff,
+    discard_restart_handoff,
+)
 
 # Paths
 LAUNCHER_DIR = Path(__file__).resolve().parent
@@ -95,6 +113,32 @@ RUNTIME_DIR = ROOT_DIR / "_runtime"
 RUNTIME_DIR.mkdir(exist_ok=True)
 TRAINING_RUN_LINKS_PATH = RUNTIME_DIR / "training_run_links.json"
 CAMERA_ROLES_PATH = RUNTIME_DIR / "camera_roles.json"
+CAMERA_ASSIGNMENT_TTL_SECONDS = 5 * 60
+_launcher_instance_guard = None
+
+
+def _release_launcher_instance_guard():
+    """Release the process-wide guard, including for an intentional restart."""
+    global _launcher_instance_guard
+    guard, _launcher_instance_guard = _launcher_instance_guard, None
+    if guard is not None:
+        guard.close()
+
+
+def _show_existing_launcher_message():
+    """Show feedback even when Run_UI.bat launched Python without a console."""
+    message = (
+        "TeLeRobot is already running. Close the existing launcher before "
+        "starting another one."
+    )
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, message, "TeLeRobot already running", 0x10)
+    except Exception:
+        # This is primarily a test/non-Windows fallback; pyw users receive the
+        # native dialog above.
+        print(message, file=sys.stderr)
 
 
 def _detect_wsl_home():
@@ -145,7 +189,9 @@ CALIBRATION_FIELDS = {
 }
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_JPEG_QUALITY = 50
-WINDOWS_CAMERA_CAPTURE_FPS = 60
+CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS = 1.5
+CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS = 1.5
+CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS = 2
 CAMERA_RESOLUTION_PRESETS = ("640x480", "960x720", "1280x960")
 CAMERA_FPS_PRESETS = ("15", "20", "30", "60")
 CAMERA_ROLE_PRESETS = (
@@ -168,10 +214,73 @@ TELEOP_SETTING_OPTIONS = {
 
 
 def windows_camera_source_ready(info, required_fps=30):
-    """Require measured native capture headroom before launching the backend."""
+    """Accept an actively delivering MSMF stream without inventing its rate.
+
+    A full one-second measurement is valuable telemetry, but it is not a
+    startup prerequisite: a bridge that has already delivered repeated recent
+    JPEGs is usable and its actual dataset cadence is measured at runtime.
+    Older bridge payloads retain the previous conservative rate check.
+    """
     frames = int(info.get("frames", 0) or 0)
+    try:
+        last_frame_age = info.get("last_frame_age_seconds")
+        if last_frame_age is not None and float(last_frame_age) > 0.5:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    if "stream_active" in info:
+        return bool(info.get("stream_active")) and bool(info.get("ok")) and frames > 0
+
     source_fps = float(info.get("capture_fps", 0.0) or 0.0)
-    return bool(info.get("ok") or frames > 0) and source_fps >= float(required_fps)
+    minimum_fps = max(1.0, float(required_fps) - 1.0)
+    return bool(info.get("ok") or frames > 0) and source_fps >= minimum_fps
+
+
+def format_windows_camera_health(info, required_fps):
+    """Return token-free negotiated camera details for a startup failure."""
+    info = info if isinstance(info, dict) else {}
+
+    def integer(key, default=0):
+        try:
+            return int(info.get(key, default) or default)
+        except (TypeError, ValueError):
+            return default
+
+    def number(key, default=0.0):
+        try:
+            return float(info.get(key, default) or default)
+        except (TypeError, ValueError):
+            return default
+
+    def safe_text(key, default="unknown"):
+        value = str(info.get(key) or default).strip() or default
+        return re.sub(r"\btoken=[^\s;,&]+", "token=REDACTED", value, flags=re.I)
+
+    backend = safe_text("backend")
+    fourcc = str(info.get("actual_fourcc") or "unknown").strip() or "unknown"
+    frames = integer("frames")
+    detail = (
+        f"frames={frames}; backend={backend}; requested={integer('width')}x{integer('height')}"
+        f"@{integer('fps_target')} FPS; capture target="
+        f"{integer('capture_fps_target')} FPS; actual="
+        f"{integer('actual_width')}x{integer('actual_height')}"
+        f"@{number('actual_fps'):.1f} FPS {fourcc}; published throughput="
+        f"{number('capture_fps'):.1f} FPS; fresh recent frames required"
+    )
+    if "capture_measurement_ready" in info:
+        measurement_seconds = number("capture_measurement_seconds")
+        age = info.get("last_frame_age_seconds")
+        if not bool(info.get("capture_measurement_ready")):
+            detail += f"; rate verification pending ({measurement_seconds:.1f}s sampled)"
+        if age is not None:
+            detail += f"; last frame age={number('last_frame_age_seconds'):.2f}s"
+    if frames <= 0:
+        detail += f"; capture status={safe_text('error', 'no frame received')}"
+        attempts = integer("open_attempts")
+        if attempts:
+            detail += f"; open attempts={attempts}"
+    return detail
 
 
 ctk.set_appearance_mode("Dark")
@@ -179,7 +288,7 @@ ctk.set_default_color_theme("blue")
 
 
 class TelerobotLauncher(ctk.CTk):
-    def __init__(self, browser_only=False):
+    def __init__(self, browser_only=False, supervisor_command_token=None):
         super().__init__()
         self._browser_only = bool(browser_only)
         self.title("Telerobot VR Control Center")
@@ -239,6 +348,12 @@ class TelerobotLauncher(ctk.CTk):
         self._webxr_log_stop = threading.Event()
         self._ai_log_queue = queue.Queue(maxsize=5000)
         self._shutdown_in_progress = False
+        # Launch preparation can take several seconds before the backend process
+        # exists (camera probing, Media Foundation warmup, WSL attach).  Keep a
+        # thread-safe cancellation latch so the web dashboard can stop that
+        # preparation immediately instead of waiting for a backend PID.
+        self._startup_in_progress = False
+        self._startup_stop_event = threading.Event()
         self._close_after_shutdown = False
         self._ai_process_lock = threading.RLock()
         self._ai_helper_processes = {}
@@ -268,10 +383,25 @@ class TelerobotLauncher(ctk.CTk):
         )
         self._supervisor_api = None
         self._supervisor_url = None
-        self._supervisor_command_token = secrets.token_urlsafe(32)
+        # A normal launch receives a fresh token.  The sole exception is a
+        # validated one-time handoff from the immediately preceding launcher,
+        # which lets the already-open dashboard retain its HttpOnly session.
+        self._supervisor_command_token = (
+            supervisor_command_token or secrets.token_urlsafe(32)
+        )
         self._supervisor_camera_candidates = []
         self._supervisor_camera_scan_status = "idle"
         self._supervisor_camera_preview_process = None
+        self._supervisor_camera_preview_released_at = None
+        self._supervisor_camera_scan_generation = 0
+        self._supervisor_camera_scan_completed_generation = None
+        self._supervisor_camera_scan_completed_at = None
+        # A browser Start may need a one-time camera-role decision before any
+        # WSL/USB/robot work begins.  Keep the already-authorized start intent
+        # in launcher-owned state; the browser must never replay it itself.
+        self._supervisor_pending_camera_start = None
+        self._supervisor_camera_assignment_workflow = "idle"
+        self._supervisor_camera_assignment_launch_id = None
         self._supervisor_dataset_library_cache = []
         self._supervisor_dataset_library_refresh_at = 0.0
 
@@ -483,6 +613,10 @@ class TelerobotLauncher(ctk.CTk):
 
     def abort_launch(self, message):
         """Abort server launch cleanly and restore launcher buttons."""
+        self._startup_in_progress = False
+        stop_event = getattr(self, "_startup_stop_event", None)
+        if stop_event is not None:
+            stop_event.clear()
         self._cancel_pending_policy_launch()
         self._clear_action_secret()
         self._backend_session_id = None
@@ -752,13 +886,30 @@ class TelerobotLauncher(ctk.CTk):
                     process.kill()
                 except Exception:
                     pass
+        if process is not None:
+            # ``VideoCapture.release`` runs in the preview worker before it
+            # exits.  Record the completed process handoff, so native capture
+            # can give Media Foundation a short, bounded time to relinquish
+            # the device before a bridge opens the same index.
+            self._supervisor_camera_preview_released_at = time.monotonic()
 
-    def _start_supervisor_camera_previews(self):
+    def _start_supervisor_windows_camera_scan(self):
+        """Capture bounded previews for actual Windows OpenCV indexes in a worker.
+
+        usbipd BUSID ordering is unrelated to OpenCV index ordering.  Browser
+        role assignment therefore operates directly on the indexes that
+        successfully deliver a frame, rather than relabeling USB candidates.
+        """
         self._stop_supervisor_camera_preview()
-        candidates = list(self._supervisor_camera_candidates)
-        if not candidates:
-            self._supervisor_camera_scan_status = "failed"
-            return
+        self._supervisor_camera_scan_generation = (
+            getattr(self, "_supervisor_camera_scan_generation", 0) + 1
+        )
+        scan_generation = self._supervisor_camera_scan_generation
+        self._supervisor_camera_scan_completed_generation = None
+        self._supervisor_camera_scan_completed_at = None
+        pending_start = getattr(self, "_supervisor_pending_camera_start", None)
+        if pending_start is not None:
+            pending_start["scan_generation"] = scan_generation
         preview_dir = RUNTIME_DIR / "camera_previews"
         preview_dir.mkdir(exist_ok=True)
         for path in preview_dir.glob("*.jpg"):
@@ -776,11 +927,9 @@ class TelerobotLauncher(ctk.CTk):
             str(width),
             "--height",
             str(height),
+            "--scan-indices",
+            str(MAX_WINDOWS_CAMERA_INDICES),
         ]
-        for index, camera in enumerate(candidates):
-            command.extend(
-                ["--camera", f"{index}:{camera['preview_id']}"]
-            )
         try:
             process = subprocess.Popen(
                 command,
@@ -791,12 +940,12 @@ class TelerobotLauncher(ctk.CTk):
             )
         except Exception:
             self._supervisor_camera_scan_status = "failed"
-            return
+            return False
         self._supervisor_camera_preview_process = process
 
-        def wait_for_previews():
+        def wait_for_scan():
             try:
-                process.wait(timeout=30)
+                process.wait(timeout=45)
             except Exception:
                 try:
                     process.kill()
@@ -804,18 +953,66 @@ class TelerobotLauncher(ctk.CTk):
                     pass
 
             def finish():
-                if self._supervisor_camera_preview_process is process:
-                    self._supervisor_camera_preview_process = None
-                ready = 0
-                for camera in self._supervisor_camera_candidates:
-                    path = preview_dir / f"{camera['preview_id']}.jpg"
-                    camera["preview_status"] = (
-                        "ready" if path.is_file() else "failed"
+                # A later Scan Cameras command supersedes this worker.  Its
+                # previews share a directory, so an obsolete worker must not
+                # publish files or state belonging to the newer scan.
+                if self._supervisor_camera_preview_process is not process:
+                    return
+                self._supervisor_camera_preview_process = None
+                self._supervisor_camera_preview_released_at = time.monotonic()
+                self._supervisor_camera_scan_completed_generation = scan_generation
+                self._supervisor_camera_scan_completed_at = time.monotonic()
+                available = [
+                    index
+                    for index in range(MAX_WINDOWS_CAMERA_INDICES)
+                    if (preview_dir / f"{windows_camera_preview_id(index)}.jpg").is_file()
+                ]
+                saved_roles = self._load_camera_roles()
+                self._supervisor_camera_candidates = []
+                for camera in windows_index_candidates(available):
+                    key = self._camera_role_key(camera)
+                    self._supervisor_camera_candidates.append(
+                        {
+                            **camera,
+                            "key": key,
+                            "role": saved_roles.get(key, "disabled"),
+                            # A default disabled role is not a remembered
+                            # device.  It must still open the assignment flow
+                            # when another known camera is present.
+                            "recognized": key in saved_roles,
+                            "preview_status": "ready",
+                        }
                     )
-                    ready += int(path.is_file())
-                self._supervisor_camera_scan_status = (
-                    "succeeded" if ready else "failed"
-                )
+                if not self._supervisor_camera_candidates:
+                    self._supervisor_camera_scan_status = "failed"
+                    if getattr(self, "_supervisor_pending_camera_start", None):
+                        self._supervisor_camera_assignment_workflow = "failed"
+                    self.log_to_terminal(
+                        "No Windows camera previews were captured. Server launch "
+                        "remains paused; retry the camera scan or cancel it.\n"
+                    )
+                else:
+                    self._supervisor_camera_scan_status = "succeeded"
+                    pending = getattr(self, "_supervisor_pending_camera_start", None)
+                    if pending and self._browser_camera_roles_are_complete(
+                        self._supervisor_camera_candidates
+                    ):
+                        self.pending_camera_roles = (
+                            self._browser_pending_roles_from_candidates()
+                        )
+                        self.camera_roles_prompted_before_attach = True
+                        self.last_camera_buses = []
+                        self.log_to_terminal(
+                            "Saved camera roles match the scanned cameras. "
+                            "Resuming server launch.\n"
+                        )
+                        self._resume_browser_camera_start(pending["launch_id"])
+                    elif pending:
+                        self._supervisor_camera_assignment_workflow = "awaiting_roles"
+                        self.log_to_terminal(
+                            "Camera roles need confirmation. Assign roles in the "
+                            "browser prompt, then select Continue.\n"
+                        )
                 self._publish_supervisor_observation()
 
             try:
@@ -823,10 +1020,251 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 pass
 
-        threading.Thread(target=wait_for_previews, daemon=True).start()
+        threading.Thread(target=wait_for_scan, daemon=True).start()
+        return True
+
+    def _start_supervisor_windows_camera_index_probe(self, assignments):
+        """Check a remembered index set before taking expensive snapshots.
+
+        Windows/OpenCV does not expose a stable hardware identity for a numeric
+        index.  The persisted role key is therefore intentionally index based.
+        We only reuse it when a fresh, no-frame probe finds the *exact* same
+        index set.  A missing or new index falls through to the existing
+        snapshot workflow, where the operator can verify the cameras visually.
+        """
+        try:
+            expected = sorted({require_windows_index(item) for item in assignments})
+        except (AttributeError, ValueError):
+            return False
+        if not expected:
+            return False
+
+        self._stop_supervisor_camera_preview()
+        self._supervisor_camera_scan_generation = (
+            getattr(self, "_supervisor_camera_scan_generation", 0) + 1
+        )
+        probe_generation = self._supervisor_camera_scan_generation
+        self._supervisor_camera_scan_completed_generation = None
+        self._supervisor_camera_scan_completed_at = None
+        pending_start = getattr(self, "_supervisor_pending_camera_start", None)
+        if pending_start is not None:
+            pending_start["scan_generation"] = probe_generation
+        command = [
+            sys.executable,
+            str(LAUNCHER_DIR / "camera_snapshot_windows.py"),
+            "--output-dir",
+            str(RUNTIME_DIR / "camera_previews"),
+            "--width",
+            "160",
+            "--height",
+            "120",
+            "--probe-indices",
+            str(MAX_WINDOWS_CAMERA_INDICES),
+        ]
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=str(ROOT_DIR),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            return False
+        self._supervisor_camera_preview_process = process
+
+        def wait_for_probe():
+            output = ""
+            try:
+                output, _unused_stderr = process.communicate(timeout=20)
+            except Exception:
+                try:
+                    process.kill()
+                    output, _unused_stderr = process.communicate(timeout=2)
+                except Exception:
+                    pass
+
+            def finish():
+                if self._supervisor_camera_preview_process is not process:
+                    return
+                self._supervisor_camera_preview_process = None
+                self._supervisor_camera_preview_released_at = time.monotonic()
+                available = parse_available_windows_indices(output)
+                if available == expected:
+                    saved_roles = {require_windows_index(item): item["role"] for item in assignments}
+                    self._supervisor_camera_candidates = [
+                        {
+                            **camera,
+                            "key": self._camera_role_key(camera),
+                            "role": saved_roles[camera["windows_index"]],
+                            "recognized": True,
+                            "preview_status": "not_required",
+                        }
+                        for camera in windows_index_candidates(available)
+                    ]
+                    self._supervisor_camera_scan_status = "succeeded"
+                    self._supervisor_camera_scan_completed_generation = probe_generation
+                    self._supervisor_camera_scan_completed_at = time.monotonic()
+                    pending = getattr(self, "_supervisor_pending_camera_start", None)
+                    if pending:
+                        self.pending_camera_roles = list(assignments)
+                        self.camera_roles_prompted_before_attach = True
+                        self.last_camera_buses = []
+                        self.log_to_terminal(
+                            "Saved camera roles match the available Windows camera "
+                            "indexes. Skipping previews and resuming server launch.\n"
+                        )
+                        self._resume_browser_camera_start(pending["launch_id"])
+                else:
+                    # Index set changes are unsafe to infer from persistence.
+                    # The subsequent full scan replaces the probe generation and
+                    # asks for visual confirmation using fresh previews.
+                    self.log_to_terminal(
+                        "Windows camera availability changed. Capturing previews "
+                        "for role confirmation.\n"
+                    )
+                    if not self._start_supervisor_windows_camera_scan():
+                        self._supervisor_camera_scan_status = "failed"
+                        self._supervisor_camera_assignment_workflow = "failed"
+                self._publish_supervisor_observation()
+
+            try:
+                self.after(0, finish)
+            except Exception:
+                pass
+
+        threading.Thread(target=wait_for_probe, daemon=True).start()
+        return True
+
+    def _queue_browser_camera_start_for_assignment(self, recording_decision):
+        """Begin the browser camera prompt flow without touching WSL or USB.
+
+        This is called only after the Start command's recording choice has
+        already been validated.  Saving a fresh role assignment consumes this
+        intent exactly once and resumes the original launch on the Tk thread.
+        """
+        if getattr(self, "_supervisor_pending_camera_start", None) is not None:
+            return False
+        self._supervisor_pending_camera_start = {
+            "recording_decision": copy.deepcopy(recording_decision),
+            "launch_id": uuid.uuid4().hex,
+        }
+        self._supervisor_camera_assignment_launch_id = (
+            self._supervisor_pending_camera_start["launch_id"]
+        )
+        self._supervisor_camera_assignment_workflow = "scanning"
+        self._supervisor_camera_scan_status = "running"
+        self._supervisor_camera_candidates = []
+        saved_assignments = saved_windows_role_assignments(
+            self._load_camera_roles(), CAMERA_ROLE_PRESETS
+        )
+        if saved_assignments and self._start_supervisor_windows_camera_index_probe(
+            saved_assignments
+        ):
+            self.log_to_terminal(
+                "Checking saved Windows camera roles before preview capture.\n"
+            )
+            return True
+        if self._start_supervisor_windows_camera_scan():
+            self.log_to_terminal(
+                "Camera roles need confirmation. Capturing Windows camera "
+                "previews before server launch.\n"
+            )
+            return True
+        self._supervisor_camera_scan_status = "failed"
+        self._supervisor_camera_assignment_workflow = "failed"
+        self.log_to_terminal(
+            "Camera identification could not start. No robot, WSL, or USB "
+            "setup was attempted. Try scanning cameras again.\n"
+        )
+        return False
+
+    def _browser_camera_scan_is_fresh(self, pending_start):
+        """Require Continue to use previews from the current recent scan."""
+        completed_at = getattr(self, "_supervisor_camera_scan_completed_at", None)
+        return bool(
+            completed_at is not None
+            and getattr(self, "_supervisor_camera_scan_completed_generation", None)
+            == pending_start.get("scan_generation")
+            and time.monotonic() - completed_at <= CAMERA_ASSIGNMENT_TTL_SECONDS
+        )
+
+    def _cancel_browser_camera_start(self, *, stop_scan=False):
+        """Cancel a paused browser launch; safe because hardware is untouched."""
+        self._startup_in_progress = False
+        stop_event = getattr(self, "_startup_stop_event", None)
+        if stop_event is not None:
+            stop_event.clear()
+        self._supervisor_pending_camera_start = None
+        self._supervisor_camera_assignment_workflow = "cancelled"
+        self._supervisor_camera_assignment_launch_id = None
+        if stop_scan:
+            self._stop_supervisor_camera_preview()
+            self._supervisor_camera_scan_status = "idle"
+            self._supervisor_camera_candidates = []
+
+    @staticmethod
+    def _browser_camera_roles_are_complete(candidates):
+        """Return whether every just-scanned camera has a reusable saved role."""
+        enabled = [item for item in candidates if item.get("role") != "disabled"]
+        return (
+            bool(enabled)
+            and all(item.get("recognized") for item in candidates)
+            and all(item.get("role") in CAMERA_ROLE_PRESETS for item in candidates)
+            and len({item.get("role") for item in enabled}) == len(enabled)
+        )
+
+    def _browser_pending_roles_from_candidates(self):
+        return [
+            {
+                "role": camera.get("role"),
+                "busid": camera.get("busid"),
+                "vidpid": camera.get("vidpid", ""),
+                "usb_name": camera.get("usb_name", ""),
+                "windows_index": camera.get("windows_index"),
+            }
+            for camera in self._supervisor_camera_candidates
+        ]
+
+    def _resume_browser_camera_start(self, launch_id):
+        """Consume one paused start only after matching camera confirmation."""
+        pending = getattr(self, "_supervisor_pending_camera_start", None)
+        if not pending or pending.get("launch_id") != launch_id:
+            return False
+        # Clear before launching so duplicated browser commands and delayed UI
+        # events cannot start a second process.
+        self._supervisor_pending_camera_start = None
+        self._supervisor_camera_assignment_launch_id = None
+        self._supervisor_camera_assignment_workflow = "resuming"
+        # The actual launch performs synchronous setup. Publish the consumed
+        # assignment state first so a browser is not left displaying a stale
+        # scan dialog while that setup is in progress.
+        self._publish_supervisor_observation()
+        if self.enable_dataset_var.get() and not self._prepare_browser_recording_target(
+            pending.get("recording_decision", {})
+        ):
+            self._supervisor_camera_assignment_workflow = "failed"
+            self.log_to_terminal(
+                "Camera roles were saved, but the original recording choice is "
+                "no longer valid. Server launch was not resumed.\n"
+            )
+            return False
+        launched = bool(self.launch_server(recording_target_confirmed=True))
+        self._supervisor_camera_assignment_workflow = "idle" if launched else "failed"
+        return launched
 
     def _dispatch_supervisor_command(self, action, envelope):
         """Queue one authenticated browser command for Tk-thread execution."""
+        # The launcher executes its pre-backend setup on the Tk thread.  A
+        # normal queued stop could not be read until that work finishes, so
+        # latch a stop request here (the HTTPS worker) as well.  The launch
+        # path checks it at every bounded startup stage and performs the normal
+        # shutdown from the Tk thread.
+        if action == "stop" and self._startup_transition_active():
+            stop_event = getattr(self, "_startup_stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
         command = {
             "command_id": envelope["command_id"],
             "type": (
@@ -836,6 +1274,11 @@ class TelerobotLauncher(ctk.CTk):
             "payload": envelope.get("payload", {}),
         }
         result = self._supervisor_commands.submit(command)
+        # Mark an accepted browser Start as transitional immediately.  This
+        # lets a following Stop request cancel it even if the Tk thread has
+        # not yet dequeued the Start command.
+        if action == "start" and result.get("status") == "accepted":
+            self._startup_in_progress = True
         response = {
             "status": result["status"],
             "operation_id": envelope["command_id"],
@@ -843,6 +1286,28 @@ class TelerobotLauncher(ctk.CTk):
         if result.get("reason_code"):
             response["reason_code"] = result["reason_code"]
         return response
+
+    def _startup_transition_active(self):
+        """Whether a start has been accepted but is not yet backend-running."""
+        return bool(
+            getattr(self, "_startup_in_progress", False)
+            or getattr(self, "_supervisor_pending_camera_start", None) is not None
+            or getattr(self, "_supervisor_camera_scan_status", "idle") == "running"
+        )
+
+    def _cancel_startup_if_requested(self):
+        """Perform a normal shutdown at a safe boundary after an early Stop."""
+        stop_event = getattr(self, "_startup_stop_event", None)
+        if stop_event is None or not stop_event.is_set():
+            return False
+        stop_event.clear()
+        self._startup_in_progress = False
+        self._cancel_browser_camera_start(stop_scan=True)
+        self.log_to_terminal(">> Server launch cancelled before backend startup.\n")
+        # This also closes any Windows-native bridge already warming up and
+        # releases WSL if an arm attach had already started.
+        self._request_shutdown(close_after=False)
+        return True
 
     def _poll_supervisor_runtime(self):
         """Publish observations and execute bounded web commands on Tk's thread."""
@@ -868,6 +1333,8 @@ class TelerobotLauncher(ctk.CTk):
                 if (
                     self._camera_server_running()
                     or self._shutdown_in_progress
+                    or getattr(self, "_supervisor_pending_camera_start", None)
+                    is not None
                     or getattr(self, "_supervisor_camera_scan_status", "idle")
                     == "running"
                 ):
@@ -877,7 +1344,7 @@ class TelerobotLauncher(ctk.CTk):
                     }
                 else:
                     recording_decision = command.get("payload", {})
-                    if self.enable_dataset_var.get() and not self._prepare_browser_recording_target(
+                    if self.enable_dataset_var.get() and not self._validate_browser_recording_target(
                         recording_decision
                     ):
                         result = {
@@ -888,7 +1355,26 @@ class TelerobotLauncher(ctk.CTk):
                                 "recording_target_confirmation_required",
                             ),
                         }
+                    elif (
+                        getattr(self, "_browser_only", False)
+                        and not self.no_cameras_var.get()
+                    ):
+                        result = {
+                            "status": (
+                                "succeeded"
+                                if self._queue_browser_camera_start_for_assignment(
+                                    recording_decision
+                                )
+                                else "failed"
+                            ),
+                            "reason_code": "camera_role_assignment_required",
+                        }
                     else:
+                        if self.enable_dataset_var.get():
+                            # Camera-free starts have no assignment pause, so
+                            # the validated browser decision can be committed
+                            # immediately before launch.
+                            self._prepare_browser_recording_target(recording_decision)
                         if self.enable_dataset_var.get():
                             self.launch_server(recording_target_confirmed=True)
                         else:
@@ -901,7 +1387,11 @@ class TelerobotLauncher(ctk.CTk):
                             )
                         }
             elif command_type == "server.stop":
-                if not self._camera_server_running() and not self._shutdown_in_progress:
+                if getattr(self, "_supervisor_pending_camera_start", None) is not None:
+                    self._cancel_browser_camera_start(stop_scan=True)
+                    self.log_to_terminal("Paused camera-role launch cancelled.\n")
+                    result = {"status": "succeeded"}
+                elif not self._camera_server_running() and not self._shutdown_in_progress:
                     result = {
                         "status": "rejected",
                         "reason_code": "server_not_running",
@@ -913,7 +1403,9 @@ class TelerobotLauncher(ctk.CTk):
                 payload = command.get("payload", {})
                 resolution = payload.get("resolution")
                 fps = payload.get("fps")
-                if self._camera_server_running() or self._camera_profile_transition_active():
+                if getattr(self, "_supervisor_pending_camera_start", None):
+                    result = {"status": "rejected", "reason_code": "camera_assignment_active"}
+                elif self._camera_server_running() or self._camera_profile_transition_active():
                     result = {
                         "status": "rejected",
                         "reason_code": "server_must_be_stopped",
@@ -936,7 +1428,9 @@ class TelerobotLauncher(ctk.CTk):
                 payload = command.get("payload", {})
                 resolution = payload.get("resolution")
                 fps = payload.get("fps")
-                if not self._camera_server_running():
+                if getattr(self, "_supervisor_pending_camera_start", None):
+                    result = {"status": "rejected", "reason_code": "camera_assignment_active"}
+                elif not self._camera_server_running():
                     result = {
                         "status": "rejected",
                         "reason_code": "server_not_running",
@@ -988,41 +1482,42 @@ class TelerobotLauncher(ctk.CTk):
                             self._request_shutdown(close_after=False)
                             result = {"status": "succeeded"}
             elif command_type == "camera.scan":
-                if self._camera_server_running() or self._shutdown_in_progress:
+                if getattr(self, "_supervisor_camera_scan_status", "idle") == "running":
+                    result = {
+                        "status": "rejected",
+                        "reason_code": "camera_scan_active",
+                    }
+                elif self._camera_server_running() or self._shutdown_in_progress:
                     result = {
                         "status": "rejected",
                         "reason_code": "server_must_be_stopped",
                     }
                 else:
                     self._supervisor_camera_scan_status = "running"
-                    usbipd_out = self.scan_windows_usb_devices()
-                    candidates = self.build_windows_camera_candidates(usbipd_out)
-                    saved_roles = self._load_camera_roles()
+                    if getattr(self, "_supervisor_pending_camera_start", None):
+                        self._supervisor_camera_assignment_workflow = "scanning"
                     self._supervisor_camera_candidates = []
-                    for camera in candidates[:8]:
-                        key = self._camera_role_key(camera)
-                        preview_id = hashlib.sha256(
-                            key.encode("utf-8")
-                        ).hexdigest()[:16]
-                        self._supervisor_camera_candidates.append(
-                            {
-                                **camera,
-                                "key": key,
-                                "role": saved_roles.get(key, "disabled"),
-                                "preview_id": preview_id,
-                                "preview_status": "pending",
-                            }
-                        )
-                    if candidates:
-                        self._start_supervisor_camera_previews()
+                    if self._start_supervisor_windows_camera_scan():
+                        result = {"status": "succeeded"}
                     else:
                         self._supervisor_camera_scan_status = "failed"
+                        self._supervisor_camera_assignment_workflow = "failed"
+                        result = {
+                            "status": "failed",
+                            "reason_code": "camera_scan_failed",
+                        }
+            elif command_type == "camera.assignment.cancel":
+                pending = getattr(self, "_supervisor_pending_camera_start", None)
+                requested_launch_id = command.get("payload", {}).get("launch_id")
+                if not pending or requested_launch_id != pending.get("launch_id"):
                     result = {
-                        "status": (
-                            "succeeded" if candidates else "failed"
-                        ),
-                        "reason_code": None if candidates else "no_cameras_found",
+                        "status": "rejected",
+                        "reason_code": "stale_camera_assignment",
                     }
+                else:
+                    self._cancel_browser_camera_start(stop_scan=True)
+                    self.log_to_terminal("Paused camera-role launch cancelled.\n")
+                    result = {"status": "succeeded"}
             elif command_type == "camera.roles":
                 if (
                     self._camera_server_running()
@@ -1035,6 +1530,39 @@ class TelerobotLauncher(ctk.CTk):
                         "reason_code": "server_must_be_stopped",
                     }
                 else:
+                    pending_start = getattr(
+                        self, "_supervisor_pending_camera_start", None
+                    )
+                    requested_launch_id = command.get("payload", {}).get("launch_id")
+                    if pending_start is not None and requested_launch_id != pending_start.get(
+                        "launch_id"
+                    ):
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "stale_camera_assignment",
+                        }
+                        self._publish_supervisor_observation()
+                        self._supervisor_commands.complete(command_id, result)
+                        return
+                    if pending_start is not None and not self._browser_camera_scan_is_fresh(
+                        pending_start
+                    ):
+                        self._supervisor_camera_assignment_workflow = "awaiting_roles"
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "camera_scan_expired",
+                        }
+                        self._publish_supervisor_observation()
+                        self._supervisor_commands.complete(command_id, result)
+                        return
+                    if pending_start is None and requested_launch_id is not None:
+                        result = {
+                            "status": "rejected",
+                            "reason_code": "stale_camera_assignment",
+                        }
+                        self._publish_supervisor_observation()
+                        self._supervisor_commands.complete(command_id, result)
+                        return
                     requested = {
                         item["key"]: item["role"]
                         for item in command.get("payload", {}).get(
@@ -1059,6 +1587,7 @@ class TelerobotLauncher(ctk.CTk):
                                     "busid": camera.get("busid"),
                                     "vidpid": camera.get("vidpid", ""),
                                     "usb_name": camera.get("usb_name", ""),
+                                    "windows_index": camera.get("windows_index"),
                                 }
                             )
                         self._save_camera_roles(pending)
@@ -1070,7 +1599,24 @@ class TelerobotLauncher(ctk.CTk):
                             if item.get("busid")
                             and item.get("role") != "disabled"
                         ]
-                        result = {"status": "succeeded"}
+                        if pending_start is None:
+                            result = {"status": "succeeded"}
+                        else:
+                            # Consume first: a replayed role command cannot
+                            # launch a second backend after this point.
+                            self.log_to_terminal(
+                                "Camera roles saved. Resuming the requested "
+                                "server launch.\n"
+                            )
+                            launched = self._resume_browser_camera_start(
+                                pending_start["launch_id"]
+                            )
+                            result = {
+                                "status": "succeeded" if launched else "failed",
+                                "reason_code": (
+                                    None if launched else "camera_role_resume_failed"
+                                ),
+                            }
             elif command_type == "teleop.settings":
                 payload = command.get("payload", {})
                 if any(
@@ -1094,7 +1640,9 @@ class TelerobotLauncher(ctk.CTk):
                     result = {"status": "succeeded"}
             elif command_type == "launcher.toggles":
                 payload = command.get("payload", {})
-                if self._camera_server_running() or self._shutdown_in_progress:
+                if getattr(self, "_supervisor_pending_camera_start", None):
+                    result = {"status": "rejected", "reason_code": "camera_assignment_active"}
+                elif self._camera_server_running() or self._shutdown_in_progress:
                     result = {
                         "status": "rejected",
                         "reason_code": "server_must_be_stopped",
@@ -1106,7 +1654,9 @@ class TelerobotLauncher(ctk.CTk):
                     result = {"status": "succeeded"}
             elif command_type == "recording.config":
                 payload = command.get("payload", {})
-                if self._camera_server_running() or self._shutdown_in_progress:
+                if getattr(self, "_supervisor_pending_camera_start", None):
+                    result = {"status": "rejected", "reason_code": "camera_assignment_active"}
+                elif self._camera_server_running() or self._shutdown_in_progress:
                     result = {
                         "status": "rejected",
                         "reason_code": "server_must_be_stopped",
@@ -1411,6 +1961,8 @@ class TelerobotLauncher(ctk.CTk):
             self.log_to_terminal(
                 f"Web server command failed: {type(exc).__name__}: {exc}\n"
             )
+        if command_type == "server.start" and result.get("status") != "succeeded":
+            self._startup_in_progress = False
         self._publish_supervisor_observation()
         self._supervisor_commands.complete(command_id, result)
 
@@ -1452,12 +2004,15 @@ class TelerobotLauncher(ctk.CTk):
         """Map current launcher-owned state into the read-only web snapshot."""
         process = getattr(self, "server_process", None)
         process_live = self._process_is_live(process)
-        if self._shutdown_in_progress:
+        stop_event = getattr(self, "_startup_stop_event", None)
+        if self._shutdown_in_progress or (stop_event is not None and stop_event.is_set()):
             server_status = "stopping"
         elif process_live:
             server_status = (
                 "running" if self._supervisor_backend_ready else "starting"
             )
+        elif self._startup_transition_active():
+            server_status = "starting"
         else:
             server_status = "idle"
 
@@ -1588,7 +2143,11 @@ class TelerobotLauncher(ctk.CTk):
                 "status": (
                     "ready"
                     if process_live and self._supervisor_backend_ready
-                    else ("connecting" if process_live else "disconnected")
+                    else (
+                        "connecting"
+                        if (process_live or self._startup_transition_active())
+                        else "disconnected"
+                    )
                 ),
                 "backend_session_id": self._backend_session_id,
                 "active_operation": (
@@ -1784,6 +2343,15 @@ class TelerobotLauncher(ctk.CTk):
                     "camera_assignment": {
                         "scan_status": getattr(
                             self, "_supervisor_camera_scan_status", "idle"
+                        ),
+                        "resume_pending": bool(
+                            getattr(self, "_supervisor_pending_camera_start", None)
+                        ),
+                        "workflow_state": getattr(
+                            self, "_supervisor_camera_assignment_workflow", "idle"
+                        ),
+                        "launch_id": getattr(
+                            self, "_supervisor_camera_assignment_launch_id", None
                         ),
                         "role_options": list(CAMERA_ROLE_PRESETS),
                         "candidates": [
@@ -6128,7 +6696,7 @@ class TelerobotLauncher(ctk.CTk):
         if supervisor_logs is not None:
             supervisor_logs.append(clean_text)
 
-        is_progress = clean_text.startswith("⏱ Loop") or clean_text.startswith("Loop")
+        is_progress = is_live_telemetry_line(clean_text)
 
         if getattr(self, "last_line_is_progress", False) and is_progress:
             self.terminal.delete("end-2c linestart", "end-1c")
@@ -6669,6 +7237,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def begin_launch(self):
         """Prepare launcher UI/state for a new server launch."""
+        self._startup_in_progress = True
         self.detected_port = "/dev/ttyACM0"
         self.detected_cameras = []
         self._supervisor_backend_ready = False
@@ -6685,7 +7254,20 @@ class TelerobotLauncher(ctk.CTk):
 
         self.log_to_terminal("\n>> Starting Server...\n")
         self.warn_if_firewall_rules_missing()
-        self.btn_launch.configure(state="disabled", text="RUNNING...")
+        # A backend PID is not available yet, but this is already an active
+        # server transition.  Make the desktop control a Stop button now.
+        self.btn_launch.configure(
+            state="normal",
+            text="STOP SERVER",
+            fg_color="#b52a2a",
+            hover_color="#8f2020",
+        )
+        # Flush the visual change before synchronous startup preparation
+        # begins, so the desktop UI does not look inert during camera warmup.
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
         if hasattr(self, "btn_estop"):
             self.btn_estop.configure(state="normal")
         self.btn_return_start.configure(state="disabled")
@@ -6693,7 +7275,10 @@ class TelerobotLauncher(ctk.CTk):
     def toggle_server(self):
         """Use the normal server button as a Launch/Stop state toggle."""
         process = self.server_process
-        if process is not None and process.poll() is None:
+        if (
+            (process is not None and process.poll() is None)
+            or self._startup_transition_active()
+        ):
             self.stop_server()
         else:
             self.launch_server()
@@ -6709,13 +7294,37 @@ class TelerobotLauncher(ctk.CTk):
             self._restart_launcher_process()
 
     def _restart_launcher_process(self):
-        self._stop_supervisor_web_ui()
+        handoff_id = None
         try:
+            handoff_id = create_restart_handoff(
+                RUNTIME_DIR, self._supervisor_command_token
+            )
+        except Exception as exc:
+            self.log_to_terminal(
+                f">> Dashboard session handoff unavailable: {type(exc).__name__}: {exc}\n"
+            )
+        self._stop_supervisor_web_ui()
+        # The successor has to acquire the same mutex.  Release it only for
+        # this controlled handoff, immediately before creating that process.
+        _release_launcher_instance_guard()
+        try:
+            argv = [sys.executable, str(Path(__file__).resolve())]
+            if self._browser_only:
+                argv.append("--browser-only")
+            if handoff_id is not None:
+                # This identifier is not a secret.  The token itself stays in
+                # a short-lived owner-only runtime file and is consumed once.
+                argv.append(f"--dashboard-handoff={handoff_id}")
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve())]
-                + (["--browser-only"] if self._browser_only else []),
+                argv,
                 cwd=str(ROOT_DIR),
                 creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception as exc:
+            if handoff_id is not None:
+                discard_restart_handoff(RUNTIME_DIR, handoff_id)
+            self.log_to_terminal(
+                f">> Restart launcher could not be started: {type(exc).__name__}: {exc}\n"
             )
         finally:
             self.destroy()
@@ -6737,13 +7346,55 @@ class TelerobotLauncher(ctk.CTk):
             return ""
 
     def prepare_camera_role_selection(self, usbipd_out):
-        """Prompt for camera roles before attaching cameras to WSL."""
+        """Prepare camera roles before any camera is attached or opened.
+
+        Returns ``False`` when browser-only mode needs an explicit dashboard
+        assignment.  The desktop launcher retains its existing Tk prompt.
+        """
         if self.no_cameras_var.get():
-            return
+            return True
+
+        if getattr(self, "_browser_only", False):
+            # Browser assignments describe verified OpenCV indexes, not usbipd
+            # devices.  Do not reconstruct them from USB listing order.
+            pending = list(getattr(self, "pending_camera_roles", []) or [])
+            if not pending:
+                pending = saved_windows_role_assignments(
+                    self._load_camera_roles(), CAMERA_ROLE_PRESETS
+                )
+            enabled = [item for item in pending if item.get("role") != "disabled"]
+            try:
+                valid = (
+                    bool(enabled)
+                    and all(item.get("role") in CAMERA_ROLE_PRESETS for item in pending)
+                    and len({item.get("role") for item in enabled}) == len(enabled)
+                    and len({require_windows_index(item) for item in enabled})
+                    == len(enabled)
+                )
+            except (AttributeError, ValueError):
+                valid = False
+            if valid:
+                self.pending_camera_roles = pending
+                self.camera_roles_prompted_before_attach = True
+                # Generic browser candidates are not USB identity claims, so
+                # they must never be released through usbipd.
+                self.last_camera_buses = []
+                self.log_to_terminal("✨ Saved browser camera roles applied.\n")
+                return True
+
+            self.pending_camera_roles = []
+            self.camera_roles_prompted_before_attach = False
+            self._supervisor_camera_scan_status = "required"
+            self.log_to_terminal(
+                "Camera roles are required before launch. In the Web Dashboard, "
+                "open Manage Camera Roles, choose Scan Cameras, assign each role, "
+                "and select Save Camera Roles.\n"
+            )
+            return False
 
         camera_candidates = self.build_windows_camera_candidates(usbipd_out)
         if not camera_candidates:
-            return
+            return True
 
         saved_roles = self._load_camera_roles()
         for camera in camera_candidates:
@@ -6759,7 +7410,7 @@ class TelerobotLauncher(ctk.CTk):
         ]
         roles = [item.get("role") for item in restored]
         reusable = (
-            all(role is not None for role in roles)
+            all(role in CAMERA_ROLE_PRESETS for role in roles)
             and any(role != "disabled" for role in roles)
             and len([role for role in roles if role != "disabled"])
             == len(set(role for role in roles if role != "disabled"))
@@ -6775,6 +7426,7 @@ class TelerobotLauncher(ctk.CTk):
             for cam in getattr(self, "pending_camera_roles", [])
             if cam.get("busid") and cam.get("role") != "disabled"
         ]
+        return True
 
     def manage_camera_roles(self):
         """Allow explicit role changes while the backend is stopped."""
@@ -6940,6 +7592,40 @@ class TelerobotLauncher(ctk.CTk):
                 "from config.yaml.\n"
             )
 
+    def _settle_windows_camera_preview_handoff(self):
+        """Release a preview worker and briefly settle before native capture.
+
+        The identification worker is intentionally separate from the bridge so
+        a browser never has a live camera handle.  Media Foundation can still
+        take a moment after a worker exits to relinquish a device, especially
+        on the first enumerated camera.  This barrier is deliberately bounded
+        and never treats an unverified stream as ready.
+        """
+        preview = getattr(self, "_supervisor_camera_preview_process", None)
+        if self._process_is_live(preview):
+            self.log_to_terminal(
+                ">> Releasing Windows camera previews before native capture...\n"
+            )
+            self._stop_supervisor_camera_preview()
+
+        released_at = getattr(
+            self, "_supervisor_camera_preview_released_at", None
+        )
+        if released_at is None:
+            return
+        remaining = CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS - (
+            time.monotonic() - released_at
+        )
+        if remaining > 0:
+            self.log_to_terminal(
+                ">> Waiting briefly for Windows camera preview handles to release...\n"
+            )
+            stop_event = getattr(self, "_startup_stop_event", None)
+            if stop_event is not None:
+                stop_event.wait(remaining)
+            else:
+                time.sleep(remaining)
+
     def start_camera_bridges(self, role_indices):
         """Start one Windows-native camera service per selected camera role.
 
@@ -6956,6 +7642,7 @@ class TelerobotLauncher(ctk.CTk):
         import urllib.request
 
         self.stop_camera_bridge()
+        self._settle_windows_camera_preview_handoff()
 
         bridge_script = LAUNCHER_DIR / "camera_bridge_windows.py"
         bridge_width, bridge_height, bridge_fps, bridge_quality = (
@@ -6971,103 +7658,158 @@ class TelerobotLauncher(ctk.CTk):
         successful = {}
 
         for i, (role, camera_index) in enumerate(role_indices):
+            stop_event = getattr(self, "_startup_stop_event", None)
+            if stop_event is not None and stop_event.is_set():
+                break
             port = base_port + i
-            token = secrets.token_urlsafe(24)
-            token_path = self.runtime_dir / (
-                f"camera_bridge_token_{port}_{uuid.uuid4().hex}.txt"
-            )
-            token_path.write_text(token, encoding="utf-8")
-            try:
-                token_path.chmod(0o600)
-            except OSError:
-                pass
-
-            self.log_to_terminal(
-                f"Starting bridge for '{role}' -> Windows camera index {camera_index} on port {port}...\n"
-            )
-
-            cmd = [
-                sys.executable,
-                str(bridge_script),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--token-file",
-                str(token_path),
-                "--index",
-                str(camera_index),
-                "--width",
-                str(bridge_width),
-                "--height",
-                str(bridge_height),
-                "--fps",
-                str(bridge_fps),
-                "--capture-fps",
-                str(WINDOWS_CAMERA_CAPTURE_FPS),
-                "--jpeg-quality",
-                str(bridge_quality),
-                "--backend",
-                "msmf",
-            ]
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(ROOT_DIR),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            except Exception as e:
-                try:
-                    token_path.unlink()
-                except OSError:
-                    pass
-                self.log_to_terminal(
-                    f"  FAILED to start bridge process for '{role}' (index {camera_index}, port {port}): {e}\n"
-                )
-                continue
-
-            health_url = f"http://127.0.0.1:{port}/health?token={token}"
-            video_url = f"http://127.0.0.1:{port}/video.mjpg?token={token}"
-
-            deadline = time.time() + 10.0
             last_status = "not ready yet"
             started = False
+            token = None
+            video_url = None
+            proc = None
 
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    last_status = "bridge process exited early"
+            for attempt in range(CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS):
+                token = secrets.token_urlsafe(24)
+                token_path = self.runtime_dir / (
+                    f"camera_bridge_token_{port}_{uuid.uuid4().hex}.txt"
+                )
+                token_path.write_text(token, encoding="utf-8")
+                try:
+                    token_path.chmod(0o600)
+                except OSError:
+                    pass
+
+                attempt_suffix = (
+                    "" if attempt == 0 else f" (retry {attempt})"
+                )
+                self.log_to_terminal(
+                    f"Starting bridge for '{role}' -> Windows camera index "
+                    f"{camera_index} on port {port}{attempt_suffix}...\n"
+                )
+
+                cmd = [
+                    sys.executable,
+                    str(bridge_script),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--token-file",
+                    str(token_path),
+                    "--index",
+                    str(camera_index),
+                    "--width",
+                    str(bridge_width),
+                    "--height",
+                    str(bridge_height),
+                    "--fps",
+                    str(bridge_fps),
+                    "--capture-fps",
+                    str(bridge_fps),
+                    "--jpeg-quality",
+                    str(bridge_quality),
+                    "--backend",
+                    "msmf",
+                ]
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(ROOT_DIR),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except Exception as e:
+                    last_status = f"could not start bridge process: {e}"
+                    try:
+                        token_path.unlink()
+                    except OSError:
+                        pass
+                    proc = None
+                    break
+
+                health_url = f"http://127.0.0.1:{port}/health?token={token}"
+                video_url = f"http://127.0.0.1:{port}/video.mjpg?token={token}"
+                deadline = time.time() + 10.0
+                saw_health = False
+                saw_frames = False
+
+                while time.time() < deadline:
+                    stop_event = getattr(self, "_startup_stop_event", None)
+                    if stop_event is not None and stop_event.is_set():
+                        last_status = "server start cancelled"
+                        break
+                    if proc.poll() is not None:
+                        last_status = "bridge process exited early"
+                        break
+
+                    try:
+                        with urllib.request.urlopen(health_url, timeout=0.5) as response:
+                            body = response.read().decode("utf-8", "replace")
+                        info = json.loads(body)
+                        saw_health = True
+                        frames = int(info.get("frames", 0) or 0)
+                        saw_frames = saw_frames or frames > 0
+                        if windows_camera_source_ready(info, bridge_fps):
+                            started = True
+                            break
+                        # Include negotiated settings and the bridge's concrete
+                        # open/read state even when no frame arrived yet.
+                        last_status = format_windows_camera_health(info, bridge_fps)
+                    except Exception as e:
+                        last_status = f"{type(e).__name__}: {e}"
+
+                    stop_event = getattr(self, "_startup_stop_event", None)
+                    if stop_event is not None:
+                        stop_event.wait(0.2)
+                    else:
+                        time.sleep(0.2)
+
+                try:
+                    token_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+                if started:
                     break
 
                 try:
-                    with urllib.request.urlopen(health_url, timeout=0.5) as response:
-                        body = response.read().decode("utf-8", "replace")
-                    info = json.loads(body)
-                    frames = int(info.get("frames", 0) or 0)
-                    source_fps = float(info.get("capture_fps", 0.0) or 0.0)
-                    if windows_camera_source_ready(info, bridge_fps):
-                        started = True
-                        break
-                    if frames > 0:
-                        last_status = (
-                            f"camera source is {source_fps:.1f} FPS; "
-                            f"{bridge_fps} FPS required"
-                        )
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+                if saw_health and attempt + 1 < CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS:
+                    # A bridge can receive old buffered frames and then stop.
+                    # Retry only when it never proves fresh, repeated delivery;
+                    # measuring a full FPS window is deliberately not part of
+                    # startup.
+                    retry_reason = (
+                        "no frames"
+                        if not saw_frames
+                        else "no active recent frames"
+                    )
+                    self.log_to_terminal(
+                        f"  {retry_reason.capitalize()} from '{role}' after native "
+                        "preview handoff; retrying once after a short Windows "
+                        "camera settle.\n"
+                    )
+                    stop_event = getattr(self, "_startup_stop_event", None)
+                    if stop_event is not None:
+                        stop_event.wait(CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS)
                     else:
-                        last_status = info.get("error") or "camera warming up"
-                except Exception as e:
-                    last_status = f"{type(e).__name__}: {e}"
-
-                time.sleep(0.2)
-
-            try:
-                token_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
+                        time.sleep(CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS)
+                    continue
+                break
 
             if started:
                 self.camera_bridge_processes[role] = proc
@@ -7080,17 +7822,6 @@ class TelerobotLauncher(ctk.CTk):
                     f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): "
                     f"{self._redact_camera_tokens(last_status)}\n"
                 )
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
 
         return successful
 
@@ -7117,20 +7848,32 @@ class TelerobotLauncher(ctk.CTk):
 
             if getattr(self, "camera_roles_prompted_before_attach", False):
                 pending_roles = getattr(self, "pending_camera_roles", []) or []
-                enabled_with_indices = [
-                    (i, item)
-                    for i, item in enumerate(pending_roles)
-                    if item.get("role") != "disabled"
+                enabled_roles = [
+                    item for item in pending_roles if item.get("role") != "disabled"
                 ]
-                if not enabled_with_indices:
+                if not enabled_roles:
                     self.abort_launch(
                         "❌ No enabled camera role was selected for Windows-native capture. Server launch aborted."
                     )
                     return False
-                role_indices = [
-                    (item.get("role", "workspace"), idx)
-                    for idx, item in enabled_with_indices
-                ]
+                if getattr(self, "_browser_only", False):
+                    try:
+                        role_indices = [
+                            (item.get("role", "workspace"), require_windows_index(item))
+                            for item in enabled_roles
+                        ]
+                    except ValueError:
+                        self.abort_launch(
+                            "Browser camera roles are missing an explicit Windows camera "
+                            "index. Scan and save camera roles again before launch."
+                        )
+                        return False
+                else:
+                    role_indices = [
+                        (item.get("role", "workspace"), idx)
+                        for idx, item in enumerate(pending_roles)
+                        if item.get("role") != "disabled"
+                    ]
             else:
                 role_indices = [("workspace", 0)]
 
@@ -7139,11 +7882,46 @@ class TelerobotLauncher(ctk.CTk):
             bridge_width = int(getattr(self, "camera_bridge_last_width", 640))
             bridge_height = int(getattr(self, "camera_bridge_last_height", 480))
             bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
+            expected_roles = {role for role, _index in role_indices}
+            missing_roles = sorted(expected_roles.difference(urls))
+            unexpected_roles = sorted(set(urls).difference(expected_roles))
+            if unexpected_roles:
+                self.stop_camera_bridge()
+                missing_detail = (
+                    f" Missing roles: {', '.join(missing_roles)}."
+                    if missing_roles
+                    else ""
+                )
+                unexpected_detail = (
+                    f" Unexpected roles: {', '.join(unexpected_roles)}."
+                    if unexpected_roles
+                    else ""
+                )
+                self.abort_launch(
+                    "❌ Windows-native camera startup was incomplete; all camera "
+                    f"services were stopped.{missing_detail}{unexpected_detail} "
+                    "Server launch aborted."
+                )
+                return False
             if not urls:
+                # Failed bridges are terminated by start_camera_bridges and
+                # never receive tracked process/token entries. Also run the
+                # normal cleanup path when none of the selected roles worked.
+                self.stop_camera_bridge()
                 self.abort_launch(
                     f"❌ Windows-native cameras did not sustain {bridge_fps} FPS. Server launch aborted."
                 )
                 return False
+
+            if missing_roles:
+                # Isolate a failed role. The failed bridge has already been
+                # terminated and removed; the remaining URLs are the sole
+                # source for runtime config and dashboard camera state below.
+                self.log_to_terminal(
+                    "WARNING: Windows-native camera startup skipped failed roles: "
+                    f"{', '.join(missing_roles)}. Continuing with ready roles: "
+                    f"{', '.join(sorted(urls))}.\n"
+                )
 
             self.detected_cameras = []
             for role, url in urls.items():
@@ -7725,6 +8503,8 @@ class TelerobotLauncher(ctk.CTk):
             self._backend_session_id = None
             raise
 
+        self._startup_in_progress = False
+
         self.btn_launch.configure(
             state="normal",
             text="STOP SERVER",
@@ -7751,23 +8531,53 @@ class TelerobotLauncher(ctk.CTk):
         self.begin_launch()
         self._refresh_camera_profile_controls()
 
+        if self._cancel_startup_if_requested():
+            return False
+
         usbipd_out = self.scan_windows_usb_devices()
-        self.prepare_camera_role_selection(usbipd_out)
+        if self._cancel_startup_if_requested():
+            return False
+        if not self.prepare_camera_role_selection(usbipd_out):
+            self.abort_launch(
+                "Camera roles must be assigned in the Web Dashboard before "
+                "launching the server."
+            )
+            return False
+
+        if self._cancel_startup_if_requested():
+            return False
 
         # Start WSL after camera role selection and keep it alive during USB attach.
         self.keep_wsl_alive_for_usbipd()
+        if self._cancel_startup_if_requested():
+            return False
 
         if not self.setup_robot_arm(usbipd_out):
+            if self._cancel_startup_if_requested():
+                return False
             self.abort_launch(
                 "❌ Robot arm was not attached or no ttyACM/ttyUSB port was detected. Server launch aborted."
             )
             return
 
+        if self._cancel_startup_if_requested():
+            return False
+
         if not self.setup_physical_cameras(usbipd_out):
+            if self._cancel_startup_if_requested():
+                return False
             return
 
+        if self._cancel_startup_if_requested():
+            return False
+
         if not self.validate_cameras_before_launch():
+            if self._cancel_startup_if_requested():
+                return False
             return
+
+        if self._cancel_startup_if_requested():
+            return False
 
         if not self.no_cameras_var.get() and not self.detected_cameras:
             self.abort_launch(
@@ -7779,8 +8589,14 @@ class TelerobotLauncher(ctk.CTk):
         self.write_runtime_settings(quiet=True)
         self.save_config()
 
+        if self._cancel_startup_if_requested():
+            return False
+
         if self.handle_first_time_calibration_if_needed():
             return
+
+        if self._cancel_startup_if_requested():
+            return False
 
         try:
             self.start_backend_server()
@@ -7790,9 +8606,12 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 pass
             self.abort_launch(f"Backend failed to start: {type(exc).__name__}: {exc}")
+            return False
 
-    def _prepare_browser_recording_target(self, decision):
-        """Validate an explicit browser recording decision without opening Tk UI."""
+        return True
+
+    def _validate_browser_recording_target(self, decision):
+        """Validate a browser recording choice without committing launcher state."""
         self._browser_recording_start_error = "recording_target_confirmation_required"
         if not isinstance(decision, dict):
             return False
@@ -7813,7 +8632,6 @@ class TelerobotLauncher(ctk.CTk):
                     "recording_resume_unavailable"
                 )
                 return False
-            self.log_to_terminal(f"Dataset recording will resume: {requested}\n")
             return True
 
         if mode != "new":
@@ -7826,6 +8644,19 @@ class TelerobotLauncher(ctk.CTk):
         if new_root.exists():
             self._browser_recording_start_error = "dataset_already_exists"
             return False
+        return True
+
+    def _prepare_browser_recording_target(self, decision):
+        """Commit a previously validated browser recording choice at launch time."""
+        if not self._validate_browser_recording_target(decision):
+            return False
+        mode = decision.get("recording_mode")
+        requested = self.dataset_name_var.get().strip()
+        if mode == "resume":
+            self.log_to_terminal(f"Dataset recording will resume: {requested}\n")
+            return True
+
+        new_name = decision["new_dataset_name"].strip()
         self.dataset_name_var.set(new_name)
         self._camera_profile_requires_new_dataset = False
         self.log_to_terminal(f"New dataset selected: {new_name}\n")
@@ -8132,6 +8963,10 @@ class TelerobotLauncher(ctk.CTk):
             if self._shutdown_in_progress:
                 return
             self._shutdown_in_progress = True
+        self._startup_in_progress = False
+        stop_event = getattr(self, "_startup_stop_event", None)
+        if stop_event is not None:
+            stop_event.clear()
         errors = []
         process = self.server_process
         self._cancel_pending_policy_launch()
@@ -8190,16 +9025,53 @@ class TelerobotLauncher(ctk.CTk):
 
     def stop_server(self):
         self.log_to_terminal("\n>> Stopping Server immediately...\n")
+        startup_only = self._startup_transition_active() and not self._camera_server_running()
+        if startup_only:
+            stop_event = getattr(self, "_startup_stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
+            # The synchronous launch path will observe the latch at its next
+            # safe boundary and run the regular cleanup itself.  Do not clear
+            # the latch by starting a second shutdown here.
+            return
         self._request_shutdown(close_after=False)
 
     def on_closing(self):
         self._request_shutdown(close_after=True)
 
 
+def run_launcher(argv=None):
+    """Acquire the process guard before any launcher window is constructed."""
+    global _launcher_instance_guard
+    args = list(sys.argv[1:] if argv is None else argv)
+    handoff_args = [
+        item.removeprefix("--dashboard-handoff=")
+        for item in args
+        if item.startswith("--dashboard-handoff=")
+    ]
+    handoff_id = handoff_args[0] if len(handoff_args) == 1 else None
+    handoff_token = consume_restart_handoff(RUNTIME_DIR, handoff_id)
+    _launcher_instance_guard = acquire_launcher_instance()
+    if _launcher_instance_guard is None:
+        _show_existing_launcher_message()
+        return 2
+    try:
+        browser_only = "--browser-only" in args
+        app = TelerobotLauncher(
+            browser_only=browser_only, supervisor_command_token=handoff_token
+        )
+        if browser_only:
+            app.withdraw()
+            # Only a regular browser-only launch opens a page.  A successful
+            # restart handoff retains the original tab and it reconnects as
+            # soon as the successor has rebound port 8770.
+            if handoff_token is None:
+                app.after(300, app.open_web_dashboard)
+        app.mainloop()
+    finally:
+        _release_launcher_instance_guard()
+    return 0
+
+
 if __name__ == "__main__":
-    browser_only = "--browser-only" in sys.argv[1:]
-    app = TelerobotLauncher(browser_only=browser_only)
-    if browser_only:
-        app.withdraw()
-        app.after(300, app.open_web_dashboard)
-    app.mainloop()
+    raise SystemExit(run_launcher())

@@ -311,6 +311,36 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
         sleep.assert_not_called()
 
+    def test_camera_bridge_shutdown_releases_msmf_gracefully_before_fallback(self):
+        app, _calls = self._launcher()
+        process = Mock()
+        process.wait.return_value = 0
+        app.camera_bridge_processes = {"workspace": process}
+        app.camera_bridge_tokens = {"workspace": "secret token"}
+        app.camera_bridge_ports = {"workspace": 8766}
+        app._scrub_camera_bridge_tokens = Mock()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+
+        with patch.object(
+            launcher_module.urllib.request, "urlopen", return_value=response
+        ) as urlopen, patch.object(
+            launcher_module.subprocess, "run"
+        ), patch.object(
+            launcher_module.time, "monotonic", return_value=42.0
+        ):
+            launcher_module.TelerobotLauncher.stop_camera_bridge(app)
+
+        shutdown_url = urlopen.call_args.args[0]
+        self.assertIn("http://127.0.0.1:8766/shutdown?", shutdown_url)
+        self.assertIn("token=secret+token", shutdown_url)
+        process.wait.assert_called_once_with(timeout=3)
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+        self.assertEqual(app.camera_bridge_processes, {})
+        self.assertEqual(app._camera_bridge_released_at, 42.0)
+
     def test_bridge_retries_once_when_health_never_receives_a_frame(self):
         app, _calls = self._launcher()
         app.stop_camera_bridge = Mock()

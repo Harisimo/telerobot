@@ -473,6 +473,19 @@ def make_handler(state, token):
                 self.wfile.write(body)
                 return
 
+            if parsed.path == "/shutdown":
+                # Let the capture loop leave normally so MSMF releases the
+                # device before a subsequent server launch.  TerminateProcess
+                # can leave Windows Camera Frame Server wedged across restarts.
+                with state.frame_available:
+                    state.running = False
+                    state.frame_available.notify_all()
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
             if parsed.path == "/video.mjpg":
                 self.send_response(200)
                 self.send_header(

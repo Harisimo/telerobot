@@ -5,3 +5,4 @@
 .danger-button { background: #9d2929; }
 .device-hint { margin: 3px 0 0; color: #888; font-size: 11px; }
 .camera-assignment-dialog { width: min(48rem, calc(100% - 2rem)); max-height: min(90vh, 48rem); overflow: auto; }
+.live-telemetry { min-height: 2.4em; margin: 6px 0 0; padding: 7px 9px; border: 1px solid #385d78; border-radius: 4px; background: #18252e; color: #b9dcf4; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px Consolas, monospace; }

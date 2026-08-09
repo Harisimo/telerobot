@@ -1373,6 +1373,45 @@ class LauncherUsabilityTests(unittest.TestCase):
         with self.assertRaises(launcher_module.queue.Empty):
             app._webxr_log_queue.get_nowait()
 
+    def test_live_telemetry_updates_fixed_status_without_moving_log_history(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.terminal = Mock()
+        app.terminal_live_status = Mock()
+        app.debug_logs_var = Mock()
+        app.debug_logs_var.get.return_value = False
+        app.last_line_is_progress = False
+        app._webxr_log_active = False
+
+        telemetry = "Loop 600 | camera: workspace ingress 29.5fps | loop fps: 1000.0"
+        app.log_to_terminal(telemetry + "\n")
+
+        app.terminal_live_status.configure.assert_called_once_with(text=telemetry)
+        app.terminal.insert.assert_not_called()
+        app.terminal.see.assert_not_called()
+
+    def test_firewall_check_uses_non_admin_netsh_result(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        with patch.object(
+            launcher_module.subprocess,
+            "run",
+            return_value=Mock(returncode=0),
+        ) as run, patch.object(
+            launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+        ):
+            self.assertTrue(app.firewall_rule_exists("TeLeRobot 8765"))
+
+        self.assertEqual(
+            run.call_args.args[0],
+            [
+                "netsh",
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=TeLeRobot 8765",
+            ],
+        )
+
     def test_cancelled_dataset_choice_stops_before_launch_setup(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.confirm_recording_dataset_target = Mock(return_value=False)

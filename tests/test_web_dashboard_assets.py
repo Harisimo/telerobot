@@ -66,6 +66,10 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("function isLiveTelemetry", script)
         self.assertIn("telemetryKey", script)
         self.assertIn("visibleLogText", script)
+        self.assertIn('byId("live-telemetry")', script)
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="live-telemetry"', index)
+        self.assertNotIn("visibleLogText(state[linesKey], state[telemetryKey])", script)
         self.assertNotIn('byId(ai ? "ai-log-output" : "log-output").textContent = state[linesKey].join("\\n")', script)
 
     def test_exit_is_explicit_and_tab_close_is_non_destructive(self):

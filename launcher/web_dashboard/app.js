@@ -347,7 +347,7 @@
   function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
   function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
   function isLiveTelemetry(line) { return /^(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*/i.test(line); }
-  function visibleLogText(lines, telemetry) { return [...lines.slice(0, telemetry ? MAX_VISIBLE_LOGS - 1 : MAX_VISIBLE_LOGS), ...(telemetry ? [telemetry] : [])].join("\n"); }
+  function visibleLogText(lines) { return lines.slice(-MAX_VISIBLE_LOGS).join("\n"); }
   function logSelectionOffsets(node) {
     const selection = window.getSelection();
     if (!selection || selection.rangeCount !== 1 || !node.contains(selection.anchorNode) || !node.contains(selection.focusNode)) return null;
@@ -388,9 +388,12 @@
       else state[linesKey].push(line);
       state[cursorKey] = Math.max(state[cursorKey], Number(entry.cursor) || 0);
     }
-    state[linesKey] = state[linesKey].slice(-(state[telemetryKey] ? MAX_VISIBLE_LOGS - 1 : MAX_VISIBLE_LOGS));
-    replaceLogText(byId(ai ? "ai-log-output" : "log-output"), visibleLogText(state[linesKey], state[telemetryKey]));
-    if (!ai) setTextIfChanged(byId("logs-status"), payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length + (state.logTelemetry ? 1 : 0)} visible lines`);
+    state[linesKey] = state[linesKey].slice(-MAX_VISIBLE_LOGS);
+    replaceLogText(byId(ai ? "ai-log-output" : "log-output"), visibleLogText(state[linesKey]));
+    if (!ai) {
+      setTextIfChanged(byId("live-telemetry"), state.logTelemetry || "Live telemetry: waiting for server");
+      setTextIfChanged(byId("logs-status"), payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`);
+    }
   }
   async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
   async function postCommand(path, payload, stillApplicable) {

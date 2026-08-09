@@ -18,6 +18,8 @@ import uuid
 import webbrowser
 import socket
 import ssl
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -190,6 +192,7 @@ CALIBRATION_FIELDS = {
 DEFAULT_BRIDGE_RESOLUTION = "640x480"
 BRIDGE_JPEG_QUALITY = 50
 CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS = 1.5
+CAMERA_BRIDGE_RELEASE_SETTLE_SECONDS = 1.5
 CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS = 1.5
 CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS = 2
 CAMERA_RESOLUTION_PRESETS = ("640x480", "960x720", "1280x960")
@@ -3014,6 +3017,13 @@ class TelerobotLauncher(ctk.CTk):
             self.control_log_body, height=270, font=("Consolas", 12)
         )
         self.terminal.pack(fill="x")
+        self.terminal_live_status = ctk.CTkLabel(
+            self.control_log_body,
+            text="Live telemetry: waiting for server",
+            anchor="w",
+            font=("Consolas", 12),
+        )
+        self.terminal_live_status.pack(fill="x", pady=(4, 0))
         self._control_log_visible = True
         self.log_to_terminal("System Ready.\n")
 
@@ -6697,15 +6707,15 @@ class TelerobotLauncher(ctk.CTk):
             supervisor_logs.append(clean_text)
 
         is_progress = is_live_telemetry_line(clean_text)
-
-        if getattr(self, "last_line_is_progress", False) and is_progress:
-            self.terminal.delete("end-2c linestart", "end-1c")
-            self.terminal.insert("end", clean_text + "\n")
+        if is_progress:
+            live_status = getattr(self, "terminal_live_status", None)
+            if live_status is not None:
+                live_status.configure(text=clean_text)
         else:
             self.terminal.insert("end", clean_text + "\n")
+            self.terminal.see("end")
 
-        self.last_line_is_progress = is_progress
-        self.terminal.see("end")
+        self.last_line_is_progress = False
         if self._webxr_log_active:
             try:
                 self._webxr_log_queue.put_nowait(clean_text)
@@ -7522,17 +7532,30 @@ class TelerobotLauncher(ctk.CTk):
             if proc is None:
                 continue
             stopped_any = True
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except Exception:
+            token = getattr(self, "camera_bridge_tokens", {}).get(role)
+            port = getattr(self, "camera_bridge_ports", {}).get(role)
+            if token and port:
                 try:
-                    proc.kill()
+                    shutdown_url = (
+                        f"http://127.0.0.1:{int(port)}/shutdown?"
+                        + urllib.parse.urlencode({"token": token})
+                    )
+                    with urllib.request.urlopen(shutdown_url, timeout=1.0):
+                        pass
                 except Exception:
                     pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
 
         self._scrub_camera_bridge_tokens()
         self.camera_bridge_processes.clear()
@@ -7557,6 +7580,7 @@ class TelerobotLauncher(ctk.CTk):
             pass
 
         if stopped_any:
+            self._camera_bridge_released_at = time.monotonic()
             self.log_to_terminal(">> Windows Native Camera Service stopped.\n")
 
     def _redact_camera_tokens(self, text):
@@ -7611,20 +7635,31 @@ class TelerobotLauncher(ctk.CTk):
         released_at = getattr(
             self, "_supervisor_camera_preview_released_at", None
         )
-        if released_at is None:
-            return
-        remaining = CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS - (
-            time.monotonic() - released_at
-        )
-        if remaining > 0:
-            self.log_to_terminal(
-                ">> Waiting briefly for Windows camera preview handles to release...\n"
+        if released_at is not None:
+            remaining = CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS - (
+                time.monotonic() - released_at
             )
-            stop_event = getattr(self, "_startup_stop_event", None)
-            if stop_event is not None:
-                stop_event.wait(remaining)
-            else:
-                time.sleep(remaining)
+            if remaining > 0:
+                self.log_to_terminal(
+                    ">> Waiting briefly for Windows camera preview handles to release...\n"
+                )
+                stop_event = getattr(self, "_startup_stop_event", None)
+                if stop_event is not None:
+                    stop_event.wait(remaining)
+                else:
+                    time.sleep(remaining)
+
+        bridge_released_at = getattr(self, "_camera_bridge_released_at", None)
+        if bridge_released_at is not None:
+            bridge_remaining = CAMERA_BRIDGE_RELEASE_SETTLE_SECONDS - (
+                time.monotonic() - bridge_released_at
+            )
+            if bridge_remaining > 0:
+                stop_event = getattr(self, "_startup_stop_event", None)
+                if stop_event is not None:
+                    stop_event.wait(bridge_remaining)
+                else:
+                    time.sleep(bridge_remaining)
 
     def start_camera_bridges(self, role_indices):
         """Start one Windows-native camera service per selected camera role.
@@ -8141,17 +8176,22 @@ class TelerobotLauncher(ctk.CTk):
         try:
             res = subprocess.run(
                 [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    f"Get-NetFirewallRule -DisplayName '{rule_name}' -ErrorAction SilentlyContinue",
+                    "netsh",
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    f"name={rule_name}",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            return bool((res.stdout or "").strip())
+            # Get-NetFirewallRule can hide local-store rules from a normal
+            # (non-admin) launcher. netsh reports them without elevation and
+            # returns a non-zero status when no matching rule exists.
+            return res.returncode == 0
         except Exception:
             return False
 

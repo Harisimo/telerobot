@@ -16,8 +16,6 @@ class WebSocketManager {
     const origin = new URL(window.location.origin);
     const wsProtocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
     this.serverUrl = `${wsProtocol}//${origin.hostname}:8080`;
-    this.reconnectAttempts = 0;
-    this.maxReconnectAttempts = 3;
     this.currentAction = 'none'; // Current action pulse sent with controller frames
     this.actionLocked = false; // Prevents multiple actions within 500ms
     this._connectionObservers = []; // Observers for connection state changes
@@ -119,7 +117,6 @@ class WebSocketManager {
         this.socket.onopen = () => {
           console.log('✅ WebSocket connected successfully');
           this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
-          this.reconnectAttempts = 0;
           this._startDatasetStatePolling();
           resolve(true);
         };

@@ -10,7 +10,6 @@ AFRAME.registerComponent('look-at-headset', {
 
   init: function() {
     this.camera = null;
-    this.targetRotation = new THREE.Euler();
     this.isGrabbed = false;
 
     // Listen for grab events to pause look-at while dragging

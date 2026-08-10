@@ -129,7 +129,6 @@ class CameraState:
         self.backend = str(backend or "auto").lower()
         self.device_vidpid = str(device_vidpid or "").strip()
         self.powerline_hz = int(powerline_hz or 0)
-        self._publication_fps = self.fps
 
         self.lock = threading.Lock()
         self.frame_available = threading.Condition(self.lock)
@@ -143,7 +142,6 @@ class CameraState:
         self.actual_width = 0
         self.actual_height = 0
         self.actual_fps = 0.0
-        self.capture_fps = 0.0
         started_at = time.perf_counter()
         # The delivery history proves the camera callback is live.  Keep it
         # separate from content history: an unmoving scene can be connected
@@ -176,7 +174,6 @@ class CameraState:
     def _reset_capture_measurement(self):
         """Start an FPS window after camera negotiation and warmup complete."""
         with self.lock:
-            self.capture_fps = 0.0
             self._published_measurement_started_at = time.perf_counter()
             self._delivery_frame_times.clear()
             self._content_frame_times.clear()
@@ -434,16 +431,11 @@ class CameraState:
                 self.actual_height = height
                 self.actual_fps = fps
                 self.actual_fourcc = subtype
-                # Preserve the native wrist camera's 60 FPS through the cheap
-                # local bridge. The 30 Hz recorder then selects the newest
-                # distinct frame per tick instead of competing phase-for-phase
-                # with a stream prematurely capped to 30.
-                self._publication_fps = min(60, max(self.fps, int(round(fps))))
                 self.error = ""
             self._reset_capture_measurement()
             print(
                 f"[camera-bridge] {name}: native {width}x{height}@{fps:.1f} "
-                f"{subtype}; publishing at {self._publication_fps} FPS",
+                f"{subtype}",
                 flush=True,
             )
 
@@ -459,7 +451,6 @@ class CameraState:
             device_vidpid=self.device_vidpid,
             width=self.width,
             height=self.height,
-            output_fps=self.fps,
             powerline_hz=self.powerline_hz,
             running=lambda: self.running,
             on_open=on_open,

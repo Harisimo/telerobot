@@ -12,7 +12,6 @@ from telerobot.cli import (
     _move_controller_to_dataset_pose,
     _read_mjpeg_chunk,
     _reset_request_allowed,
-    bridge_health_url,
     configure_v4l2_stream,
     format_recording_camera_cadence,
     read_recording_camera_batch,
@@ -71,12 +70,6 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(encoder.preset, "veryfast")
         self.assertEqual(encoder.extra_options, {"bf": 0})
 
-    def test_bridge_health_url_preserves_camera_token(self):
-        self.assertEqual(
-            bridge_health_url("http://127.0.0.1:8766/video.mjpg?token=secret"),
-            "http://127.0.0.1:8766/health?token=secret",
-        )
-
     def test_mjpeg_reader_prefers_small_nonblocking_chunks(self):
         response = Mock()
         response.read1.return_value = b"jpeg"
@@ -101,7 +94,6 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
     def test_recording_camera_cadence_reports_fresh_and_repeated_samples(self):
         reader = Mock()
         reader.get_frame_id.side_effect = [10, 10, 11, 12]
-        reader.get_source_capture_fps.return_value = 24.0
         stats = {}
 
         for recorded_at in (10.0, 10.0 + 1 / 30, 10.0 + 2 / 30, 10.0 + 3 / 30):
@@ -112,14 +104,13 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(stats["right_wrist"]["fresh"], 3)
         self.assertEqual(stats["right_wrist"]["repeated"], 1)
         self.assertEqual(
-            format_recording_camera_cadence(stats, 30),
+            format_recording_camera_cadence(stats),
             "Camera cadence: right_wrist 22.5 distinct FPS",
         )
 
     def test_recording_cadence_uses_the_frame_id_actually_sampled(self):
         reader = Mock()
         reader.get_frame_id.return_value = 999
-        reader.get_source_capture_fps.return_value = 60.0
         stats = {}
 
         update_recording_camera_cadence(
@@ -142,15 +133,6 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
             None,
             9.95,
             {"right_wrist": {"reader_fps": 44.5}},
-            recording_camera_stats={
-                "right_wrist": {
-                    "saved_fps": 28.6,
-                    "fresh_fps": 25.0,
-                    "fresh_pct": 87.4,
-                    "source_fps_sum": 29.7,
-                    "source_fps_samples": 1,
-                }
-            },
         )
 
         message = logger.info.call_args.args[0]
@@ -158,18 +140,6 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertNotIn("ingress", message)
         self.assertNotIn("saved", message)
         self.assertNotIn("bridge", message)
-
-    def test_recording_reader_waits_briefly_for_a_fresh_frame(self):
-        reader = object.__new__(LatestUrlCameraReader)
-        fresh_frame = object()
-        reader.read_latest_with_id = Mock(
-            side_effect=[(None, 7), (fresh_frame, 8)]
-        )
-
-        frame, frame_id = reader.read_fresh_after(7, timeout_s=0.02)
-
-        self.assertIs(frame, fresh_frame)
-        self.assertEqual(frame_id, 8)
 
     def test_native_mjpeg_reader_does_not_copy_a_duplicate_frame(self):
         reader = object.__new__(_NativeMjpegReader)

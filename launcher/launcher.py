@@ -73,7 +73,6 @@ from dataset_validation import (
 from training_runs import (
     completed_checkpoint_candidate,
     load_training_run_links,
-    local_path_key,
     normalize_checkpoint_path,
     training_runs_for_dataset,
 )
@@ -6683,10 +6682,6 @@ class TelerobotLauncher(ctk.CTk):
 
     def _load_training_run_links(self):
         return load_training_run_links(TRAINING_RUN_LINKS_PATH)
-
-    @staticmethod
-    def _local_path_key(path):
-        return local_path_key(path)
 
     def _trained_runs_for_dataset(self, dataset_path):
         """Return registered checkpoints associated with one local dataset."""

@@ -34,8 +34,5 @@ AFRAME.registerComponent('passthrough-manager', {
     // Hide environment when passthrough is enabled
     this.sky.setAttribute('visible', !this.passthroughEnabled);
     if (this.floor) this.floor.setAttribute('visible', !this.passthroughEnabled);
-  },
-  isPassthroughEnabled: function () {
-    return this.passthroughEnabled;
   }
 });

@@ -1,6 +1,5 @@
 import asyncio
 from collections import deque
-import json
 import logging
 import os
 import re
@@ -15,8 +14,7 @@ from typing import Dict, Optional
 import cv2
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
-from aiortc.contrib.media import MediaPlayer
-from aiohttp import web, web_request
+from aiohttp import web
 from aiohttp_cors import setup as cors_setup, ResourceOptions
 import av
 

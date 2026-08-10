@@ -7,7 +7,6 @@ import math
 import re
 import ssl
 import threading
-import socket
 import time
 from pathlib import Path
 
@@ -97,17 +96,6 @@ def create_policy_signature(secret, payload):
     return hmac.new(secret_bytes, canonical, hashlib.sha256).hexdigest()
 
 
-def get_local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "0.0.0.0"
-
-
 def create_ssl_context(cert_file: str, key_file: str):
     """Create SSL context for WSS (secure WebSocket)."""
     ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -161,7 +149,6 @@ class WebSocketServer:
         self._dataset_pose_callback = None
         self._dataset_pose_active = False
         self._active_policy_session = None
-        self.local_only = self._configured_local_only
         self._clock = time.time
         self._server = None
         self._loop = None

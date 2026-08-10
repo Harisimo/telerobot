@@ -132,7 +132,6 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
 
     def test_open_resets_throughput_measurement_after_warmup(self):
         state = camera_bridge.CameraState(0, 640, 480, 30, 50, backend="msmf")
-        state.capture_fps = 22.3
         state._delivery_frame_times.extend((1.0, 1.1))
         state._content_frame_times.extend((1.0, 1.1))
         state._last_content_fingerprint = b"old"
@@ -144,7 +143,6 @@ class CameraBridgeTokenHandoffTests(unittest.TestCase):
         ), patch.object(camera_bridge.time, "perf_counter", return_value=123.5):
             self.assertIs(state._open_camera(), capture)
 
-        self.assertEqual(state.capture_fps, 0.0)
         self.assertEqual(state._published_measurement_started_at, 123.5)
         self.assertFalse(state._delivery_frame_times)
         self.assertFalse(state._content_frame_times)

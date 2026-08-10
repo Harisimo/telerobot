@@ -333,10 +333,6 @@ def update_recording_camera_cadence(
         else:
             stat["repeated"] += 1
         stat["last_frame_id"] = frame_id
-        source_fps = reader.get_source_capture_fps()
-        if source_fps > 0:
-            stat["source_fps_sum"] = stat.get("source_fps_sum", 0.0) + source_fps
-            stat["source_fps_samples"] = stat.get("source_fps_samples", 0) + 1
         saved_fps, fresh_fps, fresh_pct, repeated_pct = recording_camera_metrics(stat)
         stat["saved_fps"] = saved_fps
         stat["fresh_fps"] = fresh_fps
@@ -384,7 +380,7 @@ def recording_camera_metrics(stat: dict) -> tuple[float | None, float | None, fl
     return saved_fps, fresh_fps, fresh_pct, repeated_pct
 
 
-def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> str:
+def format_recording_camera_cadence(camera_stats: dict) -> str:
     """Return only the distinct visual-frame rate saved for an episode."""
     summaries = []
     for camera_name, stat in camera_stats.items():
@@ -461,13 +457,6 @@ def _decode_fourcc(code):
 
 def is_url_camera_source(source):
     return isinstance(source, str) and source.startswith(("http://", "https://"))
-
-
-def bridge_health_url(source):
-    """Convert a Windows camera MJPEG URL to its authenticated health endpoint."""
-    if not is_url_camera_source(source):
-        return source
-    return source.replace("/video.mjpg?", "/health?")
 
 
 def _read_mjpeg_chunk(response, size=8192):
@@ -582,7 +571,7 @@ def _read_reader_recording_frame(reader):
 class _NativeMjpegReader:
     """Non-blocking MJPEG reader using urllib + cv2.imdecode. No FFmpeg, no 30s timeouts."""
 
-    def __init__(self, url, name="unknown", timeout=5.0, expected_fps=60):
+    def __init__(self, url, name="unknown", timeout=5.0):
         self.url = url
         self.name = name
         self.timeout = timeout
@@ -590,10 +579,6 @@ class _NativeMjpegReader:
         self.disabled = False
         self.latest_frame = None
         self.lock = threading.Lock()
-        # Do not rate-limit decoded ingress. The Windows bridge already owns
-        # the configured output cadence, and rejecting a 30.5 FPS arrival
-        # against an exact 1/30-second threshold discarded valid fresh frames.
-        self.expected_fps = expected_fps
         self.frame_id = 0
         self._recording_frames = deque()
         self._last_recording_frame = None
@@ -672,13 +657,6 @@ class _NativeMjpegReader:
                 return None
             return self.latest_frame.copy()
 
-    def read_latest_with_id(self):
-        """Return one frame and its source id from the same lock snapshot."""
-        with self.lock:
-            if self.latest_frame is None:
-                return None, self.frame_id
-            return self.latest_frame.copy(), self.frame_id
-
     def read_latest_after(self, previous_frame_id):
         """Copy a frame only when the MJPEG worker has decoded a newer one.
 
@@ -750,11 +728,9 @@ class LatestUrlCameraReader:
         self._last_native_frame_id = -1
         self.disabled = False
         self._reader = None
-        self.source_capture_fps = 0.0
-        self._health_thread = None
         if is_url_camera_source(source):
             self._reader = _NativeMjpegReader(
-                source, name=self.name, timeout=5.0, expected_fps=fps
+                source, name=self.name, timeout=5.0
             )
             self.running = True
             self.cap = None
@@ -777,15 +753,7 @@ class LatestUrlCameraReader:
         if self.running and self.cap is not None:
             self._diagnose_opening(label="open")
         if self.running:
-            if (
-                self._reader is not None
-                and is_url_camera_source(self.source)
-                and "/video.mjpg?" in self.source
-            ):
-                self._health_thread = threading.Thread(
-                    target=self._bridge_health_loop, daemon=True
-                )
-                self._health_thread.start()
+            if self._reader is not None and is_url_camera_source(self.source):
                 # ``_NativeMjpegReader`` already owns a worker that reads,
                 # decodes, and timestamps this URL.  Starting this class's
                 # second polling worker adds a redundant frame copy and makes
@@ -796,20 +764,6 @@ class LatestUrlCameraReader:
                 self.thread.start()
         else:
             self.thread = None
-
-    def _bridge_health_loop(self):
-        import json
-        import urllib.request
-
-        url = bridge_health_url(self.source)
-        while self.running and not self.disabled:
-            try:
-                with urllib.request.urlopen(url, timeout=0.5) as response:
-                    info = json.loads(response.read().decode("utf-8", "replace"))
-                self.source_capture_fps = float(info.get("capture_fps", 0.0) or 0.0)
-            except Exception:
-                pass
-            time.sleep(2.0)
 
     def _record_frame(self, frame):
         now = time.perf_counter()
@@ -889,7 +843,7 @@ class LatestUrlCameraReader:
         if getattr(self, "_reader", None) is not None:
             self._reader.release()
             self._reader = _NativeMjpegReader(
-                self.source, name=self.name, timeout=5.0, expected_fps=60
+                self.source, name=self.name, timeout=5.0
             )
             self._next_reopen_time = time.perf_counter() + 10.0
             return
@@ -1050,18 +1004,6 @@ class LatestUrlCameraReader:
                 return None
             return self.latest_frame.copy()
 
-    def read_latest_with_id(self):
-        """Return one frame and its source id atomically."""
-        if self.disabled:
-            return None, self.get_frame_id()
-        if getattr(self, "_reader", None) is not None:
-            return self._reader.read_latest_with_id()
-        with self.lock:
-            frame_id = getattr(self, "frame_id", self.frame_count)
-            if self.latest_frame is None:
-                return None, frame_id
-            return self.latest_frame.copy(), frame_id
-
     def read_latest_after(self, previous_frame_id):
         """Return a copy only if this reader has published a newer frame."""
         if self.disabled:
@@ -1073,23 +1015,6 @@ class LatestUrlCameraReader:
             if self.latest_frame is None or frame_id == previous_frame_id:
                 return None, frame_id
             return self.latest_frame.copy(), frame_id
-
-    def read_fresh_after(self, previous_frame_id, timeout_s=0.02):
-        """Briefly wait for a frame newer than the last dataset sample."""
-        deadline = time.perf_counter() + max(0.0, float(timeout_s))
-        while True:
-            frame, frame_id = self.read_latest_with_id()
-            if (
-                frame is not None
-                and (
-                    previous_frame_id is None
-                    or frame_id != previous_frame_id
-                )
-            ):
-                return frame, frame_id
-            if time.perf_counter() >= deadline:
-                return frame, frame_id
-            time.sleep(0.001)
 
     def reset_recording_queue(self):
         """Discard pre-episode/backlogged source images before recording."""
@@ -1116,9 +1041,6 @@ class LatestUrlCameraReader:
             return self._reader.get_frame_id()
         with self.lock:
             return getattr(self, "frame_id", self.frame_count)
-
-    def get_source_capture_fps(self):
-        return float(self.source_capture_fps or 0.0)
 
     def release(self):
         self.running = False
@@ -1753,7 +1675,7 @@ def main():
                         )
                     else:
                         cadence_summary = format_recording_camera_cadence(
-                            recording_camera_cadence, cfg.fps
+                            recording_camera_cadence
                         )
                         if cadence_summary:
                             log_message(logger, cadence_summary)
@@ -2049,9 +1971,6 @@ def main():
                 t_camera,
                 camera_fps_stats,
                 manual_camera_names=manual_camera_names,
-                recording_camera_stats=(
-                    recording_camera_cadence if recording else None
-                ),
             )
 
             precise_sleep(max(1.0 / cfg.fps - (time.perf_counter() - t0), 0.0))

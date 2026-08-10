@@ -29,7 +29,6 @@ def maybe_log_loop_timing(
     t_camera: float,
     camera_stats: dict | None = None,
     manual_camera_names: set | None = None,
-    recording_camera_stats: dict | None = None,
 ) -> None:
     if loop_count % TIMING_INTERVAL != 0:
         return

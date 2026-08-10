@@ -12,9 +12,4 @@ AFRAME.registerComponent('laser-visibility', {
     this.el.setAttribute('line', 'visible', true);
     this.el.setAttribute('line', 'opacity', 0.8);
   },
-
-  hideLaser: function() {
-    this.el.setAttribute('line', 'visible', false);
-    this.el.setAttribute('line', 'opacity', 0);
-  }
 });

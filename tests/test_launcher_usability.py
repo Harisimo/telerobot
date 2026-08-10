@@ -1508,6 +1508,7 @@ class LauncherUsabilityTests(unittest.TestCase):
             "Releasing selected cameras from WSL for Windows Camera Bridge...",
             "Streaming video encoding active (vcodec=auto)",
             "Web dashboard: https://127.0.0.1:8770",
+            "Remote dashboard executing: server.start",
             "Map: 100%|##########| 519/519",
             "[libx264 @ 0x123] frame I:261 Avg QP:31.92",
         )

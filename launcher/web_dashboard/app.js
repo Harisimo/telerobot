@@ -533,11 +533,11 @@
     if (decision === "resume_or_new") {
       message.textContent = `A recording dataset named “${target.dataset_name}” already exists. Resume it or provide a distinct new name.`;
       nameRow.hidden = false; resume.hidden = false; create.hidden = false;
-      name.value = `${target.dataset_name}_new`;
+      name.value = target.suggested_new_name || `${target.dataset_name}_new`;
     } else if (decision === "new_required") {
       message.textContent = "The camera profile changed, so this dataset cannot be resumed. Provide a new dataset name.";
       nameRow.hidden = false; resume.hidden = true; create.hidden = false;
-      name.value = `${target.dataset_name}_new`;
+      name.value = target.suggested_new_name || `${target.dataset_name}_new`;
     } else if (decision === "new") {
       sendServerCommand({ recording_mode: "new", new_dataset_name: target.dataset_name });
       return;

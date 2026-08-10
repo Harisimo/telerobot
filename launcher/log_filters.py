@@ -41,6 +41,7 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "Releasing selected cameras from WSL",
     "Streaming video encoding active",
     "Web dashboard:",
+    "Remote dashboard executing:",
     "Map:",
 
     # Detailed USB/camera startup noise.

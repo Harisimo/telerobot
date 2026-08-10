@@ -546,7 +546,7 @@ def _reset_reader_recording_queue(reader):
 
 
 def _read_reader_recording_frame(reader):
-    """Take the newest distinct frame, or report an explicit fixed-rate fallback.
+    """Take the next distinct frame, or report an explicit fixed-rate fallback.
 
     A dataset episode always has one image value per configured camera per
     timestamp.  An empty source queue therefore repeats the last source image;
@@ -556,16 +556,19 @@ def _read_reader_recording_frame(reader):
     with reader.lock:
         queue = getattr(reader, "_recording_frames", None)
         if queue:
-            # Align imagery with the action recorded at this tick.  Retaining
-            # the oldest queued item would add up to several frame periods of
-            # image/action skew whenever ingress briefly exceeds 30 Hz.
-            frame, frame_id = queue.pop()
-            skipped = len(queue)
+            # Keep at most one fresh frame in reserve. This tiny jitter buffer
+            # prevents two independent ~30 Hz clocks from alternately dropping
+            # a frame and repeating on the next tick. If ingress genuinely
+            # exceeds the dataset rate, discard only enough oldest frames to
+            # bound camera/action latency to roughly one frame period.
+            skipped = max(0, len(queue) - 2)
+            for _ in range(skipped):
+                queue.popleft()
             if skipped:
-                queue.clear()
                 reader.recording_queue_drops = (
                     getattr(reader, "recording_queue_drops", 0) + skipped
                 )
+            frame, frame_id = queue.popleft()
             reader._last_recording_frame = frame
             reader._last_recording_frame_id = frame_id
             return frame.copy(), frame_id, "fresh"

@@ -19,7 +19,7 @@ from telerobot.cli import (
     update_recording_camera_cadence,
 )
 from telerobot.controller.controller import SingleController
-from telerobot.dataset import discard_active_episode
+from telerobot.dataset import discard_active_episode, end_active_episode
 from telerobot.dataset.dataset import recording_rgb_encoder_config
 from telerobot.logger import maybe_log_loop_timing
 
@@ -54,6 +54,16 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_saved_episode_display_count_starts_at_one(self):
+        events = []
+        dataset = FakeDataset(events)
+        logger = Mock()
+
+        end_active_episode(dataset, logger)
+
+        self.assertEqual(dataset.num_episodes, 1)
+        self.assertIn("Episode 1 saved", logger.info.call_args.args[0])
+
     def test_recording_uses_portable_software_h264_encoder(self):
         encoder = recording_rgb_encoder_config()
 
@@ -219,10 +229,10 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         frame, frame_id, status = reader.read_recording_frame()
         self.assertEqual(reader.frame_id, 2)
         self.assertEqual(status, "fresh")
-        self.assertEqual(frame_id, 2)
-        np.testing.assert_array_equal(frame, second)
+        self.assertEqual(frame_id, 1)
+        np.testing.assert_array_equal(frame, first)
 
-    def test_recording_queue_uses_newest_frame_and_reports_repeat_or_missing(self):
+    def test_recording_queue_keeps_one_frame_of_jitter_and_reports_repeat(self):
         reader = object.__new__(_NativeMjpegReader)
         reader.lock = threading.Lock()
         reader.latest_frame = None
@@ -238,18 +248,24 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
             )
 
         frame, frame_id, status = reader.read_recording_frame()
-        self.assertEqual((frame_id, status), (3, "fresh"))
-        np.testing.assert_array_equal(frame, np.full((2, 2, 3), 3, dtype=np.uint8))
-        self.assertEqual(reader.recording_queue_drops, 2)
+        self.assertEqual((frame_id, status), (2, "fresh"))
+        np.testing.assert_array_equal(frame, np.full((2, 2, 3), 2, dtype=np.uint8))
+        self.assertEqual(reader.recording_queue_drops, 1)
+
+        next_frame, next_id, next_status = reader.read_recording_frame()
+        self.assertEqual((next_id, next_status), (3, "fresh"))
+        np.testing.assert_array_equal(
+            next_frame, np.full((2, 2, 3), 3, dtype=np.uint8)
+        )
 
         repeated, repeated_id, repeated_status = reader.read_recording_frame()
         self.assertEqual((repeated_id, repeated_status), (3, "repeated"))
-        np.testing.assert_array_equal(repeated, frame)
+        np.testing.assert_array_equal(repeated, next_frame)
 
         reader.reset_recording_queue()
         seeded, seeded_id, seeded_status = reader.read_recording_frame()
         self.assertEqual((seeded_id, seeded_status), (3, "fresh"))
-        np.testing.assert_array_equal(seeded, frame)
+        np.testing.assert_array_equal(seeded, next_frame)
 
     def test_recording_batch_preserves_per_camera_source_status(self):
         fresh_reader = Mock()

@@ -117,6 +117,8 @@ class CameraState:
         jpeg_quality,
         backend="auto",
         capture_target_fps=None,
+        device_vidpid=None,
+        powerline_hz=None,
     ):
         self.index = int(index)
         self.width = int(width)
@@ -125,6 +127,9 @@ class CameraState:
         self.capture_target_fps = int(capture_target_fps or fps)
         self.jpeg_quality = int(jpeg_quality)
         self.backend = str(backend or "auto").lower()
+        self.device_vidpid = str(device_vidpid or "").strip()
+        self.powerline_hz = int(powerline_hz or 0)
+        self._publication_fps = self.fps
 
         self.lock = threading.Lock()
         self.frame_available = threading.Condition(self.lock)
@@ -156,6 +161,12 @@ class CameraState:
             "applied": False,
             "value": None,
             "message": "Windows automatic exposure retained",
+        }
+        self.powerline_frequency = {
+            "requested_hz": self.powerline_hz or None,
+            "supported": None,
+            "applied": False,
+            "value": None,
         }
         self.config_version = 0
 
@@ -277,6 +288,7 @@ class CameraState:
                 "last_frame_age_seconds": last_frame_age,
                 "actual_fourcc": self.actual_fourcc,
                 "exposure_priority": dict(self.exposure_priority),
+                "powerline_frequency": dict(self.powerline_frequency),
                 "open_attempts": self.open_attempts,
             }
 
@@ -368,7 +380,107 @@ class CameraState:
 
         return None
 
+    def _accept_frame(self, frame):
+        """Publish one decoded BGR image if it contains new visual content."""
+        if frame.shape[1] != self.width or frame.shape[0] != self.height:
+            frame = cv2.resize(frame, (self.width, self.height))
+        now = time.perf_counter()
+        fingerprint = frame_content_fingerprint(frame)
+        with self.lock:
+            self.latest_ok = True
+            self._delivery_frame_times.append(now)
+            self._last_delivered_frame_at = now
+            duplicate = (
+                fingerprint is not None
+                and fingerprint == self._last_content_fingerprint
+                and self._last_content_frame is not None
+                and np.array_equal(self._last_content_frame, frame)
+            )
+            jpeg_quality = int(self.jpeg_quality)
+        if duplicate:
+            return
+        ok_jpg, buf = cv2.imencode(
+            ".jpg",
+            frame,
+            [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality],
+        )
+        if not ok_jpg:
+            return
+        with self.frame_available:
+            self._last_content_fingerprint = fingerprint
+            self._last_content_frame = frame.copy()
+            self.latest_jpeg = buf.tobytes()
+            self.latest_ok = True
+            self.frame_count += 1
+            self._content_frame_times.append(time.perf_counter())
+            self.error = ""
+            self.frame_available.notify_all()
+
+    def _loop_winrt(self):
+        """Run the native Windows reader, falling back only when unavailable."""
+        from windows_media_capture import run_media_capture, winrt_available
+
+        if not self.device_vidpid or not winrt_available():
+            raise RuntimeError("Windows MediaCapture dependencies or device identity unavailable")
+        with self.lock:
+            self.open_attempts += 1
+            self.latest_ok = False
+            self.error = f"Opening Windows MediaCapture device {self.device_vidpid}"
+
+        def on_open(name, width, height, fps, subtype):
+            with self.lock:
+                self.backend_name = "WINRT"
+                self.actual_width = width
+                self.actual_height = height
+                self.actual_fps = fps
+                self.actual_fourcc = subtype
+                # Preserve the native wrist camera's 60 FPS through the cheap
+                # local bridge. The 30 Hz recorder then selects the newest
+                # distinct frame per tick instead of competing phase-for-phase
+                # with a stream prematurely capped to 30.
+                self._publication_fps = min(60, max(self.fps, int(round(fps))))
+                self.error = ""
+            self._reset_capture_measurement()
+            print(
+                f"[camera-bridge] {name}: native {width}x{height}@{fps:.1f} "
+                f"{subtype}; publishing at {self._publication_fps} FPS",
+                flush=True,
+            )
+
+        def on_error(message):
+            with self.lock:
+                self.error = str(message)
+
+        def on_powerline(status):
+            with self.lock:
+                self.powerline_frequency = dict(status)
+
+        run_media_capture(
+            device_vidpid=self.device_vidpid,
+            width=self.width,
+            height=self.height,
+            output_fps=self.fps,
+            powerline_hz=self.powerline_hz,
+            running=lambda: self.running,
+            on_open=on_open,
+            on_frame=self._accept_frame,
+            on_error=on_error,
+            on_powerline=on_powerline,
+        )
+
     def _loop(self):
+        if self.backend == "winrt":
+            try:
+                self._loop_winrt()
+                return
+            except Exception as exc:
+                with self.lock:
+                    self.error = (
+                        "Windows MediaCapture unavailable; falling back to MSMF: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                self.backend = "msmf"
+
         while self.running:
             with self.lock:
                 local_version = self.config_version
@@ -396,52 +508,11 @@ class CameraState:
                 with self.lock:
                     if local_version != self.config_version:
                         break
-                    jpeg_quality = int(self.jpeg_quality)
 
                 ok, frame = cap.read()
 
                 if ok and frame is not None:
-                    now = time.perf_counter()
-                    fingerprint = frame_content_fingerprint(frame)
-                    with self.lock:
-                        self.latest_ok = True
-                        self._delivery_frame_times.append(now)
-                        self._last_delivered_frame_at = now
-                        duplicate = (
-                            fingerprint is not None
-                            and fingerprint == self._last_content_fingerprint
-                            and self._last_content_frame is not None
-                            and np.array_equal(self._last_content_frame, frame)
-                        )
-
-                    # Do this before resize/JPEG encoding. The bridge is the
-                    # earliest point where an MSMF duplicate can be rejected
-                    # without copying it across the Windows/WSL boundary.
-                    if duplicate:
-                        continue
-
-                    # Resize to requested resolution if camera delivered a different size
-                    if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                        frame = cv2.resize(frame, (self.width, self.height))
-                    ok_jpg, buf = cv2.imencode(
-                        ".jpg",
-                        frame,
-                        [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality],
-                    )
-
-                    if ok_jpg:
-                        with self.frame_available:
-                            self._last_content_fingerprint = fingerprint
-                            # OpenCV may reuse its source buffer on the next
-                            # read, so retain a private comparison frame.
-                            self._last_content_frame = frame.copy()
-                            self.latest_jpeg = buf.tobytes()
-                            self.latest_ok = True
-                            self.frame_count += 1
-                            published_at = time.perf_counter()
-                            self._content_frame_times.append(published_at)
-                            self.error = ""
-                            self.frame_available.notify_all()
+                    self._accept_frame(frame)
                 else:
                     with self.lock:
                         self.latest_ok = False
@@ -583,7 +654,9 @@ def main():
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--capture-fps", type=int, default=None)
     parser.add_argument("--jpeg-quality", type=int, default=70)
-    parser.add_argument("--backend", choices=["auto", "msmf", "any"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "winrt", "msmf", "any"], default="auto")
+    parser.add_argument("--device-vidpid", default="")
+    parser.add_argument("--powerline-hz", type=int, choices=[0, 50, 60], default=0)
 
     args = parser.parse_args()
     token = consume_token_file(args.token_file)
@@ -596,6 +669,8 @@ def main():
         args.jpeg_quality,
         args.backend,
         args.capture_fps,
+        args.device_vidpid,
+        args.powerline_hz,
     )
     state.start()
 

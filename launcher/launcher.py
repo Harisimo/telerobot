@@ -381,6 +381,7 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_state = SupervisorStateStore()
         self._supervisor_logs = FilteredLogBuffer(capacity=2000)
         self._supervisor_ai_logs = FilteredLogBuffer(capacity=2000)
+        self._supervisor_debug_logs_enabled = False
         self._supervisor_bridge = LauncherStateBridge(self._supervisor_state)
         self._supervisor_commands = SupervisorCommandQueue(
             self._supervisor_state.instance_id
@@ -1286,6 +1287,21 @@ class TelerobotLauncher(ctk.CTk):
             "payload": envelope.get("payload", {}),
         }
         result = self._supervisor_commands.submit(command)
+        if (
+            result.get("status") == "accepted"
+            and getattr(self, "_supervisor_debug_logs_enabled", False)
+            and command["type"] in {
+            "server.start",
+            "server.stop",
+            "camera.roles",
+            }
+        ):
+            # This buffer is thread-safe and is read directly by the HTTPS
+            # endpoint, so the marker remains visible even if Tk has not yet
+            # consumed the accepted command.
+            self._supervisor_logs.append(
+                f"Remote dashboard queued: {command['type']}"
+            )
         # Mark an accepted browser Start as transitional immediately.  This
         # lets a following Stop request cancel it even if the Tk thread has
         # not yet dequeued the Start command.
@@ -1327,17 +1343,38 @@ class TelerobotLauncher(ctk.CTk):
 
     def _poll_supervisor_runtime(self):
         """Publish observations and execute bounded web commands on Tk's thread."""
+        # Arm the next tick before touching callbacks, observations, or
+        # commands.  Browser camera-role completion can perform file and Tk
+        # variable work; if anything in that cycle leaves the callback early,
+        # a timer registered only in ``finally`` can disappear and the HTTPS
+        # API will keep accepting commands that nobody consumes.  Pre-arming
+        # makes the pump self-healing as soon as Tk returns to its event loop.
+        try:
+            self.after(200, self._poll_supervisor_runtime)
+        except Exception as exc:
+            try:
+                self.log_to_terminal(
+                    "Remote dashboard command pump could not reschedule: "
+                    f"{type(exc).__name__}: {exc}\n"
+                )
+            except Exception:
+                pass
+
         try:
             self._drain_supervisor_tk_callbacks()
             # A malformed/transient observation must never prevent an already
             # accepted dashboard command from reaching the desktop UI.
             self._publish_supervisor_observation_safe()
             self._drain_supervisor_commands()
-        finally:
-            # Keep polling until Tk is actually destroyed. A latched shutdown
-            # flag must not silently disable the dashboard of a surviving app.
+        except Exception as exc:
+            # The next tick is already armed, so an unexpected command-pump
+            # failure is visible and recoverable instead of permanently
+            # freezing remote control.
             try:
-                self.after(200, self._poll_supervisor_runtime)
+                self.log_to_terminal(
+                    "Remote dashboard command pump recovered from: "
+                    f"{type(exc).__name__}: {exc}\n"
+                )
             except Exception:
                 pass
 
@@ -1379,6 +1416,8 @@ class TelerobotLauncher(ctk.CTk):
     def _execute_supervisor_command(self, command):
         command_id = command["command_id"]
         command_type = command["type"]
+        if command_type in {"server.start", "server.stop", "camera.roles"}:
+            self.log_to_terminal(f"Remote dashboard executing: {command_type}\n")
         try:
             if command_type == "server.start":
                 transition_active = (
@@ -1705,6 +1744,7 @@ class TelerobotLauncher(ctk.CTk):
                     self.dummy_var.set(payload["dummy_mode"])
                     self.no_cameras_var.set(payload["no_cameras_mode"])
                     self.debug_logs_var.set(payload["debug_logs"])
+                    self._supervisor_debug_logs_enabled = payload["debug_logs"]
                     result = {"status": "succeeded"}
             elif command_type == "recording.config":
                 payload = command.get("payload", {})
@@ -2017,6 +2057,15 @@ class TelerobotLauncher(ctk.CTk):
             )
         if command_type == "server.start" and result.get("status") != "succeeded":
             self._startup_in_progress = False
+            reason = result.get("reason_code") or "server_start_rejected"
+            self._supervisor_last_error_code = reason
+            supervisor_logs = getattr(self, "_supervisor_logs", None)
+            if supervisor_logs is not None:
+                supervisor_logs.append(
+                    f"Remote dashboard start rejected: {reason}"
+                )
+        elif command_type == "server.start":
+            self._supervisor_last_error_code = None
         # Complete first so a state-rendering problem cannot leave a command
         # permanently shown as merely accepted in the browser.
         self._supervisor_commands.complete(command_id, result)
@@ -3801,13 +3850,35 @@ class TelerobotLauncher(ctk.CTk):
             self.ai_log_textbox.configure(state="disabled")
 
     def _flush_ai_log_queue(self):
-        """Drain AI logs and schedule the next bounded UI update."""
-        self._drain_ai_log_queue()
+        """Drain UI work and keep remote commands alive on a second timer.
+
+        The supervisor has its own 200 ms observation timer, but remote
+        control must not become inert if that individual Tk callback chain is
+        lost.  This existing 50 ms UI heartbeat is independent and provides a
+        bounded fallback drain for worker completions and accepted commands.
+        ``SupervisorCommandQueue.take`` is exact-once, so either timer may win
+        without executing a command twice.
+        """
+        # Pre-arm this independent heartbeat before touching any widgets or
+        # commands.  It intentionally continues in browser-only mode while the
+        # hidden Tk root owns the Windows launcher.
         if not getattr(self, "_close_after_shutdown", False):
             try:
                 self.after(50, self._flush_ai_log_queue)
             except Exception:
                 pass
+        try:
+            self._drain_supervisor_tk_callbacks()
+            self._drain_supervisor_commands()
+        except Exception as exc:
+            try:
+                self.log_to_terminal(
+                    "Remote dashboard fallback pump recovered from: "
+                    f"{type(exc).__name__}: {exc}\n"
+                )
+            except Exception:
+                pass
+        self._drain_ai_log_queue()
 
     def _update_training_progress_display(self, text):
         """Update the status label and one replaceable line in the regular log."""
@@ -7176,6 +7247,16 @@ class TelerobotLauncher(ctk.CTk):
         except (FileNotFoundError, OSError, json.JSONDecodeError):
             return {}
 
+    def _saved_camera_vidpid_for_role(self, role):
+        """Return the stable USB identity saved for a camera role, if known."""
+        for key, saved_role in self._load_camera_roles().items():
+            if saved_role != role:
+                continue
+            vidpid = str(key).split("|", 1)[0].strip().lower()
+            if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", vidpid):
+                return vidpid
+        return ""
+
     def _save_camera_roles(self, assignments):
         roles = self._load_camera_roles()
         for camera in assignments:
@@ -7786,6 +7867,7 @@ class TelerobotLauncher(ctk.CTk):
             token = None
             video_url = None
             proc = None
+            device_vidpid = self._saved_camera_vidpid_for_role(role)
 
             for attempt in range(CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS):
                 token = secrets.token_urlsafe(24)
@@ -7828,8 +7910,12 @@ class TelerobotLauncher(ctk.CTk):
                     "--jpeg-quality",
                     str(bridge_quality),
                     "--backend",
-                    "msmf",
+                    "winrt" if device_vidpid else "msmf",
                 ]
+                if device_vidpid:
+                    cmd.extend(["--device-vidpid", device_vidpid])
+                if "wrist" in role:
+                    cmd.extend(["--powerline-hz", "60"])
                 try:
                     proc = subprocess.Popen(
                         cmd,
@@ -8813,8 +8899,22 @@ class TelerobotLauncher(ctk.CTk):
         if not valid_dataset:
             return {"enabled": True, "decision": "unavailable", "dataset_name": requested}
         if getattr(self, "_camera_profile_requires_new_dataset", False):
-            return {"enabled": True, "decision": "new_required", "dataset_name": requested}
-        return {"enabled": True, "decision": "resume_or_new", "dataset_name": requested}
+            return {
+                "enabled": True,
+                "decision": "new_required",
+                "dataset_name": requested,
+                "suggested_new_name": next_available_recording_name(
+                    CONFIG_PATH, repository_id, requested
+                ),
+            }
+        return {
+            "enabled": True,
+            "decision": "resume_or_new",
+            "dataset_name": requested,
+            "suggested_new_name": next_available_recording_name(
+                CONFIG_PATH, repository_id, requested
+            ),
+        }
 
     def confirm_recording_dataset_target(self):
         """Confirm resume or choose a fresh name before hardware setup begins."""

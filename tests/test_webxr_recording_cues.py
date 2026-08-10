@@ -9,9 +9,9 @@ WEB_UI = PROJECT_ROOT / "src" / "telerobot" / "web_ui"
 class WebXRRecordingCueAssetTests(unittest.TestCase):
     def test_webxr_loads_asset_free_recording_cues_before_dataset_controls(self):
         index = (WEB_UI / "index.html").read_text(encoding="utf-8")
-        self.assertIn('src="js/recording-cues.js?v=1"', index)
+        self.assertIn('src="js/recording-cues.js?v=2"', index)
         self.assertLess(
-            index.index('src="js/recording-cues.js?v=1"'),
+            index.index('src="js/recording-cues.js?v=2"'),
             index.index('src="js/components/dataset-panel.js'),
         )
         self.assertIn('src="js/components/dataset-panel.js?v=5"', index)

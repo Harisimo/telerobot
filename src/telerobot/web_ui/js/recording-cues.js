@@ -40,7 +40,9 @@
 
   window.telerobotRecordingCues = {
     countdown(value) {
-      tone(520 + (Number(value) || 1) * 90, 0, 0.075, 0.045);
+      // The displayed sequence is 3, 2, 1, so invert the number when
+      // choosing pitch: each chirp rises as recording gets closer.
+      tone(520 + (4 - (Number(value) || 1)) * 140, 0, 0.075, 0.045);
     },
     recordingStarted() {
       tone(880, 0, 0.09, 0.055);

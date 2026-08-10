@@ -177,7 +177,9 @@ def end_active_episode(
         dataset.save_episode()
         log_message(
             logger,
-            f"✅ Episode {dataset.num_episodes - 1} saved ({dataset.num_frames} total frames)",
+            # LeRobot stores zero-based episode indices internally, but the
+            # user-facing count starts at one: the first saved episode is 1.
+            f"✅ Episode {dataset.num_episodes} saved ({dataset.num_frames} total frames)",
         )
 
 def discard_active_episode(

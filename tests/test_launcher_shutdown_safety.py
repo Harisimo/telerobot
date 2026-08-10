@@ -277,10 +277,11 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertIn("skipped failed roles: right_wrist", message)
         self.assertIn("Continuing with ready roles: overhead", message)
 
-    def test_bridge_launch_uses_msmf_without_directshow_fallback(self):
+    def test_bridge_launch_uses_msmf_when_stable_device_identity_is_unknown(self):
         app, _calls = self._launcher()
         app.stop_camera_bridge = Mock()
         app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
+        app._load_camera_roles = Mock(return_value={})
         with tempfile.TemporaryDirectory() as parent:
             app.runtime_dir = Path(parent)
             with patch.object(
@@ -298,6 +299,32 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertEqual(command[backend_index + 1], "msmf")
         capture_fps_index = command.index("--capture-fps")
         self.assertEqual(command[capture_fps_index + 1], "30")
+
+    def test_bridge_launch_uses_native_media_capture_for_saved_usb_camera(self):
+        app, _calls = self._launcher()
+        app.stop_camera_bridge = Mock()
+        app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
+        app._load_camera_roles = Mock(
+            return_value={"0c45:64ab|integrated camera not|2-2": "right_wrist"}
+        )
+        with tempfile.TemporaryDirectory() as parent:
+            app.runtime_dir = Path(parent)
+            with patch.object(
+                launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True
+            ), patch.object(
+                launcher_module.subprocess,
+                "Popen",
+                side_effect=OSError("test bridge startup failure"),
+            ) as popen:
+                urls = app.start_camera_bridges([("right_wrist", 1)])
+
+        self.assertEqual(urls, {})
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--backend") + 1], "winrt")
+        self.assertEqual(
+            command[command.index("--device-vidpid") + 1], "0c45:64ab"
+        )
+        self.assertEqual(command[command.index("--powerline-hz") + 1], "60")
 
     def test_bridge_handoff_skips_settle_after_an_old_preview_release(self):
         app, _calls = self._launcher()

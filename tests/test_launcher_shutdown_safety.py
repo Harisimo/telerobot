@@ -21,6 +21,7 @@ fake_ctk.set_default_color_theme = lambda *_args: None
 sys.modules.setdefault("customtkinter", fake_ctk)
 fake_tkinter = types.ModuleType("tkinter")
 fake_tkinter.filedialog = types.SimpleNamespace()
+fake_tkinter.TclError = type("TclError", (Exception,), {})
 sys.modules.setdefault("tkinter", fake_tkinter)
 
 launcher_module = import_module("launcher")
@@ -104,6 +105,8 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
     def test_successful_dashboard_handoff_does_not_open_a_second_browser_tab(self):
         token = "a" * 43
         app = Mock()
+        app._root_destroy_expected = True
+        app.update.side_effect = launcher_module.tkinter.TclError()
         guard = Mock()
         with tempfile.TemporaryDirectory() as temporary:
             runtime_dir = Path(temporary)
@@ -131,12 +134,15 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             browser_only=True, supervisor_command_token=token
         )
         app.withdraw.assert_called_once_with()
+        app.open_web_dashboard.assert_not_called()
         app.after.assert_not_called()
-        app.mainloop.assert_called_once_with()
+        app.mainloop.assert_not_called()
         guard.close.assert_called_once_with()
 
     def test_regular_browser_only_launch_still_opens_the_dashboard(self):
         app = Mock()
+        app._root_destroy_expected = True
+        app.update.side_effect = launcher_module.tkinter.TclError()
         guard = Mock()
         with tempfile.TemporaryDirectory() as temporary:
             launcher_module._launcher_instance_guard = None
@@ -155,8 +161,9 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         app.withdraw.assert_called_once_with()
-        app.after.assert_called_once_with(300, app.open_web_dashboard)
-        app.mainloop.assert_called_once_with()
+        app.open_web_dashboard.assert_called_once_with()
+        app.after.assert_not_called()
+        app.mainloop.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows process-tree behavior")
     def test_output_deadline_terminates_tree_and_unregisters_process(self):

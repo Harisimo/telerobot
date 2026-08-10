@@ -21,6 +21,7 @@ import socket
 import ssl
 import urllib.parse
 import urllib.request
+import tkinter
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -361,6 +362,7 @@ class TelerobotLauncher(ctk.CTk):
         self._startup_in_progress = False
         self._startup_stop_event = threading.Event()
         self._close_after_shutdown = False
+        self._root_destroy_expected = False
         self._ai_process_lock = threading.RLock()
         self._ai_helper_processes = {}
         self._train_run_id = None
@@ -460,7 +462,8 @@ class TelerobotLauncher(ctk.CTk):
             self.train_progress_label.configure(text="", text_color="gray")
 
         self._ensure_datasets_folders()
-        self.after(50, self._flush_ai_log_queue)
+        if not getattr(self, "_browser_only", False):
+            self.after(50, self._flush_ai_log_queue)
         self._start_supervisor_web_ui()
 
 
@@ -786,7 +789,8 @@ class TelerobotLauncher(ctk.CTk):
                 "(open this address on another device)\n"
             )
             self._supervisor_url = f"https://127.0.0.1:{port}/"
-            self.after(100, self._poll_supervisor_runtime)
+            if not self._browser_only:
+                self.after(100, self._poll_supervisor_runtime)
         except Exception as exc:
             self._supervisor_api = None
             self._supervisor_url = None
@@ -1459,7 +1463,7 @@ class TelerobotLauncher(ctk.CTk):
         return True
 
     def _poll_supervisor_runtime(self):
-        """Publish observations and execute bounded supervisor work."""
+        """Schedule the next desktop tick and run one supervisor cycle."""
         # Arm the next tick before touching events, observations, or commands.
         # Browser camera-role completion can perform file and launch work; if
         # anything in that cycle leaves the callback early,
@@ -1477,6 +1481,10 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 pass
 
+        self._run_supervisor_cycle()
+
+    def _run_supervisor_cycle(self):
+        """Apply one bounded supervisor cycle without scheduling another."""
         try:
             self._drain_supervisor_events()
             # A malformed/transient observation must never prevent an already
@@ -1484,9 +1492,6 @@ class TelerobotLauncher(ctk.CTk):
             self._publish_supervisor_observation_safe()
             self._drain_supervisor_commands()
         except Exception as exc:
-            # The next tick is already armed, so an unexpected command-pump
-            # failure is visible and recoverable instead of permanently
-            # freezing remote control.
             try:
                 self.log_to_terminal(
                     "Remote dashboard command pump recovered from: "
@@ -3968,7 +3973,7 @@ class TelerobotLauncher(ctk.CTk):
             self.ai_log_textbox.configure(state="disabled")
 
     def _flush_ai_log_queue(self):
-        """Drain UI work and keep remote commands alive on a second timer.
+        """Drain UI work and provide a fallback desktop command heartbeat.
 
         The supervisor has its own 200 ms observation timer, but remote
         control must not become inert if that individual Tk callback chain is
@@ -3977,25 +3982,24 @@ class TelerobotLauncher(ctk.CTk):
         ``SupervisorCommandQueue.take`` is exact-once, so either timer may win
         without executing a command twice.
         """
-        # Pre-arm this independent heartbeat before touching any widgets or
-        # commands.  It intentionally continues in browser-only mode while the
-        # hidden Tk root owns the Windows launcher.
+        # Pre-arm this independent heartbeat before touching any widgets.
         if not getattr(self, "_close_after_shutdown", False):
             try:
                 self.after(50, self._flush_ai_log_queue)
             except Exception:
                 pass
-        try:
-            self._drain_supervisor_events()
-            self._drain_supervisor_commands()
-        except Exception as exc:
+        if not getattr(self, "_browser_only", False):
             try:
-                self.log_to_terminal(
-                    "Remote dashboard fallback pump recovered from: "
-                    f"{type(exc).__name__}: {exc}\n"
-                )
-            except Exception:
-                pass
+                self._drain_supervisor_events()
+                self._drain_supervisor_commands()
+            except Exception as exc:
+                try:
+                    self.log_to_terminal(
+                        "Remote dashboard fallback pump recovered from: "
+                        f"{type(exc).__name__}: {exc}\n"
+                    )
+                except Exception:
+                    pass
         self._drain_ai_log_queue()
 
     def _update_training_progress_display(self, text):
@@ -7615,7 +7619,12 @@ class TelerobotLauncher(ctk.CTk):
                 f">> Restart launcher could not be started: {type(exc).__name__}: {exc}\n"
             )
         finally:
-            self.destroy()
+            self._destroy_launcher_root()
+
+    def _destroy_launcher_root(self):
+        """Mark controlled teardown before destroying the Tk interpreter."""
+        self._root_destroy_expected = True
+        self.destroy()
 
     def scan_windows_usb_devices(self):
         """Return raw output from `usbipd list`."""
@@ -9255,7 +9264,9 @@ class TelerobotLauncher(ctk.CTk):
         if self._close_after_shutdown:
             self._camera_profile_relaunching = False
             self._stop_supervisor_web_ui()
-            self._safe_shutdown_stage(errors, "launcher destroy", self.destroy)
+            self._safe_shutdown_stage(
+                errors, "launcher destroy", self._destroy_launcher_root
+            )
             return
         if camera_restart_pending and not errors:
             self._camera_profile_relaunching = True
@@ -9350,6 +9361,25 @@ class TelerobotLauncher(ctk.CTk):
         self._request_shutdown(close_after=True)
 
 
+def _run_browser_supervisor_loop(
+    app, *, tick_seconds=0.2, sleep_seconds=0.02
+):
+    """Run browser-only supervision from Python rather than a Tk timer."""
+    next_cycle_at = time.monotonic()
+    while True:
+        try:
+            app.update()
+        except tkinter.TclError:
+            if getattr(app, "_root_destroy_expected", False) is True:
+                return
+            raise
+        now = time.monotonic()
+        if now >= next_cycle_at:
+            app._run_supervisor_cycle()
+            next_cycle_at = now + tick_seconds
+        time.sleep(sleep_seconds)
+
+
 def run_launcher(argv=None):
     """Acquire the process guard before any launcher window is constructed."""
     global _launcher_instance_guard
@@ -9376,8 +9406,10 @@ def run_launcher(argv=None):
             # restart handoff retains the original tab and it reconnects as
             # soon as the successor has rebound port 8770.
             if handoff_token is None:
-                app.after(300, app.open_web_dashboard)
-        app.mainloop()
+                app.open_web_dashboard()
+            _run_browser_supervisor_loop(app)
+        else:
+            app.mainloop()
     finally:
         _release_launcher_instance_guard()
     return 0

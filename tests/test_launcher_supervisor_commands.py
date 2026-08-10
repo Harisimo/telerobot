@@ -19,6 +19,9 @@ fake_ctk.set_appearance_mode = lambda *_args: None
 fake_ctk.set_default_color_theme = lambda *_args: None
 fake_tkinter = sys.modules.setdefault("tkinter", types.ModuleType("tkinter"))
 fake_tkinter.filedialog = getattr(fake_tkinter, "filedialog", types.SimpleNamespace())
+fake_tkinter.TclError = getattr(
+    fake_tkinter, "TclError", type("TclError", (Exception,), {})
+)
 
 launcher_module = import_module("launcher")
 
@@ -52,6 +55,41 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
         app._execute_supervisor_command.assert_called_once_with(command)
         app.after.assert_called_once_with(200, app._poll_supervisor_runtime)
+
+    def test_browser_owner_loop_runs_cycles_without_tk_after(self):
+        app = Mock()
+        app._root_destroy_expected = True
+        app.update.side_effect = [None, launcher_module.tkinter.TclError()]
+
+        launcher_module._run_browser_supervisor_loop(
+            app, tick_seconds=0, sleep_seconds=0
+        )
+
+        self.assertEqual(app.update.call_count, 2)
+        app._run_supervisor_cycle.assert_called_once_with()
+        app.after.assert_not_called()
+
+    def test_browser_owner_loop_finishes_shutdown_before_exiting(self):
+        app = Mock()
+        app._close_after_shutdown = True
+        app._root_destroy_expected = True
+        app.update.side_effect = [None, None, launcher_module.tkinter.TclError()]
+
+        launcher_module._run_browser_supervisor_loop(
+            app, tick_seconds=0, sleep_seconds=0
+        )
+
+        self.assertEqual(app._run_supervisor_cycle.call_count, 2)
+
+    def test_browser_owner_loop_does_not_hide_unexpected_tcl_failure(self):
+        app = Mock()
+        app._root_destroy_expected = False
+        app.update.side_effect = launcher_module.tkinter.TclError("unexpected")
+
+        with self.assertRaises(launcher_module.tkinter.TclError):
+            launcher_module._run_browser_supervisor_loop(
+                app, tick_seconds=0, sleep_seconds=0
+            )
 
     def test_dashboard_command_completes_when_final_state_publish_fails(self):
         app = self._app()

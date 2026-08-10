@@ -52,6 +52,7 @@ from windows_camera_indices import (
 )
 from config_writer import (
     save_launcher_config,
+    snapshot_launcher_config,
     camera_config_index,
     next_available_recording_name,
     recording_dataset_dirname,
@@ -2548,7 +2549,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def save_config(self):
         """Write config.yaml from the current launcher state."""
-        save_launcher_config(self, CONFIG_PATH)
+        save_launcher_config(snapshot_launcher_config(self), CONFIG_PATH)
 
     def get_bridge_ui_settings(self):
         """Return the selected next-launch camera profile, failing closed safely."""

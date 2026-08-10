@@ -39,13 +39,19 @@ def recording_app(repo_id, dataset_name="telerobot_data"):
     )
 
 
+def recording_config(repo_id, dataset_name="telerobot_data"):
+    return config_writer.snapshot_launcher_config(recording_app(repo_id, dataset_name))
+
+
 class RecordingConfigTests(unittest.TestCase):
     def test_camera_fps_does_not_change_robot_control_rate(self):
         app = recording_app("my_org/telerobot_data")
 
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"
-            config_writer.save_launcher_config(app, config_path)
+            config_writer.save_launcher_config(
+                config_writer.snapshot_launcher_config(app), config_path
+            )
             content = config_path.read_text(encoding="utf-8")
 
         self.assertIn("robot:\n  id: single_arm\n  fps: 30\n", content)
@@ -54,7 +60,7 @@ class RecordingConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"
             config_writer.save_launcher_config(
-                recording_app("my_org/telerobot_data"), config_path
+                recording_config("my_org/telerobot_data"), config_path
             )
             content = config_path.read_text(encoding="utf-8")
 
@@ -77,7 +83,7 @@ class RecordingConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"
             config_writer.save_launcher_config(
-                recording_app("my_org/telerobot_data", "red_cube_pick_v1"),
+                recording_config("my_org/telerobot_data", "red_cube_pick_v1"),
                 config_path,
             )
             content = config_path.read_text(encoding="utf-8")

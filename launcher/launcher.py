@@ -12,6 +12,7 @@ import queue
 import copy
 import hashlib
 import hmac
+import ipaddress
 import math
 import secrets
 import uuid
@@ -217,11 +218,11 @@ TELEOP_SETTING_OPTIONS = {
 
 
 def windows_camera_source_ready(info, required_fps=30):
-    """Accept an actively delivering MSMF stream without inventing its rate.
+    """Accept an active MSMF stream without inventing a content rate.
 
     A full one-second measurement is valuable telemetry, but it is not a
-    startup prerequisite: a bridge that has already delivered repeated recent
-    JPEGs is usable and its actual dataset cadence is measured at runtime.
+    startup prerequisite: a bridge with recent camera callbacks is usable;
+    its distinct visual-content FPS is measured at runtime.
     Older bridge payloads retain the previous conservative rate check.
     """
     frames = int(info.get("frames", 0) or 0)
@@ -268,8 +269,8 @@ def format_windows_camera_health(info, required_fps):
         f"@{integer('fps_target')} FPS; capture target="
         f"{integer('capture_fps_target')} FPS; actual="
         f"{integer('actual_width')}x{integer('actual_height')}"
-        f"@{number('actual_fps'):.1f} FPS {fourcc}; published throughput="
-        f"{number('capture_fps'):.1f} FPS; fresh recent frames required"
+        f"@{number('actual_fps'):.1f} FPS {fourcc}; distinct visual rate="
+        f"{number('capture_fps'):.1f} FPS; recent camera callbacks required"
     )
     if "capture_measurement_ready" in info:
         measurement_seconds = number("capture_measurement_seconds")
@@ -384,6 +385,9 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_commands = SupervisorCommandQueue(
             self._supervisor_state.instance_id
         )
+        # Worker threads hand completed camera scans back through this queue.
+        # Tk APIs must only ever be invoked by the main thread.
+        self._supervisor_tk_callbacks = queue.Queue()
         self._supervisor_api = None
         self._supervisor_url = None
         # A normal launch receives a fresh token.  The sole exception is a
@@ -675,15 +679,18 @@ class TelerobotLauncher(ctk.CTk):
                 command_dispatch=self._dispatch_supervisor_command,
                 camera_preview_provider=self._read_supervisor_camera_preview,
                 calibration_export_provider=self._read_supervisor_calibration,
-                secure_cookie=True,
+                secure_cookie=False,
+                authentication_required=False,
                 ssl_context=tls,
                 public_base_url=public_base_url,
             )
             _host, port = self._supervisor_api.start()
             self.log_to_terminal(f"Web dashboard: https://127.0.0.1:{port}\n")
-            self._supervisor_url = (
-                f"https://127.0.0.1:{port}/#token={self._supervisor_command_token}"
+            self.log_to_terminal(
+                f"Remote dashboard: https://{lan_ip}:{port} "
+                "(open this address on another device)\n"
             )
+            self._supervisor_url = f"https://127.0.0.1:{port}/"
             self.after(100, self._poll_supervisor_runtime)
         except Exception as exc:
             self._supervisor_api = None
@@ -716,7 +723,15 @@ class TelerobotLauncher(ctk.CTk):
                 self.deiconify()
                 self.lift()
             return
-        webbrowser.open(url)
+        # Windows' default-browser handoff can occasionally wait on the shell.
+        # Never let it occupy Tk's event thread, which also executes remote
+        # dashboard commands.
+        threading.Thread(
+            target=webbrowser.open,
+            args=(url,),
+            name="telerobot-dashboard-opener",
+            daemon=True,
+        ).start()
 
     def _read_supervisor_camera_preview(self, preview_id):
         if re.fullmatch(r"[0-9a-f]{16}", str(preview_id or "")) is None:
@@ -1018,10 +1033,7 @@ class TelerobotLauncher(ctk.CTk):
                         )
                 self._publish_supervisor_observation()
 
-            try:
-                self.after(0, finish)
-            except Exception:
-                pass
+            self._queue_supervisor_tk_callback(finish)
 
         threading.Thread(target=wait_for_scan, daemon=True).start()
         return True
@@ -1132,10 +1144,7 @@ class TelerobotLauncher(ctk.CTk):
                         self._supervisor_camera_assignment_workflow = "failed"
                 self._publish_supervisor_observation()
 
-            try:
-                self.after(0, finish)
-            except Exception:
-                pass
+            self._queue_supervisor_tk_callback(finish)
 
         threading.Thread(target=wait_for_probe, daemon=True).start()
         return True
@@ -1282,6 +1291,10 @@ class TelerobotLauncher(ctk.CTk):
         # not yet dequeued the Start command.
         if action == "start" and result.get("status") == "accepted":
             self._startup_in_progress = True
+        # This method runs on the HTTPS worker thread. Never call Tk methods
+        # (including ``after``) here: cross-thread Tcl calls can stall the
+        # desktop mainloop and leave this accepted command queued forever.
+        # The main-thread supervisor poll drains the queue within 200 ms.
         response = {
             "status": result["status"],
             "operation_id": envelope["command_id"],
@@ -1315,41 +1328,79 @@ class TelerobotLauncher(ctk.CTk):
     def _poll_supervisor_runtime(self):
         """Publish observations and execute bounded web commands on Tk's thread."""
         try:
-            self._publish_supervisor_observation()
-            for _index in range(4):
-                command = self._supervisor_commands.take()
-                if command is None:
-                    break
-                self._execute_supervisor_command(command)
+            self._drain_supervisor_tk_callbacks()
+            # A malformed/transient observation must never prevent an already
+            # accepted dashboard command from reaching the desktop UI.
+            self._publish_supervisor_observation_safe()
+            self._drain_supervisor_commands()
         finally:
-            if not getattr(self, "_close_after_shutdown", False):
+            # Keep polling until Tk is actually destroyed. A latched shutdown
+            # flag must not silently disable the dashboard of a surviving app.
+            try:
+                self.after(200, self._poll_supervisor_runtime)
+            except Exception:
+                pass
+
+    def _queue_supervisor_tk_callback(self, callback):
+        """Hand worker completion back to the Tk thread without calling Tcl."""
+        callbacks = getattr(self, "_supervisor_tk_callbacks", None)
+        if callbacks is not None:
+            callbacks.put(callback)
+
+    def _drain_supervisor_tk_callbacks(self):
+        """Run a bounded batch of worker completions on Tk's main thread."""
+        callbacks = getattr(self, "_supervisor_tk_callbacks", None)
+        if callbacks is None:
+            return
+        for _index in range(8):
+            try:
+                callback = callbacks.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception as exc:
                 try:
-                    self.after(200, self._poll_supervisor_runtime)
+                    self.log_to_terminal(
+                        "Dashboard worker completion failed: "
+                        f"{type(exc).__name__}: {exc}\n"
+                    )
                 except Exception:
                     pass
+
+    def _drain_supervisor_commands(self):
+        """Execute a bounded batch of accepted commands on Tk's thread."""
+        for _index in range(4):
+            command = self._supervisor_commands.take()
+            if command is None:
+                break
+            self._execute_supervisor_command(command)
 
     def _execute_supervisor_command(self, command):
         command_id = command["command_id"]
         command_type = command["type"]
         try:
             if command_type == "server.start":
-                if (
+                transition_active = (
                     self._camera_server_running()
                     or self._shutdown_in_progress
-                    or getattr(self, "_supervisor_pending_camera_start", None)
-                    is not None
-                    or getattr(self, "_supervisor_camera_scan_status", "idle")
-                    == "running"
-                ):
+                    or getattr(self, "_supervisor_pending_camera_start", None) is not None
+                    or getattr(self, "_supervisor_camera_scan_status", "idle") == "running"
+                )
+                if transition_active:
                     result = {
                         "status": "rejected",
                         "reason_code": "server_transition_active",
                     }
                 else:
                     recording_decision = command.get("payload", {})
-                    if self.enable_dataset_var.get() and not self._validate_browser_recording_target(
-                        recording_decision
-                    ):
+                    recording_enabled = bool(self.enable_dataset_var.get())
+                    recording_target_valid = True
+                    if recording_enabled:
+                        recording_target_valid = self._validate_browser_recording_target(
+                            recording_decision
+                        )
+                    if recording_enabled and not recording_target_valid:
                         result = {
                             "status": "rejected",
                             "reason_code": getattr(
@@ -1373,12 +1424,12 @@ class TelerobotLauncher(ctk.CTk):
                             "reason_code": "camera_role_assignment_required",
                         }
                     else:
-                        if self.enable_dataset_var.get():
+                        if recording_enabled:
                             # Camera-free starts have no assignment pause, so
                             # the validated browser decision can be committed
                             # immediately before launch.
                             self._prepare_browser_recording_target(recording_decision)
-                        if self.enable_dataset_var.get():
+                        if recording_enabled:
                             self.launch_server(recording_target_confirmed=True)
                         else:
                             self.launch_server()
@@ -1966,8 +2017,10 @@ class TelerobotLauncher(ctk.CTk):
             )
         if command_type == "server.start" and result.get("status") != "succeeded":
             self._startup_in_progress = False
-        self._publish_supervisor_observation()
+        # Complete first so a state-rendering problem cannot leave a command
+        # permanently shown as merely accepted in the browser.
         self._supervisor_commands.complete(command_id, result)
+        self._publish_supervisor_observation_safe()
 
     def _supervisor_dataset_library(self):
         """Return a bounded, short-lived project dataset-library snapshot."""
@@ -2002,6 +2055,21 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_dataset_library_cache = library
         self._supervisor_dataset_library_refresh_at = now + 2.0
         return list(library)
+
+    def _publish_supervisor_observation_safe(self):
+        """Publish dashboard state without stalling its command queue."""
+        try:
+            self._publish_supervisor_observation()
+        except Exception as exc:
+            signature = f"{type(exc).__name__}: {exc}"
+            if signature != getattr(self, "_supervisor_publish_error", None):
+                self._supervisor_publish_error = signature
+                self.log_to_terminal(
+                    f"Remote dashboard state update failed: {signature}\n"
+                )
+            return False
+        self._supervisor_publish_error = None
+        return True
 
     def _publish_supervisor_observation(self):
         """Map current launcher-owned state into the read-only web snapshot."""
@@ -2921,6 +2989,7 @@ class TelerobotLauncher(ctk.CTk):
             "Calibration",
             "Firewall 8080",
             "Firewall 8765",
+            "Firewall 8770",
             "usbipd",
             "Robot arm USB",
             "WSL serial port",
@@ -3186,6 +3255,12 @@ class TelerobotLauncher(ctk.CTk):
             "Firewall 8765",
             "OK" if self.firewall_rule_exists("TeLeRobot 8765") else "Missing",
         )
+        self.set_health_status(
+            "Firewall 8770",
+            "OK"
+            if self.firewall_rule_exists("TeLeRobot Dashboard 8770")
+            else "Missing",
+        )
 
         # usbipd + arm visibility
         usbipd_res = self.run_hidden_command(["usbipd", "list"], timeout=8)
@@ -3269,14 +3344,23 @@ class TelerobotLauncher(ctk.CTk):
                 .replace("c:", "/mnt/c")
             )
 
-        self.log_to_terminal("Generating SSL certificates if needed...\n")
+        try:
+            lan_ip = str(ipaddress.ip_address(self._local_lan_ip()))
+        except ValueError:
+            lan_ip = "127.0.0.1"
+        subject_alt_names = f"DNS:localhost,IP:127.0.0.1,IP:{lan_ip}"
+
+        self.log_to_terminal("Generating LAN-compatible SSL certificates if needed...\n")
 
         cmd = (
             f"cd '{project_wsl}' && "
             "mkdir -p ssl_cert && "
-            "if [ ! -f ssl_cert/server.key ] || [ ! -f ssl_cert/server.crt ]; then "
-            "openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.key -out ssl_cert/server.crt "
-            "-days 365 -nodes -subj '/CN=localhost'; "
+            "if [ ! -f ssl_cert/server.key ] || [ ! -f ssl_cert/server.crt ] || "
+            f"! openssl x509 -in ssl_cert/server.crt -noout -checkip '{lan_ip}' >/dev/null 2>&1; then "
+            "openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.key.new -out ssl_cert/server.crt.new "
+            f"-days 365 -nodes -subj '/CN=localhost' -addext 'subjectAltName={subject_alt_names}' && "
+            "mv ssl_cert/server.key.new ssl_cert/server.key && "
+            "mv ssl_cert/server.crt.new ssl_cert/server.crt; "
             "echo SSL_GENERATED; "
             "else echo SSL_EXISTS; fi"
         )
@@ -8198,7 +8282,11 @@ class TelerobotLauncher(ctk.CTk):
     def warn_if_firewall_rules_missing(self):
         """Warn if required TeLeRobot firewall rules are missing."""
         missing = []
-        for rule_name, port in [("TeLeRobot 8765", 8765), ("TeLeRobot 8080", 8080)]:
+        for rule_name, port in [
+            ("TeLeRobot 8765", 8765),
+            ("TeLeRobot 8080", 8080),
+            ("TeLeRobot Dashboard 8770", 8770),
+        ]:
             if not self.firewall_rule_exists(rule_name):
                 missing.append(str(port))
 

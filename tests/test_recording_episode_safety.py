@@ -15,10 +15,12 @@ from telerobot.cli import (
     bridge_health_url,
     configure_v4l2_stream,
     format_recording_camera_cadence,
+    read_recording_camera_batch,
     update_recording_camera_cadence,
 )
 from telerobot.controller.controller import SingleController
 from telerobot.dataset import discard_active_episode
+from telerobot.dataset.dataset import recording_rgb_encoder_config
 from telerobot.logger import maybe_log_loop_timing
 
 
@@ -52,6 +54,13 @@ class LegacyFakeDataset:
 
 
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_recording_uses_portable_software_h264_encoder(self):
+        encoder = recording_rgb_encoder_config()
+
+        self.assertEqual(encoder.vcodec, "h264")
+        self.assertEqual(encoder.preset, "veryfast")
+        self.assertEqual(encoder.extra_options, {"bf": 0})
+
     def test_bridge_health_url_preserves_camera_token(self):
         self.assertEqual(
             bridge_health_url("http://127.0.0.1:8766/video.mjpg?token=secret"),
@@ -94,8 +103,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(stats["right_wrist"]["repeated"], 1)
         self.assertEqual(
             format_recording_camera_cadence(stats, 30),
-            "Camera cadence: right_wrist saved 30.0 FPS "
-            "(75.0% fresh, 22.5 fresh FPS, 25.0% repeated, source 24.0 FPS)",
+            "Camera cadence: right_wrist 22.5 distinct FPS",
         )
 
     def test_recording_cadence_uses_the_frame_id_actually_sampled(self):
@@ -114,7 +122,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         reader.get_frame_id.assert_not_called()
 
     @patch("telerobot.logger.time.perf_counter", return_value=10.0)
-    def test_live_telemetry_labels_saved_and_uncapped_ingress_rates(self, _clock):
+    def test_live_telemetry_reports_only_distinct_visual_rate(self, _clock):
         logger = Mock()
         maybe_log_loop_timing(
             logger,
@@ -136,10 +144,10 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         )
 
         message = logger.info.call_args.args[0]
-        self.assertIn("saved 28.6fps", message)
-        self.assertIn("25.0 fresh fps", message)
-        self.assertIn("ingress 44.5fps", message)
-        self.assertIn("bridge 29.7fps", message)
+        self.assertIn("right_wrist 44.5fps", message)
+        self.assertNotIn("ingress", message)
+        self.assertNotIn("saved", message)
+        self.assertNotIn("bridge", message)
 
     def test_recording_reader_waits_briefly_for_a_fresh_frame(self):
         reader = object.__new__(LatestUrlCameraReader)
@@ -192,6 +200,70 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
 
         self.assertEqual(reader.frame_id, 1)
         self.assertEqual(reader.get_reader_fps(), 1.0)
+
+    def test_recording_queue_keeps_only_distinct_decoded_images(self):
+        reader = object.__new__(_NativeMjpegReader)
+        reader.lock = threading.Lock()
+        reader.latest_frame = None
+        reader.frame_id = 0
+        reader.reader_fps = 0.0
+        reader._fps_window_start = 10.0
+        reader._fps_window_count = 0
+
+        first = np.zeros((2, 2, 3), dtype=np.uint8)
+        second = np.ones((2, 2, 3), dtype=np.uint8)
+        reader._publish_decoded_frame(first, accepted_at=10.1)
+        reader._publish_decoded_frame(first.copy(), accepted_at=10.2)
+        reader._publish_decoded_frame(second, accepted_at=10.3)
+
+        frame, frame_id, status = reader.read_recording_frame()
+        self.assertEqual(reader.frame_id, 2)
+        self.assertEqual(status, "fresh")
+        self.assertEqual(frame_id, 2)
+        np.testing.assert_array_equal(frame, second)
+
+    def test_recording_queue_uses_newest_frame_and_reports_repeat_or_missing(self):
+        reader = object.__new__(_NativeMjpegReader)
+        reader.lock = threading.Lock()
+        reader.latest_frame = None
+        reader.frame_id = 0
+        reader.reader_fps = 0.0
+        reader._fps_window_start = 10.0
+        reader._fps_window_count = 0
+
+        for value in (1, 2, 3):
+            reader._publish_decoded_frame(
+                np.full((2, 2, 3), value, dtype=np.uint8),
+                accepted_at=10.0 + value / 10,
+            )
+
+        frame, frame_id, status = reader.read_recording_frame()
+        self.assertEqual((frame_id, status), (3, "fresh"))
+        np.testing.assert_array_equal(frame, np.full((2, 2, 3), 3, dtype=np.uint8))
+        self.assertEqual(reader.recording_queue_drops, 2)
+
+        repeated, repeated_id, repeated_status = reader.read_recording_frame()
+        self.assertEqual((repeated_id, repeated_status), (3, "repeated"))
+        np.testing.assert_array_equal(repeated, frame)
+
+        reader.reset_recording_queue()
+        seeded, seeded_id, seeded_status = reader.read_recording_frame()
+        self.assertEqual((seeded_id, seeded_status), (3, "fresh"))
+        np.testing.assert_array_equal(seeded, frame)
+
+    def test_recording_batch_preserves_per_camera_source_status(self):
+        fresh_reader = Mock()
+        fresh_reader.read_recording_frame.return_value = ("frame", 5, "fresh")
+        missing_reader = Mock()
+        missing_reader.read_recording_frame.return_value = (None, None, "missing")
+
+        frames, frame_ids, statuses = read_recording_camera_batch(
+            {"workspace": fresh_reader, "right_wrist": missing_reader}
+        )
+
+        self.assertEqual(frames, {"workspace": "frame", "right_wrist": None})
+        self.assertEqual(frame_ids, {"workspace": 5, "right_wrist": None})
+        self.assertEqual(statuses, {"workspace": "fresh", "right_wrist": "missing"})
 
     def test_url_reader_does_not_copy_a_duplicate_published_frame(self):
         reader = object.__new__(LatestUrlCameraReader)

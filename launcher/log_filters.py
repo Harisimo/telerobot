@@ -40,6 +40,8 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "Released Camera BUSID",
     "Releasing selected cameras from WSL",
     "Streaming video encoding active",
+    "Web dashboard:",
+    "Map:",
 
     # Detailed USB/camera startup noise.
     "✨ Arm BUSID",
@@ -103,6 +105,7 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
 
     # Encoder noise from video streams.
     "[libvpx @",
+    "[libx264 @",
     "Auto-inserting h264_mp4toannexb bitstream filter",
     "Starting second pass: moving the moov atom",
 ]

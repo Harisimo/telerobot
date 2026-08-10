@@ -1,4 +1,5 @@
 import sys
+import queue
 import tempfile
 import types
 import unittest
@@ -37,6 +38,60 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     @staticmethod
     def _command(command_type):
         return {"command_id": "command", "type": command_type}
+
+    def test_dashboard_commands_are_drained_when_state_publish_fails(self):
+        app = self._app()
+        command = self._command("server.start")
+        app._publish_supervisor_observation.side_effect = RuntimeError("bad state")
+        app._supervisor_commands.take.side_effect = [command, None]
+        app._execute_supervisor_command = Mock()
+        app.after = Mock()
+        app._close_after_shutdown = False
+
+        app._poll_supervisor_runtime()
+
+        app._execute_supervisor_command.assert_called_once_with(command)
+        app.after.assert_called_once_with(200, app._poll_supervisor_runtime)
+
+    def test_dashboard_command_completes_when_final_state_publish_fails(self):
+        app = self._app()
+        app._publish_supervisor_observation.side_effect = RuntimeError("bad state")
+
+        app._execute_supervisor_command(self._command("unknown"))
+
+        result = app._supervisor_commands.complete.call_args.args[1]
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason_code"], "unknown_command")
+        app.log_to_terminal.assert_called_once_with(
+            "Remote dashboard state update failed: RuntimeError: bad state\n"
+        )
+
+    def test_accepted_dashboard_command_never_calls_tk_from_https_worker(self):
+        app = self._app()
+        app._supervisor_state = SimpleNamespace(instance_id="supervisor")
+        app._supervisor_commands.submit.return_value = {"status": "accepted"}
+        app.after = Mock()
+
+        result = app._dispatch_supervisor_command(
+            "health.refresh", {"command_id": "health-1", "payload": {}}
+        )
+
+        self.assertEqual(result["status"], "accepted")
+        app.after.assert_not_called()
+
+    def test_worker_completion_is_run_by_main_thread_poll(self):
+        app = self._app()
+        app._supervisor_tk_callbacks = queue.Queue()
+        app._supervisor_commands.take.return_value = None
+        app.after = Mock()
+        completion = Mock()
+
+        app._queue_supervisor_tk_callback(completion)
+        completion.assert_not_called()
+        app._poll_supervisor_runtime()
+
+        completion.assert_called_once_with()
+        app.after.assert_called_once_with(200, app._poll_supervisor_runtime)
 
     def test_web_start_uses_existing_launcher_start_on_tk_thread(self):
         app = self._app()

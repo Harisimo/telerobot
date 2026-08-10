@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import threading
 import time
@@ -8,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import cv2
-
+import numpy as np
 
 # A camera can return a short burst of frames left in a driver buffer and then
 # stop producing new ones.  Startup only needs to establish that MSMF is
@@ -90,6 +91,22 @@ def consume_token_file(token_file):
     return token
 
 
+def frame_content_fingerprint(frame):
+    """Return a small, stable fingerprint for visually distinct raw frames.
+
+    Drivers that duplicate a camera exposure generally return the exact same
+    raw image. Hash the complete contiguous image before JPEG encoding so a
+    repeated MSMF callback neither consumes encoder/HTTP work nor advances the
+    camera's frame id. Callers confirm any matching digest with ``array_equal``
+    before suppressing a frame, so a hash collision cannot hide real content.
+    """
+    try:
+        array = np.ascontiguousarray(frame)
+        return hashlib.blake2b(array, digest_size=16).digest()
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
 class CameraState:
     def __init__(
         self,
@@ -122,14 +139,24 @@ class CameraState:
         self.actual_height = 0
         self.actual_fps = 0.0
         self.capture_fps = 0.0
-        self._capture_window_start = time.perf_counter()
-        self._capture_window_count = 0
-        # This must not follow the raw-frame estimator window below: it is
-        # the lifetime of the current published stream used by /health.
-        self._published_measurement_started_at = self._capture_window_start
-        self._published_frame_times = deque()
-        self._last_published_frame_at = None
+        started_at = time.perf_counter()
+        # The delivery history proves the camera callback is live.  Keep it
+        # separate from content history: an unmoving scene can be connected
+        # and valid while having no new visual information to report.
+        self._published_measurement_started_at = started_at
+        self._delivery_frame_times = deque()
+        self._content_frame_times = deque()
+        self._last_delivered_frame_at = None
+        self._last_content_fingerprint = None
+        self._last_content_frame = None
         self.actual_fourcc = ""
+        self.exposure_priority = {
+            "requested": False,
+            "supported": None,
+            "applied": False,
+            "value": None,
+            "message": "Windows automatic exposure retained",
+        }
         self.config_version = 0
 
     def start(self):
@@ -139,11 +166,12 @@ class CameraState:
         """Start an FPS window after camera negotiation and warmup complete."""
         with self.lock:
             self.capture_fps = 0.0
-            self._capture_window_start = time.perf_counter()
-            self._capture_window_count = 0
-            self._published_measurement_started_at = self._capture_window_start
-            self._published_frame_times.clear()
-            self._last_published_frame_at = None
+            self._published_measurement_started_at = time.perf_counter()
+            self._delivery_frame_times.clear()
+            self._content_frame_times.clear()
+            self._last_delivered_frame_at = None
+            self._last_content_fingerprint = None
+            self._last_content_frame = None
 
     def _capture_health_unlocked(self, now):
         """Return active-stream and measured-rate state under ``self.lock``.
@@ -151,41 +179,49 @@ class CameraState:
         ``CAP_PROP_FPS`` only says what MSMF negotiated.  It does not prove
         that the bridge is receiving frames at that rate.  Likewise, a count
         of early warm-up frames can be stale by the time a dataset is started.
-        Measure timestamps of successfully encoded JPEGs instead: these are
-        the source frames the MJPEG reader can actually receive.
+        Delivery timestamps establish that the source is still connected;
+        only distinct raw-content timestamps establish the reported FPS.
         """
         started_for = max(0.0, now - self._published_measurement_started_at)
         cutoff = now - CAPTURE_RATE_WINDOW_SECONDS
-        while self._published_frame_times and self._published_frame_times[0] < cutoff:
-            self._published_frame_times.popleft()
+        while self._delivery_frame_times and self._delivery_frame_times[0] < cutoff:
+            self._delivery_frame_times.popleft()
+        while self._content_frame_times and self._content_frame_times[0] < cutoff:
+            self._content_frame_times.popleft()
 
-        if not self._published_frame_times:
+        if not self._delivery_frame_times:
             last_frame_age = (
                 None
-                if self._last_published_frame_at is None
-                else max(0.0, now - self._last_published_frame_at)
+                if self._last_delivered_frame_at is None
+                else max(0.0, now - self._last_delivered_frame_at)
             )
             return 0.0, started_for, False, False, last_frame_age
 
-        last_frame_age = max(0.0, now - self._published_frame_times[-1])
-        sample_span = self._published_frame_times[-1] - self._published_frame_times[0]
+        last_frame_age = max(0.0, now - self._delivery_frame_times[-1])
+        delivery_span = self._delivery_frame_times[-1] - self._delivery_frame_times[0]
         stream_active = (
-            len(self._published_frame_times) >= CAPTURE_ACTIVE_MIN_FRAMES
-            and sample_span >= CAPTURE_ACTIVE_MIN_SAMPLE_SECONDS
+            len(self._delivery_frame_times) >= CAPTURE_ACTIVE_MIN_FRAMES
+            and delivery_span >= CAPTURE_ACTIVE_MIN_SAMPLE_SECONDS
             and last_frame_age <= CAPTURE_RATE_MAX_LAST_FRAME_AGE_SECONDS
         )
         rate_measured = (
             stream_active
             and started_for >= CAPTURE_RATE_STARTUP_SECONDS
-            and sample_span >= CAPTURE_RATE_MIN_SAMPLE_SECONDS
         )
         if not rate_measured:
             return 0.0, started_for, stream_active, False, last_frame_age
 
-        # Use inter-frame elapsed time rather than the requested/negotiated
-        # FPS.  This is the rate that can make it through to recording.
+        if len(self._content_frame_times) < 2:
+            return 0.0, started_for, stream_active, True, last_frame_age
+
+        content_span = self._content_frame_times[-1] - self._content_frame_times[0]
+        if content_span < CAPTURE_RATE_MIN_SAMPLE_SECONDS:
+            return 0.0, started_for, stream_active, False, last_frame_age
+
+        # This is the rate of new visual content. It intentionally excludes
+        # duplicate MSMF callbacks and is the only FPS emitted by the bridge.
         return (
-            (len(self._published_frame_times) - 1) / sample_span,
+            (len(self._content_frame_times) - 1) / content_span,
             started_for,
             stream_active,
             True,
@@ -216,9 +252,9 @@ class CameraState:
                 if last_frame_age is not None and (
                     last_frame_age > CAPTURE_RATE_MAX_LAST_FRAME_AGE_SECONDS
                 ):
-                    error = "Camera stream stalled after last delivered frame"
+                    error = "Camera stream stalled after last camera callback"
                 else:
-                    error = "Waiting for repeated delivered camera frames"
+                    error = "Waiting for recent camera callbacks"
             return {
                 "ok": ok,
                 "frames": self.frame_count,
@@ -232,12 +268,15 @@ class CameraState:
                 "actual_width": self.actual_width,
                 "actual_height": self.actual_height,
                 "actual_fps": self.actual_fps,
+                # Backward-compatible key; its value is explicitly distinct
+                # visual-content FPS, never callback/delivery throughput.
                 "capture_fps": capture_fps,
                 "capture_measurement_seconds": measurement_seconds,
                 "capture_measurement_ready": measurement_ready,
                 "stream_active": stream_active,
                 "last_frame_age_seconds": last_frame_age,
                 "actual_fourcc": self.actual_fourcc,
+                "exposure_priority": dict(self.exposure_priority),
                 "open_attempts": self.open_attempts,
             }
 
@@ -363,17 +402,23 @@ class CameraState:
 
                 if ok and frame is not None:
                     now = time.perf_counter()
-                    self._capture_window_count += 1
-                    capture_elapsed = now - self._capture_window_start
-                    if capture_elapsed >= 1.0:
-                        measured_fps = self._capture_window_count / capture_elapsed
-                        self.capture_fps = (
-                            measured_fps
-                            if self.capture_fps <= 0
-                            else self.capture_fps * 0.8 + measured_fps * 0.2
+                    fingerprint = frame_content_fingerprint(frame)
+                    with self.lock:
+                        self.latest_ok = True
+                        self._delivery_frame_times.append(now)
+                        self._last_delivered_frame_at = now
+                        duplicate = (
+                            fingerprint is not None
+                            and fingerprint == self._last_content_fingerprint
+                            and self._last_content_frame is not None
+                            and np.array_equal(self._last_content_frame, frame)
                         )
-                        self._capture_window_start = now
-                        self._capture_window_count = 0
+
+                    # Do this before resize/JPEG encoding. The bridge is the
+                    # earliest point where an MSMF duplicate can be rejected
+                    # without copying it across the Windows/WSL boundary.
+                    if duplicate:
+                        continue
 
                     # Resize to requested resolution if camera delivered a different size
                     if frame.shape[1] != self.width or frame.shape[0] != self.height:
@@ -386,12 +431,15 @@ class CameraState:
 
                     if ok_jpg:
                         with self.frame_available:
+                            self._last_content_fingerprint = fingerprint
+                            # OpenCV may reuse its source buffer on the next
+                            # read, so retain a private comparison frame.
+                            self._last_content_frame = frame.copy()
                             self.latest_jpeg = buf.tobytes()
                             self.latest_ok = True
                             self.frame_count += 1
                             published_at = time.perf_counter()
-                            self._published_frame_times.append(published_at)
-                            self._last_published_frame_at = published_at
+                            self._content_frame_times.append(published_at)
                             self.error = ""
                             self.frame_available.notify_all()
                 else:

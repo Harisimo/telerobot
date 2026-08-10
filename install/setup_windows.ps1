@@ -474,16 +474,29 @@ Invoke-WslScript $SetupScript
 
 Write-Step "Generating SSL certificate if needed"
 
+$LanIp = "127.0.0.1"
+$LanProbe = [System.Net.Sockets.UdpClient]::new()
+try {
+    $LanProbe.Connect("10.255.255.255", 1)
+    $LanIp = ([System.Net.IPEndPoint]$LanProbe.Client.LocalEndPoint).Address.ToString()
+} catch {
+    Write-Warning "Could not detect the LAN IP; certificate will cover localhost only."
+} finally {
+    $LanProbe.Dispose()
+}
+
 $SslScript = @"
 set -e
 cd '$ProjectRootWsl'
 mkdir -p ssl_cert
 
-if [ ! -f ssl_cert/server.key ] || [ ! -f ssl_cert/server.crt ]; then
-  openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.key -out ssl_cert/server.crt -days 365 -nodes -subj '/CN=localhost'
+if [ ! -f ssl_cert/server.key ] || [ ! -f ssl_cert/server.crt ] || ! openssl x509 -in ssl_cert/server.crt -noout -checkip '$LanIp' >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.key.new -out ssl_cert/server.crt.new -days 365 -nodes -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:$LanIp'
+  mv ssl_cert/server.key.new ssl_cert/server.key
+  mv ssl_cert/server.crt.new ssl_cert/server.crt
   echo 'Generated ssl_cert/server.key and ssl_cert/server.crt'
 else
-  echo 'SSL certificate already exists.'
+  echo 'SSL certificate already covers the current LAN IP.'
 fi
 "@
 

@@ -3,8 +3,7 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const START_TRANSITION_TIMEOUT_MS = 20000;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, pendingAction: null, pendingStartErrorCode: null, pendingStartAt: 0, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const progressText = (value) => {
@@ -23,6 +22,8 @@
   const formatTime = (value) => { if (!value) return "—"; const date = new Date(value); return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString(); };
   const operation = (name, values) => { status(name, values.status); detail(byId(`${name}-details`), values.rows); };
   function renderSnapshot(snapshot) {
+    const serverTimeMs = Date.parse(snapshot.server_time);
+    if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
     const isNewInstance = state.instanceId && state.instanceId !== snapshot.supervisor_instance_id;
     // Polls and command completion requests can finish out of order. A stale
     // scanning snapshot must never reopen a dialog already closed by a newer
@@ -398,7 +399,7 @@
   async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
   async function postCommand(path, payload, stillApplicable) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const issued = new Date();
+      const issued = new Date(Date.now() + state.serverClockOffsetMs);
       const envelope = {
         command_id: crypto.randomUUID(),
         expected_revision: state.revision,
@@ -438,15 +439,12 @@
     // server.  In particular, do not strand the primary button in "Starting"
     // after a robot/camera connection failure returns the launcher to idle.
     const hasNewStartError = server.last_error_code && server.last_error_code !== state.pendingStartErrorCode;
-    const startTimedOut = Date.now() - state.pendingStartAt >= START_TRANSITION_TIMEOUT_MS;
     if (state.pendingAction === "start" && cameraAssignmentWaitingForRoles) {
       state.pendingAction = null;
       byId("server-action-status").textContent = "Camera setup is waiting for your role selections.";
-    } else if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError || startTimedOut)) {
+    } else if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError)) {
       state.pendingAction = null;
-      byId("server-action-status").textContent = hasNewStartError || serverStatus === "failed"
-        ? "Server failed to start. Check System Log and try again."
-        : "Server start timed out. Check System Log and try again.";
+      byId("server-action-status").textContent = "Server failed to start. Check System Log and try again.";
     } else if (state.pendingAction === "start" && serverStatus === "running") {
       state.pendingAction = null;
     } else if (state.pendingAction === "stop" && serverStatus === "idle") {
@@ -470,7 +468,6 @@
     if (!["start", "stop"].includes(action) || button.disabled) return;
     state.pendingAction = action;
     if (action === "start") {
-      state.pendingStartAt = Date.now();
       state.pendingStartErrorCode = state.serverLastErrorCode;
     }
     button.disabled = true;
@@ -932,24 +929,22 @@
     } catch (error) { byId("calibration-status").textContent = `Calibration deletion rejected: ${error.message}`; }
     finally { state.calibrationPending = false; }
   }
-  async function establishFragmentSession() {
-    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-    const token = params.get("token");
-    if (!token) return;
-    history.replaceState(null, "", location.pathname + location.search);
-    const response = await fetch("/api/v1/session", {
-      method: "POST", credentials: "same-origin", cache: "no-store",
-      headers: { "X-Telerobot-Supervisor-Token": token }
-    });
-    if (!response.ok) throw new Error("Remote dashboard link is invalid or expired.");
-  }
   async function copyRemoteLink() {
     try {
       const payload = await getJson("/api/v1/remote-link");
       await navigator.clipboard.writeText(payload.url);
-      byId("connection-status").textContent = "Remote dashboard link copied. Open it only on a trusted device on this network.";
+      byId("connection-status").textContent = "Dashboard link copied. Open it on another device on this network.";
     } catch (error) {
       byId("connection-status").textContent = `Could not copy remote link: ${error.message}`;
+    }
+  }
+  async function copyWebXrLink() {
+    try {
+      const payload = await getJson("/api/v1/webxr-link");
+      await navigator.clipboard.writeText(payload.url);
+      byId("connection-status").textContent = "WebXR server link copied. Open it on the headset on this network.";
+    } catch (error) {
+      byId("connection-status").textContent = `Could not copy WebXR link: ${error.message}`;
     }
   }
   async function runLauncherAction(action) {
@@ -1040,6 +1035,7 @@
   byId("calibration-export").addEventListener("click", exportCalibration);
   byId("calibration-delete").addEventListener("click", deleteCalibration);
   byId("copy-remote-link").addEventListener("click", copyRemoteLink);
+  byId("copy-webxr-link").addEventListener("click", copyWebXrLink);
   byId("restart-program").addEventListener("click", () => runLauncherAction("restart"));
   byId("exit-program").addEventListener("click", () => runLauncherAction("exit"));
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
@@ -1059,7 +1055,5 @@
       byId(buttonId).textContent = body.hidden ? "Show System Log" : "Hide System Log";
     });
   }
-  establishFragmentSession().then(refresh).catch((error) => {
-    byId("connection-status").textContent = error.message;
-  });
+  refresh();
 })();

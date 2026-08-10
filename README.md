@@ -218,13 +218,11 @@ workflows while continuing to route process lifecycle, hardware ownership, and
 interlocks through the existing launcher. Their System Logs are kept separate,
 matching the desktop interface.
 
-Use **Copy Remote Link** to pair one trusted phone, headset, or laptop on the
-same local network. The one-time link contains a short-lived-in-the-address-bar
-session credential: open it only on a trusted device and do not share it. The
-browser removes the credential from its address immediately and keeps the
-authenticated session in a secure, HTTP-only cookie. Because TeLeRobot uses a
-self-signed local certificate, each new device may require accepting its
-browser's certificate warning once.
+Use **Copy Dashboard Link** to copy the plain LAN dashboard address for a phone,
+headset, or laptop on the same local network. The dashboard does not require a
+passkey or pairing token. Because TeLeRobot uses a self-signed local
+certificate, each new device may require accepting its browser's certificate
+warning once.
 
 Closing a browser tab disconnects only that device; it does not stop TeLeRobot
 or another connected PC, Quest, or phone. Use **Exit TeLeRobot** in the browser

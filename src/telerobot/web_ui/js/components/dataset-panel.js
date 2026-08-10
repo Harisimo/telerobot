@@ -15,6 +15,7 @@ AFRAME.registerComponent('dataset-panel', {
     this.pendingTimer = null;
     this.pendingLabel = '';
     this.pendingExpected = null;
+    this.pendingAudioCue = null;
     this.notice = '';
     this.discardConfirmationTimer = null;
     this.discardConfirmation = false;
@@ -25,8 +26,7 @@ AFRAME.registerComponent('dataset-panel', {
       finalized: false
     };
 
-    this.onStartAction = this.onStartAction.bind(this);
-    this.onStopAction = this.onStopAction.bind(this);
+    this.onRecordAction = this.onRecordAction.bind(this);
     this.onDiscardAction = this.onDiscardAction.bind(this);
     this.onFinalizeAction = this.onFinalizeAction.bind(this);
     this.onConnectionChange = this.onConnectionChange.bind(this);
@@ -91,20 +91,16 @@ AFRAME.registerComponent('dataset-panel', {
     this.statusText.setAttribute('width', width * 2.2);
     this.panel.appendChild(this.statusText);
 
-    this.startButton = this.createButton(
-      'Start Episode', '#4CAF50', '#66BB6A', '#2E7D32', height * 0.08,
-      this.onStartAction
-    );
-    this.stopButton = this.createButton(
-      'Stop & Save', '#f44336', '#ef5350', '#c62828', -height * 0.055,
-      this.onStopAction
+    this.recordButton = this.createButton(
+      'Start Recording', '#4CAF50', '#66BB6A', '#2E7D32', height * 0.08,
+      this.onRecordAction
     );
     this.discardButton = this.createButton(
-      'Discard Episode', '#FB8C00', '#FFA726', '#EF6C00', -height * 0.19,
+      'Discard Episode', '#FB8C00', '#FFA726', '#EF6C00', -height * 0.105,
       this.onDiscardAction
     );
     this.finalizeButton = this.createButton(
-      'Finalize Dataset', '#2196F3', '#42A5F5', '#1565C0', -height * 0.325,
+      'Finalize Dataset', '#2196F3', '#42A5F5', '#1565C0', -height * 0.29,
       this.onFinalizeAction
     );
 
@@ -152,8 +148,12 @@ AFRAME.registerComponent('dataset-panel', {
     this.statusText.setAttribute('color', color);
 
     const usable = connected && configured && !pending && !this.isCountingDown;
-    this.setButtonDisabled(this.startButton, !usable || recording || finalized);
-    this.setButtonDisabled(this.stopButton, !usable || !recording || finalized);
+    const recordButton = this.recordButton && this.recordButton.components['vr-button'];
+    if (recordButton) {
+      recordButton.setText(recording ? 'Stop & Save' : 'Start Recording');
+      recordButton.setColor(recording ? '#f44336' : '#4CAF50');
+    }
+    this.setButtonDisabled(this.recordButton, !usable || finalized);
     this.setButtonDisabled(this.discardButton, !usable || !recording || finalized);
     this.setButtonDisabled(this.finalizeButton, !usable || recording || finalized);
   },
@@ -166,6 +166,7 @@ AFRAME.registerComponent('dataset-panel', {
     this.pendingTimer = setTimeout(() => {
       this.pendingTimer = null;
       this.pendingExpected = null;
+      this.pendingAudioCue = null;
       this.notice = 'backend did not confirm';
       this.refreshUi();
     }, 20000);
@@ -190,17 +191,26 @@ AFRAME.registerComponent('dataset-panel', {
   failPending: function(error) {
     console.error('Dataset action failed:', error);
     this.clearPending();
+    this.pendingAudioCue = null;
     this.notice = 'action not sent';
     this.refreshUi();
   },
 
   onDatasetState: function(state) {
     if (!this.discardConfirmation) this.notice = '';
+    const wasRecording = this.backendState.recording;
     this.backendState = {
       configured: state.configured === true,
       recording: state.recording === true,
       finalized: state.finalized === true
     };
+    if (!wasRecording && this.backendState.recording && this.pendingAudioCue === 'start') {
+      window.telerobotRecordingCues?.recordingStarted();
+      this.pendingAudioCue = null;
+    } else if (wasRecording && !this.backendState.recording && this.pendingAudioCue === 'stop') {
+      window.telerobotRecordingCues?.recordingStopped();
+      this.pendingAudioCue = null;
+    }
     if (!this.backendState.recording) this.clearDiscardConfirmation();
     if (
       this.pendingExpected &&
@@ -217,6 +227,7 @@ AFRAME.registerComponent('dataset-panel', {
       if (this.countdownTimer) clearInterval(this.countdownTimer);
       this.countdownTimer = null;
       this.isCountingDown = false;
+      this.pendingAudioCue = null;
       this.clearPending();
       this.clearDiscardConfirmation();
     } else if (window.webSocketManager) {
@@ -225,20 +236,31 @@ AFRAME.registerComponent('dataset-panel', {
     this.refreshUi();
   },
 
+  onRecordAction: function() {
+    if (this.backendState.recording) {
+      this.onStopAction();
+      return;
+    }
+    this.onStartAction();
+  },
+
   onStartAction: function() {
     if (this.isCountingDown || this.backendState.recording) return;
     this.isCountingDown = true;
     this.countdownValue = 3;
+    window.telerobotRecordingCues?.countdown(this.countdownValue);
     this.refreshUi();
     this.countdownTimer = setInterval(() => {
       this.countdownValue -= 1;
       if (this.countdownValue > 0) {
+        window.telerobotRecordingCues?.countdown(this.countdownValue);
         this.refreshUi();
         return;
       }
       clearInterval(this.countdownTimer);
       this.countdownTimer = null;
       this.isCountingDown = false;
+      this.pendingAudioCue = 'start';
       this.beginPending('starting...', state => state.recording);
       window.webSocketManager.triggerAction('start_episode')
         .catch(error => this.failPending(error));
@@ -247,6 +269,7 @@ AFRAME.registerComponent('dataset-panel', {
 
   onStopAction: function() {
     if (!this.backendState.recording) return;
+    this.pendingAudioCue = 'stop';
     this.beginPending('saving & resetting...', state => !state.recording);
     window.webSocketManager.triggerAction('stop_episode')
       .catch(error => this.failPending(error));
@@ -288,8 +311,7 @@ AFRAME.registerComponent('dataset-panel', {
       window.webSocketManager.removeConnectionChangeListener(this.onConnectionChange);
       window.webSocketManager.removeDatasetStateListener(this.onDatasetState);
     }
-    this.startButton.removeEventListener('button-action', this.onStartAction);
-    this.stopButton.removeEventListener('button-action', this.onStopAction);
+    this.recordButton.removeEventListener('button-action', this.onRecordAction);
     this.discardButton.removeEventListener('button-action', this.onDiscardAction);
     this.finalizeButton.removeEventListener('button-action', this.onFinalizeAction);
     if (this.panel && this.panel.parentNode) this.panel.parentNode.removeChild(this.panel);

@@ -14,13 +14,18 @@ class WebDashboardAssetTests(unittest.TestCase):
         for name in ("styles.css", "app.js"):
             self.assertTrue((DASHBOARD / name).is_file())
 
-    def test_dashboard_uses_session_exchange_without_browser_storage(self):
+    def test_dashboard_uses_plain_lan_access_without_browser_storage(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://"):
             self.assertNotIn(forbidden, script)
-        self.assertIn('"X-Telerobot-Supervisor-Token": token', script)
-        self.assertIn('history.replaceState(null, "", location.pathname + location.search)', script)
+        self.assertNotIn("X-Telerobot-Supervisor-Token", script)
+        self.assertNotIn("/api/v1/session", script)
+        self.assertNotIn("#token", script)
         self.assertIn("/api/v1/snapshot", script)
+        self.assertIn("/api/v1/webxr-link", script)
+        self.assertIn("serverClockOffsetMs", script)
+        self.assertIn("Date.parse(snapshot.server_time)", script)
+        self.assertIn("Date.now() + state.serverClockOffsetMs", script)
         self.assertIn("/api/v1/logs", script)
         self.assertIn("/api/v1/server/", script)
         self.assertIn("/api/v1/cameras/profile", script)
@@ -82,6 +87,13 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertNotIn("beforeunload", script)
         self.assertNotIn("pagehide", script)
 
+    def test_dashboard_can_copy_the_public_webxr_link(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="copy-webxr-link"', index)
+        self.assertIn("copyWebXrLink", script)
+        self.assertIn("/api/v1/webxr-link", script)
+
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn('reasonCode === "stale_revision"', script)
@@ -92,9 +104,10 @@ class WebDashboardAssetTests(unittest.TestCase):
     def test_start_button_ignores_an_intervening_idle_snapshot_but_recovers_from_failure(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn("const hasNewStartError", script)
-        self.assertIn("const startTimedOut", script)
+        self.assertNotIn("START_TRANSITION_TIMEOUT_MS", script)
+        self.assertNotIn("startTimedOut", script)
         self.assertIn("state.pendingStartErrorCode = state.serverLastErrorCode", script)
-        self.assertIn('serverStatus === "failed" || hasNewStartError || startTimedOut', script)
+        self.assertIn('serverStatus === "failed" || hasNewStartError', script)
         self.assertIn('state.pendingAction === "start" && serverStatus === "running"', script)
         self.assertIn('state.pendingAction === "stop" && serverStatus === "idle"', script)
         self.assertNotIn('state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)', script)

@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Callable, Mapping
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 try:
     from .supervisor_state import SupervisorStateStore
@@ -149,6 +149,7 @@ class SupervisorAPIServer:
         clock: Callable[[], datetime] | None = None,
         asset_dir: str | Path | None = None,
         secure_cookie: bool = False,
+        authentication_required: bool = True,
         ssl_context=None,
         public_base_url: str | None = None,
     ):
@@ -172,6 +173,7 @@ class SupervisorAPIServer:
             else Path(__file__).resolve().parent / "web_dashboard"
         )
         self._secure_cookie = bool(secure_cookie)
+        self._authentication_required = bool(authentication_required)
         self._ssl_context = ssl_context
         self._public_base_url = public_base_url
         self._command_lock = threading.RLock()
@@ -249,7 +251,16 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/snapshot":
                     self._require_no_query(parsed.query)
                     self._authenticate()
-                    self._json(200, api.state_store.snapshot())
+                    snapshot = dict(api.state_store.snapshot())
+                    server_now = api._clock()
+                    if server_now.tzinfo is None:
+                        raise RuntimeError("Supervisor API clock must be timezone-aware")
+                    snapshot["server_time"] = (
+                        server_now.astimezone(timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
+                    self._json(200, snapshot)
                 elif parsed.path == "/api/v1/logs":
                     self._authenticate()
                     after, limit = self._parse_log_query(parsed.query)
@@ -261,10 +272,35 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/remote-link":
                     self._require_no_query(parsed.query)
                     self._authenticate()
-                    if not api._public_base_url or not api._command_token:
+                    if not api._public_base_url:
+                        self._json_error(404, "remote_unavailable", "Remote access is unavailable")
+                    elif not api._authentication_required:
+                        self._json(200, {"url": f"{api._public_base_url}/"})
+                    elif not api._command_token:
                         self._json_error(404, "remote_unavailable", "Remote access is unavailable")
                     else:
                         self._json(200, {"url": f"{api._public_base_url}/#token={api._command_token}"})
+                elif parsed.path == "/api/v1/webxr-link":
+                    self._require_no_query(parsed.query)
+                    self._authenticate()
+                    if not api._public_base_url:
+                        self._json_error(404, "webxr_unavailable", "WebXR access is unavailable")
+                    else:
+                        public_url = urlsplit(api._public_base_url)
+                        if not public_url.scheme or not public_url.hostname:
+                            self._json_error(404, "webxr_unavailable", "WebXR access is unavailable")
+                        else:
+                            host = public_url.hostname
+                            if ":" in host:
+                                host = f"[{host}]"
+                            webxr_url = urlunsplit((
+                                public_url.scheme,
+                                f"{host}:8765",
+                                "/",
+                                "",
+                                "",
+                            ))
+                            self._json(200, {"url": webxr_url})
                 elif parsed.path == "/api/v1/calibration/export":
                     self._require_no_query(parsed.query)
                     self._authenticate()
@@ -390,6 +426,14 @@ class SupervisorAPIServer:
                     raise _RequestError("invalid_query", "Query is not allowed")
 
             def _authenticate(self):
+                if not api._authentication_required:
+                    if api._command_dispatch is None:
+                        raise _RequestError(
+                            "command_unavailable",
+                            "Command dispatcher is unavailable",
+                            status=503,
+                        )
+                    return
                 supplied = self.headers.get("X-Telerobot-Supervisor-Token", "")
                 if not supplied:
                     cookie = SimpleCookie(self.headers.get("Cookie", ""))
@@ -412,6 +456,11 @@ class SupervisorAPIServer:
                     )
 
             def _session_established(self):
+                if not api._authentication_required:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
                 body = b'{"status":"ok"}'
                 cookie = (
                     "telerobot_supervisor=" + api._command_token

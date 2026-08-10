@@ -212,6 +212,7 @@ config.yaml
 
 # TeLeRobot generated/runtime files
 _runtime/
+.runtime/
 _dev_backups/
 _arm_only_config.yaml
 telerobot_calibration_backup/

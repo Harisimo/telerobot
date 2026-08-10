@@ -34,6 +34,9 @@ def prompt_camera_assignment_window(parent, camera_candidates):
         win,
         text=(
             "Choose camera roles before USB devices are attached to WSL. "
+            "TeLeRobot keeps the camera driver's normal automatic exposure enabled "
+            "to preserve image quality. Distinct FPS may fall in low light, so use "
+            "even room lighting when recording. "
             "You can leave this window open as long as needed. "
             "If many cameras are listed, resize/expand this window to see all rows and the Done button. "
             "Disabled cameras will not be attached or written to config."

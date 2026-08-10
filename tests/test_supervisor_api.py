@@ -106,8 +106,42 @@ class SupervisorAPITests(unittest.TestCase):
 
         self.assertEqual(health, {"status": "ok"})
         self.assertEqual(snapshot["supervisor_instance_id"], "test-instance")
+        self.assertEqual(snapshot["server_time"], "2026-01-02T03:04:05Z")
         self.assertEqual(snapshot_response.headers["Cache-Control"], "no-store")
         self.assertEqual(health_response.headers["Cache-Control"], "no-store")
+
+    def test_open_lan_mode_needs_no_token_for_reads_commands_or_link(self):
+        open_api = SupervisorAPIServer(
+            self.store,
+            command_dispatch=self.api._command_dispatch,
+            authentication_required=False,
+            public_base_url="https://192.168.1.10:8770",
+            clock=lambda: self.now,
+        )
+        host, port = open_api.start()
+        base = f"http://{host}:{port}"
+        try:
+            with urlopen(base + "/api/v1/snapshot", timeout=3) as response:
+                snapshot = json.loads(response.read())
+            with urlopen(base + "/api/v1/remote-link", timeout=3) as response:
+                remote = json.loads(response.read())
+            with urlopen(base + "/api/v1/webxr-link", timeout=3) as response:
+                webxr = json.loads(response.read())
+            request = Request(
+                base + "/api/v1/server/start",
+                data=json.dumps(self.envelope(), separators=(",", ":")).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(request, timeout=3) as response:
+                command = json.loads(response.read())
+
+            self.assertEqual(snapshot["supervisor_instance_id"], "test-instance")
+            self.assertEqual(remote["url"], "https://192.168.1.10:8770/")
+            self.assertEqual(webxr["url"], "https://192.168.1.10:8765/")
+            self.assertEqual(command["status"], "accepted")
+        finally:
+            open_api.stop()
 
     def test_dashboard_assets_require_explicit_strict_session_cookie(self):
         with urlopen(self.base + "/", timeout=3) as response:

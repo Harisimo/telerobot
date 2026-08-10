@@ -1,4 +1,6 @@
 import argparse
+import hashlib
+from collections import deque
 import math
 import sys
 import builtins
@@ -28,6 +30,12 @@ from telerobot.dataset import (
 )
 from telerobot.logger import get_logger, log_message, maybe_log_loop_timing
 from telerobot.server import setup_webxr_server, setup_websocket_server
+
+
+# A recording tick consumes at most one visual source frame.  Keeping this
+# deliberately small bounds camera-to-dataset latency even when an attached
+# camera produces faster than the fixed 30 Hz dataset timeline.
+RECORDING_FRAME_QUEUE_SIZE = 4
 
 
 def configure_v4l2_stream(source, width, height, fps, fourcc) -> bool:
@@ -201,47 +209,59 @@ def make_mock_camera_frame(
     return frame
 
 
+def frame_content_fingerprint(frame):
+    """Return a full-frame fingerprint for an exact visual-content check.
+
+    A matching digest is confirmed with ``np.array_equal`` by the caller. This
+    mirrors the Windows bridge's pre-JPEG duplicate rejection and protects
+    direct V4L2 sources, so terminal rates mean distinct visual content.
+    """
+    try:
+        arr = np.asarray(frame)
+        if arr.ndim < 2:
+            return None
+        return hashlib.blake2b(np.ascontiguousarray(arr), digest_size=16).digest()
+    except Exception:
+        return None
+
+
 def update_camera_fps_estimate(camera_stats: dict, camera_name: str, frame):
     """Estimate real camera update rate by detecting frame content changes.
 
-    This is intentionally lightweight: it samples a sparse grid of pixels and
-    tracks the time between content changes. It is an estimate, not a hardware
-    timestamp, but it is far closer to physical camera FPS than loop timing.
+    The full-frame comparison prevents duplicate callbacks from being reported
+    as camera FPS. It remains an estimate based on content-change timing, not
+    a hardware timestamp.
     """
     if frame is None:
         return
 
-    try:
-        arr = np.asarray(frame)
-        if arr.ndim < 2:
-            return
-
-        h, w = arr.shape[:2]
-        y_step = max(1, h // 12)
-        x_step = max(1, w // 12)
-
-        sample = arr[::y_step, ::x_step]
-        checksum = int(np.sum(sample, dtype=np.uint64) % 1000000007)
-    except Exception:
+    fingerprint = frame_content_fingerprint(frame)
+    if fingerprint is None:
         return
 
     now = time.perf_counter()
     stat = camera_stats.setdefault(
         camera_name,
         {
-            "last_checksum": None,
+            "last_fingerprint": None,
+            "last_frame": None,
             "last_change_time": None,
             "interval_ema": None,
             "changes": 0,
         },
     )
 
-    if stat["last_checksum"] is None:
-        stat["last_checksum"] = checksum
+    if stat["last_fingerprint"] is None:
+        stat["last_fingerprint"] = fingerprint
+        stat["last_frame"] = np.asarray(frame).copy()
         stat["last_change_time"] = now
         return
 
-    if checksum == stat["last_checksum"]:
+    if (
+        fingerprint == stat["last_fingerprint"]
+        and stat.get("last_frame") is not None
+        and np.array_equal(stat["last_frame"], frame)
+    ):
         return
 
     last_time = stat.get("last_change_time")
@@ -254,7 +274,8 @@ def update_camera_fps_estimate(camera_stats: dict, camera_name: str, frame):
                 # Smooth the estimate so it does not jump too much.
                 stat["interval_ema"] = stat["interval_ema"] * 0.8 + interval * 0.2
 
-    stat["last_checksum"] = checksum
+    stat["last_fingerprint"] = fingerprint
+    stat["last_frame"] = np.asarray(frame).copy()
     stat["last_change_time"] = now
     stat["changes"] += 1
 
@@ -263,6 +284,7 @@ def update_recording_camera_cadence(
     camera_stats: dict,
     camera_readers: dict,
     sampled_frame_ids: dict | None = None,
+    sampled_frame_statuses: dict | None = None,
     *,
     recorded_at: float | None = None,
 ) -> None:
@@ -285,6 +307,7 @@ def update_recording_camera_cadence(
                 "samples": 0,
                 "fresh": 0,
                 "repeated": 0,
+                "missing": 0,
                 "last_frame_id": None,
                 "first_recorded_at": now,
                 "last_recorded_at": now,
@@ -292,7 +315,20 @@ def update_recording_camera_cadence(
         )
         stat["samples"] += 1
         stat["last_recorded_at"] = now
-        if stat["last_frame_id"] is None or frame_id != stat["last_frame_id"]:
+        sample_status = (
+            sampled_frame_statuses.get(camera_name)
+            if sampled_frame_statuses is not None
+            else None
+        )
+        if sample_status == "fresh":
+            stat["fresh"] += 1
+        elif sample_status == "missing":
+            stat["missing"] += 1
+        elif sample_status == "repeated":
+            stat["repeated"] += 1
+        elif stat["last_frame_id"] is None or frame_id != stat["last_frame_id"]:
+            # Compatibility path for callers which do not yet expose queue
+            # status.  The recording path always passes an explicit status.
             stat["fresh"] += 1
         else:
             stat["repeated"] += 1
@@ -306,6 +342,26 @@ def update_recording_camera_cadence(
         stat["fresh_fps"] = fresh_fps
         stat["fresh_pct"] = fresh_pct
         stat["repeated_pct"] = repeated_pct
+        stat["missing_pct"] = 100.0 * stat["missing"] / stat["samples"]
+
+
+def read_recording_camera_batch(camera_readers: dict) -> tuple[dict, dict, dict]:
+    """Sample all recording readers without delaying the teleop tick.
+
+    Every reader owns a small queue of *distinct decoded images*.  Selecting
+    the newest queued image at the record deadline minimizes image/action skew;
+    source starvation is represented as an explicit repeat or missing value,
+    not disguised as a newly delivered frame.
+    """
+    frames = {}
+    frame_ids = {}
+    sample_statuses = {}
+    for camera_name, reader in camera_readers.items():
+        frame, frame_id, status = reader.read_recording_frame()
+        frames[camera_name] = frame
+        frame_ids[camera_name] = frame_id
+        sample_statuses[camera_name] = status
+    return frames, frame_ids, sample_statuses
 
 
 def recording_camera_metrics(stat: dict) -> tuple[float | None, float | None, float, float]:
@@ -329,26 +385,17 @@ def recording_camera_metrics(stat: dict) -> tuple[float | None, float | None, fl
 
 
 def format_recording_camera_cadence(camera_stats: dict, target_fps: float) -> str:
-    """Return one compact, evidence-based cadence summary for a saved episode."""
+    """Return only the distinct visual-frame rate saved for an episode."""
     summaries = []
     for camera_name, stat in camera_stats.items():
         samples = int(stat.get("samples", 0))
         if samples <= 0:
             continue
-        saved_fps, fresh_fps, fresh_pct, repeated_pct = recording_camera_metrics(stat)
-        saved_note = (
-            f"saved {saved_fps:.1f} FPS" if saved_fps is not None else "saved cadence pending"
-        )
-        fresh_note = f", {fresh_fps:.1f} fresh FPS" if fresh_fps is not None else ""
-        source_samples = int(stat.get("source_fps_samples", 0))
-        source_note = ""
-        if source_samples > 0:
-            source_fps = float(stat.get("source_fps_sum", 0.0)) / source_samples
-            source_note = f", source {source_fps:.1f} FPS"
-        summaries.append(
-            f"{camera_name} {saved_note} "
-            f"({fresh_pct:.1f}% fresh{fresh_note}, {repeated_pct:.1f}% repeated{source_note})"
-        )
+        _saved_fps, fresh_fps, _fresh_pct, _repeated_pct = recording_camera_metrics(stat)
+        if fresh_fps is None:
+            summaries.append(f"{camera_name} distinct FPS pending")
+        else:
+            summaries.append(f"{camera_name} {fresh_fps:.1f} distinct FPS")
     return "Camera cadence: " + ", ".join(summaries) if summaries else ""
 
 
@@ -431,6 +478,104 @@ def _read_mjpeg_chunk(response, size=8192):
     return response.read(size)
 
 
+def _frame_fingerprint(frame):
+    """Return a cheap-to-compare fingerprint for an exact decoded image.
+
+    The digest avoids an array comparison for almost every new image.  A
+    matching digest is always confirmed with ``np.array_equal`` before a frame
+    is discarded, so a digest collision can never turn real visual data into a
+    duplicate sample.
+    """
+    array = np.ascontiguousarray(frame)
+    return hashlib.blake2b(array, digest_size=16).digest()
+
+
+def _enqueue_distinct_recording_frame(reader, frame):
+    """Publish one distinct visual image and retain it for recording.
+
+    Returns ``True`` when ``frame`` differs exactly from the preceding decoded
+    image.  The reader lock also protects the recording queue, ensuring a
+    dataset tick cannot observe a partially published frame.
+    """
+    fingerprint = _frame_fingerprint(frame)
+    with reader.lock:
+        previous = getattr(reader, "_last_distinct_frame", None)
+        if (
+            fingerprint == getattr(reader, "_last_distinct_fingerprint", None)
+            and previous is not None
+            and np.array_equal(previous, frame)
+        ):
+            return False
+
+        reader.latest_frame = frame
+        reader.frame_id = getattr(reader, "frame_id", 0) + 1
+        reader._last_distinct_fingerprint = fingerprint
+        reader._last_distinct_frame = frame
+
+        queue = getattr(reader, "_recording_frames", None)
+        if queue is None:
+            queue = deque()
+            reader._recording_frames = queue
+        if len(queue) >= RECORDING_FRAME_QUEUE_SIZE:
+            queue.popleft()
+            reader.recording_queue_drops = getattr(reader, "recording_queue_drops", 0) + 1
+        queue.append((frame, reader.frame_id))
+        return True
+
+
+def _reset_reader_recording_queue(reader):
+    """Start an episode from the camera image current at button press."""
+    with reader.lock:
+        queue = getattr(reader, "_recording_frames", None)
+        if queue is None:
+            reader._recording_frames = deque()
+        else:
+            queue.clear()
+        reader._last_recording_frame = None
+        reader._last_recording_frame_id = None
+        reader.recording_queue_drops = 0
+        # The bridge intentionally suppresses exact duplicate deliveries. If
+        # the scene is stationary, waiting only for a future distinct image
+        # would fill the beginning (or all) of an episode with black frames.
+        # Seed one coherent image captured no later than the button press;
+        # later 30 Hz ticks truthfully report repeats until content changes.
+        current = getattr(reader, "latest_frame", None)
+        current_id = getattr(reader, "frame_id", None)
+        if current is not None and current_id is not None:
+            reader._recording_frames.append((current, current_id))
+
+
+def _read_reader_recording_frame(reader):
+    """Take the newest distinct frame, or report an explicit fixed-rate fallback.
+
+    A dataset episode always has one image value per configured camera per
+    timestamp.  An empty source queue therefore repeats the last source image;
+    before any source image arrives it returns ``None`` so the caller can store
+    its existing black placeholder.  Neither fallback is marked fresh.
+    """
+    with reader.lock:
+        queue = getattr(reader, "_recording_frames", None)
+        if queue:
+            # Align imagery with the action recorded at this tick.  Retaining
+            # the oldest queued item would add up to several frame periods of
+            # image/action skew whenever ingress briefly exceeds 30 Hz.
+            frame, frame_id = queue.pop()
+            skipped = len(queue)
+            if skipped:
+                queue.clear()
+                reader.recording_queue_drops = (
+                    getattr(reader, "recording_queue_drops", 0) + skipped
+                )
+            reader._last_recording_frame = frame
+            reader._last_recording_frame_id = frame_id
+            return frame.copy(), frame_id, "fresh"
+
+        frame = getattr(reader, "_last_recording_frame", None)
+        if frame is not None:
+            return frame.copy(), reader._last_recording_frame_id, "repeated"
+        return None, None, "missing"
+
+
 class _NativeMjpegReader:
     """Non-blocking MJPEG reader using urllib + cv2.imdecode. No FFmpeg, no 30s timeouts."""
 
@@ -442,9 +587,17 @@ class _NativeMjpegReader:
         self.disabled = False
         self.latest_frame = None
         self.lock = threading.Lock()
-        self._min_frame_interval = 1.0 / max(1, expected_fps) if expected_fps else 0.0
-        self._last_accept_time = 0.0
+        # Do not rate-limit decoded ingress. The Windows bridge already owns
+        # the configured output cadence, and rejecting a 30.5 FPS arrival
+        # against an exact 1/30-second threshold discarded valid fresh frames.
+        self.expected_fps = expected_fps
         self.frame_id = 0
+        self._recording_frames = deque()
+        self._last_recording_frame = None
+        self._last_recording_frame_id = None
+        self.recording_queue_drops = 0
+        self._last_distinct_fingerprint = None
+        self._last_distinct_frame = None
         # This is the rate of successfully decoded MJPEG images.  It is the
         # only ingress rate that matters for the dataset: negotiated camera
         # FPS and HTTP byte reads do not establish that WSL received an image.
@@ -455,11 +608,11 @@ class _NativeMjpegReader:
         self.thread.start()
 
     def _publish_decoded_frame(self, frame, accepted_at=None):
-        """Publish one decoded MJPEG frame and update its measured cadence."""
+        """Publish one distinct decoded MJPEG frame and measure its cadence."""
         now = time.perf_counter() if accepted_at is None else float(accepted_at)
+        if not _enqueue_distinct_recording_frame(self, frame):
+            return
         with self.lock:
-            self.latest_frame = frame
-            self.frame_id += 1
             self._fps_window_count += 1
             elapsed = now - self._fps_window_start
             if elapsed >= 1.0:
@@ -504,12 +657,6 @@ class _NativeMjpegReader:
                             )
                             if frame is not None:
                                 now = time.perf_counter()
-                                if (
-                                    now - self._last_accept_time
-                                    < self._min_frame_interval
-                                ):
-                                    continue
-                                self._last_accept_time = now
                                 self._publish_decoded_frame(frame, accepted_at=now)
                 resp.close()
             except Exception:
@@ -551,6 +698,12 @@ class _NativeMjpegReader:
         with self.lock:
             return float(self.reader_fps or 0.0)
 
+    def reset_recording_queue(self):
+        _reset_reader_recording_queue(self)
+
+    def read_recording_frame(self):
+        return _read_reader_recording_frame(self)
+
     def release(self):
         self.running = False
         self.disabled = True
@@ -573,6 +726,13 @@ class LatestUrlCameraReader:
         self.latest_frame = None
         self.running = False
         self.frame_count = 0
+        self.frame_id = 0
+        self._recording_frames = deque()
+        self._last_recording_frame = None
+        self._last_recording_frame_id = None
+        self.recording_queue_drops = 0
+        self._last_distinct_fingerprint = None
+        self._last_distinct_frame = None
         self.reader_fps = 0.0
         self._fps_window_start = time.perf_counter()
         self._fps_window_count = 0
@@ -650,9 +810,12 @@ class LatestUrlCameraReader:
 
     def _record_frame(self, frame):
         now = time.perf_counter()
+        if not _enqueue_distinct_recording_frame(self, frame):
+            return
         with self.lock:
-            self.latest_frame = frame
-            self.frame_count += 1
+            # ``frame_count`` remains for compatibility with older callers;
+            # both ids now refer to a distinct visual image, not a delivery.
+            self.frame_count = self.frame_id
             self._fps_window_count += 1
 
             elapsed = now - self._fps_window_start
@@ -891,9 +1054,10 @@ class LatestUrlCameraReader:
         if getattr(self, "_reader", None) is not None:
             return self._reader.read_latest_with_id()
         with self.lock:
+            frame_id = getattr(self, "frame_id", self.frame_count)
             if self.latest_frame is None:
-                return None, self.frame_count
-            return self.latest_frame.copy(), self.frame_count
+                return None, frame_id
+            return self.latest_frame.copy(), frame_id
 
     def read_latest_after(self, previous_frame_id):
         """Return a copy only if this reader has published a newer frame."""
@@ -902,9 +1066,10 @@ class LatestUrlCameraReader:
         if getattr(self, "_reader", None) is not None:
             return self._reader.read_latest_after(previous_frame_id)
         with self.lock:
-            if self.latest_frame is None or self.frame_count == previous_frame_id:
-                return None, self.frame_count
-            return self.latest_frame.copy(), self.frame_count
+            frame_id = getattr(self, "frame_id", self.frame_count)
+            if self.latest_frame is None or frame_id == previous_frame_id:
+                return None, frame_id
+            return self.latest_frame.copy(), frame_id
 
     def read_fresh_after(self, previous_frame_id, timeout_s=0.02):
         """Briefly wait for a frame newer than the last dataset sample."""
@@ -923,6 +1088,20 @@ class LatestUrlCameraReader:
                 return frame, frame_id
             time.sleep(0.001)
 
+    def reset_recording_queue(self):
+        """Discard pre-episode/backlogged source images before recording."""
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.reset_recording_queue()
+        _reset_reader_recording_queue(self)
+
+    def read_recording_frame(self):
+        """Return the newest queued distinct image for this dataset tick."""
+        if self.disabled:
+            return None, None, "missing"
+        if getattr(self, "_reader", None) is not None:
+            return self._reader.read_recording_frame()
+        return _read_reader_recording_frame(self)
+
     def get_reader_fps(self):
         if getattr(self, "_reader", None) is not None:
             return self._reader.get_reader_fps()
@@ -933,7 +1112,7 @@ class LatestUrlCameraReader:
         if getattr(self, "_reader", None) is not None:
             return self._reader.get_frame_id()
         with self.lock:
-            return self.frame_count
+            return getattr(self, "frame_id", self.frame_count)
 
     def get_source_capture_fps(self):
         return float(self.source_capture_fps or 0.0)
@@ -1339,7 +1518,6 @@ def main():
     loop_count = 0
     camera_fps_stats = {}
     recording_camera_cadence = {}
-    recording_camera_frame_ids = {}
     last_reset_time = 0.0
     reset_action_active = False
     runtime_settings_mtime = None
@@ -1549,7 +1727,8 @@ def main():
                     )
                     recording = True
                     recording_camera_cadence.clear()
-                    recording_camera_frame_ids.clear()
+                    for reader in url_camera_readers.values():
+                        reader.reset_recording_queue()
                     _publish_dataset_state()
                     # Clear per-session diagnostics for the new episode
                     if hasattr(dataset, "_record_error_reported"):
@@ -1672,22 +1851,23 @@ def main():
 
                             if recording:
                                 obs_for_record = dict(obs)
-                                sampled_camera_frame_ids = {}
-                                for cam_name in list(
-                                    bridge_url_cameras_for_manual_read
-                                ) + list(wsl_cameras_for_manual_read):
-                                    if cam_name in url_camera_readers:
-                                        reader = url_camera_readers[cam_name]
-                                        frame, sampled_frame_id = reader.read_fresh_after(
-                                            recording_camera_frame_ids.get(cam_name),
-                                            timeout_s=0.02,
-                                        )
-                                        recording_camera_frame_ids[
-                                            cam_name
-                                        ] = sampled_frame_id
-                                        sampled_camera_frame_ids[
-                                            cam_name
-                                        ] = sampled_frame_id
+                                recording_readers = {
+                                    name: url_camera_readers[name]
+                                    for name in (
+                                        list(bridge_url_cameras_for_manual_read)
+                                        + list(wsl_cameras_for_manual_read)
+                                    )
+                                    if name in url_camera_readers
+                                }
+                                (
+                                    sampled_frames,
+                                    sampled_camera_frame_ids,
+                                    sampled_camera_statuses,
+                                ) = read_recording_camera_batch(
+                                    recording_readers,
+                                )
+                                for cam_name in recording_readers:
+                                        frame = sampled_frames.get(cam_name)
                                         if frame is not None:
                                             frame = cv2.cvtColor(
                                                 frame, cv2.COLOR_BGR2RGB
@@ -1744,15 +1924,9 @@ def main():
                                     record_step(dataset, cfg, obs_for_record, action)
                                     update_recording_camera_cadence(
                                         recording_camera_cadence,
-                                        {
-                                            name: url_camera_readers[name]
-                                            for name in (
-                                                list(bridge_url_cameras_for_manual_read)
-                                                + list(wsl_cameras_for_manual_read)
-                                            )
-                                            if name in url_camera_readers
-                                        },
+                                        recording_readers,
                                         sampled_camera_frame_ids,
+                                        sampled_camera_statuses,
                                     )
                                 except Exception as e:
                                     if not getattr(

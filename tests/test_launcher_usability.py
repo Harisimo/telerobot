@@ -144,7 +144,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertIn("capture target=60 FPS", detail)
         self.assertIn("actual=640x480@60.0 FPS MJPG", detail)
         self.assertIn(
-            "published throughput=22.3 FPS; fresh recent frames required", detail
+            "distinct visual rate=22.3 FPS; recent camera callbacks required", detail
         )
         self.assertNotIn("should-not-appear", detail)
 
@@ -1382,7 +1382,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.last_line_is_progress = False
         app._webxr_log_active = False
 
-        telemetry = "Loop 600 | camera: workspace ingress 29.5fps | loop fps: 1000.0"
+        telemetry = "Loop 600 | camera: workspace 16.7fps | loop fps: 1000.0"
         app.log_to_terminal(telemetry + "\n")
 
         app.terminal_live_status.configure.assert_called_once_with(text=telemetry)
@@ -1411,6 +1411,26 @@ class LauncherUsabilityTests(unittest.TestCase):
                 "name=TeLeRobot 8765",
             ],
         )
+
+    def test_certificate_generation_covers_current_lan_ip(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.wsl_project_path = Mock(return_value="/mnt/c/project")
+        app._local_lan_ip = Mock(return_value="192.168.8.112")
+        app.log_to_terminal = Mock()
+        app.refresh_health_status = Mock()
+        app.run_hidden_command = Mock(
+            return_value=Mock(returncode=0, stdout="SSL_GENERATED", stderr="")
+        )
+
+        app.generate_ssl_certificates()
+
+        command = app.run_hidden_command.call_args.args[0][4]
+        self.assertIn("-checkip '192.168.8.112'", command)
+        self.assertIn(
+            "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.8.112",
+            command,
+        )
+        self.assertIn("server.crt.new", command)
 
     def test_cancelled_dataset_choice_stops_before_launch_setup(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -1487,6 +1507,9 @@ class LauncherUsabilityTests(unittest.TestCase):
             "Released Camera BUSID 6-1 from WSL for Windows use.",
             "Releasing selected cameras from WSL for Windows Camera Bridge...",
             "Streaming video encoding active (vcodec=auto)",
+            "Web dashboard: https://127.0.0.1:8770",
+            "Map: 100%|##########| 519/519",
+            "[libx264 @ 0x123] frame I:261 Avg QP:31.92",
         )
 
         for line in details:
@@ -1497,6 +1520,12 @@ class LauncherUsabilityTests(unittest.TestCase):
                 self.assertFalse(
                     log_filters.should_hide_log_line(line, debug_enabled=True)
                 )
+        self.assertFalse(
+            log_filters.should_hide_log_line(
+                "Remote dashboard: https://192.168.8.112:8770",
+                debug_enabled=False,
+            )
+        )
 
     def test_wsl_unc_checkpoint_path_converts_without_wslpath(self):
         app = object.__new__(launcher_module.TelerobotLauncher)

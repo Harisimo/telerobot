@@ -25,6 +25,16 @@ from lerobot.datasets.pipeline_features import (
 ACTION = "action"
 OBS_STR = "observation."
 OBS_IMAGES_DIR = "observation.images."
+RECORDING_VIDEO_CODEC = "h264"
+
+
+def recording_rgb_encoder_config() -> RGBEncoderConfig:
+    """Return a portable low-latency encoder for live dataset recording."""
+    return RGBEncoderConfig(
+        vcodec=RECORDING_VIDEO_CODEC,
+        preset="veryfast",
+        extra_options={"bf": 0},
+    )
 
 
 def combine_feature_dicts(*dicts):
@@ -104,9 +114,10 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
         ),
     )
 
-    # Streaming encoding is always enabled with auto HW-accelerated codec (VideoToolbox on
-    # macOS, NVENC on Linux with Nvidia, etc.) for near-instant save_episode() calls.
-    VCODEC = "auto"
+    # LeRobot's auto probe can select NVENC merely because FFmpeg exposes it,
+    # even when WSL cannot load libcuda at encode time. Use the locked
+    # runtime's portable software H.264 encoder for new and resumed datasets.
+    rgb_encoder = recording_rgb_encoder_config()
 
     dataset_root = Path(cfg.dataset.root) if cfg.dataset.root is not None else HF_LEROBOT_HOME / cfg.dataset.repo_id
     info_path = dataset_root / "meta" / "info.json"
@@ -132,6 +143,7 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
         dataset = LeRobotDataset(
             repo_id=cfg.dataset.repo_id,
             root=cfg.dataset.root,
+            rgb_encoder=rgb_encoder,
             streaming_encoding=True,
         )
         log_message(logger, f"📂 Resuming existing dataset: {cfg.dataset.repo_id} ({dataset.num_episodes} episodes so far)")
@@ -143,13 +155,16 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
             robot_type=robot.name,
             features=dataset_features,
             use_videos=True,
-            # NVENC may otherwise choose B-frames that are incompatible with
-            # LeRobot's short default GOP (g=2), causing avcodec_open2 to fail.
-            rgb_encoder=RGBEncoderConfig(vcodec=VCODEC, extra_options={"bf": 0}),
+            # Disable B-frames for LeRobot's short default GOP (g=2).
+            rgb_encoder=rgb_encoder,
             streaming_encoding=True,
         )
         log_message(logger, f"📁 Dataset recording enabled: {cfg.dataset.repo_id}")
-    log_message(logger, f"🎬 Streaming video encoding active (vcodec={VCODEC})")
+    log_message(
+        logger,
+        f"🎬 Streaming video encoding active (vcodec={rgb_encoder.vcodec}, "
+        f"preset={rgb_encoder.preset})",
+    )
     return dataset
 
 

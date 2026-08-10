@@ -49,7 +49,7 @@ Related modules under `launcher/` separate camera parsing/snapshots, configurati
 
 `https://127.0.0.1:8770`
 
-The dashboard provides Control Center and Training & AI workflows. Remote trusted devices can use a paired LAN link. Authentication is exchanged for a secure HTTP-only session cookie, and the credential is removed from the address bar.
+The dashboard provides Control Center and Training & AI workflows. Devices on the same LAN can open the plain dashboard address directly; no passkey, pairing token, or session cookie is required.
 
 ### WSL backend and teleoperation
 

@@ -11,46 +11,30 @@ sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 import config_writer
 import usb
-
-
-class Var:
-    def __init__(self, value):
-        self.value = value
-
-    def get(self):
-        return self.value
-
-
-def recording_app(repo_id, dataset_name="telerobot_data"):
-    return SimpleNamespace(
-        precision_var=Var("Normal"),
-        gripper_trigger_mode_var=Var("Analog"),
-        motion_smoothing_var=Var("Off"),
-        gripper_speed_mode_var=Var("Normal"),
-        no_cameras_var=Var(True),
-        dummy_var=Var(True),
-        detected_port="dummy",
-        detected_cameras=[],
-        enable_dataset_var=Var(True),
-        repo_var=Var(repo_id),
-        dataset_name_var=Var(dataset_name),
-        task_var=Var("Test recording"),
-        push_hub_var=Var(False),
-    )
+from launcher_settings import LauncherSettings
 
 
 def recording_config(repo_id, dataset_name="telerobot_data"):
-    return config_writer.snapshot_launcher_config(recording_app(repo_id, dataset_name))
+    settings = LauncherSettings(
+        workspace_scale="Normal",
+        gripper_trigger_mode="Analog",
+        motion_smoothing="Off",
+        no_cameras_mode=True,
+        dummy_mode=True,
+        recording_enabled=True,
+        repository_id=repo_id,
+        dataset_name=dataset_name,
+        task="Test recording",
+    )
+    return config_writer.config_snapshot_from_settings(settings, "dummy", [])
 
 
 class RecordingConfigTests(unittest.TestCase):
     def test_camera_fps_does_not_change_robot_control_rate(self):
-        app = recording_app("my_org/telerobot_data")
-
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"
             config_writer.save_launcher_config(
-                config_writer.snapshot_launcher_config(app), config_path
+                recording_config("my_org/telerobot_data"), config_path
             )
             content = config_path.read_text(encoding="utf-8")
 

@@ -23,37 +23,22 @@ class LauncherConfigSnapshot:
     push_to_hub: bool
 
 
-def snapshot_launcher_config(app):
-    """Copy UI state once so config generation has no Tk dependency."""
-    configured_repo = app.repo_var.get()
-    dataset_name_var = getattr(app, "dataset_name_var", None)
-    task_var = getattr(app, "task_var", None)
+def config_snapshot_from_settings(settings, detected_port, detected_cameras):
+    """Combine plain desired settings with the latest detected hardware."""
     return LauncherConfigSnapshot(
-        precision=app.precision_var.get(),
-        gripper_trigger_mode=app.gripper_trigger_mode_var.get(),
-        motion_smoothing=(
-            app.motion_smoothing_var.get()
-            if getattr(app, "motion_smoothing_var", None)
-            else "Off"
-        ),
-        gripper_speed_mode=(
-            app.gripper_speed_mode_var.get()
-            if getattr(app, "gripper_speed_mode_var", None)
-            else "Normal"
-        ),
-        no_cameras=bool(app.no_cameras_var.get()),
-        dummy=bool(app.dummy_var.get()),
-        detected_port=app.detected_port,
-        detected_cameras=tuple(dict(camera) for camera in app.detected_cameras),
-        dataset_enabled=bool(app.enable_dataset_var.get()),
-        repository_id=configured_repo,
-        dataset_name=(
-            dataset_name_var.get()
-            if dataset_name_var is not None
-            else configured_repo.rsplit("/", 1)[-1]
-        ),
-        task=task_var.get() if task_var is not None else "Teleoperated robot demonstration",
-        push_to_hub=bool(app.push_hub_var.get()),
+        precision=settings.workspace_scale,
+        gripper_trigger_mode=settings.gripper_trigger_mode,
+        motion_smoothing=settings.motion_smoothing,
+        gripper_speed_mode=settings.gripper_speed_mode,
+        no_cameras=settings.no_cameras_mode,
+        dummy=settings.dummy_mode,
+        detected_port=detected_port,
+        detected_cameras=tuple(dict(camera) for camera in detected_cameras),
+        dataset_enabled=settings.recording_enabled,
+        repository_id=settings.repository_id,
+        dataset_name=settings.dataset_name,
+        task=settings.task,
+        push_to_hub=settings.push_to_hub,
     )
 
 

@@ -52,12 +52,13 @@ from windows_camera_indices import (
 )
 from config_writer import (
     save_launcher_config,
-    snapshot_launcher_config,
+    config_snapshot_from_settings,
     camera_config_index,
     next_available_recording_name,
     recording_dataset_dirname,
     recording_dataset_root,
 )
+from launcher_settings import LauncherSettings
 from training_configuration import (
     TRAINING_BATCH_SIZES,
     TRAINING_POLICIES,
@@ -438,6 +439,11 @@ class TelerobotLauncher(ctk.CTk):
 
         self.build_control_center()
         self.build_training_center()
+        self._launcher_settings = self._settings_from_controls()
+        for control_name in self._settings_control_map().values():
+            control = getattr(self, control_name, None)
+            if control is not None:
+                control.trace_add("write", self._sync_settings_from_controls)
         self.dataset_path_var.trace_add("write", self._on_dataset_runtime_context_changed)
         self.ckpt_path_var.trace_add("write", self._on_checkpoint_path_changed)
         self.camera_bridge_var.trace_add(
@@ -655,11 +661,60 @@ class TelerobotLauncher(ctk.CTk):
     def current_runtime_settings(self):
         """Return launcher-controlled live teleop settings."""
         return {
-            "workspace_scale": self.precision_var.get(),
-            "gripper_trigger_mode": self.gripper_trigger_mode_var.get(),
-            "motion_smoothing": self.motion_smoothing_var.get(),
-            "gripper_speed_mode": self.gripper_speed_mode_var.get(),
+            "workspace_scale": self._setting("workspace_scale"),
+            "gripper_trigger_mode": self._setting("gripper_trigger_mode"),
+            "motion_smoothing": self._setting("motion_smoothing"),
+            "gripper_speed_mode": self._setting("gripper_speed_mode"),
         }
+
+    @staticmethod
+    def _settings_control_map():
+        return {
+            "workspace_scale": "precision_var",
+            "gripper_trigger_mode": "gripper_trigger_mode_var",
+            "motion_smoothing": "motion_smoothing_var",
+            "gripper_speed_mode": "gripper_speed_mode_var",
+            "dummy_mode": "dummy_var",
+            "no_cameras_mode": "no_cameras_var",
+            "debug_logs": "debug_logs_var",
+            "camera_resolution": "camera_resolution_var",
+            "camera_fps": "camera_fps_var",
+            "recording_enabled": "enable_dataset_var",
+            "repository_id": "repo_var",
+            "dataset_name": "dataset_name_var",
+            "task": "task_var",
+            "push_to_hub": "push_hub_var",
+        }
+
+    def _settings_from_controls(self):
+        defaults = LauncherSettings()
+        values = {}
+        for field, control_name in self._settings_control_map().items():
+            control = getattr(self, control_name, None)
+            values[field] = (
+                control.get() if control is not None else getattr(defaults, field)
+            )
+        return LauncherSettings(**values)
+
+    def _sync_settings_from_controls(self, *_args):
+        self._launcher_settings = self._settings_from_controls()
+
+    def _setting(self, name):
+        settings = getattr(self, "_launcher_settings", None)
+        if settings is not None:
+            return getattr(settings, name)
+        control_name = self._settings_control_map()[name]
+        control = getattr(self, control_name, None)
+        return control.get() if control is not None else getattr(LauncherSettings(), name)
+
+    def _set_launcher_settings(self, **changes):
+        settings = getattr(self, "_launcher_settings", None) or self._settings_from_controls()
+        self._launcher_settings = settings.updated(**changes)
+        controls = self._settings_control_map()
+        for field, value in changes.items():
+            control = getattr(self, controls[field], None)
+            if control is not None and control.get() != value:
+                control.set(value)
 
     def _start_supervisor_web_ui(self):
         """Start the authenticated HTTPS management dashboard without hardware."""
@@ -1254,7 +1309,9 @@ class TelerobotLauncher(ctk.CTk):
         # assignment state first so a browser is not left displaying a stale
         # scan dialog while that setup is in progress.
         self._publish_supervisor_observation()
-        if self.enable_dataset_var.get() and not self._prepare_browser_recording_target(
+        if self._setting(
+            "recording_enabled"
+        ) and not self._prepare_browser_recording_target(
             pending.get("recording_decision", {})
         ):
             self._supervisor_camera_assignment_workflow = "failed"
@@ -1433,7 +1490,7 @@ class TelerobotLauncher(ctk.CTk):
                     }
                 else:
                     recording_decision = command.get("payload", {})
-                    recording_enabled = bool(self.enable_dataset_var.get())
+                    recording_enabled = bool(self._setting("recording_enabled"))
                     recording_target_valid = True
                     if recording_enabled:
                         recording_target_valid = self._validate_browser_recording_target(
@@ -1450,7 +1507,7 @@ class TelerobotLauncher(ctk.CTk):
                         }
                     elif (
                         getattr(self, "_browser_only", False)
-                        and not self.no_cameras_var.get()
+                        and not self._setting("no_cameras_mode")
                     ):
                         result = {
                             "status": (
@@ -1512,8 +1569,9 @@ class TelerobotLauncher(ctk.CTk):
                         "reason_code": "unsupported_camera_profile",
                     }
                 else:
-                    self.camera_resolution_var.set(resolution)
-                    self.camera_fps_var.set(str(fps))
+                    self._set_launcher_settings(
+                        camera_resolution=resolution, camera_fps=str(fps)
+                    )
                     self.save_config()
                     self._refresh_camera_profile_controls()
                     result = {"status": "succeeded"}
@@ -1556,8 +1614,9 @@ class TelerobotLauncher(ctk.CTk):
                             "reason_code": "recording_active",
                         }
                     else:
-                        self.camera_resolution_var.set(resolution)
-                        self.camera_fps_var.set(str(fps))
+                        self._set_launcher_settings(
+                            camera_resolution=resolution, camera_fps=str(fps)
+                        )
                         selected = self._selected_camera_profile()
                         if selected == self._active_camera_profile:
                             result = {
@@ -1721,13 +1780,11 @@ class TelerobotLauncher(ctk.CTk):
                         "reason_code": "unsupported_teleop_setting",
                     }
                 else:
-                    self.precision_var.set(payload["workspace_scale"])
-                    self.gripper_trigger_mode_var.set(
-                        payload["gripper_trigger_mode"]
-                    )
-                    self.motion_smoothing_var.set(payload["motion_smoothing"])
-                    self.gripper_speed_mode_var.set(
-                        payload["gripper_speed_mode"]
+                    self._set_launcher_settings(
+                        workspace_scale=payload["workspace_scale"],
+                        gripper_trigger_mode=payload["gripper_trigger_mode"],
+                        motion_smoothing=payload["motion_smoothing"],
+                        gripper_speed_mode=payload["gripper_speed_mode"],
                     )
                     self.write_runtime_settings(quiet=False)
                     result = {"status": "succeeded"}
@@ -1741,9 +1798,11 @@ class TelerobotLauncher(ctk.CTk):
                         "reason_code": "server_must_be_stopped",
                     }
                 else:
-                    self.dummy_var.set(payload["dummy_mode"])
-                    self.no_cameras_var.set(payload["no_cameras_mode"])
-                    self.debug_logs_var.set(payload["debug_logs"])
+                    self._set_launcher_settings(
+                        dummy_mode=payload["dummy_mode"],
+                        no_cameras_mode=payload["no_cameras_mode"],
+                        debug_logs=payload["debug_logs"],
+                    )
                     self._supervisor_debug_logs_enabled = payload["debug_logs"]
                     result = {"status": "succeeded"}
             elif command_type == "recording.config":
@@ -1764,10 +1823,12 @@ class TelerobotLauncher(ctk.CTk):
                             "reason_code": "invalid_dataset_name",
                         }
                     else:
-                        self.enable_dataset_var.set(payload["enabled"])
-                        self.dataset_name_var.set(normalized_name)
-                        self.repo_var.set(payload["repository_id"].strip())
-                        self.push_hub_var.set(payload["push_to_hub"])
+                        self._set_launcher_settings(
+                            recording_enabled=payload["enabled"],
+                            dataset_name=normalized_name,
+                            repository_id=payload["repository_id"].strip(),
+                            push_to_hub=payload["push_to_hub"],
+                        )
                         self.save_config()
                         result = {"status": "succeeded"}
             elif command_type == "dataset.select":
@@ -2208,9 +2269,7 @@ class TelerobotLauncher(ctk.CTk):
             if policy_live and getattr(self, "_policy_stop_requested", False)
             else ("running" if policy_live else ("starting" if policy_pending else "idle"))
         )
-        recording_enabled = bool(
-            hasattr(self, "enable_dataset_var") and self.enable_dataset_var.get()
-        )
+        recording_enabled = bool(self._setting("recording_enabled"))
         interlocks = []
         busy_reason = self._camera_profile_busy_reason()
         if busy_reason:
@@ -2280,9 +2339,7 @@ class TelerobotLauncher(ctk.CTk):
                     "configured" if recording_enabled else "disabled"
                 ),
                 "dataset_id": (
-                    self.dataset_name_var.get().strip()
-                    if hasattr(self, "dataset_name_var")
-                    else None
+                    self._setting("dataset_name").strip()
                 ),
             },
             "dataset": {
@@ -2354,34 +2411,15 @@ class TelerobotLauncher(ctk.CTk):
                 "desired": {
                     **self.current_runtime_settings(),
                     "launcher_toggles": {
-                        "dummy_mode": bool(
-                            getattr(self, "dummy_var", None)
-                            and self.dummy_var.get()
-                        ),
-                        "no_cameras_mode": bool(
-                            getattr(self, "no_cameras_var", None)
-                            and self.no_cameras_var.get()
-                        ),
-                        "debug_logs": bool(
-                            getattr(self, "debug_logs_var", None)
-                            and self.debug_logs_var.get()
-                        ),
+                        "dummy_mode": bool(self._setting("dummy_mode")),
+                        "no_cameras_mode": bool(self._setting("no_cameras_mode")),
+                        "debug_logs": bool(self._setting("debug_logs")),
                     },
                     "recording_config": {
                         "enabled": recording_enabled,
-                        "dataset_name": (
-                            self.dataset_name_var.get().strip()
-                            if hasattr(self, "dataset_name_var")
-                            else ""
-                        ),
-                        "repository_id": (
-                            self.repo_var.get().strip()
-                            if hasattr(self, "repo_var")
-                            else ""
-                        ),
-                        "push_to_hub": bool(
-                            hasattr(self, "push_hub_var") and self.push_hub_var.get()
-                        ),
+                        "dataset_name": self._setting("dataset_name").strip(),
+                        "repository_id": self._setting("repository_id").strip(),
+                        "push_to_hub": bool(self._setting("push_to_hub")),
                     },
                     "recording_target": self._browser_recording_target(),
                     "dataset_library": dataset_library,
@@ -2549,19 +2587,25 @@ class TelerobotLauncher(ctk.CTk):
 
     def save_config(self):
         """Write config.yaml from the current launcher state."""
-        save_launcher_config(snapshot_launcher_config(self), CONFIG_PATH)
+        settings = getattr(self, "_launcher_settings", None)
+        if settings is None:
+            settings = self._settings_from_controls()
+        save_launcher_config(
+            config_snapshot_from_settings(
+                settings,
+                self.detected_port,
+                self.detected_cameras,
+            ),
+            CONFIG_PATH,
+        )
 
     def get_bridge_ui_settings(self):
         """Return the selected next-launch camera profile, failing closed safely."""
         resolution = (
-            self.camera_resolution_var.get()
-            if getattr(self, "camera_resolution_var", None) is not None
-            else DEFAULT_BRIDGE_RESOLUTION
+            self._setting("camera_resolution")
         )
         fps_text = (
-            self.camera_fps_var.get()
-            if getattr(self, "camera_fps_var", None) is not None
-            else "30"
+            self._setting("camera_fps")
         )
         if resolution not in CAMERA_RESOLUTION_PRESETS:
             resolution = DEFAULT_BRIDGE_RESOLUTION
@@ -5820,8 +5864,8 @@ class TelerobotLauncher(ctk.CTk):
             return
         self.camera_bridge_var.set(True)
         self._policy_start_after_backend = True
-        self._inference_launch_recording_value = self.enable_dataset_var.get()
-        self.enable_dataset_var.set(False)
+        self._inference_launch_recording_value = self._setting("recording_enabled")
+        self._set_launcher_settings(recording_enabled=False)
         self.log_ai(
             "Policy Rollout: starting backend with Windows Native Cameras "
             "(recording disabled)...\n"
@@ -5834,8 +5878,8 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_start_after_backend = False
         previous = getattr(self, "_inference_launch_recording_value", None)
         self._inference_launch_recording_value = None
-        if previous is not None and hasattr(self, "enable_dataset_var"):
-            self.enable_dataset_var.set(previous)
+        if previous is not None:
+            self._set_launcher_settings(recording_enabled=previous)
 
     def _on_backend_ready(self):
         self._supervisor_backend_ready = True
@@ -5855,7 +5899,7 @@ class TelerobotLauncher(ctk.CTk):
         previous = self._inference_launch_recording_value
         self._inference_launch_recording_value = None
         if previous is not None:
-            self.enable_dataset_var.set(previous)
+            self._set_launcher_settings(recording_enabled=previous)
             # The running backend already loaded recording=False. Restore the
             # user's preference for the next ordinary server launch.
             self.save_config()
@@ -6836,7 +6880,7 @@ class TelerobotLauncher(ctk.CTk):
 
         debug_enabled = (
             getattr(self, "debug_logs_var", None) is not None
-            and self.debug_logs_var.get()
+            and self._setting("debug_logs")
         )
 
         compactor = getattr(self, "_terminal_log_compactor", None)
@@ -6883,7 +6927,7 @@ class TelerobotLauncher(ctk.CTk):
             return
         debug_enabled = (
             getattr(self, "debug_logs_var", None) is not None
-            and self.debug_logs_var.get()
+            and self._setting("debug_logs")
         )
         display_lines, compacted = compactor.flush(debug_enabled=debug_enabled)
         self._robot_no_response_compacted = compacted
@@ -7147,7 +7191,7 @@ class TelerobotLauncher(ctk.CTk):
         Physical cameras are validated by tools/validate_wsl_cameras.py.
         Mock/no-camera modes skip validation.
         """
-        if self.no_cameras_var.get() or not self.detected_cameras:
+        if self._setting("no_cameras_mode") or not self.detected_cameras:
             return True
 
         import json
@@ -7522,7 +7566,7 @@ class TelerobotLauncher(ctk.CTk):
         Returns ``False`` when browser-only mode needs an explicit dashboard
         assignment.  The desktop launcher retains its existing Tk prompt.
         """
-        if self.no_cameras_var.get():
+        if self._setting("no_cameras_mode"):
             return True
 
         if getattr(self, "_browser_only", False):
@@ -7623,9 +7667,9 @@ class TelerobotLauncher(ctk.CTk):
 
     def setup_robot_arm(self, usbipd_out):
         """Attach the robot arm to WSL and detect its serial port."""
-        arm_ready = self.dummy_var.get()
+        arm_ready = self._setting("dummy_mode")
 
-        if self.dummy_var.get():
+        if self._setting("dummy_mode"):
             self.log_to_terminal(
                 ">> Dummy Mode Active: Bypassing physical Arm connection.\n"
             )
@@ -8028,7 +8072,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def setup_physical_cameras(self, usbipd_out):
         """Attach selected cameras to WSL and discover OpenCV-usable devices."""
-        if self.no_cameras_var.get():
+        if self._setting("no_cameras_mode"):
             self.detected_cameras = []
             self.log_to_terminal(
                 ">> No Cameras Mode Active: Bypassing physical Camera connection.\n"
@@ -8192,7 +8236,7 @@ class TelerobotLauncher(ctk.CTk):
                         f"⚠️ Failed to attach Camera BUSID {bus}: {short_attach_error}\n"
                     )
 
-                    if self.debug_logs_var.get() and attach_text:
+                    if self._setting("debug_logs") and attach_text:
                         self.log_to_terminal(
                             f"Debug attach output for Camera BUSID {bus}:\n{attach_text}\n"
                         )
@@ -8233,7 +8277,7 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "camera_bridge_var") and self.camera_bridge_var.get():
             return True
 
-        if self.detected_cameras and not self.no_cameras_var.get():
+        if self.detected_cameras and not self._setting("no_cameras_mode"):
             if not self.final_validate_selected_cameras():
                 self.abort_launch(
                     "❌ Selected cameras could not be reopened before launch. Server launch aborted. Try launching again or use No Cameras Mode."
@@ -8248,7 +8292,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def calibration_missing(self):
         """Return True when no usable LeRobot calibration JSON file exists."""
-        if self.dummy_var.get():
+        if self._setting("dummy_mode"):
             return False
 
         check_cmd = (
@@ -8670,9 +8714,9 @@ class TelerobotLauncher(ctk.CTk):
             .replace("C:", "/mnt/c")
             .replace("c:", "/mnt/c")
         )
-        dummy_flag = "--dummy" if self.dummy_var.get() else ""
-        debug_flag = "1" if self.debug_logs_var.get() else "0"
-        mock_camera_flag = "1" if self.no_cameras_var.get() else "0"
+        dummy_flag = "--dummy" if self._setting("dummy_mode") else ""
+        debug_flag = "1" if self._setting("debug_logs") else "0"
+        mock_camera_flag = "1" if self._setting("no_cameras_mode") else "0"
         inference_only_flag = "1" if self._policy_start_after_backend else "0"
 
         self._backend_session_id = uuid.uuid4().hex
@@ -8789,7 +8833,7 @@ class TelerobotLauncher(ctk.CTk):
         if self._cancel_startup_if_requested():
             return False
 
-        if not self.no_cameras_var.get() and not self.detected_cameras:
+        if not self._setting("no_cameras_mode") and not self.detected_cameras:
             self.abort_launch(
                 "No usable camera was detected. Connect a camera and try again, "
                 "or enable No Cameras Mode if you want to run without cameras."
@@ -8825,11 +8869,11 @@ class TelerobotLauncher(ctk.CTk):
         self._browser_recording_start_error = "recording_target_confirmation_required"
         if not isinstance(decision, dict):
             return False
-        requested = self.dataset_name_var.get().strip()
+        requested = self._setting("dataset_name").strip()
         if not requested or recording_dataset_dirname(requested) != requested:
             self._browser_recording_start_error = "invalid_dataset_name"
             return False
-        repo_id = self.repo_var.get().strip()
+        repo_id = self._setting("repository_id").strip()
         root = recording_dataset_root(CONFIG_PATH, repo_id, requested)
         exists = root.exists()
         info_path = root / "meta" / "info.json"
@@ -8861,30 +8905,26 @@ class TelerobotLauncher(ctk.CTk):
         if not self._validate_browser_recording_target(decision):
             return False
         mode = decision.get("recording_mode")
-        requested = self.dataset_name_var.get().strip()
+        requested = self._setting("dataset_name").strip()
         if mode == "resume":
             self.log_to_terminal(f"Dataset recording will resume: {requested}\n")
             return True
 
         new_name = decision["new_dataset_name"].strip()
-        self.dataset_name_var.set(new_name)
+        self._set_launcher_settings(dataset_name=new_name)
         self._camera_profile_requires_new_dataset = False
         self.log_to_terminal(f"New dataset selected: {new_name}\n")
         return True
 
     def _browser_recording_target(self):
         """Describe the next recording launch without mutating files or configuration."""
-        if not (hasattr(self, "enable_dataset_var") and self.enable_dataset_var.get()):
+        if not self._setting("recording_enabled"):
             return {"enabled": False, "decision": "not_required"}
-        requested = self.dataset_name_var.get().strip()
+        requested = self._setting("dataset_name").strip()
         if not requested or recording_dataset_dirname(requested) != requested:
             return {"enabled": True, "decision": "invalid_name"}
         try:
-            repository_id = (
-                self.repo_var.get().strip()
-                if hasattr(self, "repo_var")
-                else ""
-            )
+            repository_id = self._setting("repository_id").strip()
             root = recording_dataset_root(CONFIG_PATH, repository_id, requested)
             exists = root.exists()
             valid_dataset = (root / "meta" / "info.json").is_file()
@@ -8914,12 +8954,12 @@ class TelerobotLauncher(ctk.CTk):
 
     def confirm_recording_dataset_target(self):
         """Confirm resume or choose a fresh name before hardware setup begins."""
-        if not self.enable_dataset_var.get():
+        if not self._setting("recording_enabled"):
             return True
 
         from tkinter import messagebox
 
-        requested = self.dataset_name_var.get().strip()
+        requested = self._setting("dataset_name").strip()
         if not requested:
             messagebox.showerror(
                 "Dataset name required",
@@ -8929,10 +8969,10 @@ class TelerobotLauncher(ctk.CTk):
 
         safe_name = recording_dataset_dirname(requested)
         if safe_name != requested:
-            self.dataset_name_var.set(safe_name)
+            self._set_launcher_settings(dataset_name=safe_name)
             self.log_to_terminal(f"Dataset name normalized to: {safe_name}\n")
 
-        repo_id = self.repo_var.get()
+        repo_id = self._setting("repository_id")
         root = recording_dataset_root(CONFIG_PATH, repo_id, safe_name)
         if not root.exists():
             self._camera_profile_requires_new_dataset = False
@@ -8995,7 +9035,7 @@ class TelerobotLauncher(ctk.CTk):
                 f"A dataset named '{new_name}' already exists. Choose another name.",
             )
             return False
-        self.dataset_name_var.set(new_name)
+        self._set_launcher_settings(dataset_name=new_name)
         self._camera_profile_requires_new_dataset = False
         self.log_to_terminal(f"New dataset selected: {new_name}\n")
         return True

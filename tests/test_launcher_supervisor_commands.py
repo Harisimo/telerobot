@@ -103,7 +103,7 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
 
-    def test_web_system_toggles_use_existing_launcher_variables(self):
+    def test_web_system_toggles_update_plain_settings_and_desktop_controls(self):
         app = self._app()
         app._camera_server_running = Mock(return_value=False)
         app.dummy_var = Mock()
@@ -124,6 +124,9 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app.dummy_var.set.assert_called_once_with(True)
         app.no_cameras_var.set.assert_called_once_with(True)
         app.debug_logs_var.set.assert_called_once_with(False)
+        self.assertTrue(app._launcher_settings.dummy_mode)
+        self.assertTrue(app._launcher_settings.no_cameras_mode)
+        self.assertFalse(app._launcher_settings.debug_logs)
         self.assertEqual(
             app._supervisor_commands.complete.call_args.args[1]["status"], "succeeded"
         )

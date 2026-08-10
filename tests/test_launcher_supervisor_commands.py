@@ -79,6 +79,19 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         self.assertEqual(result["status"], "accepted")
         app.after.assert_not_called()
 
+    def test_headless_lifecycle_logs_still_reach_dashboard_buffer(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app.terminal = None
+        app._launcher_settings = launcher_module.LauncherSettings()
+        app._supervisor_logs = launcher_module.FilteredLogBuffer()
+        app._terminal_log_compactor = launcher_module.NormalModeLogCompactor()
+        app._webxr_log_active = False
+
+        app.log_to_terminal("Server lifecycle message\n")
+
+        entries = app._supervisor_logs.read(after=0, limit=10)["entries"]
+        self.assertEqual(entries[0]["line"], "Server lifecycle message")
+
     def test_worker_completion_is_run_by_main_thread_poll(self):
         app = self._app()
         app._supervisor_tk_callbacks = queue.Queue()

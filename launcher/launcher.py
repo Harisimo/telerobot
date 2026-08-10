@@ -639,6 +639,14 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_last_error_code = "launch_aborted"
         self.stop_wsl_keepalive()
         self.log_to_terminal(message + "\n")
+        self._show_server_idle_controls()
+        self.server_process = None
+        self._backend_launch_camera_profile = None
+        self._camera_profile_relaunching = False
+        self._refresh_camera_profile_controls()
+
+    def _show_server_idle_controls(self):
+        """Render the desktop controls for an idle backend."""
         self.btn_launch.configure(
             state="normal",
             text="LAUNCH SERVER",
@@ -649,10 +657,40 @@ class TelerobotLauncher(ctk.CTk):
             self.btn_estop.configure(state="disabled")
         if hasattr(self, "btn_return_start"):
             self.btn_return_start.configure(state="disabled")
-        self.server_process = None
-        self._backend_launch_camera_profile = None
-        self._camera_profile_relaunching = False
-        self._refresh_camera_profile_controls()
+
+    def _show_server_starting_controls(self):
+        """Render the desktop controls while synchronous startup is active."""
+        self.btn_launch.configure(
+            state="normal",
+            text="STOP SERVER",
+            fg_color="#b52a2a",
+            hover_color="#8f2020",
+        )
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
+        if hasattr(self, "btn_estop"):
+            self.btn_estop.configure(state="normal")
+        if hasattr(self, "btn_return_start"):
+            self.btn_return_start.configure(state="disabled")
+
+    def _show_server_running_controls(self):
+        """Render the desktop controls after the backend process starts."""
+        self.btn_launch.configure(
+            state="normal",
+            text="STOP SERVER",
+            fg_color="#b52a2a",
+            hover_color="#8f2020",
+        )
+
+    def _show_server_stopping_controls(self):
+        """Render the desktop controls while shutdown owns the backend."""
+        if hasattr(self, "btn_estop"):
+            self.btn_estop.configure(state="disabled")
+        if hasattr(self, "btn_return_start"):
+            self.btn_return_start.configure(state="disabled")
+        self.btn_launch.configure(state="disabled", text="SHUTTING DOWN WSL...")
 
     def camera_config_index(self, cam):
         """Return a numeric OpenCV camera index for config.yaml."""
@@ -6872,16 +6910,11 @@ class TelerobotLauncher(ctk.CTk):
         return to_wsl_path(path)
 
     def log_to_terminal(self, text):
-        if not getattr(self, "terminal", None):
-            return
         clean_text = text.strip("\r\n")
         if not clean_text:
             return
 
-        debug_enabled = (
-            getattr(self, "debug_logs_var", None) is not None
-            and self._setting("debug_logs")
-        )
+        debug_enabled = bool(self._setting("debug_logs"))
 
         compactor = getattr(self, "_terminal_log_compactor", None)
         if compactor is None:
@@ -6902,13 +6935,15 @@ class TelerobotLauncher(ctk.CTk):
             supervisor_logs.append(clean_text)
 
         is_progress = is_live_telemetry_line(clean_text)
-        if is_progress:
-            live_status = getattr(self, "terminal_live_status", None)
-            if live_status is not None:
-                live_status.configure(text=clean_text)
-        else:
-            self.terminal.insert("end", clean_text + "\n")
-            self.terminal.see("end")
+        terminal = getattr(self, "terminal", None)
+        if terminal is not None:
+            if is_progress:
+                live_status = getattr(self, "terminal_live_status", None)
+                if live_status is not None:
+                    live_status.configure(text=clean_text)
+            else:
+                terminal.insert("end", clean_text + "\n")
+                terminal.see("end")
 
         self.last_line_is_progress = False
         if self._webxr_log_active:
@@ -7047,16 +7082,7 @@ class TelerobotLauncher(ctk.CTk):
                 self.stop_camera_bridge()
             except Exception:
                 pass
-            if hasattr(self, "btn_estop"):
-                self.btn_estop.configure(state="disabled")
-            if hasattr(self, "btn_return_start"):
-                self.btn_return_start.configure(state="disabled")
-            self.btn_launch.configure(
-                state="normal",
-                text="LAUNCH SERVER",
-                fg_color="green",
-                hover_color="darkgreen",
-            )
+            self._show_server_idle_controls()
             if getattr(self, "_robot_no_response_compacted", False):
                 self._update_policy_server_button_visibility()
                 self._refresh_camera_profile_controls()
@@ -7471,21 +7497,7 @@ class TelerobotLauncher(ctk.CTk):
         self.warn_if_firewall_rules_missing()
         # A backend PID is not available yet, but this is already an active
         # server transition.  Make the desktop control a Stop button now.
-        self.btn_launch.configure(
-            state="normal",
-            text="STOP SERVER",
-            fg_color="#b52a2a",
-            hover_color="#8f2020",
-        )
-        # Flush the visual change before synchronous startup preparation
-        # begins, so the desktop UI does not look inert during camera warmup.
-        try:
-            self.update_idletasks()
-        except Exception:
-            pass
-        if hasattr(self, "btn_estop"):
-            self.btn_estop.configure(state="normal")
-        self.btn_return_start.configure(state="disabled")
+        self._show_server_starting_controls()
 
     def toggle_server(self):
         """Use the normal server button as a Launch/Stop state toggle."""
@@ -8759,12 +8771,7 @@ class TelerobotLauncher(ctk.CTk):
 
         self._startup_in_progress = False
 
-        self.btn_launch.configure(
-            state="normal",
-            text="STOP SERVER",
-            fg_color="#b52a2a",
-            hover_color="#8f2020",
-        )
+        self._show_server_running_controls()
 
         # The real server process now keeps WSL alive; stop the temporary USB attach keepalive.
         self.stop_wsl_keepalive()
@@ -9188,30 +9195,8 @@ class TelerobotLauncher(ctk.CTk):
                 ),
             )
         self._safe_shutdown_stage(
-            errors,
-            "Launch button restore",
-            lambda: self.btn_launch.configure(
-                state="normal",
-                text="LAUNCH SERVER",
-                fg_color="green",
-                hover_color="darkgreen",
-            ),
+            errors, "server controls restore", self._show_server_idle_controls
         )
-        self._safe_shutdown_stage(
-            errors,
-            "E-STOP button reset",
-            lambda: (
-                self.btn_estop.configure(state="disabled")
-                if hasattr(self, "btn_estop")
-                else None
-            ),
-        )
-        if hasattr(self, "btn_return_start"):
-            self._safe_shutdown_stage(
-                errors,
-                "Reset button disable",
-                lambda: self.btn_return_start.configure(state="disabled"),
-            )
         self._refresh_camera_profile_controls()
 
     def _launch_after_camera_profile_restart(self):
@@ -9254,26 +9239,7 @@ class TelerobotLauncher(ctk.CTk):
             errors, "Windows camera service stop", self.stop_camera_bridge
         )
         self._safe_shutdown_stage(
-            errors,
-            "E-STOP button disable",
-            lambda: (
-                self.btn_estop.configure(state="disabled")
-                if hasattr(self, "btn_estop")
-                else None
-            ),
-        )
-        if hasattr(self, "btn_return_start"):
-            self._safe_shutdown_stage(
-                errors,
-                "Reset button disable",
-                lambda: self.btn_return_start.configure(state="disabled"),
-            )
-        self._safe_shutdown_stage(
-            errors,
-            "Launch button disable",
-            lambda: self.btn_launch.configure(
-                state="disabled", text="SHUTTING DOWN WSL..."
-            ),
+            errors, "server controls disable", self._show_server_stopping_controls
         )
         self.after(0, self._refresh_camera_profile_controls)
 

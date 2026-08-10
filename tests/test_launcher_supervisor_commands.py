@@ -107,6 +107,47 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._finish_supervisor_camera_scan.assert_called_once_with(event)
         app.after.assert_called_once_with(200, app._poll_supervisor_runtime)
 
+    def test_backend_ready_output_is_applied_as_a_supervisor_event(self):
+        app = self._app()
+        process = object()
+        app.server_process = process
+        app._supervisor_events = queue.Queue()
+        app._on_backend_ready = Mock()
+        app._process_is_live = Mock(return_value=True)
+        app._shutdown_in_progress = False
+
+        app._queue_supervisor_event(
+            {
+                "type": "backend_output",
+                "process": process,
+                "line": "Starting teleop loop.\n",
+            }
+        )
+        app._queue_supervisor_event({"type": "backend_ready", "process": process})
+        app._drain_supervisor_events()
+
+        app.log_to_terminal.assert_called_once_with("Starting teleop loop.\n")
+        app._on_backend_ready.assert_called_once_with()
+
+    def test_stale_backend_events_do_not_affect_replacement_process(self):
+        app = self._app()
+        old_process = Mock()
+        app.server_process = object()
+        app._supervisor_events = queue.Queue()
+        app._on_backend_ready = Mock()
+        app._finish_backend_output = Mock()
+
+        for event_type in ("backend_output", "backend_ready", "backend_exited"):
+            event = {"type": event_type, "process": old_process}
+            if event_type == "backend_output":
+                event["line"] = "Starting teleop loop.\n"
+            app._queue_supervisor_event(event)
+        app._drain_supervisor_events()
+
+        app.log_to_terminal.assert_not_called()
+        app._on_backend_ready.assert_not_called()
+        app._finish_backend_output.assert_not_called()
+
     def test_web_start_uses_existing_launcher_start_on_tk_thread(self):
         app = self._app()
         app._camera_server_running = Mock(side_effect=[False, True])

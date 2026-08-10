@@ -55,6 +55,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
     def _launcher(self, failing_stage=None):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._shutdown_in_progress = False
+        app._supervisor_shutdown_generation = 0
         app._close_after_shutdown = False
         app._ai_process_lock = threading.RLock()
         app._ai_helper_processes = {}
@@ -63,6 +64,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app._backend_session_id = "session"
         app._action_secret = "secret"
         app._action_secret_path = None
+        app._supervisor_events = queue.Queue()
         app.server_process = Mock(pid=4321)
         app.btn_estop = Mock()
         app.btn_launch = Mock()
@@ -561,7 +563,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
                 app, calls = self._launcher(failing_stage)
                 worker_calls = []
 
-                def worker(process, errors):
+                def worker(process, errors, _shutdown_generation):
                     worker_calls.append(process)
                     app._finish_shutdown(errors)
 
@@ -580,6 +582,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         with patch.object(launcher_module.threading, "Thread", ImmediateThread):
             with patch.object(launcher_module.subprocess, "run", return_value=Result()):
                 app._request_shutdown(close_after=True)
+                app._drain_supervisor_events()
 
         app.destroy.assert_called_once_with()
         self.assertFalse(app._shutdown_in_progress)
@@ -590,6 +593,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         with patch.object(launcher_module.threading, "Thread", ImmediateThread):
             with patch.object(launcher_module.subprocess, "run", return_value=Result()):
                 app._request_shutdown()
+                app._drain_supervisor_events()
 
         self.assertLess(calls.index("kill"), calls.index("helpers"))
         self.assertLess(calls.index("bridge"), calls.index("helpers"))
@@ -609,12 +613,33 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
         app._run_shutdown_command = fake_run
         launcher_module.TelerobotLauncher._shutdown_worker(
-            app, app.server_process, errors
+            app, app.server_process, errors, 1
         )
+        app._drain_supervisor_events()
 
         self.assertEqual(len(run_calls), 3)
         self.assertEqual(len(errors), 2)
         self.assertFalse(app._shutdown_in_progress)
+
+    def test_stale_shutdown_event_cannot_finish_newer_shutdown(self):
+        app, _calls = self._launcher()
+        app._shutdown_in_progress = True
+        app._supervisor_shutdown_generation = 2
+        app._finish_shutdown = Mock()
+        app._queue_supervisor_event(
+            {
+                "type": "shutdown_finished",
+                "generation": 1,
+                "errors": (),
+                "had_process": False,
+                "exit_code": None,
+            }
+        )
+
+        app._drain_supervisor_events()
+
+        app._finish_shutdown.assert_not_called()
+        self.assertTrue(app._shutdown_in_progress)
 
 
 if __name__ == "__main__":

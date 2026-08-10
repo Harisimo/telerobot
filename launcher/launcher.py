@@ -353,6 +353,7 @@ class TelerobotLauncher(ctk.CTk):
         self._webxr_log_stop = threading.Event()
         self._ai_log_queue = queue.Queue(maxsize=5000)
         self._shutdown_in_progress = False
+        self._supervisor_shutdown_generation = 0
         # Launch preparation can take several seconds before the backend process
         # exists (camera probing, Media Foundation warmup, WSL attach).  Keep a
         # thread-safe cancellation latch so the web dashboard can stop that
@@ -1516,6 +1517,14 @@ class TelerobotLauncher(ctk.CTk):
                     self._finish_supervisor_camera_scan(event)
                 elif event_type == "camera_probe_finished":
                     self._finish_supervisor_camera_probe(event)
+                elif event_type == "backend_output":
+                    self._finish_supervisor_backend_output(event)
+                elif event_type == "backend_ready":
+                    self._finish_supervisor_backend_ready(event)
+                elif event_type == "backend_exited":
+                    self._finish_supervisor_backend_exit(event)
+                elif event_type == "shutdown_finished":
+                    self._finish_supervisor_shutdown(event)
                 else:
                     raise ValueError(f"Unknown supervisor event: {event_type}")
             except Exception as exc:
@@ -7065,15 +7074,40 @@ class TelerobotLauncher(ctk.CTk):
     def read_process_output(self, process):
         for line in iter(process.stdout.readline, ""):
             if line:
-                self.terminal.after(0, self.log_to_terminal, line)
+                self._queue_supervisor_event(
+                    {"type": "backend_output", "process": process, "line": line}
+                )
                 if "Starting teleop loop" in line:
-                    self.after(0, self._on_backend_ready)
+                    self._queue_supervisor_event(
+                        {"type": "backend_ready", "process": process}
+                    )
         process.stdout.close()
         try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
-        self.after(0, lambda p=process: self._finish_backend_output(p))
+        self._queue_supervisor_event({"type": "backend_exited", "process": process})
+
+    def _finish_supervisor_backend_output(self, event):
+        """Apply one backend output line on the supervisor owner."""
+        if self.server_process is event["process"]:
+            self.log_to_terminal(event["line"])
+
+    def _finish_supervisor_backend_ready(self, event):
+        """Mark only the current live backend ready."""
+        process = event["process"]
+        if (
+            self.server_process is process
+            and not self._shutdown_in_progress
+            and self._process_is_live(process)
+        ):
+            self._on_backend_ready()
+
+    def _finish_supervisor_backend_exit(self, event):
+        """Apply exit only to the process that still owns the lifecycle."""
+        process = event["process"]
+        if self.server_process is process:
+            self._finish_backend_output(process)
 
     def _finish_backend_output(self, process):
         """Flush buffered output before applying backend-exit UI state."""
@@ -9131,7 +9165,7 @@ class TelerobotLauncher(ctk.CTk):
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-    def _shutdown_worker(self, process, errors):
+    def _shutdown_worker(self, process, errors, shutdown_generation):
         if process is not None and getattr(process, "pid", None):
             self._safe_shutdown_stage(
                 errors,
@@ -9163,16 +9197,33 @@ class TelerobotLauncher(ctk.CTk):
         )
         if result is not None and result.returncode != 0:
             errors.append(f"WSL shutdown: exit {result.returncode}")
+        exit_code = None
         if process is not None:
             try:
-                self._supervisor_last_exit_code = process.poll()
+                exit_code = process.poll()
             except Exception:
-                self._supervisor_last_exit_code = None
+                pass
 
-        try:
-            self.after(0, lambda: self._finish_shutdown(errors))
-        except Exception:
-            self._shutdown_in_progress = False
+        self._queue_supervisor_event(
+            {
+                "type": "shutdown_finished",
+                "generation": shutdown_generation,
+                "errors": tuple(errors),
+                "had_process": process is not None,
+                "exit_code": exit_code,
+            }
+        )
+
+    def _finish_supervisor_shutdown(self, event):
+        """Apply only the current shutdown worker's completion."""
+        if (
+            not self._shutdown_in_progress
+            or event["generation"] != self._supervisor_shutdown_generation
+        ):
+            return
+        if event["had_process"]:
+            self._supervisor_last_exit_code = event["exit_code"]
+        self._finish_shutdown(list(event["errors"]))
 
     def _finish_shutdown(self, errors):
         self._shutdown_in_progress = False
@@ -9239,6 +9290,8 @@ class TelerobotLauncher(ctk.CTk):
             if self._shutdown_in_progress:
                 return
             self._shutdown_in_progress = True
+            self._supervisor_shutdown_generation += 1
+            shutdown_generation = self._supervisor_shutdown_generation
         self._startup_in_progress = False
         stop_event = getattr(self, "_startup_stop_event", None)
         if stop_event is not None:
@@ -9272,13 +9325,13 @@ class TelerobotLauncher(ctk.CTk):
 
         worker = threading.Thread(
             target=self._shutdown_worker,
-            args=(process, errors),
+            args=(process, errors, shutdown_generation),
             daemon=False,
         )
         try:
             worker.start()
         except Exception:
-            self._shutdown_worker(process, errors)
+            self._shutdown_worker(process, errors, shutdown_generation)
 
     def stop_server(self):
         self.log_to_terminal("\n>> Stopping Server immediately...\n")

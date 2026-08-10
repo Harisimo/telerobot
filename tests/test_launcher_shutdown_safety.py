@@ -1,5 +1,6 @@
 import sys
 import io
+import queue
 import subprocess
 import tempfile
 import threading
@@ -472,6 +473,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app._supervisor_camera_preview_process = None
         app._supervisor_camera_candidates = [{"key": "newer-scan"}]
         app._supervisor_camera_scan_status = "running"
+        app._supervisor_events = queue.Queue()
         app._selected_camera_profile = Mock(return_value=(640, 480, 30))
         app.after = lambda _delay, callback: callback()
         CapturedThread.instances = []
@@ -490,11 +492,12 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             app._start_supervisor_windows_camera_scan()
             self.assertIs(app._supervisor_camera_preview_process, stale_process)
 
-            # Simulate a newer scan replacing this process before its worker
-            # gets back onto the Tk thread.
+            # Simulate a newer scan replacing this process before its event is
+            # applied by the supervisor owner.
             newer_process = object()
             app._supervisor_camera_preview_process = newer_process
             CapturedThread.instances[0].target(*CapturedThread.instances[0].args)
+            app._drain_supervisor_events()
 
         self.assertIs(app._supervisor_camera_preview_process, newer_process)
         self.assertEqual(app._supervisor_camera_candidates, [{"key": "newer-scan"}])

@@ -92,18 +92,19 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         entries = app._supervisor_logs.read(after=0, limit=10)["entries"]
         self.assertEqual(entries[0]["line"], "Server lifecycle message")
 
-    def test_worker_completion_is_run_by_main_thread_poll(self):
+    def test_supervisor_event_is_applied_by_runtime_poll(self):
         app = self._app()
-        app._supervisor_tk_callbacks = queue.Queue()
+        app._supervisor_events = queue.Queue()
         app._supervisor_commands.take.return_value = None
         app.after = Mock()
-        completion = Mock()
+        app._finish_supervisor_camera_scan = Mock()
+        event = {"type": "camera_scan_finished"}
 
-        app._queue_supervisor_tk_callback(completion)
-        completion.assert_not_called()
+        app._queue_supervisor_event(event)
+        app._finish_supervisor_camera_scan.assert_not_called()
         app._poll_supervisor_runtime()
 
-        completion.assert_called_once_with()
+        app._finish_supervisor_camera_scan.assert_called_once_with(event)
         app.after.assert_called_once_with(200, app._poll_supervisor_runtime)
 
     def test_web_start_uses_existing_launcher_start_on_tk_thread(self):

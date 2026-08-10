@@ -58,22 +58,34 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
     def test_browser_owner_loop_runs_cycles_without_tk_after(self):
         app = Mock()
-        app._root_destroy_expected = True
-        app.update.side_effect = [None, launcher_module.tkinter.TclError()]
+        app._root_destroy_expected = False
+        app.tk.dooneevent.return_value = 0
+
+        def stop_after_two_cycles():
+            if app._run_supervisor_cycle.call_count >= 2:
+                app._root_destroy_expected = True
+
+        app._run_supervisor_cycle.side_effect = stop_after_two_cycles
 
         launcher_module._run_browser_supervisor_loop(
             app, tick_seconds=0, sleep_seconds=0
         )
 
-        self.assertEqual(app.update.call_count, 2)
-        app._run_supervisor_cycle.assert_called_once_with()
+        app.tk.dooneevent.assert_called_once()
+        self.assertEqual(app._run_supervisor_cycle.call_count, 2)
         app.after.assert_not_called()
 
     def test_browser_owner_loop_finishes_shutdown_before_exiting(self):
         app = Mock()
         app._close_after_shutdown = True
-        app._root_destroy_expected = True
-        app.update.side_effect = [None, None, launcher_module.tkinter.TclError()]
+        app._root_destroy_expected = False
+
+        def finish_after_two_cycles():
+            if app._run_supervisor_cycle.call_count >= 2:
+                app._root_destroy_expected = True
+
+        app._run_supervisor_cycle.side_effect = finish_after_two_cycles
+        app.tk.dooneevent.return_value = 0
 
         launcher_module._run_browser_supervisor_loop(
             app, tick_seconds=0, sleep_seconds=0
@@ -81,10 +93,30 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
         self.assertEqual(app._run_supervisor_cycle.call_count, 2)
 
+    def test_browser_owner_loop_bounds_continuous_tk_events(self):
+        app = Mock()
+        app._root_destroy_expected = False
+        app.tk.dooneevent.return_value = 1
+
+        def stop_after_two_cycles():
+            if app._run_supervisor_cycle.call_count >= 2:
+                app._root_destroy_expected = True
+
+        app._run_supervisor_cycle.side_effect = stop_after_two_cycles
+
+        launcher_module._run_browser_supervisor_loop(
+            app, tick_seconds=0, sleep_seconds=0, max_tk_events=3
+        )
+
+        self.assertEqual(app._run_supervisor_cycle.call_count, 2)
+        self.assertEqual(app.tk.dooneevent.call_count, 3)
+
     def test_browser_owner_loop_does_not_hide_unexpected_tcl_failure(self):
         app = Mock()
         app._root_destroy_expected = False
-        app.update.side_effect = launcher_module.tkinter.TclError("unexpected")
+        app.tk.dooneevent.side_effect = launcher_module.tkinter.TclError(
+            "unexpected"
+        )
 
         with self.assertRaises(launcher_module.tkinter.TclError):
             launcher_module._run_browser_supervisor_loop(

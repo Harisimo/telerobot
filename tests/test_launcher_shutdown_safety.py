@@ -106,7 +106,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         token = "a" * 43
         app = Mock()
         app._root_destroy_expected = True
-        app.update.side_effect = launcher_module.tkinter.TclError()
         guard = Mock()
         with tempfile.TemporaryDirectory() as temporary:
             runtime_dir = Path(temporary)
@@ -142,7 +141,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
     def test_regular_browser_only_launch_still_opens_the_dashboard(self):
         app = Mock()
         app._root_destroy_expected = True
-        app.update.side_effect = launcher_module.tkinter.TclError()
         guard = Mock()
         with tempfile.TemporaryDirectory() as temporary:
             launcher_module._launcher_instance_guard = None

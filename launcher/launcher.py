@@ -32,6 +32,10 @@ from usb import (
     release_usbipd_devices_to_windows,
     is_usbipd_busid,
 )
+
+# Tcl_DoOneEvent's stable DONT_WAIT bit.  Keep this local so launcher tests and
+# future headless environments do not require Python's optional _tkinter module.
+_TK_DONT_WAIT = 2
 from log_filters import (
     NormalModeLogCompactor,
     is_live_telemetry_line,
@@ -9362,21 +9366,25 @@ class TelerobotLauncher(ctk.CTk):
 
 
 def _run_browser_supervisor_loop(
-    app, *, tick_seconds=0.2, sleep_seconds=0.02
+    app, *, tick_seconds=0.2, sleep_seconds=0.02, max_tk_events=20
 ):
-    """Run browser-only supervision from Python rather than a Tk timer."""
+    """Run browser supervision without letting Tk timers starve commands."""
     next_cycle_at = time.monotonic()
     while True:
-        try:
-            app.update()
-        except tkinter.TclError:
-            if getattr(app, "_root_destroy_expected", False) is True:
-                return
-            raise
         now = time.monotonic()
         if now >= next_cycle_at:
             app._run_supervisor_cycle()
             next_cycle_at = now + tick_seconds
+        if getattr(app, "_root_destroy_expected", False) is True:
+            return
+        try:
+            for _ in range(max_tk_events):
+                if not app.tk.dooneevent(_TK_DONT_WAIT):
+                    break
+        except tkinter.TclError:
+            if getattr(app, "_root_destroy_expected", False) is True:
+                return
+            raise
         time.sleep(sleep_seconds)
 
 

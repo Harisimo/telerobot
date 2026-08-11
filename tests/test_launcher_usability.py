@@ -760,7 +760,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.prompt_camera_assignment_before_attach.assert_not_called()
         self.assertFalse(app.camera_roles_prompted_before_attach)
         self.assertEqual(app.pending_camera_roles, [])
-        self.assertEqual(app._supervisor_camera_scan_status, "required")
+        self.assertEqual(app._camera_assignments().scan_status, "required")
         self.assertIn("Manage Camera Roles", app.log_to_terminal.call_args.args[0])
 
     def test_browser_only_reuses_explicit_windows_camera_roles_without_usb_mapping(self):
@@ -850,14 +850,14 @@ class LauncherUsabilityTests(unittest.TestCase):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._browser_only = True
         app._backend_lifecycle = launcher_module.BackendLifecycle()
-        app._supervisor_camera_scan_status = "idle"
-        app._supervisor_camera_candidates = []
-        app._supervisor_pending_camera_start = None
-        app._supervisor_camera_assignment_workflow = "idle"
-        app._supervisor_camera_assignment_launch_id = None
-        app._supervisor_camera_scan_generation = 0
-        app._supervisor_camera_scan_completed_generation = None
-        app._supervisor_camera_scan_completed_at = None
+        app._camera_assignments().scan_status = "idle"
+        app._camera_assignments().candidates = []
+        app._camera_assignments().pending_start = None
+        app._camera_assignments().workflow = "idle"
+        app._camera_assignments().launch_id = None
+        app._camera_assignments().generation = 0
+        app._camera_assignments().completed_generation = None
+        app._camera_assignments().completed_at = None
         app._camera_server_running = Mock(return_value=False)
         app.enable_dataset_var = Mock()
         app.enable_dataset_var.get.return_value = False
@@ -919,14 +919,14 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_saving_browser_roles_consumes_paused_start_and_resumes_once(self):
         app = self._browser_camera_command_app()
-        app._supervisor_camera_scan_status = "succeeded"
+        app._camera_assignments().scan_status = "succeeded"
         launch_id = "a" * 32
-        app._supervisor_pending_camera_start = {
+        app._camera_assignments().pending_start = {
             "recording_decision": {}, "launch_id": launch_id, "scan_generation": 3
         }
-        app._supervisor_camera_scan_completed_generation = 3
-        app._supervisor_camera_scan_completed_at = launcher_module.time.monotonic()
-        app._supervisor_camera_candidates = [
+        app._camera_assignments().completed_generation = 3
+        app._camera_assignments().completed_at = launcher_module.time.monotonic()
+        app._camera_assignments().candidates = [
             {
                 "key": "windows-index:2",
                 "windows_index": 2,
@@ -961,7 +961,7 @@ class LauncherUsabilityTests(unittest.TestCase):
     def test_resuming_browser_camera_start_publishes_terminal_assignment_first(self):
         app = self._browser_camera_command_app()
         launch_id = "a" * 32
-        app._supervisor_pending_camera_start = {
+        app._camera_assignments().pending_start = {
             "recording_decision": {}, "launch_id": launch_id
         }
         events = []
@@ -975,9 +975,9 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         self.assertTrue(resumed)
         self.assertEqual(events, ["published", "launched"])
-        self.assertIsNone(app._supervisor_pending_camera_start)
-        self.assertIsNone(app._supervisor_camera_assignment_launch_id)
-        self.assertEqual(app._supervisor_camera_assignment_workflow, "idle")
+        self.assertIsNone(app._camera_assignments().pending_start)
+        self.assertIsNone(app._camera_assignments().launch_id)
+        self.assertEqual(app._camera_assignments().workflow, "idle")
 
     def test_invalidated_recording_resume_releases_start_lifecycle(self):
         app = self._browser_camera_command_app()
@@ -985,7 +985,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.enable_dataset_var.get.return_value = True
         app._backend_lifecycle.begin()
         app._startup_in_progress = True
-        app._supervisor_pending_camera_start = {
+        app._camera_assignments().pending_start = {
             "recording_decision": {"recording_mode": "resume"},
             "launch_id": launch_id,
         }
@@ -1002,7 +1002,7 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_browser_stop_cancels_paused_camera_start_without_server_process(self):
         app = self._browser_camera_command_app()
-        app._supervisor_pending_camera_start = {
+        app._camera_assignments().pending_start = {
             "recording_decision": {}, "launch_id": "a" * 32
         }
 
@@ -1055,11 +1055,11 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_browser_role_continue_rejects_a_stale_launch_id(self):
         app = self._browser_camera_command_app()
-        app._supervisor_camera_scan_status = "succeeded"
-        app._supervisor_pending_camera_start = {
+        app._camera_assignments().scan_status = "succeeded"
+        app._camera_assignments().pending_start = {
             "recording_decision": {}, "launch_id": "a" * 32
         }
-        app._supervisor_camera_candidates = [
+        app._camera_assignments().candidates = [
             {"key": "windows-index:2", "windows_index": 2, "role": "disabled"}
         ]
         app._save_camera_roles = Mock()
@@ -1088,7 +1088,7 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_camera_roles_rejects_an_orphan_launch_id_exactly_once(self):
         app = self._browser_camera_command_app()
-        app._supervisor_camera_scan_status = "succeeded"
+        app._camera_assignments().scan_status = "succeeded"
 
         app._execute_supervisor_command(
             {
@@ -1114,7 +1114,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         for index, (command_type, payload) in enumerate(commands):
             with self.subTest(command_type=command_type):
                 app = self._browser_camera_command_app()
-                app._supervisor_pending_camera_start = {"launch_id": "a" * 32}
+                app._camera_assignments().pending_start = {"launch_id": "a" * 32}
                 app._execute_supervisor_command(
                     {"command_id": f"blocked-{index}", "type": command_type, "payload": payload}
                 )
@@ -1133,9 +1133,9 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         self.assertFalse(app._queue_browser_camera_start_for_assignment({}))
 
-        self.assertIsNotNone(app._supervisor_pending_camera_start)
-        self.assertIsNotNone(app._supervisor_camera_assignment_launch_id)
-        self.assertEqual(app._supervisor_camera_assignment_workflow, "failed")
+        self.assertIsNotNone(app._camera_assignments().pending_start)
+        self.assertIsNotNone(app._camera_assignments().launch_id)
+        self.assertEqual(app._camera_assignments().workflow, "failed")
 
         app._execute_supervisor_command(
             {"command_id": "rescan-fail", "type": "camera.scan", "payload": {}}
@@ -1192,17 +1192,17 @@ class LauncherUsabilityTests(unittest.TestCase):
     def test_assignment_continue_rejects_expired_scan_without_launching(self):
         app = self._browser_camera_command_app()
         launch_id = "a" * 32
-        app._supervisor_camera_scan_status = "succeeded"
-        app._supervisor_pending_camera_start = {
+        app._camera_assignments().scan_status = "succeeded"
+        app._camera_assignments().pending_start = {
             "recording_decision": {}, "launch_id": launch_id, "scan_generation": 4
         }
-        app._supervisor_camera_scan_completed_generation = 4
-        app._supervisor_camera_scan_completed_at = (
+        app._camera_assignments().completed_generation = 4
+        app._camera_assignments().completed_at = (
             launcher_module.time.monotonic()
             - launcher_module.CAMERA_ASSIGNMENT_TTL_SECONDS
             - 1
         )
-        app._supervisor_camera_candidates = [
+        app._camera_assignments().candidates = [
             {"key": "windows-index:2", "windows_index": 2, "role": "disabled"}
         ]
         app._save_camera_roles = Mock()
@@ -1220,7 +1220,7 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app._save_camera_roles.assert_not_called()
         app.launch_server.assert_not_called()
-        self.assertEqual(app._supervisor_camera_assignment_workflow, "awaiting_roles")
+        self.assertEqual(app._camera_assignments().workflow, "awaiting_roles")
         app._supervisor_commands.complete.assert_called_once()
         app._publish_supervisor_observation.assert_called_once()
         self.assertEqual(

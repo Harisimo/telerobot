@@ -580,15 +580,15 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         }
         app._save_camera_roles = Mock()
         app._start_supervisor_windows_camera_scan = Mock()
-        app._supervisor_camera_candidates = [candidate]
-        app._supervisor_camera_scan_status = "idle"
+        app._camera_assignments().candidates = [candidate]
+        app._camera_assignments().scan_status = "idle"
 
         app._execute_supervisor_command(self._command("camera.scan"))
 
-        self.assertEqual(app._supervisor_camera_scan_status, "running")
+        self.assertEqual(app._camera_assignments().scan_status, "running")
         app._start_supervisor_windows_camera_scan.assert_called_once_with()
-        app._supervisor_camera_candidates = [candidate]
-        app._supervisor_camera_scan_status = "succeeded"
+        app._camera_assignments().candidates = [candidate]
+        app._camera_assignments().scan_status = "succeeded"
 
         roles = {
             **self._command("camera.roles"),
@@ -610,7 +610,7 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     def test_web_camera_scan_rejects_an_overlapping_scan(self):
         app = self._app()
         app._camera_server_running = Mock(return_value=False)
-        app._supervisor_camera_scan_status = "running"
+        app._camera_assignments().scan_status = "running"
         app._start_supervisor_windows_camera_scan = Mock()
 
         app._execute_supervisor_command(self._command("camera.scan"))

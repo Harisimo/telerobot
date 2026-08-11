@@ -351,8 +351,8 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
     def test_bridge_handoff_skips_settle_after_an_old_preview_release(self):
         app, _calls = self._launcher()
-        app._supervisor_camera_preview_process = None
-        app._supervisor_camera_preview_released_at = 10.0
+        app._camera_assignments().preview_process = None
+        app._camera_assignments().preview_released_at = 10.0
 
         with patch.object(launcher_module.time, "monotonic", return_value=20.0), patch.object(
             launcher_module.time, "sleep"
@@ -494,9 +494,9 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
     def test_stale_browser_camera_scan_worker_cannot_publish_over_newer_scan(self):
         app, _calls = self._launcher()
-        app._supervisor_camera_preview_process = None
-        app._supervisor_camera_candidates = [{"key": "newer-scan"}]
-        app._supervisor_camera_scan_status = "running"
+        app._camera_assignments().preview_process = None
+        app._camera_assignments().candidates = [{"key": "newer-scan"}]
+        app._camera_assignments().scan_status = "running"
         app._supervisor_events = queue.Queue()
         app._selected_camera_profile = Mock(return_value=(640, 480, 30))
         app.after = lambda _delay, callback: callback()
@@ -514,18 +514,18 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             launcher_module.threading, "Thread", CapturedThread
         ):
             app._start_supervisor_windows_camera_scan()
-            self.assertIs(app._supervisor_camera_preview_process, stale_process)
+            self.assertIs(app._camera_assignments().preview_process, stale_process)
 
             # Simulate a newer scan replacing this process before its event is
             # applied by the supervisor owner.
             newer_process = object()
-            app._supervisor_camera_preview_process = newer_process
+            app._camera_assignments().preview_process = newer_process
             CapturedThread.instances[0].target(*CapturedThread.instances[0].args)
             app._drain_supervisor_events()
 
-        self.assertIs(app._supervisor_camera_preview_process, newer_process)
-        self.assertEqual(app._supervisor_camera_candidates, [{"key": "newer-scan"}])
-        self.assertEqual(app._supervisor_camera_scan_status, "running")
+        self.assertIs(app._camera_assignments().preview_process, newer_process)
+        self.assertEqual(app._camera_assignments().candidates, [{"key": "newer-scan"}])
+        self.assertEqual(app._camera_assignments().scan_status, "running")
 
     def test_output_collection_drains_both_streams(self):
         app, _calls = self._launcher()

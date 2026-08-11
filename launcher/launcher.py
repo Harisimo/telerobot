@@ -3345,7 +3345,7 @@ class TelerobotLauncher(ctk.CTk):
 
         # Current project folder install
         try:
-            project_wsl = self.wsl_project_path()
+            project_wsl = to_wsl_path(ROOT_DIR)
         except Exception:
             project_wsl = (
                 str(ROOT_DIR)
@@ -3462,7 +3462,7 @@ class TelerobotLauncher(ctk.CTk):
     def repair_current_folder_install(self):
         """Re-link the WSL venv editable install to this project folder."""
         try:
-            project_wsl = self.wsl_project_path()
+            project_wsl = to_wsl_path(ROOT_DIR)
         except Exception:
             project_wsl = (
                 str(ROOT_DIR)
@@ -3493,7 +3493,7 @@ class TelerobotLauncher(ctk.CTk):
     def generate_ssl_certificates(self):
         """Generate local SSL files for HTTPS/WSS if they are missing."""
         try:
-            project_wsl = self.wsl_project_path()
+            project_wsl = to_wsl_path(ROOT_DIR)
         except Exception:
             project_wsl = (
                 str(ROOT_DIR)
@@ -5459,10 +5459,6 @@ class TelerobotLauncher(ctk.CTk):
             venv_python=f"{WSL_VENV_PATH}/bin/python",
         )
 
-    @staticmethod
-    def _parse_dataset_pose_output(output):
-        return parse_dataset_pose_output(output)
-
     def _confirm_dataset_pose_notice(self, source):
         """Show each session's automatic/manual movement notice only as needed."""
         inference_seen = getattr(
@@ -5559,7 +5555,7 @@ class TelerobotLauncher(ctk.CTk):
             )
             self._register_ai_process("dataset pose helper", proc)
             output, _stderr = self._collect_ai_process_output(proc, 20)
-            result = self._parse_dataset_pose_output(output)
+            result = parse_dataset_pose_output(output)
             preview = result.get("preview")
             if proc.returncode != 0 or not result.get("passed") or not isinstance(
                 preview, dict
@@ -5731,7 +5727,7 @@ class TelerobotLauncher(ctk.CTk):
             proc.stdin.write(request)
             proc.stdin.close()
             output, _stderr = self._collect_ai_process_output(proc, 30)
-            result = self._parse_dataset_pose_output(output)
+            result = parse_dataset_pose_output(output)
             if not result.get("passed"):
                 raise RuntimeError(result.get("error", "Movement result is unknown"))
             after = result.get("after_state")
@@ -6789,16 +6785,12 @@ class TelerobotLauncher(ctk.CTk):
             return resolved
         return None
 
-    def _load_training_run_links(self):
-        return load_training_run_links(TRAINING_RUN_LINKS_PATH)
-
-    def _trained_runs_for_dataset(self, dataset_path):
-        """Return registered checkpoints associated with one local dataset."""
-        return training_runs_for_dataset(self._load_training_run_links(), dataset_path)
-
     def _refresh_trained_run_choices(self):
         menu = getattr(self, "trained_run_menu", None)
-        runs = self._trained_runs_for_dataset(self.dataset_path_var.get().strip())
+        runs = training_runs_for_dataset(
+            load_training_run_links(TRAINING_RUN_LINKS_PATH),
+            self.dataset_path_var.get().strip(),
+        )
         choices = {}
         for label, checkpoint, _step in runs:
             unique_label = label
@@ -6857,7 +6849,7 @@ class TelerobotLauncher(ctk.CTk):
         if not key or not dataset_path:
             return
         with self._ai_process_lock:
-            links = self._load_training_run_links()
+            links = load_training_run_links(TRAINING_RUN_LINKS_PATH)
             links[key] = {
                 "dataset_path": str(dataset_path),
                 **metadata,
@@ -6874,7 +6866,7 @@ class TelerobotLauncher(ctk.CTk):
         if not hasattr(self, "dataset_path_var"):
             return False
         key = normalize_checkpoint_path(checkpoint_path)
-        links = self._load_training_run_links()
+        links = load_training_run_links(TRAINING_RUN_LINKS_PATH)
         linked = links.get(key, {})
         if not linked and key.endswith("/last"):
             try:
@@ -7470,20 +7462,6 @@ class TelerobotLauncher(ctk.CTk):
         except Exception as e:
             self.log_to_terminal(f"⚠️ Warning keeping WSL alive: {e}\n")
 
-    def attach_usbipd_device_to_wsl(self, busid, label, attempts=3):
-        """Detach then attach one usbipd device to WSL with retries."""
-        return attach_usbipd_device_to_wsl(self, busid, label, attempts=attempts)
-
-    def release_camera_buses_to_windows(self, buses, settle_s=2.0):
-        """Release selected cameras from WSL before Windows Bridge capture."""
-        return release_usbipd_devices_to_windows(
-            self, buses, label="Camera", settle_s=settle_s
-        )
-
-    def find_wsl_serial_port(self, attempts=12, delay_s=1.0):
-        """Find the first WSL serial port for the robot arm."""
-        return find_wsl_serial_port(self, attempts=attempts, delay_s=delay_s)
-
     def get_enabled_camera_buses(self, usbipd_out):
         """Return camera BUSIDs that should be attached to WSL.
 
@@ -7740,7 +7718,8 @@ class TelerobotLauncher(ctk.CTk):
 
             self.ensure_arm_bus_shared(arm_busid)
 
-            arm_attached_ok, attach_text = self.attach_usbipd_device_to_wsl(
+            arm_attached_ok, attach_text = attach_usbipd_device_to_wsl(
+                self,
                 arm_busid,
                 "Arm",
                 attempts=3,
@@ -7759,7 +7738,7 @@ class TelerobotLauncher(ctk.CTk):
 
             self.log_to_terminal(f"✨ Successfully attached Arm BUSID {arm_busid}!\n")
 
-            port_match = self.find_wsl_serial_port()
+            port_match = find_wsl_serial_port(self, attempts=12, delay_s=1.0)
             if not port_match:
                 self.log_to_terminal(
                     "⚠️ Arm attached, but no ttyACM/ttyUSB serial port appeared.\n"
@@ -8136,7 +8115,9 @@ class TelerobotLauncher(ctk.CTk):
                 self.log_to_terminal(
                     ">> Preparing selected cameras for Windows-native capture...\n"
                 )
-                self.release_camera_buses_to_windows(camera_buses)
+                release_usbipd_devices_to_windows(
+                    self, camera_buses, label="Camera", settle_s=2.0
+                )
 
             if getattr(self, "camera_roles_prompted_before_attach", False):
                 pending_roles = getattr(self, "pending_camera_roles", []) or []
@@ -8267,7 +8248,8 @@ class TelerobotLauncher(ctk.CTk):
             self.ensure_camera_buses_shared(camera_buses)
 
             for bus in camera_buses:
-                attached_ok, attach_text = self.attach_usbipd_device_to_wsl(
+                attached_ok, attach_text = attach_usbipd_device_to_wsl(
+                    self,
                     bus,
                     "Camera",
                     attempts=3,
@@ -8333,10 +8315,6 @@ class TelerobotLauncher(ctk.CTk):
 
         return True
 
-    def wsl_project_path(self):
-        """Return ROOT_DIR as a WSL /mnt/... path."""
-        return to_wsl_path(ROOT_DIR)
-
     def calibration_missing(self):
         """Return True when no usable LeRobot calibration JSON file exists."""
         if self._setting("dummy_mode"):
@@ -8372,7 +8350,7 @@ class TelerobotLauncher(ctk.CTk):
         """Open an interactive terminal so LeRobot calibration input() can work."""
         RUNTIME_DIR.mkdir(exist_ok=True)
 
-        wsl_path = self.wsl_project_path()
+        wsl_path = to_wsl_path(ROOT_DIR)
         bat_path = RUNTIME_DIR / "run_first_time_calibration.bat"
 
         bat_lines = [

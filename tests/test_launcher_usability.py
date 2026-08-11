@@ -614,7 +614,6 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.after.assert_called_once()
 
     def test_trained_run_list_is_filtered_by_dataset(self):
-        app = object.__new__(launcher_module.TelerobotLauncher)
         with tempfile.TemporaryDirectory() as parent:
             registry = Path(parent) / "training_run_links.json"
             registry.write_text(
@@ -634,8 +633,10 @@ class LauncherUsabilityTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with patch.object(launcher_module, "TRAINING_RUN_LINKS_PATH", registry):
-                runs = app._trained_runs_for_dataset("C:\\datasets\\a")
+            runs = launcher_module.training_runs_for_dataset(
+                launcher_module.load_training_run_links(registry),
+                "C:\\datasets\\a",
+            )
 
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0][1], "/train/run_a/checkpoints/005000")
@@ -1428,7 +1429,6 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_certificate_generation_covers_current_lan_ip(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app.wsl_project_path = Mock(return_value="/mnt/c/project")
         app._local_lan_ip = Mock(return_value="192.168.8.112")
         app.log_to_terminal = Mock()
         app.refresh_health_status = Mock()
@@ -1436,8 +1436,12 @@ class LauncherUsabilityTests(unittest.TestCase):
             return_value=Mock(returncode=0, stdout="SSL_GENERATED", stderr="")
         )
 
-        app.generate_ssl_certificates()
+        with patch.object(
+            launcher_module, "to_wsl_path", return_value="/mnt/c/project"
+        ) as to_wsl:
+            app.generate_ssl_certificates()
 
+        to_wsl.assert_called_once_with(launcher_module.ROOT_DIR)
         command = app.run_hidden_command.call_args.args[0][4]
         self.assertIn("-checkip '192.168.8.112'", command)
         self.assertIn(

@@ -210,7 +210,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             {"busid": "3-4", "role": "disabled"},
             {"busid": "5-6", "role": "right_wrist"},
         ]
-        app.release_camera_buses_to_windows = Mock(return_value=True)
         app.start_camera_bridges = Mock(
             return_value={
                 "overhead": "http://127.0.0.1:8766/video.mjpg?token=one",
@@ -218,10 +217,17 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             }
         )
 
-        ready = app.setup_physical_cameras("unused usbipd output")
+        with patch.object(
+            launcher_module,
+            "release_usbipd_devices_to_windows",
+            return_value=True,
+        ) as release:
+            ready = app.setup_physical_cameras("unused usbipd output")
 
         self.assertTrue(ready)
-        app.release_camera_buses_to_windows.assert_called_once_with(["1-2", "5-6"])
+        release.assert_called_once_with(
+            app, ["1-2", "5-6"], label="Camera", settle_s=2.0
+        )
         app.start_camera_bridges.assert_called_once_with(
             [("overhead", 0), ("right_wrist", 2)]
         )
@@ -238,7 +244,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             {"role": "overhead", "windows_index": 4},
             {"role": "right_wrist", "windows_index": 1},
         ]
-        app.release_camera_buses_to_windows = Mock()
         app.start_camera_bridges = Mock(
             return_value={
                 "overhead": "http://127.0.0.1:8766/video.mjpg?token=one",
@@ -246,10 +251,13 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             }
         )
 
-        ready = app.setup_physical_cameras("unrelated usbipd output")
+        with patch.object(
+            launcher_module, "release_usbipd_devices_to_windows"
+        ) as release:
+            ready = app.setup_physical_cameras("unrelated usbipd output")
 
         self.assertTrue(ready)
-        app.release_camera_buses_to_windows.assert_not_called()
+        release.assert_not_called()
         app.start_camera_bridges.assert_called_once_with(
             [("overhead", 4), ("right_wrist", 1)]
         )
@@ -265,7 +273,6 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             {"busid": "1-2", "role": "overhead"},
             {"busid": "5-6", "role": "right_wrist"},
         ]
-        app.release_camera_buses_to_windows = Mock(return_value=True)
         app.start_camera_bridges = Mock(
             return_value={
                 "overhead": "http://127.0.0.1:8766/video.mjpg?token=one",
@@ -273,7 +280,12 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         )
         app.abort_launch = Mock()
 
-        ready = app.setup_physical_cameras("unused usbipd output")
+        with patch.object(
+            launcher_module,
+            "release_usbipd_devices_to_windows",
+            return_value=True,
+        ):
+            ready = app.setup_physical_cameras("unused usbipd output")
 
         self.assertTrue(ready)
         self.assertNotIn("bridge", calls)

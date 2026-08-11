@@ -7231,7 +7231,6 @@ class TelerobotLauncher(ctk.CTk):
                     "height": selected_height,
                     "fps": selected_camera_fps,
                     "fourcc": "MJPG",
-                    "warmup_s": 15,
                     "backend": "V4L2",
                 }
             )
@@ -8206,7 +8205,6 @@ class TelerobotLauncher(ctk.CTk):
                         "height": bridge_height,
                         "fps": bridge_fps,
                         "fourcc": "MJPG",
-                        "warmup_s": 2,
                         "backend": "ANY",
                         "usb_name": "Windows Native Camera Service",
                     }

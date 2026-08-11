@@ -257,7 +257,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         reader._reader = None
         reader.lock = threading.Lock()
         reader.latest_frame = np.zeros((2, 2, 3), dtype=np.uint8)
-        reader.frame_count = 11
+        reader.frame_id = 11
 
         duplicate, duplicate_id = reader.read_latest_after(11)
         fresh, fresh_id = reader.read_latest_after(10)

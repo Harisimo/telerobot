@@ -706,7 +706,6 @@ class LatestUrlCameraReader:
         self.lock = threading.Lock()
         self.latest_frame = None
         self.running = False
-        self.frame_count = 0
         self.frame_id = 0
         self._recording_frames = deque()
         self._last_recording_frame = None
@@ -770,9 +769,6 @@ class LatestUrlCameraReader:
         if not _enqueue_distinct_recording_frame(self, frame):
             return
         with self.lock:
-            # ``frame_count`` remains for compatibility with older callers;
-            # both ids now refer to a distinct visual image, not a delivery.
-            self.frame_count = self.frame_id
             self._fps_window_count += 1
 
             elapsed = now - self._fps_window_start
@@ -1011,7 +1007,7 @@ class LatestUrlCameraReader:
         if getattr(self, "_reader", None) is not None:
             return self._reader.read_latest_after(previous_frame_id)
         with self.lock:
-            frame_id = getattr(self, "frame_id", self.frame_count)
+            frame_id = self.frame_id
             if self.latest_frame is None or frame_id == previous_frame_id:
                 return None, frame_id
             return self.latest_frame.copy(), frame_id
@@ -1040,7 +1036,7 @@ class LatestUrlCameraReader:
         if getattr(self, "_reader", None) is not None:
             return self._reader.get_frame_id()
         with self.lock:
-            return getattr(self, "frame_id", self.frame_count)
+            return self.frame_id
 
     def release(self):
         self.running = False

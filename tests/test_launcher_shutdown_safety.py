@@ -579,6 +579,17 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertNotIn(token, app.detected_cameras[0]["index"])
         self.assertIn("token=REDACTED", persisted)
 
+    def test_shutdown_request_is_handed_off_once_to_cleanup(self):
+        app, _calls = self._launcher()
+        app._begin_shutdown = Mock()
+
+        shutdown_request = app._request_shutdown(close_after=True)
+
+        self.assertIsNotNone(shutdown_request)
+        app._begin_shutdown.assert_called_once_with(shutdown_request)
+        self.assertIsNone(app._request_shutdown())
+        app._begin_shutdown.assert_called_once_with(shutdown_request)
+
     def test_failure_in_each_immediate_stage_does_not_skip_later_cleanup(self):
         for failing_stage in ("secret", "keepalive", "kill", "bridge"):
             with self.subTest(failing_stage=failing_stage):

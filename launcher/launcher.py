@@ -9272,9 +9272,14 @@ class TelerobotLauncher(ctk.CTk):
                 close_after=close_after
             )
             if shutdown_request is None:
-                return
-            process = shutdown_request.process
-            shutdown_generation = shutdown_request.generation
+                return None
+        self._begin_shutdown(shutdown_request)
+        return shutdown_request
+
+    def _begin_shutdown(self, shutdown_request):
+        """Run cleanup for one lifecycle-owned shutdown request."""
+        process = shutdown_request.process
+        shutdown_generation = shutdown_request.generation
         self._startup_in_progress = False
         stop_event = getattr(self, "_startup_stop_event", None)
         if stop_event is not None:

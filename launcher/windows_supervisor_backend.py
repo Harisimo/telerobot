@@ -42,19 +42,31 @@ class WindowsSupervisorBackend:
         ],
         stop_server: Callable[[ShutdownRequest], None],
         settings: LauncherSettings | None = None,
+        settings_provider: Callable[[], LauncherSettings] | None = None,
         lifecycle: BackendLifecycle | None = None,
         busy_reason: Callable[[], str | None] | None = None,
+        startup_cancel_event: threading.Event | None = None,
     ):
         if not callable(launch_server) or not callable(stop_server):
             raise TypeError("launch_server and stop_server must be callable")
         if busy_reason is not None and not callable(busy_reason):
             raise TypeError("busy_reason must be callable")
+        if settings_provider is not None and not callable(settings_provider):
+            raise TypeError("settings_provider must be callable")
+        if settings is not None and not isinstance(settings, LauncherSettings):
+            raise TypeError("settings must be a LauncherSettings value")
+        if startup_cancel_event is not None and not all(
+            callable(getattr(startup_cancel_event, name, None))
+            for name in ("set", "clear", "is_set")
+        ):
+            raise TypeError("startup_cancel_event must provide Event methods")
         self._launch_server = launch_server
         self._stop_server = stop_server
         self._settings = settings or LauncherSettings()
+        self._settings_provider = settings_provider
         self.lifecycle = lifecycle or BackendLifecycle()
         self._busy_reason = busy_reason or (lambda: None)
-        self.startup_cancel_event = threading.Event()
+        self.startup_cancel_event = startup_cancel_event or threading.Event()
         self._lock = threading.RLock()
         self._start_admitted = False
         self._cancelled_start_stop_pending = False
@@ -63,11 +75,13 @@ class WindowsSupervisorBackend:
     def settings(self) -> LauncherSettings:
         """Return the immutable desired settings used by the next start."""
         with self._lock:
-            return self._settings
+            return self._current_settings()
 
     def update_settings(self, **changes: Any) -> LauncherSettings:
         """Replace desired settings without mutating an in-flight snapshot."""
         with self._lock:
+            if self._settings_provider is not None:
+                raise RuntimeError("settings_provider owns the desired settings")
             self._settings = self._settings.updated(**changes)
             return self._settings
 
@@ -164,7 +178,12 @@ class WindowsSupervisorBackend:
                     if reason == "launcher_busy":
                         result["message"] = str(self._busy_reason())
                     return result
-            settings = self._settings
+            try:
+                settings = self._current_settings()
+            except Exception as exc:
+                self._start_admitted = False
+                self._abort_start_if_still_owned("settings_unavailable")
+                return {"status": "failed", "reason_code": type(exc).__name__}
             self._start_admitted = False
             cancelled = self.startup_cancel_event.is_set()
         if cancelled:
@@ -175,13 +194,13 @@ class WindowsSupervisorBackend:
                 self._launch_server(settings, self.startup_cancel_event, payload)
             )
         except Exception as exc:
-            self.lifecycle.abort(error_code="backend_start_failed")
+            self._abort_start_if_still_owned("backend_start_failed")
             return {"status": "failed", "reason_code": type(exc).__name__}
         if self.startup_cancel_event.is_set():
-            self.lifecycle.abort(error_code="start_cancelled")
+            self._abort_start_if_still_owned("start_cancelled")
             return {"status": "cancelled", "reason_code": "start_cancelled"}
         if not accepted:
-            self.lifecycle.abort(error_code="backend_start_rejected")
+            self._abort_start_if_still_owned("backend_start_rejected")
             return {"status": "failed", "reason_code": "backend_start_rejected"}
         return {"status": "succeeded"}
 
@@ -195,7 +214,9 @@ class WindowsSupervisorBackend:
             snapshot = self.lifecycle.snapshot()
             if snapshot["status"] == "stopping":
                 return {"status": "succeeded"}
-            if snapshot["status"] != "running":
+            if snapshot["status"] not in {"running", "starting"}:
+                return {"status": "rejected", "reason_code": "server_not_running"}
+            if snapshot["status"] == "starting" and not snapshot["process_attached"]:
                 return {"status": "rejected", "reason_code": "server_not_running"}
             request = self.lifecycle.request_shutdown()
         try:
@@ -206,3 +227,24 @@ class WindowsSupervisorBackend:
             )
             return {"status": "failed", "reason_code": type(exc).__name__}
         return {"status": "succeeded"}
+
+    def _current_settings(self) -> LauncherSettings:
+        settings = (
+            self._settings_provider()
+            if self._settings_provider is not None
+            else self._settings
+        )
+        if not isinstance(settings, LauncherSettings):
+            raise TypeError("settings_provider must return LauncherSettings")
+        return settings
+
+    def _abort_start_if_still_owned(self, error_code: str) -> None:
+        """Abort only a transition this adapter still owns.
+
+        A launch callback may already have recorded a more specific lifecycle
+        failure.  Do not replace that authoritative reason with a generic
+        adapter error after the callback returns or raises.
+        """
+        snapshot = self.lifecycle.snapshot()
+        if snapshot["status"] == "starting" and not snapshot["process_attached"]:
+            self.lifecycle.abort(error_code=error_code)

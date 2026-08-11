@@ -1,4 +1,5 @@
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -7,6 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
+from launcher_settings import LauncherSettings  # noqa: E402
 
 
 class WindowsSupervisorBackendTests(unittest.TestCase):
@@ -74,6 +76,44 @@ class WindowsSupervisorBackendTests(unittest.TestCase):
         self.assertEqual(stop_calls, [])
         self.assertEqual(backend.lifecycle.snapshot()["status"], "starting")
 
+    def test_shared_cancel_event_and_fresh_settings_provider_are_used(self):
+        shared_cancel_event = threading.Event()
+        desired = {"settings": LauncherSettings(dataset_name="first")}
+        observed = []
+        backend = WindowsSupervisorBackend(
+            launch_server=lambda settings, event, _payload: (
+                observed.append((settings.dataset_name, event)) or True
+            ),
+            stop_server=lambda _request: None,
+            settings_provider=lambda: desired["settings"],
+            startup_cancel_event=shared_cancel_event,
+        )
+
+        self.assertIsNone(backend.accept_start_request())
+        desired["settings"] = LauncherSettings(dataset_name="fresh")
+        self.assertEqual(
+            backend.execute_command(self._command("server.start")),
+            {"status": "succeeded"},
+        )
+        self.assertEqual(observed[0][0], "fresh")
+        self.assertIs(observed[0][1], shared_cancel_event)
+
+    def test_stop_handles_starting_process_before_ready(self):
+        stop_requests = []
+        backend = WindowsSupervisorBackend(
+            launch_server=lambda *_args: True,
+            stop_server=stop_requests.append,
+        )
+        process = object()
+        backend.lifecycle.begin()
+        backend.lifecycle.attach_process(process, "session")
+
+        result = backend.execute_command(self._command("server.stop"))
+
+        self.assertEqual(result, {"status": "succeeded"})
+        self.assertIs(stop_requests[0].process, process)
+        self.assertEqual(backend.lifecycle.snapshot()["status"], "stopping")
+
     def test_callback_exceptions_fail_closed_and_restore_lifecycle(self):
         backend = WindowsSupervisorBackend(
             launch_server=lambda *_args: (_ for _ in ()).throw(RuntimeError("launch")),
@@ -86,6 +126,22 @@ class WindowsSupervisorBackendTests(unittest.TestCase):
         self.assertEqual(backend.lifecycle.snapshot()["status"], "idle")
         self.assertEqual(
             backend.lifecycle.snapshot()["last_error_code"], "backend_start_failed"
+        )
+
+        def fail_with_specific_lifecycle_reason(*_args):
+            backend.lifecycle.abort(error_code="camera_preflight_failed")
+            raise RuntimeError("launch")
+
+        backend = WindowsSupervisorBackend(
+            launch_server=fail_with_specific_lifecycle_reason,
+            stop_server=lambda _request: None,
+        )
+
+        start = backend.execute_command(self._command("server.start"))
+
+        self.assertEqual(start, {"status": "failed", "reason_code": "RuntimeError"})
+        self.assertEqual(
+            backend.lifecycle.snapshot()["last_error_code"], "camera_preflight_failed"
         )
 
         backend = WindowsSupervisorBackend(

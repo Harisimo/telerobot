@@ -1,0 +1,302 @@
+"""Tk-free Windows dashboard entrypoint for dummy/no-camera operation.
+
+This entrypoint is intentionally not the default yet.  It exercises the real
+HTTPS dashboard, owner loop, WSL backend process and orderly shutdown without
+importing the desktop launcher.  Camera-enabled operation remains on the
+established launcher until the browser camera coordinator is wired here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+from camera_candidates import build_windows_camera_candidates
+from headless_browser_app import HeadlessBrowserApplication
+from headless_browser_supervisor import HeadlessBrowserSupervisor
+from headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
+from instance_guard import acquire_launcher_instance
+from launcher_settings import LauncherSettings
+from launcher_settings_repository import LauncherSettingsRepository
+from supervisor_runtime import BackendLifecycle
+from usb import is_usbipd_busid, release_usbipd_devices_to_windows
+from windows_backend_process import WindowsBackendProcess
+from windows_camera_bridge_pipeline import (
+    format_windows_camera_health,
+    windows_camera_source_ready,
+)
+from windows_camera_runtime import WindowsCameraRuntime
+from windows_physical_runtime import WindowsPhysicalRuntime
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+RUNTIME_DIR = ROOT_DIR / "_runtime"
+CONFIG_PATH = ROOT_DIR / "config.yaml"
+RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
+ASSET_DIR = ROOT_DIR / "launcher" / "web_dashboard"
+
+
+def _local_lan_ip() -> str:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return str(probe.getsockname()[0])
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
+
+
+def _camera_profile(settings: LauncherSettings) -> tuple[int, int, int, int]:
+    width_text, height_text = settings.camera_resolution.split("x", 1)
+    return int(width_text), int(height_text), int(settings.camera_fps), 50
+
+
+def _wsl_venv_path() -> str:
+    configured = os.environ.get("TELEROBOT_WSL_VENV", "").strip()
+    if configured:
+        return configured
+    username = os.environ.get("USERNAME", "user").strip().lower() or "user"
+    return f"/home/{username}/telerobot-venv-0.6"
+
+
+def build_application(*, exit_event: threading.Event | None = None) -> HeadlessBrowserApplication:
+    """Compose the real no-camera Windows application without importing Tk."""
+    RUNTIME_DIR.mkdir(exist_ok=True)
+    lifecycle = BackendLifecycle()
+    exit_event = exit_event or threading.Event()
+    holder: dict[str, object] = {}
+
+    def log(line: str) -> None:
+        supervisor = holder.get("supervisor")
+        if supervisor is not None:
+            supervisor.host.log_buffer.append(str(line))
+        if sys.stdout is not None:
+            try:
+                sys.stdout.write(str(line))
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+    physical = WindowsPhysicalRuntime(
+        root_dir=ROOT_DIR,
+        runtime_dir=RUNTIME_DIR,
+        config_path=CONFIG_PATH,
+        runtime_settings_path=RUNTIME_SETTINGS_PATH,
+        wsl_venv_path=_wsl_venv_path(),
+        log=log,
+    )
+    camera_runtime = WindowsCameraRuntime(
+        role_store_path=RUNTIME_DIR / "windows_camera_roles.json"
+    )
+
+    def stop_cameras() -> object:
+        platform = holder.get("platform")
+        cameras = getattr(platform, "detected_cameras", [])
+        return camera_runtime.stop(cameras=cameras, config_path=CONFIG_PATH, log=log)
+
+    bridge_dependencies = BridgeLaunchDependencies(
+        bridge_script=ROOT_DIR / "launcher" / "camera_bridge_windows.py",
+        root_dir=ROOT_DIR,
+        profile=_camera_profile,
+        saved_vidpid_for_role=camera_runtime.saved_vidpid_for_role,
+        source_ready=windows_camera_source_ready,
+        format_health=format_windows_camera_health,
+        redact=camera_runtime.redact,
+        process_factory=subprocess.Popen,
+        urlopen=urllib.request.urlopen,
+        token_factory=secrets.token_urlsafe,
+        token_path_factory=lambda port: RUNTIME_DIR
+        / f"camera_bridge_token_{port}_{uuid.uuid4().hex}.txt",
+        wall_clock=time.time,
+        sleep=time.sleep,
+        executable=sys.executable,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        max_attempts=2,
+        retry_delay_seconds=0.75,
+    )
+
+    platform = HeadlessWindowsPlatform(
+        root_dir=ROOT_DIR,
+        runtime_dir=RUNTIME_DIR,
+        wsl_venv_path=_wsl_venv_path(),
+        lifecycle=lifecycle,
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        log=log,
+        abort=lambda message: log(f"{message}\n"),
+        physical_runtime=physical,
+        camera_runtime=camera_runtime,
+        bridge_dependencies=bridge_dependencies,
+        backend_owner_factory=WindowsBackendProcess,
+        backend_owner_kwargs={},
+        camera_buses=lambda usb, roles: camera_runtime.enabled_camera_buses(
+            usb,
+            roles_prompted=bool(roles),
+            pending_roles=roles,
+            build_candidates=build_windows_camera_candidates,
+            is_busid=is_usbipd_busid,
+        ),
+        require_camera_index=lambda item: int(item["windows_index"]),
+        release_cameras=lambda buses: release_usbipd_devices_to_windows(
+            physical, buses, label="Camera", settle_s=2.0
+        ),
+        stop_camera_bridges=stop_cameras,
+        validate_cameras=lambda cameras, settings: settings.no_cameras_mode
+        or bool(cameras),
+    )
+    holder["platform"] = platform
+
+    def launch(settings, cancel_event, payload, assignments) -> bool:
+        if not settings.no_cameras_mode:
+            log(
+                "Headless camera assignment is not enabled yet. Select No Cameras "
+                "Mode or use Run_UI.bat for camera operation.\n"
+            )
+            return False
+        return platform.launch_server(settings, cancel_event, payload, assignments)
+
+    supervisor = HeadlessBrowserSupervisor(
+        config_path=CONFIG_PATH,
+        launch_server=launch,
+        stop_server=platform.stop_server,
+        backend_process=platform.backend_process,
+        request_exit=exit_event,
+        log=None,
+    )
+    holder["supervisor"] = supervisor
+
+    cert_path = ROOT_DIR / "ssl_cert" / "server.crt"
+    key_path = ROOT_DIR / "ssl_cert" / "server.key"
+    if not cert_path.is_file() or not key_path.is_file():
+        raise FileNotFoundError(
+            "Dashboard certificate is missing. Run Setup_TeLeRobot.bat first."
+        )
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(str(cert_path), str(key_path))
+    public_url = f"https://{_local_lan_ip()}:8770"
+    app = HeadlessBrowserApplication(
+        supervisor,
+        host="0.0.0.0",
+        port=8770,
+        ssl_context=tls,
+        public_base_url=public_url,
+        asset_dir=ASSET_DIR,
+        authentication_required=False,
+        secure_cookie=False,
+    )
+    holder["application"] = app
+    return app
+
+
+def run_smoke_test() -> int:
+    """Exercise real HTTP, owner, Start and Stop paths without WSL or hardware."""
+    with tempfile.TemporaryDirectory() as directory:
+        config_path = Path(directory) / "config.yaml"
+        LauncherSettingsRepository(config_path).save(
+            LauncherSettings(
+                dummy_mode=True,
+                no_cameras_mode=True,
+                recording_enabled=False,
+            )
+        )
+        holder: dict[str, HeadlessBrowserSupervisor] = {}
+
+        def launch(_settings, _cancel, _payload, _assignments):
+            lifecycle = holder["supervisor"].backend.lifecycle
+            process = SimpleNamespace(poll=lambda: None, returncode=None)
+            identity = lifecycle.attach_process(process, "smoke")
+            lifecycle.mark_ready(identity)
+            return True
+
+        def stop(request):
+            holder["supervisor"].backend.lifecycle.finish_shutdown(
+                request.generation, exit_code=0
+            )
+
+        supervisor = HeadlessBrowserSupervisor(
+            config_path=config_path,
+            launch_server=launch,
+            stop_server=stop,
+        )
+        holder["supervisor"] = supervisor
+        app = HeadlessBrowserApplication(
+            supervisor,
+            host="127.0.0.1",
+            port=0,
+            authentication_required=False,
+            asset_dir=ASSET_DIR,
+        )
+        host, port = app.start()
+        base = f"http://{host}:{port}"
+        with urllib.request.urlopen(base + "/healthz", timeout=3) as response:
+            if json.loads(response.read())["status"] != "ok":
+                raise RuntimeError("health check failed")
+        start = app.dispatch_command(
+            "start", {"command_id": "smoke-start", "payload": {}}
+        )
+        if start.get("status") != "accepted":
+            raise RuntimeError(f"start rejected: {start}")
+        deadline = time.monotonic() + 3
+        while supervisor.backend.lifecycle.snapshot()["status"] != "running":
+            if time.monotonic() >= deadline:
+                raise TimeoutError("smoke start timed out")
+            time.sleep(0.02)
+        app.shutdown(timeout=3)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke-test", action="store_true")
+    args = parser.parse_args(argv)
+    if args.smoke_test:
+        return run_smoke_test()
+
+    guard = acquire_launcher_instance()
+    if guard is None:
+        return 2
+    exit_event = threading.Event()
+    app = None
+    try:
+        for signal_name in ("SIGINT", "SIGTERM"):
+            if hasattr(signal, signal_name):
+                signal.signal(getattr(signal, signal_name), lambda *_args: exit_event.set())
+        app = build_application(exit_event=exit_event)
+        app.start()
+        app.supervisor.host.log_buffer.append(
+            f"Remote dashboard: https://{_local_lan_ip()}:8770\n"
+        )
+        exit_event.wait()
+        app.shutdown(timeout=30)
+        return 0
+    except Exception as exc:
+        RUNTIME_DIR.mkdir(exist_ok=True)
+        (RUNTIME_DIR / "headless_launcher_error.log").write_text(
+            f"{type(exc).__name__}: {exc}\n", encoding="utf-8"
+        )
+        if app is not None and app.started:
+            try:
+                app.shutdown(timeout=10)
+            except Exception:
+                pass
+        return 1
+    finally:
+        guard.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

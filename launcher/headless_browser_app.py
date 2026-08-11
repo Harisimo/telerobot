@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import threading
+import time
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -134,6 +136,33 @@ class HeadlessBrowserApplication:
                 raise failure
             return True
 
+    def shutdown(self, timeout: float = 30.0) -> bool:
+        """Stop an active backend cleanly, then close API and owner resources."""
+        with self._lock:
+            if not self._started:
+                return False
+        lifecycle = self.supervisor.backend.lifecycle
+        if lifecycle.snapshot().get("status") != "idle":
+            response = self.dispatch_command(
+                "stop",
+                {"command_id": f"shutdown-{uuid.uuid4().hex}", "payload": {}},
+            )
+            if response.get("status") not in {"accepted", "succeeded"}:
+                raise RuntimeError(
+                    f"Backend shutdown was rejected: {response.get('reason_code', 'unknown')}"
+                )
+            snapshot = lifecycle.snapshot()
+            if snapshot.get("status") == "starting" and not snapshot.get(
+                "process_attached"
+            ):
+                lifecycle.abort(error_code="start_cancelled")
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while lifecycle.snapshot().get("status") != "idle":
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for backend shutdown")
+                time.sleep(0.05)
+        return self.stop()
+
     def snapshot(self) -> dict[str, Any]:
         return self.supervisor.host.snapshot()
 
@@ -153,4 +182,4 @@ class HeadlessBrowserApplication:
         return self
 
     def __exit__(self, _type, _value, _traceback):
-        self.stop()
+        self.shutdown()

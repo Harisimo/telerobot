@@ -144,6 +144,20 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
             self.assertTrue(app.supervisor.backend.lifecycle.abort())
             self.assertTrue(app.stop())
 
+    def test_shutdown_cancels_processless_start_before_closing_management(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self._app(directory)
+            app.start()
+            app.supervisor.backend.lifecycle.begin()
+
+            self.assertTrue(app.shutdown(timeout=1))
+
+            self.assertFalse(app.started)
+            self.assertEqual(app.api.stops, 1)
+            self.assertEqual(
+                app.supervisor.backend.lifecycle.snapshot()["status"], "idle"
+            )
+
     def test_snapshot_logs_and_commands_use_shared_supervisor(self):
         with tempfile.TemporaryDirectory() as directory:
             app = self._app(directory)

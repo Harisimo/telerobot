@@ -1,0 +1,52 @@
+import subprocess
+import sys
+import textwrap
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class HeadlessWindowsMainTests(unittest.TestCase):
+    def test_experimental_batch_targets_headless_entrypoint_only(self):
+        batch = (PROJECT_ROOT / "Run_Headless_UI_Experimental.bat").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("headless_windows_main.py", batch)
+        self.assertNotIn("launcher.py\" --browser-only", batch)
+
+    def test_entrypoint_imports_without_tk_or_desktop_launcher(self):
+        script = textwrap.dedent(
+            f"""
+            import importlib.abc, sys
+            class Block(importlib.abc.MetaPathFinder):
+                def find_spec(self, name, path=None, target=None):
+                    if name in {{'tkinter', 'customtkinter', 'launcher'}}:
+                        raise ImportError('blocked: ' + name)
+            sys.meta_path.insert(0, Block())
+            sys.path.insert(0, r'{PROJECT_ROOT / 'launcher'}')
+            import headless_windows_main
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_real_api_dummy_smoke_path(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "launcher" / "headless_windows_main.py"),
+                "--smoke-test",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

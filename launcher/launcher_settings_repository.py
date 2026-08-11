@@ -1,0 +1,104 @@
+"""Tk-free persistence for launcher settings stored in ``config.yaml``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+from config_writer import config_snapshot_from_settings, save_launcher_config
+from launcher_options import (
+    CAMERA_FPS_PRESETS,
+    CAMERA_RESOLUTION_PRESETS,
+    TELEOP_SETTING_OPTIONS,
+)
+from launcher_settings import LauncherSettings
+
+
+class LauncherSettingsRepository:
+    """Load and atomically save launcher settings through existing contracts."""
+
+    def __init__(self, config_path: Path):
+        self.config_path = Path(config_path)
+
+    def load(self) -> LauncherSettings:
+        defaults = LauncherSettings()
+        try:
+            document = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, yaml.YAMLError):
+            return defaults
+        if not isinstance(document, dict):
+            return defaults
+
+        teleop = document.get("teleop")
+        teleop = teleop if isinstance(teleop, dict) else {}
+        cameras = document.get("cameras")
+        cameras = cameras if isinstance(cameras, dict) else None
+        arms = document.get("arms")
+        arms = arms if isinstance(arms, dict) else {}
+        right_arm = arms.get("right")
+        right_arm = right_arm if isinstance(right_arm, dict) else {}
+        dataset = document.get("dataset")
+        dataset = dataset if isinstance(dataset, dict) else None
+
+        changes = {}
+        for field in (
+            "workspace_scale",
+            "gripper_trigger_mode",
+            "motion_smoothing",
+            "gripper_speed_mode",
+        ):
+            value = teleop.get(field)
+            if value in TELEOP_SETTING_OPTIONS[field]:
+                changes[field] = value
+
+        changes["dummy_mode"] = right_arm.get("port") == "dummy"
+        changes["no_cameras_mode"] = cameras == {}
+
+        if cameras:
+            first = next(
+                (camera for camera in cameras.values() if isinstance(camera, dict)),
+                None,
+            )
+            if first is not None:
+                resolution = f"{first.get('width')}x{first.get('height')}"
+                fps = str(first.get("fps"))
+                if resolution in CAMERA_RESOLUTION_PRESETS:
+                    changes["camera_resolution"] = resolution
+                if fps in CAMERA_FPS_PRESETS:
+                    changes["camera_fps"] = fps
+
+        changes["recording_enabled"] = dataset is not None
+        if dataset is not None:
+            repo_id = dataset.get("repo_id")
+            task = dataset.get("single_task")
+            push_to_hub = dataset.get("push_to_hub")
+            if isinstance(repo_id, str) and repo_id.strip():
+                changes["repository_id"] = repo_id.strip()
+                changes["dataset_name"] = repo_id.rsplit("/", 1)[-1]
+            if isinstance(task, str):
+                changes["task"] = task
+            if isinstance(push_to_hub, bool):
+                changes["push_to_hub"] = push_to_hub
+        return defaults.updated(**changes)
+
+    def save(
+        self,
+        settings: LauncherSettings,
+        *,
+        detected_port: str = "/dev/ttyACM0",
+        detected_cameras=(),
+    ) -> None:
+        snapshot = config_snapshot_from_settings(
+            settings, detected_port, detected_cameras
+        )
+        temporary = self.config_path.with_suffix(".tmp")
+        try:
+            save_launcher_config(snapshot, temporary)
+            temporary.replace(self.config_path)
+        except Exception:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise

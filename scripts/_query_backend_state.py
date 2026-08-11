@@ -3,34 +3,24 @@
 
 import asyncio
 import json
-import ssl
 
-
-def _ssl_context():
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
+from backend_client import exchange
 
 
 async def _query(protocol):
-    import websockets
-
-    kwargs = {"ping_timeout": 5, "open_timeout": 3}
-    if protocol == "wss":
-        kwargs["ssl"] = _ssl_context()
-    async with websockets.connect(
-        f"{protocol}://127.0.0.1:8080", **kwargs
-    ) as websocket:
-        await websocket.send(json.dumps({"type": "get_dataset_state"}))
-        response = json.loads(await asyncio.wait_for(websocket.recv(), timeout=3))
-        if response.get("type") != "dataset_state":
-            raise RuntimeError("Unexpected backend response")
-        if not isinstance(response.get("configured"), bool):
-            raise RuntimeError("Missing configured state")
-        if not isinstance(response.get("recording"), bool):
-            raise RuntimeError("Missing recording state")
-        return response
+    response = await exchange(
+        protocol,
+        {"type": "get_dataset_state"},
+        timeout=3,
+        open_timeout=3,
+    )
+    if response.get("type") != "dataset_state":
+        raise RuntimeError("Unexpected backend response")
+    if not isinstance(response.get("configured"), bool):
+        raise RuntimeError("Missing configured state")
+    if not isinstance(response.get("recording"), bool):
+        raise RuntimeError("Missing recording state")
+    return response
 
 
 async def _run():

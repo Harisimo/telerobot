@@ -1,10 +1,12 @@
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 
 MODULE_PATH = Path(__file__).parents[1] / "scripts" / "_request_server_reset.py"
+sys.path.insert(0, str(MODULE_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("reset_helper", MODULE_PATH)
 helper = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(helper)

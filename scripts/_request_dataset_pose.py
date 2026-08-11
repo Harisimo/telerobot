@@ -4,28 +4,13 @@
 import argparse
 import asyncio
 import json
-import ssl
 import sys
 
-
-def _ssl_context():
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
+from backend_client import exchange as _backend_exchange
 
 
 async def _exchange(protocol, request, timeout=20):
-    import websockets
-
-    kwargs = {"ping_timeout": 5}
-    if protocol == "wss":
-        kwargs["ssl"] = _ssl_context()
-    async with websockets.connect(
-        f"{protocol}://127.0.0.1:8080", **kwargs
-    ) as websocket:
-        await websocket.send(json.dumps(request, allow_nan=False))
-        return json.loads(await asyncio.wait_for(websocket.recv(), timeout=timeout))
+    return await _backend_exchange(protocol, request, timeout=timeout)
 
 
 async def _protocol():

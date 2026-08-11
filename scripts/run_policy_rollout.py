@@ -9,11 +9,13 @@ import hmac
 import json
 import math
 import signal
-import ssl
 import sys
 import time
 import uuid
 from pathlib import Path
+
+from backend_client import exchange as _backend_exchange
+from backend_client import local_ssl_context
 
 
 JOINT_ORDER = (
@@ -43,30 +45,14 @@ def _signed(secret, payload):
     return {**payload, "signature": _signature(secret, payload)}
 
 
-def _ssl_context():
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
-
-
 async def _select_protocol():
-    import websockets
-
     for protocol in ("wss", "ws"):
-        kwargs = {"ping_timeout": 5}
-        if protocol == "wss":
-            kwargs["ssl"] = _ssl_context()
         try:
-            async with websockets.connect(
-                f"{protocol}://127.0.0.1:8080", **kwargs
-            ) as websocket:
-                await websocket.send(json.dumps({"type": "get_dataset_state"}))
-                response = json.loads(
-                    await asyncio.wait_for(websocket.recv(), timeout=5)
-                )
-                if response.get("type") == "dataset_state":
-                    return protocol
+            response = await _backend_exchange(
+                protocol, {"type": "get_dataset_state"}, timeout=5
+            )
+            if response.get("type") == "dataset_state":
+                return protocol
         except Exception:
             continue
     raise RuntimeError("Could not connect to the TeLeRobot backend")
@@ -227,7 +213,7 @@ async def _run(args, secret):
     protocol = await _select_protocol()
     kwargs = {"ping_timeout": 5, "close_timeout": 2}
     if protocol == "wss":
-        kwargs["ssl"] = _ssl_context()
+        kwargs["ssl"] = local_ssl_context()
 
     session_id = uuid.uuid4().hex
     sequence = 0

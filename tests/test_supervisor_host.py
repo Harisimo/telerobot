@@ -8,6 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from supervisor_host import SupervisorHost  # noqa: E402
+from windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
 
 
 class SupervisorHostTests(unittest.TestCase):
@@ -106,6 +107,124 @@ class SupervisorHostTests(unittest.TestCase):
 
         self.assertEqual(response["status"], "rejected")
         self.assertFalse(cancelled.is_set())
+
+    def test_start_admission_rejects_without_leaving_a_queued_command(self):
+        executed = []
+        host = self._host(
+            execute_command=lambda command: (
+                executed.append(command) or {"status": "succeeded"}
+            ),
+            on_start_accepted=lambda: "launcher_busy",
+        )
+        envelope = {"command_id": "start-1", "payload": {}}
+
+        response = host.dispatch_command("start", envelope)
+
+        self.assertEqual(response["status"], "rejected")
+        self.assertEqual(response["reason_code"], "launcher_busy")
+        host.run_once()
+        self.assertEqual(executed, [])
+        replay = host.submit_command(
+            {
+                "command_id": "start-1",
+                "type": "server.start",
+                "supervisor_instance_id": host.state_store.instance_id,
+                "payload": {},
+            }
+        )
+        self.assertEqual(replay["status"], "already_applied")
+        self.assertEqual(replay["result"]["status"], "rejected")
+
+    def test_owner_cannot_take_start_until_admission_finishes(self):
+        admitted = threading.Event()
+        release_admission = threading.Event()
+        published = threading.Event()
+        executed = []
+
+        def admit_start():
+            admitted.set()
+            self.assertTrue(release_admission.wait(1))
+            return None
+
+        host = SupervisorHost(
+            execute_command=lambda command: (
+                executed.append(command["type"]) or {"status": "succeeded"}
+            ),
+            build_observation=lambda: (published.set() or self._observation()),
+            apply_event=lambda _event: None,
+            recover=lambda _exc: None,
+            on_start_accepted=admit_start,
+            cycle_interval=0.01,
+        )
+        response = []
+        dispatcher = threading.Thread(
+            target=lambda: response.append(
+                host.dispatch_command("start", {"command_id": "start-1", "payload": {}})
+            )
+        )
+        dispatcher.start()
+        self.assertTrue(admitted.wait(1))
+
+        owner = threading.Thread(target=host.run_once)
+        owner.start()
+        self.assertTrue(published.wait(1))
+        self.assertTrue(owner.is_alive())
+        self.assertEqual(executed, [])
+
+        release_admission.set()
+        dispatcher.join(1)
+        owner.join(1)
+        self.assertFalse(dispatcher.is_alive())
+        self.assertFalse(owner.is_alive())
+        self.assertEqual(response[0]["status"], "accepted")
+        self.assertEqual(executed, ["server.start"])
+
+    def test_preaccepted_start_then_stop_cancels_before_owner_launch(self):
+        launches = []
+        backend = WindowsSupervisorBackend(
+            launch_server=lambda *_args: launches.append(True) or True,
+            stop_server=lambda _request: self.fail(
+                "stop callback should not run"
+            ),
+        )
+        host = SupervisorHost(
+            execute_command=backend.execute_command,
+            build_observation=backend.build_observation,
+            apply_event=lambda _event: None,
+            recover=lambda _exc: None,
+            on_start_accepted=backend.accept_start_request,
+            on_stop_requested=backend.request_stop_cancellation,
+            cycle_interval=0.01,
+        )
+        start_envelope = {"command_id": "start-1", "payload": {}}
+        stop_envelope = {"command_id": "stop-1", "payload": {}}
+
+        self.assertEqual(
+            host.dispatch_command("start", start_envelope)["status"], "accepted"
+        )
+        self.assertEqual(
+            host.dispatch_command("stop", stop_envelope)["status"], "accepted"
+        )
+        self.assertTrue(backend.startup_cancel_event.is_set())
+        self.assertTrue(host.run_once())
+
+        self.assertEqual(launches, [])
+        self.assertEqual(backend.lifecycle.snapshot()["status"], "idle")
+        for command_id, command_type, expected in (
+            ("start-1", "server.start", "cancelled"),
+            ("stop-1", "server.stop", "succeeded"),
+        ):
+            replay = host.submit_command(
+                {
+                    "command_id": command_id,
+                    "type": command_type,
+                    "supervisor_instance_id": host.state_store.instance_id,
+                    "payload": {},
+                }
+            )
+            with self.subTest(command_id=command_id):
+                self.assertEqual(replay["status"], "already_applied")
+                self.assertEqual(replay["result"]["status"], expected)
 
     def test_failed_recovery_cannot_strand_a_command_result(self):
         def fail_command(_command):

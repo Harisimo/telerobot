@@ -39,7 +39,8 @@ class SupervisorHost:
     on this host's owner thread.  ``dispatch_command`` and ``queue_event`` are
     safe for API/worker threads.  A stop request can synchronously set a
     process-less startup cancellation latch via ``on_stop_requested`` before
-    the owner thread reaches the queued command.
+    the owner thread reaches the queued command.  ``on_start_accepted`` is an
+    admission hook called after queue acceptance but before the owner wakeup.
     """
 
     def __init__(
@@ -49,6 +50,7 @@ class SupervisorHost:
         build_observation: Callable[[], Mapping[str, Any]],
         apply_event: Callable[[Mapping[str, Any]], None],
         recover: Callable[[Exception], None],
+        on_start_accepted: Callable[[], str | None] | None = None,
         on_stop_requested: Callable[[], None] | None = None,
         cycle_interval: float = 0.2,
         command_capacity: int = 32,
@@ -59,6 +61,8 @@ class SupervisorHost:
             raise TypeError("Supervisor host callbacks must be callable")
         if on_stop_requested is not None and not callable(on_stop_requested):
             raise TypeError("on_stop_requested must be callable")
+        if on_start_accepted is not None and not callable(on_start_accepted):
+            raise TypeError("on_start_accepted must be callable")
         if cycle_interval <= 0:
             raise ValueError("cycle_interval must be positive")
 
@@ -75,6 +79,7 @@ class SupervisorHost:
         self._build_observation = build_observation
         self._apply_event = apply_event
         self._recover = recover
+        self._on_start_accepted = on_start_accepted
         self._on_stop_requested = on_stop_requested
         self._cycle_interval = cycle_interval
         self._stop_event = threading.Event()
@@ -82,6 +87,7 @@ class SupervisorHost:
         self._thread: threading.Thread | None = None
         self._thread_lock = threading.RLock()
         self._cycle_lock = threading.Lock()
+        self._command_admission_lock = threading.RLock()
         self._cycle = SupervisorOwnerCycle(
             self._drain_events,
             self._publish_observation,
@@ -162,20 +168,49 @@ class SupervisorHost:
             envelope.get("command_id"), str
         ):
             return {"status": "rejected", "reason_code": "invalid_command"}
+        payload = envelope.get("payload", {})
+        if not isinstance(payload, Mapping):
+            return {"status": "rejected", "reason_code": "invalid_command"}
         command = {
             "command_id": envelope["command_id"],
             "type": f"server.{action}" if action in {"start", "stop"} else action,
             "supervisor_instance_id": self.state_store.instance_id,
-            "payload": dict(envelope.get("payload", {})),
+            "payload": dict(payload),
         }
         # Do not wake the owner until an accepted Stop has synchronously
         # latched startup cancellation. A rejected command must have no side
         # effects, and the owner must never overtake the cancellation latch.
-        result = self.command_queue.submit(command)
-        if result.get("status") == "accepted":
-            if action == "stop" and self._on_stop_requested is not None:
-                self._on_stop_requested()
-            self._wake_event.set()
+        with self._command_admission_lock:
+            result = self.command_queue.submit(command)
+            if result.get("status") == "accepted":
+                if action == "start" and self._on_start_accepted is not None:
+                    try:
+                        reason = self._on_start_accepted()
+                        if reason is not None and (
+                            not isinstance(reason, str) or not reason
+                        ):
+                            raise TypeError(
+                                "on_start_accepted must return str or None"
+                            )
+                    except Exception as exc:
+                        reason = type(exc).__name__
+                        try:
+                            self._recover(exc)
+                        except Exception:
+                            pass
+                    if reason is not None:
+                        self.command_queue.reject_pending(
+                            command["command_id"],
+                            {"status": "rejected", "reason_code": reason},
+                        )
+                        return {
+                            "status": "rejected",
+                            "operation_id": command["command_id"],
+                            "reason_code": reason,
+                        }
+                if action == "stop" and self._on_stop_requested is not None:
+                    self._on_stop_requested()
+                self._wake_event.set()
         response = {"status": result["status"], "operation_id": command["command_id"]}
         if result.get("reason_code"):
             response["reason_code"] = result["reason_code"]
@@ -207,7 +242,12 @@ class SupervisorHost:
 
     def _drain_commands(self) -> None:
         for _index in range(4):
-            command = self.command_queue.take()
+            # Dispatch/admission holds this lock while it turns an accepted
+            # Start into a lifecycle transition (or rejects it).  Never take
+            # between those two steps, even if an existing owner loop wakes on
+            # its regular interval rather than a new queue wakeup.
+            with self._command_admission_lock:
+                command = self.command_queue.take()
             if command is None:
                 return
             failure = None

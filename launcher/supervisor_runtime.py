@@ -422,6 +422,28 @@ class SupervisorCommandQueue:
                 self._taken.discard(expired_id)
             return dict(final)
 
+    def reject_pending(
+        self, command_id: str, result: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Finalize one queued-but-not-taken command without dispatching it.
+
+        Admission hooks use this to reject a command that the queue accepted
+        before a host-side precondition could be established.  It preserves
+        the normal exact-once replay result while ensuring no owner loop can
+        execute the rejected command later.
+        """
+        if not isinstance(result, Mapping):
+            raise TypeError("Result must be a mapping")
+        with self._lock:
+            if command_id in self._taken or command_id not in self._commands:
+                raise ValueError("Command is not pending")
+            try:
+                self._pending.remove(command_id)
+            except ValueError as exc:
+                raise ValueError("Command is not pending") from exc
+            self._taken.add(command_id)
+            return self.complete(command_id, result)
+
 
 class LauncherStateBridge:
     """Map launcher-owned plain observations to conservative public state."""

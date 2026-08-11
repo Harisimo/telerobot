@@ -633,6 +633,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _show_server_idle_controls(self):
         """Render the desktop controls for an idle backend."""
+        if getattr(self, "_browser_only", False):
+            return
         self.btn_launch.configure(
             state="normal",
             text="LAUNCH SERVER",
@@ -646,6 +648,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _show_server_starting_controls(self):
         """Render the desktop controls while synchronous startup is active."""
+        if getattr(self, "_browser_only", False):
+            return
         self.btn_launch.configure(
             state="normal",
             text="STOP SERVER",
@@ -663,6 +667,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _show_server_running_controls(self):
         """Render the desktop controls after the backend process starts."""
+        if getattr(self, "_browser_only", False):
+            return
         self.btn_launch.configure(
             state="normal",
             text="STOP SERVER",
@@ -672,6 +678,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _show_server_stopping_controls(self):
         """Render the desktop controls while shutdown owns the backend."""
+        if getattr(self, "_browser_only", False):
+            return
         if hasattr(self, "btn_estop"):
             self.btn_estop.configure(state="disabled")
         if hasattr(self, "btn_return_start"):
@@ -730,6 +738,8 @@ class TelerobotLauncher(ctk.CTk):
     def _set_launcher_settings(self, **changes):
         settings = getattr(self, "_launcher_settings", None) or self._settings_from_controls()
         self._launcher_settings = settings.updated(**changes)
+        if getattr(self, "_browser_only", False):
+            return
         controls = self._settings_control_map()
         for field, value in changes.items():
             control = getattr(self, controls[field], None)
@@ -2702,6 +2712,8 @@ class TelerobotLauncher(ctk.CTk):
         )
 
     def _refresh_camera_profile_controls(self):
+        if getattr(self, "_browser_only", False):
+            return
         selected = self._selected_camera_profile()
         transitioning = self._camera_profile_transition_active()
         running = self._camera_server_running()
@@ -5433,6 +5445,8 @@ class TelerobotLauncher(ctk.CTk):
             self.after(0, self._update_reset_button_state)
 
     def _update_reset_button_state(self):
+        if getattr(self, "_browser_only", False):
+            return
         if not hasattr(self, "btn_return_start"):
             return
         running = (
@@ -6254,6 +6268,8 @@ class TelerobotLauncher(ctk.CTk):
                 self.btn_open_output.configure(state="disabled")
 
     def _update_policy_server_button_visibility(self):
+        if getattr(self, "_browser_only", False):
+            return
         stop_server_button = getattr(self, "btn_policy_stop_server", None)
         if stop_server_button is None:
             return
@@ -7138,18 +7154,6 @@ class TelerobotLauncher(ctk.CTk):
             self._update_policy_server_button_visibility()
             self._refresh_camera_profile_controls()
 
-    def ensure_usbipd_buses_shared(self, buses, label):
-        """Ensure one or more USB devices are shared with usbipd."""
-        ensure_usbipd_buses_shared(self, buses, label)
-
-    def ensure_arm_bus_shared(self, arm_busid):
-        """Ensure the robot arm USB serial adapter is shared with usbipd."""
-        self.ensure_usbipd_buses_shared(arm_busid, "Arm")
-
-    def ensure_camera_buses_shared(self, camera_buses):
-        """Ensure selected camera devices are shared with usbipd."""
-        self.ensure_usbipd_buses_shared(camera_buses, "Camera")
-
     def discover_wsl_cameras(self):
         """Discover usable V4L2 camera capture nodes inside WSL.
 
@@ -7715,7 +7719,7 @@ class TelerobotLauncher(ctk.CTk):
                 self.log_to_terminal("⚠️ WARNING: No robot arm found via usbipd list.\n")
                 return False
 
-            self.ensure_arm_bus_shared(arm_busid)
+            ensure_usbipd_buses_shared(self, arm_busid, "Arm")
 
             arm_attached_ok, attach_text = attach_usbipd_device_to_wsl(
                 self,
@@ -8243,7 +8247,7 @@ class TelerobotLauncher(ctk.CTk):
                 )
                 return False
 
-            self.ensure_camera_buses_shared(camera_buses)
+            ensure_usbipd_buses_shared(self, camera_buses, "Camera")
 
             for bus in camera_buses:
                 attached_ok, attach_text = attach_usbipd_device_to_wsl(
@@ -9263,7 +9267,7 @@ class TelerobotLauncher(ctk.CTk):
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
         self.server_process = None
-        self.after(0, self._update_policy_server_button_visibility)
+        self._update_policy_server_button_visibility()
         if process is not None:
             self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
         self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)
@@ -9273,7 +9277,7 @@ class TelerobotLauncher(ctk.CTk):
         self._safe_shutdown_stage(
             errors, "server controls disable", self._show_server_stopping_controls
         )
-        self.after(0, self._refresh_camera_profile_controls)
+        self._refresh_camera_profile_controls()
 
         worker = threading.Thread(
             target=self._shutdown_worker,

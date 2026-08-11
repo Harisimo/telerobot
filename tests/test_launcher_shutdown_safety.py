@@ -604,6 +604,20 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app.destroy.assert_called_once_with()
         self.assertFalse(app._shutdown_in_progress)
 
+    def test_browser_shutdown_never_schedules_tk_presentation(self):
+        app, _calls = self._launcher()
+        app._browser_only = True
+        app.after = Mock(side_effect=AssertionError("browser shutdown used Tk after"))
+        with patch.object(launcher_module.threading, "Thread", ImmediateThread):
+            with patch.object(launcher_module.subprocess, "run", return_value=Result()):
+                app._request_shutdown()
+                app._drain_supervisor_events()
+
+        app.after.assert_not_called()
+        app.btn_launch.configure.assert_not_called()
+        app.btn_estop.configure.assert_not_called()
+        self.assertFalse(app._shutdown_in_progress)
+
     def test_estop_kills_backend_before_bounded_helper_cleanup(self):
         app, calls = self._launcher()
         app._terminate_all_ai_processes = lambda: calls.append("helpers")

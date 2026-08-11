@@ -75,6 +75,42 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         self.assertEqual(app._run_supervisor_cycle.call_count, 2)
         app.after.assert_not_called()
 
+    def test_browser_lifecycle_presentation_does_not_touch_hidden_controls(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._browser_only = True
+        app._launcher_settings = launcher_module.LauncherSettings()
+        app.btn_launch = Mock()
+        app.btn_estop = Mock()
+        app.btn_return_start = Mock()
+        app.btn_policy_stop_server = Mock()
+        app.camera_resolution_menu = Mock()
+        app.camera_fps_menu = Mock()
+        app.btn_apply_camera_profile = Mock()
+        app.camera_profile_status_label = Mock()
+
+        app._show_server_idle_controls()
+        app._show_server_starting_controls()
+        app._show_server_running_controls()
+        app._show_server_stopping_controls()
+        app._refresh_camera_profile_controls()
+        app._update_reset_button_state()
+        app._update_policy_server_button_visibility()
+        app._set_launcher_settings(recording_enabled=True)
+
+        self.assertTrue(app._launcher_settings.recording_enabled)
+        for control in (
+            app.btn_launch,
+            app.btn_estop,
+            app.btn_return_start,
+            app.btn_policy_stop_server,
+            app.camera_resolution_menu,
+            app.camera_fps_menu,
+            app.btn_apply_camera_profile,
+            app.camera_profile_status_label,
+        ):
+            control.configure.assert_not_called()
+            control.set.assert_not_called()
+
     def test_browser_owner_loop_finishes_shutdown_before_exiting(self):
         app = Mock()
         app._close_after_shutdown = True

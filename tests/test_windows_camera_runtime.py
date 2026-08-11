@@ -8,7 +8,7 @@ from unittest.mock import Mock
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from windows_camera_runtime import WindowsCameraRuntime  # noqa: E402
+from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime  # noqa: E402
 
 
 class MemoryConfig:
@@ -152,6 +152,59 @@ class WindowsCameraRuntimeTests(unittest.TestCase):
 
         self.assertEqual(selected, ["1-2"])
         self.assertEqual(fallback, ["4-5"])
+
+    def test_assignment_state_rejects_stale_events_and_expires_old_scans(self):
+        state = CameraAssignmentState()
+        pending = {"launch_id": "one"}
+        generation = state.next_generation(pending)
+        process = object()
+        state.preview_process = process
+
+        self.assertTrue(state.accepts_event(process, generation))
+        self.assertFalse(state.accepts_event(object(), generation))
+        state.complete_scan(generation, 10.0)
+        self.assertTrue(state.scan_is_fresh(pending, 5.0, 15.0))
+        self.assertFalse(state.scan_is_fresh(pending, 5.0, 15.1))
+
+    def test_assignment_state_validates_roles_and_projects_saved_fields(self):
+        state = CameraAssignmentState()
+        state.candidates = [
+            {
+                "recognized": True,
+                "role": "right_wrist",
+                "busid": None,
+                "vidpid": "0c45:64ab",
+                "usb_name": "Arm camera",
+                "windows_index": 1,
+                "preview_only": "ignored",
+            },
+            {"recognized": True, "role": "disabled", "windows_index": 0},
+        ]
+
+        self.assertTrue(
+            state.roles_are_complete(
+                state.candidates, ("right_wrist", "workspace", "disabled")
+            )
+        )
+        self.assertEqual(
+            state.pending_roles(),
+            [
+                {
+                    "role": "right_wrist",
+                    "busid": None,
+                    "vidpid": "0c45:64ab",
+                    "usb_name": "Arm camera",
+                    "windows_index": 1,
+                },
+                {
+                    "role": "disabled",
+                    "busid": None,
+                    "vidpid": "",
+                    "usb_name": "",
+                    "windows_index": 0,
+                },
+            ],
+        )
 
 
 if __name__ == "__main__":

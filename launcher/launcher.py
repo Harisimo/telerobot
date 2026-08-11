@@ -117,7 +117,7 @@ from supervisor_runtime import (
     SupervisorCommandQueue,
     SupervisorOwnerCycle,
 )
-from windows_camera_runtime import WindowsCameraRuntime
+from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime
 from supervisor_state import SupervisorStateStore
 from instance_guard import acquire_launcher_instance
 from restart_handoff import (
@@ -307,6 +307,40 @@ class TelerobotLauncher(ctk.CTk):
             self._windows_camera_runtime = runtime
         return runtime
 
+    def _camera_assignments(self):
+        state = getattr(self, "_windows_camera_assignments", None)
+        if state is None:
+            state = CameraAssignmentState()
+            self._windows_camera_assignments = state
+        return state
+
+    # Transitional views keep owner-applied workers stable while references
+    # are converted incrementally to ``_camera_assignments()``.
+    def _assignment_view(field):
+        def read(self):
+            return getattr(self._camera_assignments(), field)
+
+        def write(self, value):
+            setattr(self._camera_assignments(), field, value)
+
+        return property(read, write)
+
+    _supervisor_camera_candidates = _assignment_view("candidates")
+    _supervisor_camera_scan_status = _assignment_view("scan_status")
+    _supervisor_camera_preview_process = _assignment_view("preview_process")
+    _supervisor_camera_preview_released_at = _assignment_view(
+        "preview_released_at"
+    )
+    _supervisor_camera_scan_generation = _assignment_view("generation")
+    _supervisor_camera_scan_completed_generation = _assignment_view(
+        "completed_generation"
+    )
+    _supervisor_camera_scan_completed_at = _assignment_view("completed_at")
+    _supervisor_pending_camera_start = _assignment_view("pending_start")
+    _supervisor_camera_assignment_workflow = _assignment_view("workflow")
+    _supervisor_camera_assignment_launch_id = _assignment_view("launch_id")
+    del _assignment_view
+
     @property
     def _shutdown_in_progress(self):
         return self._lifecycle().snapshot()["shutdown_in_progress"]
@@ -442,19 +476,10 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_command_token = (
             supervisor_command_token or secrets.token_urlsafe(32)
         )
-        self._supervisor_camera_candidates = []
-        self._supervisor_camera_scan_status = "idle"
-        self._supervisor_camera_preview_process = None
-        self._supervisor_camera_preview_released_at = None
-        self._supervisor_camera_scan_generation = 0
-        self._supervisor_camera_scan_completed_generation = None
-        self._supervisor_camera_scan_completed_at = None
+        self._windows_camera_assignments = CameraAssignmentState()
         # A browser Start may need a one-time camera-role decision before any
         # WSL/USB/robot work begins.  Keep the already-authorized start intent
         # in launcher-owned state; the browser must never replay it itself.
-        self._supervisor_pending_camera_start = None
-        self._supervisor_camera_assignment_workflow = "idle"
-        self._supervisor_camera_assignment_launch_id = None
         self._supervisor_dataset_library_cache = []
         self._supervisor_dataset_library_refresh_at = 0.0
 
@@ -1049,15 +1074,10 @@ class TelerobotLauncher(ctk.CTk):
     def _finish_supervisor_camera_scan(self, event):
         process = event["process"]
         scan_generation = event["generation"]
-        if (
-            self._supervisor_camera_preview_process is not process
-            or self._supervisor_camera_scan_generation != scan_generation
-        ):
+        state = self._camera_assignments()
+        if not state.accepts_event(process, scan_generation):
             return
-        self._supervisor_camera_preview_process = None
-        self._supervisor_camera_preview_released_at = time.monotonic()
-        self._supervisor_camera_scan_completed_generation = scan_generation
-        self._supervisor_camera_scan_completed_at = time.monotonic()
+        state.complete_scan(scan_generation, time.monotonic())
         preview_dir = event["preview_dir"]
         available = [
             index
@@ -1113,13 +1133,11 @@ class TelerobotLauncher(ctk.CTk):
     def _finish_supervisor_camera_probe(self, event):
         process = event["process"]
         probe_generation = event["generation"]
-        if (
-            self._supervisor_camera_preview_process is not process
-            or self._supervisor_camera_scan_generation != probe_generation
-        ):
+        state = self._camera_assignments()
+        if not state.accepts_event(process, probe_generation):
             return
-        self._supervisor_camera_preview_process = None
-        self._supervisor_camera_preview_released_at = time.monotonic()
+        state.preview_process = None
+        state.preview_released_at = time.monotonic()
         available = parse_available_windows_indices(event["output"])
         expected = list(event["expected"])
         assignments = list(event["assignments"])
@@ -1168,15 +1186,8 @@ class TelerobotLauncher(ctk.CTk):
         successfully deliver a frame, rather than relabeling USB candidates.
         """
         self._stop_supervisor_camera_preview()
-        self._supervisor_camera_scan_generation = (
-            getattr(self, "_supervisor_camera_scan_generation", 0) + 1
-        )
-        scan_generation = self._supervisor_camera_scan_generation
-        self._supervisor_camera_scan_completed_generation = None
-        self._supervisor_camera_scan_completed_at = None
-        pending_start = getattr(self, "_supervisor_pending_camera_start", None)
-        if pending_start is not None:
-            pending_start["scan_generation"] = scan_generation
+        state = self._camera_assignments()
+        scan_generation = state.next_generation(self._supervisor_pending_camera_start)
         preview_dir = RUNTIME_DIR / "camera_previews"
         preview_dir.mkdir(exist_ok=True)
         for path in preview_dir.glob("*.jpg"):
@@ -1247,15 +1258,8 @@ class TelerobotLauncher(ctk.CTk):
             return False
 
         self._stop_supervisor_camera_preview()
-        self._supervisor_camera_scan_generation = (
-            getattr(self, "_supervisor_camera_scan_generation", 0) + 1
-        )
-        probe_generation = self._supervisor_camera_scan_generation
-        self._supervisor_camera_scan_completed_generation = None
-        self._supervisor_camera_scan_completed_at = None
-        pending_start = getattr(self, "_supervisor_pending_camera_start", None)
-        if pending_start is not None:
-            pending_start["scan_generation"] = probe_generation
+        state = self._camera_assignments()
+        probe_generation = state.next_generation(self._supervisor_pending_camera_start)
         command = [
             sys.executable,
             str(LAUNCHER_DIR / "camera_snapshot_windows.py"),
@@ -1350,12 +1354,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def _browser_camera_scan_is_fresh(self, pending_start):
         """Require Continue to use previews from the current recent scan."""
-        completed_at = getattr(self, "_supervisor_camera_scan_completed_at", None)
-        return bool(
-            completed_at is not None
-            and getattr(self, "_supervisor_camera_scan_completed_generation", None)
-            == pending_start.get("scan_generation")
-            and time.monotonic() - completed_at <= CAMERA_ASSIGNMENT_TTL_SECONDS
+        return self._camera_assignments().scan_is_fresh(
+            pending_start, CAMERA_ASSIGNMENT_TTL_SECONDS, time.monotonic()
         )
 
     def _cancel_browser_camera_start(self, *, stop_scan=False):
@@ -1376,25 +1376,10 @@ class TelerobotLauncher(ctk.CTk):
     @staticmethod
     def _browser_camera_roles_are_complete(candidates):
         """Return whether every just-scanned camera has a reusable saved role."""
-        enabled = [item for item in candidates if item.get("role") != "disabled"]
-        return (
-            bool(enabled)
-            and all(item.get("recognized") for item in candidates)
-            and all(item.get("role") in CAMERA_ROLE_PRESETS for item in candidates)
-            and len({item.get("role") for item in enabled}) == len(enabled)
-        )
+        return CameraAssignmentState.roles_are_complete(candidates, CAMERA_ROLE_PRESETS)
 
     def _browser_pending_roles_from_candidates(self):
-        return [
-            {
-                "role": camera.get("role"),
-                "busid": camera.get("busid"),
-                "vidpid": camera.get("vidpid", ""),
-                "usb_name": camera.get("usb_name", ""),
-                "windows_index": camera.get("windows_index"),
-            }
-            for camera in self._supervisor_camera_candidates
-        ]
+        return self._camera_assignments().pending_roles()
 
     def _resume_browser_camera_start(self, launch_id):
         """Consume one paused start only after matching camera confirmation."""

@@ -16,6 +16,77 @@ from pathlib import Path
 from typing import Callable, Mapping, MutableMapping, Sequence
 
 
+class CameraAssignmentState:
+    """Tk-free state for the browser camera-assignment workflow."""
+
+    def __init__(self) -> None:
+        self.candidates: list[dict] = []
+        self.scan_status = "idle"
+        self.preview_process: object | None = None
+        self.preview_released_at: float | None = None
+        self.generation = 0
+        self.completed_generation: int | None = None
+        self.completed_at: float | None = None
+        self.pending_start: dict | None = None
+        self.workflow = "idle"
+        self.launch_id: str | None = None
+
+    def next_generation(self, pending_start: dict | None = None) -> int:
+        self.generation += 1
+        self.completed_generation = None
+        self.completed_at = None
+        if pending_start is not None:
+            pending_start["scan_generation"] = self.generation
+        return self.generation
+
+    def accepts_event(self, process: object, generation: int) -> bool:
+        return self.preview_process is process and self.generation == generation
+
+    def complete_scan(self, generation: int, now: float) -> None:
+        self.preview_process = None
+        self.preview_released_at = now
+        self.completed_generation = generation
+        self.completed_at = now
+
+    def scan_is_fresh(
+        self, pending_start: Mapping[str, object], ttl: float, now: float
+    ) -> bool:
+        return bool(
+            self.completed_at is not None
+            and self.completed_generation == pending_start.get("scan_generation")
+            and now - self.completed_at <= ttl
+        )
+
+    @staticmethod
+    def roles_are_complete(
+        candidates: Sequence[Mapping[str, object]], presets: Sequence[str]
+    ) -> bool:
+        enabled = [item for item in candidates if item.get("role") != "disabled"]
+        return (
+            bool(enabled)
+            and all(item.get("recognized") for item in candidates)
+            and all(item.get("role") in presets for item in candidates)
+            and len({item.get("role") for item in enabled}) == len(enabled)
+        )
+
+    def pending_roles(self) -> list[dict]:
+        return [
+            {
+                key: camera.get(
+                    key, "" if key in {"vidpid", "usb_name"} else None
+                )
+                for key in (
+                    "role",
+                    "busid",
+                    "vidpid",
+                    "usb_name",
+                    "windows_index",
+                )
+            }
+            for camera in self.candidates
+        ]
+
+
 class WindowsCameraRuntime:
     """Own live Windows camera bridge credentials and process bookkeeping."""
 

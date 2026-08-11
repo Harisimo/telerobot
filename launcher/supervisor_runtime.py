@@ -390,13 +390,21 @@ class SupervisorCommandQueue:
                 result = self._results.get(command_id)
                 if result:
                     return {"status": "already_applied", "command_id": command_id, "result": dict(result)}
-                return {"status": "accepted", "command_id": command_id}
+                return {
+                    "status": "accepted",
+                    "command_id": command_id,
+                    "newly_accepted": False,
+                }
             if len(self._pending) >= self._capacity:
                 return {"status": "rejected", "reason_code": "command_queue_full"}
             self._fingerprints[command_id] = fingerprint
             self._commands[command_id] = command
             self._pending.append(command_id)
-            return {"status": "accepted", "command_id": command_id}
+            return {
+                "status": "accepted",
+                "command_id": command_id,
+                "newly_accepted": True,
+            }
 
     def take(self) -> dict[str, Any] | None:
         with self._lock:

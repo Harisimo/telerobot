@@ -174,7 +174,10 @@ class SupervisorRuntimeTests(unittest.TestCase):
             "type": "server.start",
             "supervisor_instance_id": "boot",
         }
-        self.assertEqual(commands.submit(command)["status"], "accepted")
+        accepted = commands.submit(command)
+        duplicate = commands.submit(command)
+        self.assertTrue(accepted["newly_accepted"])
+        self.assertFalse(duplicate["newly_accepted"])
         self.assertEqual(commands.take(), command)
         result = commands.complete("x", {"status": "succeeded"})
         self.assertEqual(result["status"], "succeeded")

@@ -112,6 +112,7 @@ from process_runtime import (
     wsl_termination_argv,
 )
 from supervisor_api import FilteredLogBuffer, SupervisorAPIServer
+from supervisor_host import SupervisorHost
 from supervisor_runtime import (
     BackendLifecycle,
     LauncherStateBridge,
@@ -469,6 +470,9 @@ class TelerobotLauncher(ctk.CTk):
         # Workers publish plain completion events; the current owner loop drains
         # them. This queue has no Tk dependency and can move to a headless host.
         self._supervisor_events = queue.Queue()
+        self._supervisor_host = (
+            self._create_supervisor_host() if self._browser_only else None
+        )
         self._supervisor_api = None
         self._supervisor_url = None
         # A normal launch receives a fresh token.  The sole exception is a
@@ -1413,15 +1417,30 @@ class TelerobotLauncher(ctk.CTk):
 
     def _dispatch_supervisor_command(self, action, envelope):
         """Queue one authenticated browser command for Tk-thread execution."""
+        host = getattr(self, "_supervisor_host", None)
+        if host is not None:
+            response = host.dispatch_command(action, envelope)
+            command_type = (
+                f"server.{action}" if action in {"start", "stop"} else action
+            )
+            if (
+                response.get("status") == "accepted"
+                and getattr(self, "_supervisor_debug_logs_enabled", False)
+                and command_type
+                in {"server.start", "server.stop", "camera.roles"}
+            ):
+                self._supervisor_logs.append(
+                    f"Remote dashboard queued: {command_type}"
+                )
+            return response
+
         # The launcher executes its pre-backend setup on the Tk thread.  A
         # normal queued stop could not be read until that work finishes, so
         # latch a stop request here (the HTTPS worker) as well.  The launch
         # path checks it at every bounded startup stage and performs the normal
         # shutdown from the Tk thread.
-        if action == "stop" and self._startup_transition_active():
-            stop_event = getattr(self, "_startup_stop_event", None)
-            if stop_event is not None:
-                stop_event.set()
+        if action == "stop":
+            self._latch_supervisor_stop()
         command = {
             "command_id": envelope["command_id"],
             "type": (
@@ -1449,12 +1468,12 @@ class TelerobotLauncher(ctk.CTk):
         # Mark an accepted browser Start as transitional immediately.  This
         # lets a following Stop request cancel it even if the Tk thread has
         # not yet dequeued the Start command.
-        if action == "start" and result.get("status") == "accepted":
-            # HTTPS workers never touch Tk, but can safely establish the
-            # process-less lifecycle transition.  The owner later calls the
-            # same helper idempotently before hardware setup begins.
-            self._begin_backend_lifecycle()
-            self._startup_in_progress = True
+        if (
+            action == "start"
+            and result.get("status") == "accepted"
+            and result.get("newly_accepted", True) is True
+        ):
+            self._admit_supervisor_start()
         # This method runs on the HTTPS worker thread. Never call Tk methods
         # (including ``after``) here: cross-thread Tcl calls can stall the
         # desktop mainloop and leave this accepted command queued forever.
@@ -1466,6 +1485,39 @@ class TelerobotLauncher(ctk.CTk):
         if result.get("reason_code"):
             response["reason_code"] = result["reason_code"]
         return response
+
+    def _create_supervisor_host(self):
+        """Compose one browser owner from the launcher's existing resources."""
+        return SupervisorHost(
+            execute_command=self._apply_supervisor_command,
+            build_observation=self._build_supervisor_observation,
+            apply_event=self._apply_supervisor_event,
+            recover=self._recover_supervisor_cycle,
+            on_start_accepted=self._admit_supervisor_start,
+            on_stop_requested=self._latch_supervisor_stop,
+            state_store=self._supervisor_state,
+            log_buffer=self._supervisor_logs,
+            ai_log_buffer=self._supervisor_ai_logs,
+            command_queue=self._supervisor_commands,
+            events=self._supervisor_events,
+            lifecycle=self._backend_lifecycle,
+            state_bridge=self._supervisor_bridge,
+        )
+
+    def _admit_supervisor_start(self):
+        """Own process-less Start state before the browser owner can run it."""
+        if not self._begin_backend_lifecycle():
+            return "server_transition_active"
+        self._startup_in_progress = True
+        return None
+
+    def _latch_supervisor_stop(self):
+        """Synchronously expose Stop to bounded pre-backend launch stages."""
+        if not self._startup_transition_active():
+            return
+        stop_event = getattr(self, "_startup_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
 
     def _begin_backend_lifecycle(self):
         """Enter process-less startup once, from HTTPS or the owner thread."""
@@ -1544,6 +1596,10 @@ class TelerobotLauncher(ctk.CTk):
 
     def _queue_supervisor_event(self, event):
         """Publish one internal worker event without invoking any UI API."""
+        host = getattr(self, "_supervisor_host", None)
+        if host is not None:
+            host.queue_event(event)
+            return
         events = getattr(self, "_supervisor_events", None)
         if events is not None:
             events.put(dict(event))
@@ -1559,21 +1615,7 @@ class TelerobotLauncher(ctk.CTk):
             except queue.Empty:
                 break
             try:
-                event_type = event.get("type")
-                if event_type == "camera_scan_finished":
-                    self._finish_supervisor_camera_scan(event)
-                elif event_type == "camera_probe_finished":
-                    self._finish_supervisor_camera_probe(event)
-                elif event_type == "backend_output":
-                    self._finish_supervisor_backend_output(event)
-                elif event_type == "backend_ready":
-                    self._finish_supervisor_backend_ready(event)
-                elif event_type == "backend_exited":
-                    self._finish_supervisor_backend_exit(event)
-                elif event_type == "shutdown_finished":
-                    self._finish_supervisor_shutdown(event)
-                else:
-                    raise ValueError(f"Unknown supervisor event: {event_type}")
+                self._apply_supervisor_event(event)
             except Exception as exc:
                 try:
                     self.log_to_terminal(
@@ -1582,6 +1624,24 @@ class TelerobotLauncher(ctk.CTk):
                     )
                 except Exception:
                     pass
+
+    def _apply_supervisor_event(self, event):
+        """Apply one plain worker event on the supervisor owner thread."""
+        event_type = event.get("type")
+        if event_type == "camera_scan_finished":
+            self._finish_supervisor_camera_scan(event)
+        elif event_type == "camera_probe_finished":
+            self._finish_supervisor_camera_probe(event)
+        elif event_type == "backend_output":
+            self._finish_supervisor_backend_output(event)
+        elif event_type == "backend_ready":
+            self._finish_supervisor_backend_ready(event)
+        elif event_type == "backend_exited":
+            self._finish_supervisor_backend_exit(event)
+        elif event_type == "shutdown_finished":
+            self._finish_supervisor_shutdown(event)
+        else:
+            raise ValueError(f"Unknown supervisor event: {event_type}")
 
     def _drain_supervisor_commands(self):
         """Execute a bounded batch of accepted commands on Tk's thread."""
@@ -2300,8 +2360,8 @@ class TelerobotLauncher(ctk.CTk):
         self._supervisor_publish_error = None
         return True
 
-    def _publish_supervisor_observation(self):
-        """Map current launcher-owned state into the read-only web snapshot."""
+    def _build_supervisor_observation(self):
+        """Build a plain dashboard observation from current launcher state."""
         lifecycle = self._lifecycle().snapshot()
         process = getattr(self, "server_process", None)
         process_live = self._process_is_live(process)
@@ -2661,7 +2721,13 @@ class TelerobotLauncher(ctk.CTk):
                 "latest_cursor"
             ],
         }
+        return observation
+
+    def _publish_supervisor_observation(self):
+        """Publish the current plain observation through the shared bridge."""
+        observation = self._build_supervisor_observation()
         self._supervisor_bridge.publish(observation)
+        return observation
 
     def write_runtime_settings(self, quiet=False):
         """Write runtime_settings.yaml for the running server to poll."""
@@ -9272,7 +9338,11 @@ def _run_browser_supervisor_loop(
     while True:
         now = time.monotonic()
         if now >= next_cycle_at:
-            app._run_supervisor_cycle()
+            host = app.__dict__.get("_supervisor_host")
+            if host is not None:
+                host.run_once()
+            else:
+                app._run_supervisor_cycle()
             next_cycle_at = now + tick_seconds
         if getattr(app, "_root_destroy_expected", False) is True:
             return

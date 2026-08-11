@@ -1,6 +1,7 @@
 import sys
 import queue
 import tempfile
+import threading
 import types
 import unittest
 from datetime import datetime, timezone
@@ -156,6 +157,25 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         self.assertEqual(app._run_supervisor_cycle.call_count, 2)
         self.assertEqual(app.tk.dooneevent.call_count, 3)
 
+    def test_browser_owner_loop_uses_the_shared_host_when_present(self):
+        app = Mock()
+        app._root_destroy_expected = False
+        app._supervisor_host = Mock()
+        app.tk.dooneevent.return_value = 0
+
+        def finish_after_two_cycles():
+            if app._supervisor_host.run_once.call_count >= 2:
+                app._root_destroy_expected = True
+
+        app._supervisor_host.run_once.side_effect = finish_after_two_cycles
+
+        launcher_module._run_browser_supervisor_loop(
+            app, tick_seconds=0, sleep_seconds=0
+        )
+
+        self.assertEqual(app._supervisor_host.run_once.call_count, 2)
+        app._run_supervisor_cycle.assert_not_called()
+
     def test_browser_owner_loop_does_not_hide_unexpected_tcl_failure(self):
         app = Mock()
         app._root_destroy_expected = False
@@ -204,6 +224,65 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "accepted")
         app.after.assert_not_called()
+
+    def test_browser_dashboard_dispatch_routes_through_shared_host(self):
+        app = self._app()
+        app._supervisor_host = Mock()
+        app._supervisor_host.dispatch_command.return_value = {
+            "status": "accepted",
+            "operation_id": "start-1",
+        }
+        app._supervisor_debug_logs_enabled = False
+
+        result = app._dispatch_supervisor_command(
+            "start", {"command_id": "start-1", "payload": {}}
+        )
+
+        self.assertEqual(result["status"], "accepted")
+        app._supervisor_host.dispatch_command.assert_called_once_with(
+            "start", {"command_id": "start-1", "payload": {}}
+        )
+        app._supervisor_commands.submit.assert_not_called()
+
+    def test_browser_host_reuses_launcher_runtime_and_owns_start_admission(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._supervisor_state = launcher_module.SupervisorStateStore()
+        app._supervisor_logs = launcher_module.FilteredLogBuffer()
+        app._supervisor_ai_logs = launcher_module.FilteredLogBuffer()
+        app._supervisor_bridge = launcher_module.LauncherStateBridge(
+            app._supervisor_state
+        )
+        app._supervisor_commands = launcher_module.SupervisorCommandQueue(
+            app._supervisor_state.instance_id
+        )
+        app._supervisor_events = queue.Queue()
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
+        app._startup_stop_event = threading.Event()
+        app._startup_in_progress = False
+        app._windows_camera_assignments = launcher_module.CameraAssignmentState()
+        app._supervisor_debug_logs_enabled = False
+        app._apply_supervisor_command = Mock(return_value={"status": "succeeded"})
+        app._build_supervisor_observation = Mock(
+            return_value={"server": {"status": "starting", "ready": False}}
+        )
+        app._apply_supervisor_event = Mock()
+        app._recover_supervisor_cycle = Mock()
+
+        app._supervisor_host = app._create_supervisor_host()
+        response = app._dispatch_supervisor_command(
+            "start", {"command_id": "start-1", "payload": {}}
+        )
+
+        self.assertEqual(response["status"], "accepted")
+        self.assertTrue(app._startup_in_progress)
+        self.assertEqual(app._backend_lifecycle.snapshot()["status"], "starting")
+        self.assertIs(app._supervisor_host.state_store, app._supervisor_state)
+        self.assertIs(app._supervisor_host.command_queue, app._supervisor_commands)
+        self.assertIs(app._supervisor_host.events, app._supervisor_events)
+        self.assertIs(app._supervisor_host.lifecycle, app._backend_lifecycle)
+
+        app._supervisor_host.run_once()
+        app._apply_supervisor_command.assert_called_once()
 
     def test_headless_lifecycle_logs_still_reach_dashboard_buffer(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -917,9 +996,13 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._supervisor_logs.read.return_value = {"latest_cursor": 7}
         app._supervisor_bridge = Mock()
 
-        app._publish_supervisor_observation()
+        built = app._build_supervisor_observation()
+        app._supervisor_bridge.publish.assert_not_called()
+
+        published = app._publish_supervisor_observation()
 
         observation = app._supervisor_bridge.publish.call_args.args[0]
+        self.assertEqual(built, published)
         self.assertEqual(observation["server"]["status"], "running")
         self.assertEqual(
             observation["server"]["started_at"], "2026-07-30T10:00:00Z"

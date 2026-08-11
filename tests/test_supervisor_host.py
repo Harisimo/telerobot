@@ -1,3 +1,4 @@
+import queue
 import sys
 import threading
 import unittest
@@ -8,6 +9,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from supervisor_host import SupervisorHost  # noqa: E402
+from supervisor_api import FilteredLogBuffer  # noqa: E402
+from supervisor_runtime import (  # noqa: E402
+    BackendLifecycle,
+    LauncherStateBridge,
+    SupervisorCommandQueue,
+)
+from supervisor_state import SupervisorStateStore  # noqa: E402
 from windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
 
 
@@ -33,6 +41,40 @@ class SupervisorHostTests(unittest.TestCase):
 
         self.assertNotIn("tkinter", source)
         self.assertNotIn("customtkinter", source)
+
+    def test_host_can_share_one_existing_runtime_owner(self):
+        state = SupervisorStateStore()
+        logs = FilteredLogBuffer()
+        ai_logs = FilteredLogBuffer()
+        commands = SupervisorCommandQueue(state.instance_id)
+        events = queue.Queue()
+        lifecycle = BackendLifecycle()
+        bridge = LauncherStateBridge(state)
+
+        host = self._host(
+            state_store=state,
+            log_buffer=logs,
+            ai_log_buffer=ai_logs,
+            command_queue=commands,
+            events=events,
+            lifecycle=lifecycle,
+            state_bridge=bridge,
+        )
+
+        self.assertIs(host.state_store, state)
+        self.assertIs(host.log_buffer, logs)
+        self.assertIs(host.ai_log_buffer, ai_logs)
+        self.assertIs(host.command_queue, commands)
+        self.assertIs(host.events, events)
+        self.assertIs(host.lifecycle, lifecycle)
+        self.assertIs(host.state_bridge, bridge)
+
+        other_state = SupervisorStateStore()
+        with self.assertRaises(ValueError):
+            self._host(
+                state_store=state,
+                command_queue=SupervisorCommandQueue(other_state.instance_id),
+            )
 
     def test_cycle_applies_events_then_publishes_then_executes_commands(self):
         calls = []
@@ -60,7 +102,12 @@ class SupervisorHostTests(unittest.TestCase):
         self.assertTrue(host.run_once())
         self.assertEqual(
             calls,
-            [("event", "backend_ready"), ("publish", None), ("command", "server.start")],
+            [
+                ("event", "backend_ready"),
+                ("publish", None),
+                ("command", "server.start"),
+                ("publish", None),
+            ],
         )
         replay = host.submit_command(
             {
@@ -226,6 +273,20 @@ class SupervisorHostTests(unittest.TestCase):
                 self.assertEqual(replay["status"], "already_applied")
                 self.assertEqual(replay["result"]["status"], expected)
 
+    def test_duplicate_pending_start_does_not_repeat_admission(self):
+        admissions = []
+        host = self._host(
+            on_start_accepted=lambda: admissions.append("start") or None
+        )
+        envelope = {"command_id": "start-1", "payload": {}}
+
+        first = host.dispatch_command("start", envelope)
+        duplicate = host.dispatch_command("start", envelope)
+
+        self.assertEqual(first["status"], "accepted")
+        self.assertEqual(duplicate["status"], "accepted")
+        self.assertEqual(admissions, ["start"])
+
     def test_failed_recovery_cannot_strand_a_command_result(self):
         def fail_command(_command):
             raise RuntimeError("command failed")
@@ -245,6 +306,58 @@ class SupervisorHostTests(unittest.TestCase):
         replay = host.submit_command(command)
         self.assertEqual(replay["status"], "already_applied")
         self.assertEqual(replay["result"]["status"], "failed")
+
+    def test_observation_failure_cannot_strand_an_accepted_command(self):
+        executed = []
+        host = SupervisorHost(
+            execute_command=lambda command: (
+                executed.append(command["type"]) or {"status": "succeeded"}
+            ),
+            build_observation=lambda: (_ for _ in ()).throw(
+                RuntimeError("state failed")
+            ),
+            apply_event=lambda _event: None,
+            recover=lambda _exc: None,
+        )
+        command = {
+            "command_id": "start-1",
+            "type": "server.start",
+            "supervisor_instance_id": host.state_store.instance_id,
+            "payload": {},
+        }
+        self.assertEqual(host.submit_command(command)["status"], "accepted")
+
+        self.assertTrue(host.run_once())
+        self.assertEqual(executed, ["server.start"])
+        self.assertEqual(host.submit_command(command)["status"], "already_applied")
+
+    def test_bad_event_does_not_block_later_events_or_commands(self):
+        calls = []
+
+        def apply_event(event):
+            if event["type"] == "bad":
+                raise ValueError("bad event")
+            calls.append(event["type"])
+
+        host = self._host(
+            apply_event=apply_event,
+            execute_command=lambda command: (
+                calls.append(command["type"]) or {"status": "succeeded"}
+            ),
+        )
+        host.queue_event({"type": "bad"})
+        host.queue_event({"type": "good"})
+        host.submit_command(
+            {
+                "command_id": "stop-1",
+                "type": "server.stop",
+                "supervisor_instance_id": host.state_store.instance_id,
+                "payload": {},
+            }
+        )
+
+        self.assertTrue(host.run_once())
+        self.assertEqual(calls, ["good", "server.stop"])
 
     def test_owner_thread_stops_and_joins_cleanly(self):
         published = threading.Event()

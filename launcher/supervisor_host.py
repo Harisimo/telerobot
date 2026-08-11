@@ -55,6 +55,12 @@ class SupervisorHost:
         cycle_interval: float = 0.2,
         command_capacity: int = 32,
         state_store: SupervisorStateStore | None = None,
+        log_buffer: FilteredLogBuffer | None = None,
+        ai_log_buffer: FilteredLogBuffer | None = None,
+        command_queue: SupervisorCommandQueue | None = None,
+        events: queue.Queue | None = None,
+        lifecycle: BackendLifecycle | None = None,
+        state_bridge: LauncherStateBridge | None = None,
     ):
         callbacks = (execute_command, build_observation, apply_event, recover)
         if not all(callable(callback) for callback in callbacks):
@@ -66,15 +72,35 @@ class SupervisorHost:
         if cycle_interval <= 0:
             raise ValueError("cycle_interval must be positive")
 
-        self.state_store = state_store or SupervisorStateStore()
-        self.log_buffer = FilteredLogBuffer(capacity=2000)
-        self.ai_log_buffer = FilteredLogBuffer(capacity=2000)
-        self.command_queue = SupervisorCommandQueue(
-            self.state_store.instance_id, capacity=command_capacity
+        self.state_store = (
+            state_store if state_store is not None else SupervisorStateStore()
         )
-        self.events: queue.Queue[dict[str, Any]] = queue.Queue()
-        self.lifecycle = BackendLifecycle()
-        self.state_bridge = LauncherStateBridge(self.state_store)
+        self.log_buffer = (
+            log_buffer if log_buffer is not None else FilteredLogBuffer(capacity=2000)
+        )
+        self.ai_log_buffer = (
+            ai_log_buffer
+            if ai_log_buffer is not None
+            else FilteredLogBuffer(capacity=2000)
+        )
+        self.command_queue = (
+            command_queue
+            if command_queue is not None
+            else SupervisorCommandQueue(
+                self.state_store.instance_id, capacity=command_capacity
+            )
+        )
+        if self.command_queue.instance_id != self.state_store.instance_id:
+            raise ValueError("command_queue belongs to a different supervisor")
+        self.events = events if events is not None else queue.Queue()
+        self.lifecycle = lifecycle if lifecycle is not None else BackendLifecycle()
+        self.state_bridge = (
+            state_bridge
+            if state_bridge is not None
+            else LauncherStateBridge(self.state_store)
+        )
+        if self.state_bridge.state_store is not self.state_store:
+            raise ValueError("state_bridge belongs to a different supervisor")
         self._execute_command = execute_command
         self._build_observation = build_observation
         self._apply_event = apply_event
@@ -92,7 +118,7 @@ class SupervisorHost:
             self._drain_events,
             self._publish_observation,
             self._drain_commands,
-            self._recover,
+            self._recover_safely,
         )
 
     @property
@@ -182,7 +208,10 @@ class SupervisorHost:
         # effects, and the owner must never overtake the cancellation latch.
         with self._command_admission_lock:
             result = self.command_queue.submit(command)
-            if result.get("status") == "accepted":
+            if (
+                result.get("status") == "accepted"
+                and result.get("newly_accepted") is True
+            ):
                 if action == "start" and self._on_start_accepted is not None:
                     try:
                         reason = self._on_start_accepted()
@@ -194,10 +223,7 @@ class SupervisorHost:
                             )
                     except Exception as exc:
                         reason = type(exc).__name__
-                        try:
-                            self._recover(exc)
-                        except Exception:
-                            pass
+                        self._recover_safely(exc)
                     if reason is not None:
                         self.command_queue.reject_pending(
                             command["command_id"],
@@ -210,6 +236,7 @@ class SupervisorHost:
                         }
                 if action == "stop" and self._on_stop_requested is not None:
                     self._on_stop_requested()
+            if result.get("status") == "accepted":
                 self._wake_event.set()
         response = {"status": result["status"], "operation_id": command["command_id"]}
         if result.get("reason_code"):
@@ -232,15 +259,24 @@ class SupervisorHost:
                 event = self.events.get_nowait()
             except queue.Empty:
                 return
-            self._apply_event(event)
+            try:
+                self._apply_event(event)
+            except Exception as exc:
+                self._recover_safely(exc)
 
     def _publish_observation(self) -> None:
-        observation = self._build_observation()
-        if not isinstance(observation, Mapping):
-            raise TypeError("build_observation must return a mapping")
-        self.state_bridge.publish(observation)
+        # State rendering is observability, not command authority. A malformed
+        # observation must never strand an already accepted command.
+        try:
+            observation = self._build_observation()
+            if not isinstance(observation, Mapping):
+                raise TypeError("build_observation must return a mapping")
+            self.state_bridge.publish(observation)
+        except Exception as exc:
+            self._recover_safely(exc)
 
     def _drain_commands(self) -> None:
+        completed_any = False
         for _index in range(4):
             # Dispatch/admission holds this lock while it turns an accepted
             # Start into a lifecycle transition (or rejects it).  Never take
@@ -249,7 +285,7 @@ class SupervisorHost:
             with self._command_admission_lock:
                 command = self.command_queue.take()
             if command is None:
-                return
+                break
             failure = None
             try:
                 result = self._execute_command(command)
@@ -259,8 +295,15 @@ class SupervisorHost:
                 failure = exc
                 result = {"status": "failed", "reason_code": type(exc).__name__}
             self.command_queue.complete(command["command_id"], result)
+            completed_any = True
             if failure is not None:
-                try:
-                    self._recover(failure)
-                except Exception:
-                    pass
+                self._recover_safely(failure)
+        if completed_any:
+            self._publish_observation()
+
+    def _recover_safely(self, exc: Exception) -> None:
+        """Keep diagnostic failures outside the command/event authority path."""
+        try:
+            self._recover(exc)
+        except Exception:
+            pass

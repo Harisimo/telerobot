@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
 from typing import Any
 
 try:
@@ -126,25 +125,6 @@ class WindowsSupervisorBackend:
         if command_type == "server.stop":
             return self._stop()
         return {"status": "rejected", "reason_code": "unknown_command"}
-
-    def build_observation(self) -> dict[str, Any]:
-        """Build the host-safe settings/server fragments owned by this adapter."""
-        lifecycle = self.lifecycle.snapshot()
-        return {
-            "server": {
-                key: lifecycle[key]
-                for key in (
-                    "status",
-                    "ready",
-                    "session_id",
-                    "started_at",
-                    "stopped_at",
-                    "last_exit_code",
-                    "last_error_code",
-                )
-            },
-            "settings": {"desired": asdict(self.settings)},
-        }
 
     def _start(self, payload: object) -> dict[str, Any]:
         if not isinstance(payload, Mapping):

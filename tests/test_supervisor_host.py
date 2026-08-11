@@ -236,7 +236,7 @@ class SupervisorHostTests(unittest.TestCase):
         )
         host = SupervisorHost(
             execute_command=backend.execute_command,
-            build_observation=backend.build_observation,
+            build_observation=lambda: {"server": backend.lifecycle.snapshot()},
             apply_event=lambda _event: None,
             recover=lambda _exc: None,
             on_start_accepted=backend.accept_start_request,

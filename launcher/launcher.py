@@ -120,6 +120,7 @@ from supervisor_runtime import (
     SupervisorOwnerCycle,
 )
 from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime
+from windows_backend_process import BackendProcessHandle, WindowsBackendProcess
 from windows_supervisor_backend import WindowsSupervisorBackend
 from supervisor_state import SupervisorStateStore
 from instance_guard import acquire_launcher_instance
@@ -323,36 +324,12 @@ class TelerobotLauncher(ctk.CTk):
         return self._lifecycle().snapshot()["shutdown_in_progress"]
 
     @property
-    def _supervisor_shutdown_generation(self):
-        return self._lifecycle().snapshot()["shutdown_generation"]
-
-    @property
     def _close_after_shutdown(self):
         return self._lifecycle().snapshot()["close_after_shutdown"]
 
     @property
     def _backend_session_id(self):
         return self._lifecycle().snapshot()["session_id"]
-
-    @property
-    def _supervisor_backend_ready(self):
-        return self._lifecycle().snapshot()["ready"]
-
-    @property
-    def _supervisor_server_started_at(self):
-        return self._lifecycle().snapshot()["started_at"]
-
-    @property
-    def _supervisor_server_stopped_at(self):
-        return self._lifecycle().snapshot()["stopped_at"]
-
-    @property
-    def _supervisor_last_exit_code(self):
-        return self._lifecycle().snapshot()["last_exit_code"]
-
-    @property
-    def _supervisor_last_error_code(self):
-        return self._lifecycle().snapshot()["last_error_code"]
 
     def __init__(self, browser_only=False, supervisor_command_token=None):
         super().__init__()
@@ -413,6 +390,7 @@ class TelerobotLauncher(ctk.CTk):
         self._webxr_log_stop = threading.Event()
         self._ai_log_queue = queue.Queue(maxsize=5000)
         self._backend_lifecycle = BackendLifecycle()
+        self._windows_backend_process = None
         # Launch preparation can take several seconds before the backend process
         # exists (camera probing, Media Foundation warmup, WSL attach).  Keep a
         # thread-safe cancellation latch so the web dashboard can stop that
@@ -446,9 +424,7 @@ class TelerobotLauncher(ctk.CTk):
         # Workers publish plain completion events; the current owner loop drains
         # them. This queue has no Tk dependency and can move to a headless host.
         self._supervisor_events = queue.Queue()
-        self._supervisor_host = (
-            self._create_supervisor_host() if self._browser_only else None
-        )
+        self._supervisor_host = self._create_supervisor_host()
         self._supervisor_api = None
         self._supervisor_url = None
         # A normal launch receives a fresh token.  The sole exception is a
@@ -589,19 +565,15 @@ class TelerobotLauncher(ctk.CTk):
 
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
-        self._webxr_log_active = False
-        self._webxr_log_stop.set()
-        path = self._action_secret_path
+        self._backend_process().clear_action_secret()
         self._action_secret = None
         self._action_secret_path = None
         self._dataset_pose_verified_context = None
-        if path is not None:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
+
+    def _stop_webxr_log_mirror(self):
+        """Stop the launcher-owned mirror while the process owner drops its secret."""
+        self._webxr_log_active = False
+        self._webxr_log_stop.set()
 
     def _create_signed_reset_request(self, preview):
         if not self._action_secret or not self._backend_session_id:
@@ -1591,6 +1563,9 @@ class TelerobotLauncher(ctk.CTk):
 
     def _run_supervisor_cycle(self):
         """Apply one bounded supervisor cycle without scheduling another."""
+        host = getattr(self, "_supervisor_host", None)
+        if host is not None:
+            return host.run_once()
         SupervisorOwnerCycle(
             self._drain_supervisor_events,
             # A malformed/transient observation must never prevent an already
@@ -4096,8 +4071,7 @@ class TelerobotLauncher(ctk.CTk):
                 pass
         if not getattr(self, "_browser_only", False):
             try:
-                self._drain_supervisor_events()
-                self._drain_supervisor_commands()
+                self._run_supervisor_cycle()
             except Exception as exc:
                 try:
                     self.log_to_terminal(

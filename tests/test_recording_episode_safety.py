@@ -9,6 +9,7 @@ from telerobot.cli import (
     _NativeMjpegReader,
     _close_episode_before_reset,
     _finalize_request_allowed,
+    _initialize_reader_frame_state,
     _move_controller_to_dataset_pose,
     _read_mjpeg_chunk,
     _reset_request_allowed,
@@ -180,6 +181,27 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
 
         self.assertEqual(reader.frame_id, 1)
         self.assertEqual(reader.get_reader_fps(), 1.0)
+
+    def test_direct_reader_counts_only_distinct_frames_as_alive(self):
+        reader = object.__new__(LatestUrlCameraReader)
+        _initialize_reader_frame_state(reader)
+        reader._last_frame_time = 9.0
+        reader._fps_window_start = 10.0
+        frame = np.zeros((2, 2, 3), dtype=np.uint8)
+
+        with patch("telerobot.cli.time.perf_counter", return_value=11.0):
+            reader._record_frame(frame)
+
+        self.assertEqual(reader.frame_id, 1)
+        self.assertEqual(reader.reader_fps, 1.0)
+        self.assertEqual(reader._last_frame_time, 11.0)
+
+        with patch("telerobot.cli.time.perf_counter", return_value=12.0):
+            reader._record_frame(frame.copy())
+
+        self.assertEqual(reader.frame_id, 1)
+        self.assertEqual(reader.reader_fps, 1.0)
+        self.assertEqual(reader._last_frame_time, 11.0)
 
     def test_recording_queue_keeps_only_distinct_decoded_images(self):
         reader = object.__new__(_NativeMjpegReader)

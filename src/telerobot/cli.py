@@ -479,6 +479,22 @@ def _frame_fingerprint(frame):
     return hashlib.blake2b(array, digest_size=16).digest()
 
 
+def _initialize_reader_frame_state(reader):
+    """Initialize frame publication state shared by native camera readers."""
+    reader.latest_frame = None
+    reader.lock = threading.Lock()
+    reader.frame_id = 0
+    reader._recording_frames = deque()
+    reader._last_recording_frame = None
+    reader._last_recording_frame_id = None
+    reader.recording_queue_drops = 0
+    reader._last_distinct_fingerprint = None
+    reader._last_distinct_frame = None
+    reader.reader_fps = 0.0
+    reader._fps_window_start = time.perf_counter()
+    reader._fps_window_count = 0
+
+
 def _enqueue_distinct_recording_frame(reader, frame):
     """Publish one distinct visual image and retain it for recording.
 
@@ -510,6 +526,31 @@ def _enqueue_distinct_recording_frame(reader, frame):
             reader.recording_queue_drops = getattr(reader, "recording_queue_drops", 0) + 1
         queue.append((frame, reader.frame_id))
         return True
+
+
+def _publish_distinct_reader_frame(
+    reader, frame, accepted_at=None, mark_alive=False
+):
+    """Publish one distinct image and update its measured visual cadence."""
+    now = time.perf_counter() if accepted_at is None else float(accepted_at)
+    if not _enqueue_distinct_recording_frame(reader, frame):
+        return False
+
+    with reader.lock:
+        reader._fps_window_count += 1
+        elapsed = now - reader._fps_window_start
+        if elapsed >= 1.0:
+            instant_fps = reader._fps_window_count / elapsed
+            reader.reader_fps = (
+                instant_fps
+                if reader.reader_fps <= 0
+                else reader.reader_fps * 0.8 + instant_fps * 0.2
+            )
+            reader._fps_window_start = now
+            reader._fps_window_count = 0
+        if mark_alive:
+            reader._last_frame_time = now
+    return True
 
 
 def _reset_reader_recording_queue(reader):
@@ -577,41 +618,16 @@ class _NativeMjpegReader:
         self.timeout = timeout
         self.running = True
         self.disabled = False
-        self.latest_frame = None
-        self.lock = threading.Lock()
-        self.frame_id = 0
-        self._recording_frames = deque()
-        self._last_recording_frame = None
-        self._last_recording_frame_id = None
-        self.recording_queue_drops = 0
-        self._last_distinct_fingerprint = None
-        self._last_distinct_frame = None
+        _initialize_reader_frame_state(self)
         # This is the rate of successfully decoded MJPEG images.  It is the
         # only ingress rate that matters for the dataset: negotiated camera
         # FPS and HTTP byte reads do not establish that WSL received an image.
-        self.reader_fps = 0.0
-        self._fps_window_start = time.perf_counter()
-        self._fps_window_count = 0
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _publish_decoded_frame(self, frame, accepted_at=None):
         """Publish one distinct decoded MJPEG frame and measure its cadence."""
-        now = time.perf_counter() if accepted_at is None else float(accepted_at)
-        if not _enqueue_distinct_recording_frame(self, frame):
-            return
-        with self.lock:
-            self._fps_window_count += 1
-            elapsed = now - self._fps_window_start
-            if elapsed >= 1.0:
-                instant_fps = self._fps_window_count / elapsed
-                self.reader_fps = (
-                    instant_fps
-                    if self.reader_fps <= 0
-                    else self.reader_fps * 0.8 + instant_fps * 0.2
-                )
-                self._fps_window_start = now
-                self._fps_window_count = 0
+        _publish_distinct_reader_frame(self, frame, accepted_at=accepted_at)
 
     def _loop(self):
         while self.running:
@@ -703,19 +719,8 @@ class LatestUrlCameraReader:
         self._cam_fps = fps
         self._cam_fourcc = fourcc
         self.cap = None
-        self.lock = threading.Lock()
-        self.latest_frame = None
+        _initialize_reader_frame_state(self)
         self.running = False
-        self.frame_id = 0
-        self._recording_frames = deque()
-        self._last_recording_frame = None
-        self._last_recording_frame_id = None
-        self.recording_queue_drops = 0
-        self._last_distinct_fingerprint = None
-        self._last_distinct_frame = None
-        self.reader_fps = 0.0
-        self._fps_window_start = time.perf_counter()
-        self._fps_window_count = 0
         self._consecutive_read_failures = 0
         self.healthy = True
         self._reopen_attempts = 0
@@ -765,23 +770,7 @@ class LatestUrlCameraReader:
             self.thread = None
 
     def _record_frame(self, frame):
-        now = time.perf_counter()
-        if not _enqueue_distinct_recording_frame(self, frame):
-            return
-        with self.lock:
-            self._fps_window_count += 1
-
-            elapsed = now - self._fps_window_start
-            if elapsed >= 1.0:
-                instant_fps = self._fps_window_count / elapsed
-                if self.reader_fps <= 0:
-                    self.reader_fps = instant_fps
-                else:
-                    self.reader_fps = self.reader_fps * 0.8 + instant_fps * 0.2
-
-                self._fps_window_start = now
-                self._fps_window_count = 0
-            self._last_frame_time = now
+        _publish_distinct_reader_frame(self, frame, mark_alive=True)
 
     def _configure_capture(self, cap):
         if self._cam_fourcc is not None:

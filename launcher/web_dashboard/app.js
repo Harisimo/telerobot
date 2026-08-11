@@ -3,9 +3,71 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, capabilities: null, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
+  const supportsCommand = (name) => state.capabilities === null || state.capabilities.commands.has(name);
+  const supportsRead = (name) => state.capabilities === null || state.capabilities.reads.has(name);
+  const supportsFeature = (name) => state.capabilities === null || state.capabilities.features[name] === true;
+  function setCapabilityVisibility(id, visible) {
+    const node = byId(id);
+    node.hidden = !visible;
+    if (!visible && "disabled" in node) node.disabled = true;
+  }
+  function setCapabilityPanel(id, visible) {
+    const panel = byId(id).closest("section.panel, details.panel");
+    if (panel) panel.hidden = !visible;
+  }
+  function applyCapabilities(manifest) {
+    const valid = manifest && manifest.version === 1 && Array.isArray(manifest.commands) && Array.isArray(manifest.reads);
+    if (!valid) {
+      state.capabilities = null;
+    } else {
+      state.capabilities = {
+        commands: new Set(manifest.commands),
+        reads: new Set(manifest.reads),
+        features: manifest.features && typeof manifest.features === "object" ? manifest.features : {}
+      };
+    }
+    setCapabilityVisibility("copy-remote-link", supportsRead("remote-link"));
+    setCapabilityVisibility("copy-webxr-link", supportsRead("webxr-link"));
+    setCapabilityVisibility("restart-program", supportsCommand("launcher.restart"));
+    setCapabilityVisibility("exit-program", supportsCommand("launcher.exit"));
+    const deviceHint = document.querySelector(".device-hint");
+    if (deviceHint) deviceHint.textContent = state.capabilities !== null && !supportsCommand("launcher.exit")
+      ? "Closing this tab disconnects only this device. Stop TeLeRobot from the laptop."
+      : "Closing this tab disconnects only this device. Use Exit TeLeRobot to shut down the program for every connected device.";
+    setCapabilityVisibility("server-action", supportsCommand("server.start") || supportsCommand("server.stop"));
+    setCapabilityVisibility("server-reset-pose", supportsCommand("server.reset_pose"));
+    for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) {
+      const label = byId(id).closest("label");
+      if (label) label.hidden = !supportsCommand("launcher.toggles");
+    }
+    const profileRow = byId("camera-profile-apply").closest(".camera-profile-row");
+    if (profileRow) profileRow.hidden = !(supportsCommand("camera.profile") || supportsCommand("camera.profile.restart"));
+    setCapabilityPanel("camera-scan", supportsCommand("camera.scan") && supportsCommand("camera.roles"));
+    setCapabilityPanel("teleop-workspace-scale", supportsCommand("teleop.settings"));
+    setCapabilityPanel("recording-enabled", supportsCommand("recording.config"));
+    const datasetVisible = supportsCommand("dataset.select") || supportsCommand("dataset.import_path") || supportsCommand("validation.deep.start") || supportsCommand("validation.deep.cancel");
+    setCapabilityPanel("dataset-choose-open", datasetVisible);
+    const trainingVisible = supportsCommand("training.config") || supportsCommand("training.start") || supportsCommand("training.stop") || supportsCommand("training.output.open");
+    setCapabilityPanel("training-action", trainingVisible);
+    const policyVisible = supportsCommand("checkpoint.select") || supportsCommand("checkpoint.select_path") || supportsCommand("policy.start") || supportsCommand("policy.stop") || supportsCommand("policy.pose");
+    setCapabilityPanel("policy-action", policyVisible);
+    const calibrationVisible = supportsCommand("calibration.import") || supportsCommand("calibration.delete") || supportsRead("calibration-export");
+    setCapabilityPanel("calibration-import", calibrationVisible);
+    const healthVisible = supportsCommand("health.refresh") || supportsCommand("health.repair") || supportsCommand("health.certificates");
+    setCapabilityPanel("health-refresh", healthVisible);
+    const secondaryVisible = supportsCommand("recording.config") || datasetVisible || trainingVisible || policyVisible || supportsRead("logs.ai");
+    byId("training-tab").hidden = !secondaryVisible;
+    if (!secondaryVisible) byId("training-panel").hidden = true;
+    else if (state.capabilities !== null && supportsCommand("recording.config") && !datasetVisible && !trainingVisible && !policyVisible) byId("training-tab").textContent = "Recording";
+    else byId("training-tab").textContent = "Training & AI";
+    const controlLog = byId("logs-body").closest("section.log-panel");
+    if (controlLog) controlLog.hidden = !supportsRead("logs");
+    const aiLog = byId("ai-logs-body").closest("section.log-panel");
+    if (aiLog) aiLog.hidden = !supportsRead("logs.ai");
+  }
   const progressText = (value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return text(value);
     const step = Number(value.step) || 0;
@@ -35,6 +97,7 @@
     operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
     const interlocks = snapshot.interlocks || [];
     const desired = snapshot.settings?.desired || {};
+    applyCapabilities(desired.capabilities);
     state.cameraAssignment = desired.camera_assignment || {};
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
     const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server);
@@ -86,13 +149,14 @@
     }
     const serverStopped = ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus);
     const serverRunning = serverStatus === "running";
-    const stable = serverStopped || serverRunning;
+    const restartSupported = supportsCommand("camera.profile.restart");
+    const stable = serverStopped || (serverRunning && restartSupported);
     resolution.disabled = !stable || state.cameraProfilePending;
     fps.disabled = !stable || state.cameraProfilePending;
     apply.disabled = !stable || !state.cameraProfileDirty || state.cameraProfilePending;
-    apply.textContent = "Apply & Restart Server";
+    apply.textContent = serverRunning && restartSupported ? "Apply & Restart Server" : "Apply Camera Profile";
     byId("camera-profile-summary").textContent = profile.resolution && profile.fps ? `Selected: ${profile.resolution} @ ${profile.fps} FPS` : "Camera profile unavailable";
-    if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? "Select a new profile to perform a controlled restart." : "Changes apply on the next server launch.";
+    if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? (restartSupported ? "Select a new profile to perform a controlled restart." : "Stop the server before changing the camera profile.") : "Changes apply on the next server launch.";
   }
   function renderCameraRoles(assignment, serverStatus) {
     // Camera-role probing happens before any robot/WSL/backend work.  The
@@ -241,9 +305,9 @@
       const select = byId(id);
       setOptions(select, options[key]);
       if (!state.teleopDirty && !state.teleopPending) select.value = settings[key] || "";
-      select.disabled = state.teleopPending;
+      select.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
     }
-    if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? "Changes are applied live." : "Settings will be used on the next server launch.";
+    if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
   }
   function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
   function renderRecordingConfig(config, serverStatus) {
@@ -256,7 +320,7 @@
       byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
     }
     for (const id of fields) byId(id).disabled = !stopped || state.recordingPending;
-    if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next desktop launch." : "Stop the server before changing recording setup.";
+    if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? (state.capabilities === null ? "Recording setup is saved for the next desktop launch." : "Recording setup is saved for the next server launch.") : "Stop the server before changing recording setup.";
   }
   function renderDatasetLibrary(library, dataset, validation, serverStatus) {
     const select = byId("dataset-library");
@@ -570,6 +634,7 @@
     if (button.disabled) return;
     const payload = { resolution: byId("camera-resolution").value, fps: Number(byId("camera-fps").value) };
     const restarting = state.serverStatus === "running";
+    if (restarting && !supportsCommand("camera.profile.restart")) return;
     if (restarting && !window.confirm("Apply this camera profile and restart the server? The headset will disconnect, camera feeds will pause, and a configured recording dataset may require a new name.")) return;
     state.cameraProfilePending = true;
     renderCameraProfile({ ...payload, resolution_options: CAMERA_OPTIONS("camera-resolution"), fps_options: CAMERA_OPTIONS("camera-fps").map(Number) }, state.serverStatus);

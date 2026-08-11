@@ -123,6 +123,51 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             inference_only=True,
         )
 
+    def test_physical_runtime_is_authoritative_behind_compatibility_properties(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._windows_physical_runtime = None
+        app.runtime_dir = launcher_module.RUNTIME_DIR
+        app.log_to_terminal = Mock()
+        keepalive = object()
+        app.detected_port = "/dev/ttyUSB4"
+        app.wsl_keepalive_process = keepalive
+
+        runtime = app._physical_runtime()
+
+        self.assertEqual(runtime.detected_port, "/dev/ttyUSB4")
+        self.assertIs(runtime.wsl_keepalive_process, keepalive)
+        self.assertNotIn("_detected_port", app.__dict__)
+        self.assertNotIn("_wsl_keepalive_process", app.__dict__)
+        runtime.detected_port = "/dev/ttyACM8"
+        self.assertEqual(app.detected_port, "/dev/ttyACM8")
+        replacement = object()
+        app.wsl_keepalive_process = replacement
+        self.assertIs(runtime.wsl_keepalive_process, replacement)
+
+    def test_cached_physical_runtime_resolves_launcher_dependencies_late(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._windows_physical_runtime = None
+        app.runtime_dir = launcher_module.RUNTIME_DIR
+        first_log = Mock()
+        app.log_to_terminal = first_log
+        runtime = app._physical_runtime()
+        late_log = Mock()
+        app.log_to_terminal = late_log
+        result = types.SimpleNamespace(stdout="late usb", stderr="", returncode=0)
+        late_run = Mock(return_value=result)
+
+        with (
+            patch.object(launcher_module.subprocess, "run", late_run),
+            patch.object(launcher_module, "to_wsl_path", return_value="/late/path") as path,
+        ):
+            self.assertEqual(runtime.scan_windows_usb_devices(), "late usb")
+            self.assertEqual(runtime._path_to_wsl(Path("project")), "/late/path")
+
+        late_run.assert_called_once()
+        path.assert_called_once()
+        late_log.assert_called_once_with(">> Scanning Windows for USB Devices...\n")
+        first_log.assert_not_called()
+
     def test_attached_process_view_is_published_before_running_controls(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         process = object()

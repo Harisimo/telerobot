@@ -151,6 +151,28 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("serverStopped", script)
         self.assertIn("state.cameraProfileDirty", script)
 
+    def test_dashboard_feature_gates_headless_unsupported_controls(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function applyCapabilities", script)
+        self.assertIn("desired.capabilities", script)
+        self.assertIn('supportsCommand("launcher.exit")', script)
+        self.assertIn('supportsCommand("launcher.restart")', script)
+        self.assertIn('supportsCommand("server.reset_pose")', script)
+        self.assertIn('supportsCommand("training.start")', script)
+        self.assertIn('supportsCommand("policy.start")', script)
+        self.assertIn('supportsCommand("calibration.import")', script)
+        self.assertIn('supportsCommand("health.refresh")', script)
+        self.assertIn('supportsRead("webxr-link")', script)
+        self.assertIn("state.capabilities = null", script)
+        self.assertIn("Stop TeLeRobot from the laptop", script)
+
+    def test_headless_profile_and_teleop_controls_do_not_claim_live_support(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn('supportsCommand("camera.profile.restart")', script)
+        self.assertIn('supportsFeature("teleop_live")', script)
+        self.assertIn("Stop the server before changing the camera profile", script)
+        self.assertIn("Stop the server before changing teleoperation settings", script)
+
     def test_dashboard_exposes_camera_roles_and_live_teleop_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")

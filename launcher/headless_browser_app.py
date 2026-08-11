@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     from .headless_browser_supervisor import HeadlessBrowserSupervisor
@@ -39,10 +40,20 @@ class HeadlessBrowserApplication:
             raise TypeError("supervisor must be a HeadlessBrowserSupervisor")
         if not callable(api_factory):
             raise TypeError("api_factory must be callable")
+        if camera_preview_provider is not None and not callable(
+            camera_preview_provider
+        ):
+            raise TypeError("camera_preview_provider must be callable")
         self.supervisor = supervisor
         self._join_timeout = float(join_timeout)
         self._lock = threading.RLock()
         self._started = False
+        supported_reads = {"snapshot", "logs", "logs.ai"}
+        if self._is_public_http_url(public_base_url):
+            supported_reads.update({"remote-link", "webxr-link"})
+        if camera_preview_provider is not None:
+            supported_reads.add("camera-previews")
+        supervisor.configure_read_capabilities(supported_reads)
         self.api = api_factory(
             supervisor.host.state_store,
             log_buffer=supervisor.host.log_buffer,
@@ -59,6 +70,16 @@ class HeadlessBrowserApplication:
             public_base_url=public_base_url,
             asset_dir=asset_dir,
         )
+
+    @staticmethod
+    def _is_public_http_url(value: str | None) -> bool:
+        if not isinstance(value, str) or not value.strip():
+            return False
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return False
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
 
     @property
     def started(self) -> bool:

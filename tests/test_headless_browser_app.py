@@ -33,7 +33,7 @@ class FakeAPI:
 
 
 class HeadlessBrowserApplicationTests(unittest.TestCase):
-    def _app(self, directory, *, api_factory=FakeAPI):
+    def _app(self, directory, *, api_factory=FakeAPI, **options):
         supervisor = HeadlessBrowserSupervisor(
             config_path=Path(directory) / "config.yaml",
             launch_server=lambda *_args: True,
@@ -44,8 +44,36 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
             api_factory=api_factory,
             command_token="token",
             ssl_context=object(),
-            public_base_url="https://robot.test:8770",
+            public_base_url=options.pop(
+                "public_base_url", "https://robot.test:8770"
+            ),
+            **options,
         )
+
+    def test_capabilities_reflect_only_configured_links_and_preview_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self._app(directory)
+            reads = app.supervisor.supported_reads
+            self.assertIn("remote-link", reads)
+            self.assertIn("webxr-link", reads)
+            self.assertNotIn("camera-previews", reads)
+
+            preview_app = self._app(
+                directory,
+                public_base_url=None,
+                camera_preview_provider=lambda _preview_id: None,
+            )
+            reads = preview_app.supervisor.supported_reads
+            self.assertIn("camera-previews", reads)
+            self.assertNotIn("remote-link", reads)
+            self.assertNotIn("webxr-link", reads)
+
+    def test_malformed_public_url_does_not_advertise_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self._app(directory, public_base_url="robot.test:8770")
+            reads = app.supervisor.supported_reads
+            self.assertNotIn("remote-link", reads)
+            self.assertNotIn("webxr-link", reads)
 
     def test_imports_with_tk_blocked(self):
         script = textwrap.dedent(

@@ -78,7 +78,6 @@ from windows_camera_indices import (
 )
 from config_writer import (
     save_launcher_config,
-    config_snapshot_from_settings,
     camera_config_index,
     next_available_recording_name,
     recording_dataset_dirname,
@@ -141,6 +140,13 @@ from supervisor_runtime import (
     SupervisorOwnerCycle,
 )
 from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime
+from windows_camera_bridge_pipeline import (
+    WindowsCameraBridgePipeline,
+    format_windows_camera_health,
+    windows_camera_source_ready,
+)
+from windows_native_camera_setup import WindowsNativeCameraSetup
+from windows_physical_runtime import WindowsPhysicalRuntime
 from browser_camera_coordinator import BrowserCameraCoordinator
 from windows_backend_process import BackendProcessHandle, WindowsBackendProcess
 from windows_launch_pipeline import LaunchStatus, WindowsLaunchPipeline
@@ -243,74 +249,6 @@ CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS = 1.5
 CAMERA_BRIDGE_RELEASE_SETTLE_SECONDS = 1.5
 CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS = 1.5
 CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS = 2
-def windows_camera_source_ready(info, required_fps=30):
-    """Accept an active MSMF stream without inventing a content rate.
-
-    A full one-second measurement is valuable telemetry, but it is not a
-    startup prerequisite: a bridge with recent camera callbacks is usable;
-    its distinct visual-content FPS is measured at runtime.
-    Older bridge payloads retain the previous conservative rate check.
-    """
-    frames = int(info.get("frames", 0) or 0)
-    try:
-        last_frame_age = info.get("last_frame_age_seconds")
-        if last_frame_age is not None and float(last_frame_age) > 0.5:
-            return False
-    except (TypeError, ValueError):
-        return False
-
-    if "stream_active" in info:
-        return bool(info.get("stream_active")) and bool(info.get("ok")) and frames > 0
-
-    source_fps = float(info.get("capture_fps", 0.0) or 0.0)
-    minimum_fps = max(1.0, float(required_fps) - 1.0)
-    return bool(info.get("ok") or frames > 0) and source_fps >= minimum_fps
-
-
-def format_windows_camera_health(info, required_fps):
-    """Return token-free negotiated camera details for a startup failure."""
-    info = info if isinstance(info, dict) else {}
-
-    def integer(key, default=0):
-        try:
-            return int(info.get(key, default) or default)
-        except (TypeError, ValueError):
-            return default
-
-    def number(key, default=0.0):
-        try:
-            return float(info.get(key, default) or default)
-        except (TypeError, ValueError):
-            return default
-
-    def safe_text(key, default="unknown"):
-        value = str(info.get(key) or default).strip() or default
-        return re.sub(r"\btoken=[^\s;,&]+", "token=REDACTED", value, flags=re.I)
-
-    backend = safe_text("backend")
-    fourcc = str(info.get("actual_fourcc") or "unknown").strip() or "unknown"
-    frames = integer("frames")
-    detail = (
-        f"frames={frames}; backend={backend}; requested={integer('width')}x{integer('height')}"
-        f"@{integer('fps_target')} FPS; capture target="
-        f"{integer('capture_fps_target')} FPS; actual="
-        f"{integer('actual_width')}x{integer('actual_height')}"
-        f"@{number('actual_fps'):.1f} FPS {fourcc}; distinct visual rate="
-        f"{number('capture_fps'):.1f} FPS; recent camera callbacks required"
-    )
-    if "capture_measurement_ready" in info:
-        measurement_seconds = number("capture_measurement_seconds")
-        age = info.get("last_frame_age_seconds")
-        if not bool(info.get("capture_measurement_ready")):
-            detail += f"; rate verification pending ({measurement_seconds:.1f}s sampled)"
-        if age is not None:
-            detail += f"; last frame age={number('last_frame_age_seconds'):.2f}s"
-    if frames <= 0:
-        detail += f"; capture status={safe_text('error', 'no frame received')}"
-        attempts = integer("open_attempts")
-        if attempts:
-            detail += f"; open attempts={attempts}"
-    return detail
 
 
 ctk.set_appearance_mode("Dark")
@@ -333,6 +271,82 @@ class TelerobotLauncher(ctk.CTk):
         if runtime is None:
             runtime = WindowsCameraRuntime(role_store_path=CAMERA_ROLES_PATH)
             self._windows_camera_runtime = runtime
+        return runtime
+
+    @property
+    def detected_port(self):
+        """Compatibility view of the physical runtime's authoritative port."""
+        runtime = self.__dict__.get("_windows_physical_runtime")
+        if runtime is not None:
+            return runtime.detected_port
+        return self.__dict__.get("_detected_port", "/dev/ttyACM0")
+
+    @detected_port.setter
+    def detected_port(self, value):
+        runtime = self.__dict__.get("_windows_physical_runtime")
+        if runtime is not None:
+            runtime.detected_port = value
+        else:
+            self.__dict__["_detected_port"] = value
+
+    @property
+    def wsl_keepalive_process(self):
+        """Compatibility view of the physical runtime's keepalive process."""
+        runtime = self.__dict__.get("_windows_physical_runtime")
+        if runtime is not None:
+            return runtime.wsl_keepalive_process
+        return self.__dict__.get("_wsl_keepalive_process")
+
+    @wsl_keepalive_process.setter
+    def wsl_keepalive_process(self, value):
+        runtime = self.__dict__.get("_windows_physical_runtime")
+        if runtime is not None:
+            runtime.wsl_keepalive_process = value
+        else:
+            self.__dict__["_wsl_keepalive_process"] = value
+
+    def _physical_runtime(self):
+        """Return the shared Tk-free owner of non-camera Windows launch work."""
+        runtime = getattr(self, "_windows_physical_runtime", None)
+        if runtime is None:
+            runtime = WindowsPhysicalRuntime(
+                root_dir=ROOT_DIR,
+                runtime_dir=getattr(self, "runtime_dir", RUNTIME_DIR),
+                config_path=CONFIG_PATH,
+                runtime_settings_path=RUNTIME_SETTINGS_PATH,
+                wsl_venv_path=WSL_VENV_PATH,
+                log=lambda line: self.log_to_terminal(line),
+                process_factory=lambda *args, **kwargs: subprocess.Popen(
+                    *args, **kwargs
+                ),
+                command_runner=lambda *args, **kwargs: subprocess.run(
+                    *args, **kwargs
+                ),
+                sleep=lambda seconds: time.sleep(seconds),
+                ensure_shared=lambda *args, **kwargs: ensure_usbipd_buses_shared(
+                    *args, **kwargs
+                ),
+                attach_device=lambda *args, **kwargs: attach_usbipd_device_to_wsl(
+                    *args, **kwargs
+                ),
+                find_serial_port=lambda *args, **kwargs: find_wsl_serial_port(
+                    *args, **kwargs
+                ),
+                busid_validator=lambda value: is_usbipd_busid(value),
+                config_writer=lambda *args, **kwargs: save_launcher_config(
+                    *args, **kwargs
+                ),
+                path_to_wsl=lambda path: to_wsl_path(path),
+                create_no_window=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                create_new_console=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+            runtime.detected_port = self.__dict__.pop(
+                "_detected_port", "/dev/ttyACM0"
+            )
+            runtime.wsl_keepalive_process = self.__dict__.pop(
+                "_wsl_keepalive_process", None
+            )
+            self._windows_physical_runtime = runtime
         return runtime
 
     def _supervisor_view(self):
@@ -427,6 +441,7 @@ class TelerobotLauncher(ctk.CTk):
         self.runtime_dir = RUNTIME_DIR
         self.last_camera_buses = []
         self.wsl_keepalive_process = None
+        self._windows_physical_runtime = None
         self._windows_camera_runtime = WindowsCameraRuntime(
             role_store_path=CAMERA_ROLES_PATH
         )
@@ -2531,23 +2546,14 @@ class TelerobotLauncher(ctk.CTk):
 
     def write_runtime_settings(self, quiet=False):
         """Write runtime_settings.yaml for the running server to poll."""
-        try:
-            settings = self.current_runtime_settings()
-            content = (
-                "# Runtime teleop settings generated by launcher\n"
-                f'workspace_scale: "{settings["workspace_scale"]}"\n'
-                f'gripper_trigger_mode: "{settings["gripper_trigger_mode"]}"\n'
-                f'motion_smoothing: "{settings["motion_smoothing"]}"\n'
-                f'gripper_speed_mode: "{settings["gripper_speed_mode"]}"\n'
-            )
-            RUNTIME_SETTINGS_PATH.write_text(content, encoding="utf-8")
-
-            if not quiet and self.server_process is not None:
-                self.log_to_terminal(
-                    f"⚙️\u200f Runtime settings sent: {settings['workspace_scale']}, {settings['gripper_trigger_mode']}, gripper_speed={settings['gripper_speed_mode']}\n"
-                )
-        except Exception as e:
-            self.log_to_terminal(f"⚠️ Failed to write runtime settings: {e}\n")
+        settings = self._current_launcher_settings().updated(
+            **self.current_runtime_settings()
+        )
+        self._physical_runtime().write_runtime_settings(
+            settings,
+            quiet=quiet,
+            backend_running=self.server_process is not None,
+        )
 
     def _stop_supervisor_web_ui(self):
         self._stop_supervisor_camera_preview()
@@ -2566,16 +2572,8 @@ class TelerobotLauncher(ctk.CTk):
 
     def save_config(self):
         """Write config.yaml from the current launcher state."""
-        settings = getattr(self, "_launcher_settings", None)
-        if settings is None:
-            settings = self._settings_from_controls()
-        save_launcher_config(
-            config_snapshot_from_settings(
-                settings,
-                self.detected_port,
-                self.detected_cameras,
-            ),
-            CONFIG_PATH,
+        self._physical_runtime().save_config(
+            self._current_launcher_settings(), self.detected_cameras
         )
 
     def get_bridge_ui_settings(self):
@@ -7362,17 +7360,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def stop_wsl_keepalive(self):
         """Stop the temporary WSL keepalive process if it is running."""
-        proc = getattr(self, "wsl_keepalive_process", None)
-        if proc is None:
-            return
-
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-        except Exception:
-            pass
-
-        self.wsl_keepalive_process = None
+        self._physical_runtime().stop_wsl_keepalive()
 
     def keep_wsl_alive_for_usbipd(self):
         """Keep WSL alive only during USB attach.
@@ -7382,21 +7370,7 @@ class TelerobotLauncher(ctk.CTk):
         telerobot server process starts, stop_wsl_keepalive() is called and the
         server itself keeps WSL alive.
         """
-        try:
-            existing = getattr(self, "wsl_keepalive_process", None)
-            if existing is not None and existing.poll() is None:
-                return
-
-            self.wsl_keepalive_process = subprocess.Popen(
-                ["wsl", "--", "bash", "-lc", "sleep infinity"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-
-            time.sleep(1.0)
-        except Exception as e:
-            self.log_to_terminal(f"⚠️ Warning keeping WSL alive: {e}\n")
+        self._physical_runtime().keep_wsl_alive_for_usbipd()
 
     def get_enabled_camera_buses(self, usbipd_out):
         """Return camera BUSIDs that should be attached to WSL.
@@ -7500,19 +7474,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def scan_windows_usb_devices(self):
         """Return raw output from `usbipd list`."""
-        self.log_to_terminal(">> Scanning Windows for USB Devices...\n")
-
-        try:
-            result = subprocess.run(
-                ["usbipd", "list"],
-                capture_output=True,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            return result.stdout
-        except Exception as e:
-            self.log_to_terminal(f"⚠️ Error running usbipd: {e}\n")
-            return ""
+        return self._physical_runtime().scan_windows_usb_devices()
 
     def prepare_camera_role_selection(self, usbipd_out):
         """Prepare camera roles before any camera is attached or opened.
@@ -7623,68 +7585,9 @@ class TelerobotLauncher(ctk.CTk):
 
     def setup_robot_arm(self, usbipd_out):
         """Attach the robot arm to WSL and detect its serial port."""
-        arm_ready = self._setting("dummy_mode")
-
-        if self._setting("dummy_mode"):
-            self.log_to_terminal(
-                ">> Dummy Mode Active: Bypassing physical Arm connection.\n"
-            )
-            return True
-
-        self.log_to_terminal(">> Setting up Robot Arm...\n")
-
-        try:
-            arm_busid = None
-
-            for line in usbipd_out.splitlines():
-                if "1a86:55d3" in line or "CH34" in line:
-                    parts = line.split()
-                    if parts and is_usbipd_busid(parts[0]):
-                        arm_busid = parts[0]
-                        break
-
-            if not arm_busid:
-                self.log_to_terminal("⚠️ WARNING: No robot arm found via usbipd list.\n")
-                return False
-
-            ensure_usbipd_buses_shared(self, arm_busid, "Arm")
-
-            arm_attached_ok, attach_text = attach_usbipd_device_to_wsl(
-                self,
-                arm_busid,
-                "Arm",
-                attempts=3,
-            )
-
-            if not arm_attached_ok:
-                short_attach_error = (
-                    attach_text.splitlines()[-1]
-                    if attach_text.splitlines()
-                    else attach_text
-                ).strip()
-                self.log_to_terminal(
-                    f"⚠️ Failed to attach Arm BUSID {arm_busid}: {short_attach_error}\n"
-                )
-                return False
-
-            self.log_to_terminal(f"✨ Successfully attached Arm BUSID {arm_busid}!\n")
-
-            port_match = find_wsl_serial_port(self, attempts=12, delay_s=1.0)
-            if not port_match:
-                self.log_to_terminal(
-                    "⚠️ Arm attached, but no ttyACM/ttyUSB serial port appeared.\n"
-                )
-                return False
-
-            self.detected_port = port_match
-            self.log_to_terminal(f"✨ Auto-detected Arm Port: {self.detected_port}\n")
-            arm_ready = True
-
-        except Exception as e:
-            self.log_to_terminal(f"⚠️ Error attaching Arm: {e}\n")
-            return False
-
-        return arm_ready
+        return self._physical_runtime().setup_robot_arm(
+            usbipd_out, self._current_launcher_settings()
+        )
 
     def stop_camera_bridge(self):
         def cleanup_orphans():
@@ -7755,197 +7658,33 @@ class TelerobotLauncher(ctk.CTk):
         Returns:
             dict[str, str]: role -> video_url for successfully started bridges.
         """
-        import json
-        import secrets
-        import sys
-        import time
-        import urllib.request
-
         self.stop_camera_bridge()
         self._settle_windows_camera_preview_handoff()
+        import secrets
 
-        bridge_script = LAUNCHER_DIR / "camera_bridge_windows.py"
-        bridge_width, bridge_height, bridge_fps, bridge_quality = (
-            self.get_bridge_ui_settings()
+        return WindowsCameraBridgePipeline(self._camera_runtime()).start(
+            role_indices,
+            bridge_script=LAUNCHER_DIR / "camera_bridge_windows.py",
+            root_dir=ROOT_DIR,
+            profile=self.get_bridge_ui_settings(),
+            saved_vidpid_for_role=self._saved_camera_vidpid_for_role,
+            source_ready=windows_camera_source_ready,
+            format_health=format_windows_camera_health,
+            redact=self._redact_camera_tokens,
+            log=self.log_to_terminal,
+            stop_event=getattr(self, "_startup_stop_event", None),
+            process_factory=subprocess.Popen,
+            urlopen=urllib.request.urlopen,
+            token_factory=secrets.token_urlsafe,
+            token_path_factory=lambda port: self.runtime_dir
+            / f"camera_bridge_token_{port}_{uuid.uuid4().hex}.txt",
+            wall_clock=time.time,
+            sleep=time.sleep,
+            executable=sys.executable,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            max_attempts=CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS,
+            retry_delay_seconds=CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS,
         )
-
-        self._camera_runtime().set_profile(
-            bridge_width, bridge_height, bridge_fps, bridge_quality
-        )
-
-        base_port = 8766
-        successful = {}
-
-        for i, (role, camera_index) in enumerate(role_indices):
-            stop_event = getattr(self, "_startup_stop_event", None)
-            if stop_event is not None and stop_event.is_set():
-                break
-            port = base_port + i
-            last_status = "not ready yet"
-            started = False
-            token = None
-            video_url = None
-            proc = None
-            device_vidpid = self._saved_camera_vidpid_for_role(role)
-
-            for attempt in range(CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS):
-                token = secrets.token_urlsafe(24)
-                token_path = self.runtime_dir / (
-                    f"camera_bridge_token_{port}_{uuid.uuid4().hex}.txt"
-                )
-                token_path.write_text(token, encoding="utf-8")
-                try:
-                    token_path.chmod(0o600)
-                except OSError:
-                    pass
-
-                attempt_suffix = (
-                    "" if attempt == 0 else f" (retry {attempt})"
-                )
-                self.log_to_terminal(
-                    f"Starting bridge for '{role}' -> Windows camera index "
-                    f"{camera_index} on port {port}{attempt_suffix}...\n"
-                )
-
-                cmd = [
-                    sys.executable,
-                    str(bridge_script),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                    "--token-file",
-                    str(token_path),
-                    "--index",
-                    str(camera_index),
-                    "--width",
-                    str(bridge_width),
-                    "--height",
-                    str(bridge_height),
-                    "--fps",
-                    str(bridge_fps),
-                    "--capture-fps",
-                    str(bridge_fps),
-                    "--jpeg-quality",
-                    str(bridge_quality),
-                    "--backend",
-                    "winrt" if device_vidpid else "msmf",
-                ]
-                if device_vidpid:
-                    cmd.extend(["--device-vidpid", device_vidpid])
-                if "wrist" in role:
-                    cmd.extend(["--powerline-hz", "60"])
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=str(ROOT_DIR),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                except Exception as e:
-                    last_status = f"could not start bridge process: {e}"
-                    try:
-                        token_path.unlink()
-                    except OSError:
-                        pass
-                    proc = None
-                    break
-
-                health_url = f"http://127.0.0.1:{port}/health?token={token}"
-                video_url = f"http://127.0.0.1:{port}/video.mjpg?token={token}"
-                deadline = time.time() + 10.0
-                saw_health = False
-                saw_frames = False
-
-                while time.time() < deadline:
-                    stop_event = getattr(self, "_startup_stop_event", None)
-                    if stop_event is not None and stop_event.is_set():
-                        last_status = "server start cancelled"
-                        break
-                    if proc.poll() is not None:
-                        last_status = "bridge process exited early"
-                        break
-
-                    try:
-                        with urllib.request.urlopen(health_url, timeout=0.5) as response:
-                            body = response.read().decode("utf-8", "replace")
-                        info = json.loads(body)
-                        saw_health = True
-                        frames = int(info.get("frames", 0) or 0)
-                        saw_frames = saw_frames or frames > 0
-                        if windows_camera_source_ready(info, bridge_fps):
-                            started = True
-                            break
-                        # Include negotiated settings and the bridge's concrete
-                        # open/read state even when no frame arrived yet.
-                        last_status = format_windows_camera_health(info, bridge_fps)
-                    except Exception as e:
-                        last_status = f"{type(e).__name__}: {e}"
-
-                    stop_event = getattr(self, "_startup_stop_event", None)
-                    if stop_event is not None:
-                        stop_event.wait(0.2)
-                    else:
-                        time.sleep(0.2)
-
-                try:
-                    token_path.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
-
-                if started:
-                    break
-
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-
-                if saw_health and attempt + 1 < CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS:
-                    # A bridge can receive old buffered frames and then stop.
-                    # Retry only when it never proves fresh, repeated delivery;
-                    # measuring a full FPS window is deliberately not part of
-                    # startup.
-                    retry_reason = (
-                        "no frames"
-                        if not saw_frames
-                        else "no active recent frames"
-                    )
-                    self.log_to_terminal(
-                        f"  {retry_reason.capitalize()} from '{role}' after native "
-                        "preview handoff; retrying once after a short Windows "
-                        "camera settle.\n"
-                    )
-                    stop_event = getattr(self, "_startup_stop_event", None)
-                    if stop_event is not None:
-                        stop_event.wait(CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS)
-                    else:
-                        time.sleep(CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS)
-                    continue
-                break
-
-            if started:
-                self._camera_runtime().register_bridge(role, proc, token, port)
-                successful[role] = video_url
-                self.log_to_terminal(f"  Camera ready for '{role}' on port {port}.\n")
-            else:
-                self.log_to_terminal(
-                    f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): "
-                    f"{self._redact_camera_tokens(last_status)}\n"
-                )
-
-        return successful
 
     def setup_physical_cameras(self, usbipd_out):
         """Attach selected cameras to WSL and discover OpenCV-usable devices."""
@@ -7957,118 +7696,29 @@ class TelerobotLauncher(ctk.CTk):
             return True
 
         if hasattr(self, "camera_bridge_var") and self.camera_bridge_var.get():
-            self.log_to_terminal(
-                ">> Windows Native Camera Service Active: cameras remain on Windows.\n"
-            )
-
             camera_buses = self.get_enabled_camera_buses(usbipd_out)
-            if camera_buses:
-                self.log_to_terminal(
-                    ">> Preparing selected cameras for Windows-native capture...\n"
-                )
-                release_usbipd_devices_to_windows(
-                    self, camera_buses, label="Camera", settle_s=2.0
-                )
-
-            if getattr(self, "camera_roles_prompted_before_attach", False):
-                pending_roles = getattr(self, "pending_camera_roles", []) or []
-                enabled_roles = [
-                    item for item in pending_roles if item.get("role") != "disabled"
-                ]
-                if not enabled_roles:
-                    self.abort_launch(
-                        "❌ No enabled camera role was selected for Windows-native capture. Server launch aborted."
-                    )
-                    return False
-                if getattr(self, "_browser_only", False):
-                    try:
-                        role_indices = [
-                            (item.get("role", "workspace"), require_windows_index(item))
-                            for item in enabled_roles
-                        ]
-                    except ValueError:
-                        self.abort_launch(
-                            "Browser camera roles are missing an explicit Windows camera "
-                            "index. Scan and save camera roles again before launch."
-                        )
-                        return False
-                else:
-                    role_indices = [
-                        (item.get("role", "workspace"), idx)
-                        for idx, item in enumerate(pending_roles)
-                        if item.get("role") != "disabled"
-                    ]
-            else:
-                role_indices = [("workspace", 0)]
-
-            urls = self.start_camera_bridges(role_indices)
-            # Re-read bridge settings AFTER start for fresh values
-            runtime = self._camera_runtime()
-            bridge_width = runtime.last_width
-            bridge_height = runtime.last_height
-            bridge_fps = runtime.last_fps
-            expected_roles = {role for role, _index in role_indices}
-            missing_roles = sorted(expected_roles.difference(urls))
-            unexpected_roles = sorted(set(urls).difference(expected_roles))
-            if unexpected_roles:
-                self.stop_camera_bridge()
-                missing_detail = (
-                    f" Missing roles: {', '.join(missing_roles)}."
-                    if missing_roles
-                    else ""
-                )
-                unexpected_detail = (
-                    f" Unexpected roles: {', '.join(unexpected_roles)}."
-                    if unexpected_roles
-                    else ""
-                )
-                self.abort_launch(
-                    "❌ Windows-native camera startup was incomplete; all camera "
-                    f"services were stopped.{missing_detail}{unexpected_detail} "
-                    "Server launch aborted."
-                )
-                return False
-            if not urls:
-                # Failed bridges are terminated by start_camera_bridges and
-                # never receive tracked process/token entries. Also run the
-                # normal cleanup path when none of the selected roles worked.
-                self.stop_camera_bridge()
-                self.abort_launch(
-                    f"❌ Windows-native cameras did not sustain {bridge_fps} FPS. Server launch aborted."
-                )
-                return False
-
-            if missing_roles:
-                # Isolate a failed role. The failed bridge has already been
-                # terminated and removed; the remaining URLs are the sole
-                # source for runtime config and dashboard camera state below.
-                self.log_to_terminal(
-                    "WARNING: Windows-native camera startup skipped failed roles: "
-                    f"{', '.join(missing_roles)}. Continuing with ready roles: "
-                    f"{', '.join(sorted(urls))}.\n"
-                )
-
-            self.detected_cameras = []
-            for role, url in urls.items():
-                self.detected_cameras.append(
-                    {
-                        "name": role,
-                        "index": url,
-                        "width": bridge_width,
-                        "height": bridge_height,
-                        "fps": bridge_fps,
-                        "fourcc": "MJPG",
-                        "backend": "ANY",
-                        "usb_name": "Windows Native Camera Service",
-                    }
-                )
-
-            role_list = ", ".join(urls.keys())
-            self.log_to_terminal(
-                f"✨ Windows-native cameras ready: {role_list} "
-                f"({bridge_width}x{bridge_height}@{bridge_fps}).\n"
+            result = WindowsNativeCameraSetup(self._camera_runtime()).setup(
+                self._current_launcher_settings(),
+                assignments=getattr(self, "pending_camera_roles", []) or [],
+                camera_buses=camera_buses,
+                roles_prompted=bool(
+                    getattr(self, "camera_roles_prompted_before_attach", False)
+                ),
+                browser_only=bool(getattr(self, "_browser_only", False)),
+                require_index=require_windows_index,
+                release_cameras=lambda buses: release_usbipd_devices_to_windows(
+                    self, buses, label="Camera", settle_s=2.0
+                ),
+                start_bridges=self.start_camera_bridges,
+                stop_bridges=self.stop_camera_bridge,
+                log=self.log_to_terminal,
+                abort=self.abort_launch,
             )
-            return True
+            if result.ready:
+                self.detected_cameras = [
+                    dict(camera) for camera in result.detected_cameras
+                ]
+            return result.ready
 
         # Retained for a future native-Linux launcher. Windows deliberately keeps
         # cameras outside WSL; USBIP remains in use for the robot serial device.
@@ -8168,94 +7818,22 @@ class TelerobotLauncher(ctk.CTk):
 
     def calibration_missing(self):
         """Return True when no usable LeRobot calibration JSON file exists."""
-        if self._setting("dummy_mode"):
-            return False
-
-        check_cmd = (
-            "if find ~/.cache/huggingface/lerobot/calibration "
-            "-type f -name '*.json' 2>/dev/null | head -1 | grep -q .; then "
-            "echo CALIBRATION_OK; "
-            "else echo NEEDS_CALIBRATION; fi"
+        return self._physical_runtime().calibration_missing(
+            self._current_launcher_settings()
         )
-
-        try:
-            res = subprocess.run(
-                ["wsl", "--", "bash", "-lc", check_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-
-            out = (res.stdout or "") + (res.stderr or "")
-            return "NEEDS_CALIBRATION" in out
-
-        except Exception as e:
-            self.log_to_terminal(
-                f"WARNING: Could not check robot calibration state: {e}\n"
-            )
-            # Safer to require calibration than to let backend crash on input().
-            return True
 
     def open_calibration_terminal(self):
         """Open an interactive terminal so LeRobot calibration input() can work."""
-        RUNTIME_DIR.mkdir(exist_ok=True)
-
-        wsl_path = to_wsl_path(ROOT_DIR)
-        bat_path = RUNTIME_DIR / "run_first_time_calibration.bat"
-
-        bat_lines = [
-            "@echo off",
-            "title TeLeRobot First-Time Arm Calibration",
-            "echo.",
-            "echo ============================================================",
-            "echo  TeLeRobot First-Time Arm Calibration",
-            "echo ============================================================",
-            "echo.",
-            "echo Follow the instructions shown by LeRobot.",
-            "echo Move the arm carefully when asked.",
-            "echo Press ENTER in this window when LeRobot asks.",
-            "echo.",
-            "echo When calibration/server exits, WSL will be shut down automatically.",
-            "echo Then close this window and click LAUNCH SERVER again.",
-            "echo.",
-            f"wsl -- bash -lc \"cd '{wsl_path}' && source {WSL_VENV_PATH}/bin/activate && PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && telerobot --config config.yaml --calibrate-only\"",
-            "echo.",
-            "echo Calibration command ended.",
-            "echo Shutting down WSL to release USB devices and ports...",
-            "wsl --shutdown",
-            "echo.",
-            "echo WSL shutdown complete.",
-            "echo You may close this window and click LAUNCH SERVER again.",
-        ]
-
-        bat_path.write_text(
-            "\r\n".join(bat_lines) + "\r\n", encoding="ascii", errors="replace"
-        )
-
-        subprocess.Popen(
-            ["cmd.exe", "/c", str(bat_path)],
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-        )
+        self._physical_runtime().open_calibration_terminal()
 
     def handle_first_time_calibration_if_needed(self):
         """Launch interactive calibration if needed. Return True if normal launch should stop."""
-        if not self.calibration_missing():
-            return False
-
-        self.log_to_terminal(
-            "\n⚠️ First-time robot calibration is required.\n"
-            "   A calibration terminal window will open.\n"
-            "   Follow the instructions there.\n"
-            "   After it finishes, WSL will shut down automatically.\n"
-            "   Then click LAUNCH SERVER again.\n"
+        return self._physical_runtime().handle_first_time_calibration_if_needed(
+            self._current_launcher_settings(),
+            self.abort_launch,
+            calibration_missing=self.calibration_missing,
+            open_terminal=self.open_calibration_terminal,
         )
-
-        self.open_calibration_terminal()
-        self.abort_launch(
-            "⚠️ Calibration required. Complete calibration in the opened terminal, then launch again."
-        )
-        return True
 
     def firewall_rule_exists(self, rule_name):
         """Return True if a Windows firewall rule exists."""

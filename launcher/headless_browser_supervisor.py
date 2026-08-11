@@ -25,6 +25,7 @@ try:
     from .launcher_options import (
         CAMERA_FPS_PRESETS,
         CAMERA_RESOLUTION_PRESETS,
+        CAMERA_ROLE_PRESETS,
         TELEOP_SETTING_OPTIONS,
     )
     from .config_writer import recording_dataset_dirname
@@ -40,6 +41,7 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
     from launcher_options import (
         CAMERA_FPS_PRESETS,
         CAMERA_RESOLUTION_PRESETS,
+        CAMERA_ROLE_PRESETS,
         TELEOP_SETTING_OPTIONS,
     )
     from config_writer import recording_dataset_dirname
@@ -58,6 +60,9 @@ _SUPPORTED_COMMANDS = frozenset(
         "recording.config",
     }
 )
+_BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
+_OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews"})
+_KNOWN_READS = _BASE_READS | _OPTIONAL_READS
 
 
 class HeadlessBrowserSupervisor:
@@ -83,6 +88,7 @@ class HeadlessBrowserSupervisor:
         stop_server: Callable[[ShutdownRequest], None],
         camera_coordinator: BrowserCameraCoordinator | None = None,
         backend_process: WindowsBackendProcess | None = None,
+        request_exit: object | None = None,
         profile_requires_new_dataset: bool = False,
         log: Callable[[str], None] | None = None,
     ) -> None:
@@ -90,6 +96,11 @@ class HeadlessBrowserSupervisor:
             raise TypeError("launch_server and stop_server must be callable")
         if log is not None and not callable(log):
             raise TypeError("log must be callable")
+        exit_callback = request_exit if callable(request_exit) else getattr(
+            request_exit, "set", None
+        )
+        if request_exit is not None and not callable(exit_callback):
+            raise TypeError("request_exit must be callable or an event")
 
         self.settings_repository = LauncherSettingsRepository(Path(config_path))
         self.recording_target = BrowserRecordingTargetService(Path(config_path))
@@ -98,6 +109,11 @@ class HeadlessBrowserSupervisor:
         self._launch_server = launch_server
         self._stop_server = stop_server
         self._camera = camera_coordinator
+        self._request_exit = exit_callback
+        # Optional HTTP resources belong to the application composition, not
+        # this lifecycle owner.  The application explicitly enables them only
+        # when their URL/provider is actually wired.
+        self._supported_reads = _BASE_READS
         self._external_log = log
         self._last_error: str | None = None
         lifecycle = (
@@ -140,7 +156,33 @@ class HeadlessBrowserSupervisor:
     @property
     def supported_commands(self) -> frozenset[str]:
         """Expose the intentionally small command surface of this shell."""
-        return _SUPPORTED_COMMANDS
+        commands = _SUPPORTED_COMMANDS
+        if self._camera is None:
+            commands -= {
+                "camera.scan",
+                "camera.roles",
+                "camera.assignment.cancel",
+            }
+        if self._request_exit is not None:
+            commands |= {"launcher.exit"}
+        return commands
+
+    @property
+    def supported_reads(self) -> frozenset[str]:
+        """Return only management reads backed by the current application."""
+        return self._supported_reads
+
+    def configure_read_capabilities(self, reads: Sequence[str]) -> None:
+        """Configure optional API reads before the owner starts."""
+        if self.host.is_running:
+            raise RuntimeError("Cannot configure reads while the supervisor is running")
+        selected = frozenset(reads)
+        unknown = selected - _KNOWN_READS
+        if unknown:
+            raise ValueError(f"Unknown read capabilities: {sorted(unknown)!r}")
+        if not _BASE_READS.issubset(selected):
+            raise ValueError("Core read capabilities cannot be disabled")
+        self._supported_reads = selected
 
     def start(self) -> bool:
         """Start the owner thread once."""
@@ -162,6 +204,14 @@ class HeadlessBrowserSupervisor:
         self.host.queue_event(event)
 
     def dispatch_command(self, action: str, envelope: Mapping[str, Any]) -> dict[str, Any]:
+        command_type = (
+            f"server.{action}" if action in {"start", "stop"} else action
+        )
+        if command_type not in self.supported_commands:
+            return {
+                "status": "rejected",
+                "reason_code": "unsupported_headless_command",
+            }
         return self.host.dispatch_command(action, envelope)
 
     def update_settings(self, **changes: Any) -> LauncherSettings:
@@ -179,12 +229,19 @@ class HeadlessBrowserSupervisor:
 
     def _execute_command(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
         command_type = command.get("type")
-        if command_type not in _SUPPORTED_COMMANDS:
+        if command_type not in self.supported_commands:
             return {"status": "rejected", "reason_code": "unsupported_headless_command"}
         if command_type == "server.start":
             return self._start(command)
         if command_type == "server.stop":
             return self._stop_command(command)
+        if command_type == "launcher.exit":
+            reason = self._settings_change_interlock()
+            if reason is not None:
+                return {"status": "rejected", "reason_code": reason}
+            assert self._request_exit is not None
+            self._request_exit()
+            return {"status": "succeeded"}
         if command_type in {
             "camera.profile",
             "launcher.toggles",
@@ -400,15 +457,74 @@ class HeadlessBrowserSupervisor:
             self._settings,
             profile_requires_new_dataset=self._profile_requires_new_dataset,
         )
-        cameras = []
-        if self._camera is not None:
-            cameras = [
+        assignment = self._camera.state if self._camera is not None else None
+        assignment_candidates = []
+        for candidate in getattr(assignment, "candidates", []):
+            preview_id = candidate.get("preview_id")
+            preview_url = (
+                f"/api/v1/cameras/previews/{preview_id}.jpg"
+                if "camera-previews" in self.supported_reads
+                and candidate.get("preview_status") == "ready"
+                and isinstance(preview_id, str)
+                and len(preview_id) == 16
+                else None
+            )
+            assignment_candidates.append(
                 {
-                    key: candidate.get(key)
-                    for key in ("key", "role", "windows_index", "recognized", "preview_status")
+                    "key": candidate.get("key"),
+                    "name": candidate.get("usb_name")
+                    or candidate.get("name")
+                    or candidate.get("busid")
+                    or "Camera",
+                    "busid": candidate.get("busid"),
+                    "role": candidate.get("role", "disabled"),
+                    "preview_url": preview_url,
+                    "preview_status": candidate.get(
+                        "preview_status", "unavailable"
+                    ),
                 }
-                for candidate in self._camera.state.candidates
-            ]
+            )
+        desired = {
+            **dict(vars(self._settings)),
+            "capabilities": {
+                "version": 1,
+                "commands": sorted(self.supported_commands),
+                "reads": sorted(self.supported_reads),
+                "features": {"teleop_live": False},
+            },
+            "launcher_toggles": {
+                "dummy_mode": self._settings.dummy_mode,
+                "no_cameras_mode": self._settings.no_cameras_mode,
+                "debug_logs": self._settings.debug_logs,
+            },
+            "camera_profile": {
+                "resolution": self._settings.camera_resolution,
+                "fps": int(self._settings.camera_fps),
+                "resolution_options": list(CAMERA_RESOLUTION_PRESETS),
+                "fps_options": [int(value) for value in CAMERA_FPS_PRESETS],
+            },
+            "camera_assignment": {
+                "scan_status": getattr(assignment, "scan_status", "idle"),
+                "resume_pending": bool(
+                    getattr(assignment, "pending_start", None)
+                ),
+                "workflow_state": getattr(assignment, "workflow", "idle"),
+                "launch_id": getattr(assignment, "launch_id", None),
+                "role_options": list(CAMERA_ROLE_PRESETS),
+                "candidates": assignment_candidates,
+            },
+            "teleop_options": {
+                key: list(values)
+                for key, values in TELEOP_SETTING_OPTIONS.items()
+            },
+            "recording_config": {
+                "enabled": self._settings.recording_enabled,
+                "dataset_name": self._settings.dataset_name,
+                "repository_id": self._settings.repository_id,
+                "push_to_hub": self._settings.push_to_hub,
+            },
+            "recording_target": recording.as_dict(),
+        }
         return {
             "server": lifecycle,
             "recording": {
@@ -421,10 +537,9 @@ class HeadlessBrowserSupervisor:
                 "name": self._settings.dataset_name,
                 "fresh_target_required": self._profile_requires_new_dataset,
             },
-            "settings": {"desired": dict(vars(self._settings))},
-            "cameras": cameras,
+            "settings": {"desired": desired, "applied": {}, "revisions": {}},
+            "cameras": [],
             "interlocks": ([{"code": self._last_error}] if self._last_error else []),
-            "recording_target": recording.as_dict(),
         }
 
     def _recover(self, exc: Exception) -> None:

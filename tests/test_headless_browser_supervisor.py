@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from pathlib import Path
 
@@ -30,6 +31,8 @@ class _Camera:
             {"pending_start": None, "scan_status": "idle", "candidates": []},
         )()
         self.queued = []
+        self.state.workflow = "idle"
+        self.state.launch_id = None
 
     def queue_start(self, payload):
         self.queued.append(dict(payload))
@@ -47,7 +50,9 @@ class _Camera:
 
 
 class HeadlessBrowserSupervisorTests(unittest.TestCase):
-    def _supervisor(self, directory, *, no_cameras=True, camera=None):
+    def _supervisor(
+        self, directory, *, no_cameras=True, camera=None, request_exit=None
+    ):
         launches = []
         supervisor = HeadlessBrowserSupervisor(
             config_path=Path(directory) / "config.yaml",
@@ -56,6 +61,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             ),
             stop_server=lambda _request: None,
             camera_coordinator=camera,
+            request_exit=request_exit,
         )
         supervisor.update_settings(
             no_cameras_mode=no_cameras,
@@ -149,6 +155,120 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 }
             )
             self.assertEqual(replay["result"]["reason_code"], "unsupported_headless_command")
+
+    def test_dispatch_rejects_unsupported_action_before_queue_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            result = supervisor.dispatch_command(
+                "launcher.exit", {"command_id": "exit-1", "payload": {}}
+            )
+            self.assertEqual(
+                result,
+                {
+                    "status": "rejected",
+                    "reason_code": "unsupported_headless_command",
+                },
+            )
+            self.assertIsNone(supervisor.host.command_queue.take())
+            self.assertNotIn("camera.scan", supervisor.supported_commands)
+            camera_result = supervisor.dispatch_command(
+                "camera.scan", {"command_id": "scan-1", "payload": {}}
+            )
+            self.assertEqual(
+                camera_result["reason_code"], "unsupported_headless_command"
+            )
+            capabilities = supervisor._build_observation()["settings"]["desired"][
+                "capabilities"
+            ]
+            self.assertNotIn("camera.scan", capabilities["commands"])
+            self.assertNotIn("camera-previews", capabilities["reads"])
+
+    def test_exit_is_advertised_only_with_an_outer_intent_and_sets_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exit_event = threading.Event()
+            supervisor, _launches = self._supervisor(
+                directory, request_exit=exit_event
+            )
+            self.assertIn("launcher.exit", supervisor.supported_commands)
+            result = self._apply(supervisor, "launcher.exit", {}, "exit-1")
+            self.assertEqual(
+                result, {"command_id": "exit-1", "status": "succeeded"}
+            )
+            self.assertTrue(exit_event.is_set())
+
+    def test_exit_requires_idle_server_and_no_pending_camera_assignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exit_event = threading.Event()
+            supervisor, _launches = self._supervisor(
+                directory, request_exit=exit_event
+            )
+            supervisor.backend.lifecycle.begin()
+            result = self._apply(supervisor, "launcher.exit", {}, "exit-active")
+            self.assertEqual(result["reason_code"], "server_must_be_stopped")
+            self.assertFalse(exit_event.is_set())
+
+        with tempfile.TemporaryDirectory() as directory:
+            camera = _Camera()
+            camera.state.pending_start = {"launch_id": "launch-1"}
+            supervisor, _launches = self._supervisor(
+                directory,
+                no_cameras=False,
+                camera=camera,
+                request_exit=exit_event,
+            )
+            result = self._apply(supervisor, "launcher.exit", {}, "exit-camera")
+            self.assertEqual(result["reason_code"], "camera_assignment_active")
+
+    def test_observation_matches_supported_dashboard_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            camera = _Camera()
+            camera.state.workflow = "awaiting_roles"
+            camera.state.launch_id = "a" * 32
+            camera.state.pending_start = {"launch_id": camera.state.launch_id}
+            camera.state.candidates = [
+                {
+                    "key": "camera-key",
+                    "usb_name": "Wrist Camera",
+                    "busid": "1-2",
+                    "role": "right_wrist",
+                    "preview_id": "0123456789abcdef",
+                    "preview_status": "ready",
+                }
+            ]
+            supervisor, _launches = self._supervisor(
+                directory, no_cameras=False, camera=camera
+            )
+            unavailable = supervisor._build_observation()["settings"]["desired"]
+            self.assertNotIn(
+                "camera-previews", unavailable["capabilities"]["reads"]
+            )
+            self.assertIsNone(
+                unavailable["camera_assignment"]["candidates"][0]["preview_url"]
+            )
+            supervisor.configure_read_capabilities(
+                {"snapshot", "logs", "logs.ai", "camera-previews"}
+            )
+            observation = supervisor._build_observation()
+            desired = observation["settings"]["desired"]
+            self.assertEqual(desired["capabilities"]["version"], 1)
+            self.assertIn("server.start", desired["capabilities"]["commands"])
+            self.assertNotIn("launcher.exit", desired["capabilities"]["commands"])
+            self.assertFalse(desired["capabilities"]["features"]["teleop_live"])
+            self.assertEqual(
+                desired["launcher_toggles"]["no_cameras_mode"], False
+            )
+            self.assertEqual(desired["camera_profile"]["fps_options"], [15, 20, 30, 60])
+            self.assertIn("Smooth", desired["teleop_options"]["motion_smoothing"])
+            self.assertEqual(
+                desired["camera_assignment"]["candidates"][0]["preview_url"],
+                "/api/v1/cameras/previews/0123456789abcdef.jpg",
+            )
+            self.assertTrue(desired["camera_assignment"]["resume_pending"])
+            self.assertEqual(
+                desired["recording_config"]["dataset_name"],
+                supervisor.settings.dataset_name,
+            )
+            self.assertIn("decision", desired["recording_target"])
 
     def test_dashboard_settings_commands_persist_immutable_values(self):
         with tempfile.TemporaryDirectory() as directory:

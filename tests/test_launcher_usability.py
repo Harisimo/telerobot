@@ -969,6 +969,7 @@ class LauncherUsabilityTests(unittest.TestCase):
             lambda: events.append("published")
         )
         app.launch_server.side_effect = lambda **_kwargs: events.append("launched") or True
+        app._camera_server_running.return_value = True
 
         resumed = app._resume_browser_camera_start(launch_id)
 
@@ -977,6 +978,27 @@ class LauncherUsabilityTests(unittest.TestCase):
         self.assertIsNone(app._supervisor_pending_camera_start)
         self.assertIsNone(app._supervisor_camera_assignment_launch_id)
         self.assertEqual(app._supervisor_camera_assignment_workflow, "idle")
+
+    def test_invalidated_recording_resume_releases_start_lifecycle(self):
+        app = self._browser_camera_command_app()
+        launch_id = "b" * 32
+        app.enable_dataset_var.get.return_value = True
+        app._backend_lifecycle.begin()
+        app._startup_in_progress = True
+        app._supervisor_pending_camera_start = {
+            "recording_decision": {"recording_mode": "resume"},
+            "launch_id": launch_id,
+        }
+        app._prepare_browser_recording_target = Mock(return_value=False)
+
+        self.assertFalse(app._resume_browser_camera_start(launch_id))
+
+        lifecycle = app._backend_lifecycle.snapshot()
+        self.assertEqual(lifecycle["status"], "idle")
+        self.assertEqual(
+            lifecycle["last_error_code"], "recording_target_invalidated"
+        )
+        self.assertFalse(app._startup_in_progress)
 
     def test_browser_stop_cancels_paused_camera_start_without_server_process(self):
         app = self._browser_camera_command_app()
@@ -999,6 +1021,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app = self._browser_camera_command_app()
         app._startup_in_progress = True
         app._startup_stop_event = launcher_module.threading.Event()
+        app._backend_lifecycle.begin()
         app._supervisor_state = Mock()
         app._supervisor_state.instance_id = "supervisor"
         app._supervisor_commands.submit.return_value = {"status": "accepted"}

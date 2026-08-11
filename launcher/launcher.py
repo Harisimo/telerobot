@@ -120,6 +120,7 @@ from supervisor_runtime import (
     SupervisorOwnerCycle,
 )
 from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime
+from windows_supervisor_backend import WindowsSupervisorBackend
 from supervisor_state import SupervisorStateStore
 from instance_guard import acquire_launcher_instance
 from restart_handoff import (
@@ -444,6 +445,7 @@ class TelerobotLauncher(ctk.CTk):
         # preparation immediately instead of waiting for a backend PID.
         self._startup_in_progress = False
         self._startup_stop_event = threading.Event()
+        self._windows_supervisor_backend = None
         self._root_destroy_expected = False
         self._ai_process_lock = threading.RLock()
         self._ai_helper_processes = {}
@@ -1410,8 +1412,16 @@ class TelerobotLauncher(ctk.CTk):
                 "Camera roles were saved, but the original recording choice is "
                 "no longer valid. Server launch was not resumed.\n"
             )
+            self._startup_in_progress = False
+            self._lifecycle().abort(error_code="recording_target_invalidated")
             return False
-        launched = bool(self.launch_server(recording_target_confirmed=True))
+        result = self._supervisor_backend().execute_command(
+            {
+                "type": "server.start",
+                "payload": pending.get("recording_decision", {}),
+            }
+        )
+        launched = result.get("status") == "succeeded"
         self._supervisor_camera_assignment_workflow = "idle" if launched else "failed"
         return launched
 
@@ -1504,20 +1514,52 @@ class TelerobotLauncher(ctk.CTk):
             state_bridge=self._supervisor_bridge,
         )
 
+    def _supervisor_backend(self):
+        """Return the shared Tk-free Start/Stop decision owner."""
+        backend = getattr(self, "_windows_supervisor_backend", None)
+        if backend is not None:
+            return backend
+        cancel_event = getattr(self, "_startup_stop_event", None)
+        if cancel_event is None:
+            cancel_event = threading.Event()
+            self._startup_stop_event = cancel_event
+        backend = WindowsSupervisorBackend(
+            launch_server=self._launch_server_from_supervisor_backend,
+            stop_server=self._begin_shutdown,
+            settings_provider=lambda: (
+                getattr(self, "_launcher_settings", None)
+                or self._settings_from_controls()
+            ),
+            lifecycle=self._lifecycle(),
+            startup_cancel_event=cancel_event,
+        )
+        self._windows_supervisor_backend = backend
+        return backend
+
+    def _launch_server_from_supervisor_backend(
+        self, settings, cancel_event, _payload
+    ):
+        """Run the existing physical launch after browser preflight succeeds."""
+        if cancel_event is not self._startup_stop_event:
+            raise RuntimeError("Startup cancellation owner mismatch")
+        if settings.recording_enabled:
+            self.launch_server(recording_target_confirmed=True)
+        else:
+            self.launch_server()
+        return self._camera_server_running()
+
     def _admit_supervisor_start(self):
         """Own process-less Start state before the browser owner can run it."""
-        if not self._begin_backend_lifecycle():
-            return "server_transition_active"
-        self._startup_in_progress = True
-        return None
+        reason = self._supervisor_backend().accept_start_request()
+        if reason is None:
+            self._startup_in_progress = True
+        return reason
 
     def _latch_supervisor_stop(self):
         """Synchronously expose Stop to bounded pre-backend launch stages."""
         if not self._startup_transition_active():
             return
-        stop_event = getattr(self, "_startup_stop_event", None)
-        if stop_event is not None:
-            stop_event.set()
+        self._supervisor_backend().request_stop_cancellation()
 
     def _begin_backend_lifecycle(self):
         """Enter process-less startup once, from HTTPS or the owner thread."""
@@ -1706,30 +1748,17 @@ class TelerobotLauncher(ctk.CTk):
                             # the validated browser decision can be committed
                             # immediately before launch.
                             self._prepare_browser_recording_target(recording_decision)
-                        if recording_enabled:
-                            self.launch_server(recording_target_confirmed=True)
-                        else:
-                            self.launch_server()
-                        result = {
-                            "status": (
-                                "succeeded"
-                                if self._camera_server_running()
-                                else "failed"
-                            )
-                        }
+                        result = self._supervisor_backend().execute_command(command)
             elif command_type == "server.stop":
                 if getattr(self, "_supervisor_pending_camera_start", None) is not None:
                     self._cancel_browser_camera_start(stop_scan=True)
+                    # Consume the adapter's synchronous pre-launch Stop latch
+                    # after cancelling the paused camera-role workflow.
+                    self._supervisor_backend().execute_command(command)
                     self.log_to_terminal("Paused camera-role launch cancelled.\n")
                     result = {"status": "succeeded"}
-                elif not self._camera_server_running() and not self._shutdown_in_progress:
-                    result = {
-                        "status": "rejected",
-                        "reason_code": "server_not_running",
-                    }
                 else:
-                    self.stop_server()
-                    result = {"status": "succeeded"}
+                    result = self._supervisor_backend().execute_command(command)
             elif command_type == "camera.profile":
                 payload = command.get("payload", {})
                 resolution = payload.get("resolution")
@@ -2294,7 +2323,15 @@ class TelerobotLauncher(ctk.CTk):
         if command_type == "server.start" and result.get("status") != "succeeded":
             self._startup_in_progress = False
             reason = result.get("reason_code") or "server_start_rejected"
-            self._backend_lifecycle.abort(error_code=reason)
+            lifecycle_snapshot = self._backend_lifecycle.snapshot()
+            if lifecycle_snapshot["last_error_code"] is None and (
+                lifecycle_snapshot["status"] == "idle"
+                or (
+                    lifecycle_snapshot["status"] == "starting"
+                    and not lifecycle_snapshot["process_attached"]
+                )
+            ):
+                self._backend_lifecycle.abort(error_code=reason)
             supervisor_logs = getattr(self, "_supervisor_logs", None)
             if supervisor_logs is not None:
                 supervisor_logs.append(
@@ -9320,16 +9357,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def stop_server(self):
         self.log_to_terminal("\n>> Stopping Server immediately...\n")
-        startup_only = self._startup_transition_active() and not self._camera_server_running()
-        if startup_only:
-            stop_event = getattr(self, "_startup_stop_event", None)
-            if stop_event is not None:
-                stop_event.set()
-            # The synchronous launch path will observe the latch at its next
-            # safe boundary and run the regular cleanup itself.  Do not clear
-            # the latch by starting a second shutdown here.
-            return
-        self._request_shutdown(close_after=False)
+        return self._supervisor_backend().execute_command({"type": "server.stop"})
 
     def on_closing(self):
         self._request_shutdown(close_after=True)

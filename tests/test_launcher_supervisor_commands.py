@@ -483,13 +483,18 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["reason_code"], "dataset_already_exists")
 
-    def test_web_stop_uses_existing_immediate_stop_path(self):
+    def test_web_stop_uses_captured_shutdown_request(self):
         app = self._app()
+        process = Mock()
+        app._backend_lifecycle = attached_lifecycle(process, ready=True)
+        app._windows_supervisor_backend = None
         app._camera_server_running = Mock(return_value=True)
+        app._begin_shutdown = Mock()
 
         app._execute_supervisor_command(self._command("server.stop"))
 
-        app.stop_server.assert_called_once_with()
+        shutdown_request = app._begin_shutdown.call_args.args[0]
+        self.assertIs(shutdown_request.process, process)
         result = app._supervisor_commands.complete.call_args.args[1]
         self.assertEqual(result["status"], "succeeded")
 

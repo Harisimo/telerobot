@@ -22,6 +22,7 @@ import ssl
 import urllib.parse
 import urllib.request
 import tkinter
+from collections.abc import Mapping
 from pathlib import Path
 from tkinter import filedialog
 from camera_prompt import prompt_camera_assignment_window
@@ -1590,8 +1591,8 @@ class TelerobotLauncher(ctk.CTk):
                 break
             self._execute_supervisor_command(command)
 
-    def _execute_supervisor_command(self, command):
-        command_id = command["command_id"]
+    def _apply_supervisor_command(self, command) -> Mapping:
+        """Apply one taken command without completing its queue handoff."""
         command_type = command["type"]
         if command_type in {"server.start", "server.stop", "camera.roles"}:
             self.log_to_terminal(f"Remote dashboard executing: {command_type}\n")
@@ -1813,9 +1814,7 @@ class TelerobotLauncher(ctk.CTk):
                             "status": "rejected",
                             "reason_code": "stale_camera_assignment",
                         }
-                        self._publish_supervisor_observation()
-                        self._supervisor_commands.complete(command_id, result)
-                        return
+                        return result
                     if pending_start is not None and not self._browser_camera_scan_is_fresh(
                         pending_start
                     ):
@@ -1824,17 +1823,13 @@ class TelerobotLauncher(ctk.CTk):
                             "status": "rejected",
                             "reason_code": "camera_scan_expired",
                         }
-                        self._publish_supervisor_observation()
-                        self._supervisor_commands.complete(command_id, result)
-                        return
+                        return result
                     if pending_start is None and requested_launch_id is not None:
                         result = {
                             "status": "rejected",
                             "reason_code": "stale_camera_assignment",
                         }
-                        self._publish_supervisor_observation()
-                        self._supervisor_commands.complete(command_id, result)
-                        return
+                        return result
                     requested = {
                         item["key"]: item["role"]
                         for item in command.get("payload", {}).get(
@@ -2245,10 +2240,16 @@ class TelerobotLauncher(ctk.CTk):
                 supervisor_logs.append(
                     f"Remote dashboard start rejected: {reason}"
                 )
+        return result
+
+    def _execute_supervisor_command(self, command):
+        """Apply, complete, then publish one taken command exactly once."""
+        result = self._apply_supervisor_command(command)
         # Complete first so a state-rendering problem cannot leave a command
         # permanently shown as merely accepted in the browser.
-        self._supervisor_commands.complete(command_id, result)
+        self._supervisor_commands.complete(command["command_id"], result)
         self._publish_supervisor_observation_safe()
+        return result
 
     def _supervisor_dataset_library(self):
         """Return a bounded, short-lived project dataset-library snapshot."""

@@ -1056,6 +1056,27 @@ class LauncherUsabilityTests(unittest.TestCase):
 
         app._save_camera_roles.assert_not_called()
         app.launch_server.assert_not_called()
+        app._supervisor_commands.complete.assert_called_once()
+        app._publish_supervisor_observation.assert_called_once()
+        self.assertEqual(
+            app._supervisor_commands.complete.call_args.args[1]["reason_code"],
+            "stale_camera_assignment",
+        )
+
+    def test_camera_roles_rejects_an_orphan_launch_id_exactly_once(self):
+        app = self._browser_camera_command_app()
+        app._supervisor_camera_scan_status = "succeeded"
+
+        app._execute_supervisor_command(
+            {
+                "command_id": "roles-orphaned",
+                "type": "camera.roles",
+                "payload": {"assignments": [], "launch_id": "a" * 32},
+            }
+        )
+
+        app._supervisor_commands.complete.assert_called_once()
+        app._publish_supervisor_observation.assert_called_once()
         self.assertEqual(
             app._supervisor_commands.complete.call_args.args[1]["reason_code"],
             "stale_camera_assignment",
@@ -1177,6 +1198,8 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._save_camera_roles.assert_not_called()
         app.launch_server.assert_not_called()
         self.assertEqual(app._supervisor_camera_assignment_workflow, "awaiting_roles")
+        app._supervisor_commands.complete.assert_called_once()
+        app._publish_supervisor_observation.assert_called_once()
         self.assertEqual(
             app._supervisor_commands.complete.call_args.args[1]["reason_code"],
             "camera_scan_expired",

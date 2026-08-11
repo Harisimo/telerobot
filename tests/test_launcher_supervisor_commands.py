@@ -181,6 +181,17 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
             "Remote dashboard state update failed: RuntimeError: bad state\n"
         )
 
+    def test_apply_command_returns_a_result_without_owning_queue_completion(self):
+        app = self._app()
+
+        result = app._apply_supervisor_command(self._command("unknown"))
+
+        self.assertEqual(
+            result, {"status": "rejected", "reason_code": "unknown_command"}
+        )
+        app._supervisor_commands.complete.assert_not_called()
+        app._publish_supervisor_observation.assert_not_called()
+
     def test_accepted_dashboard_command_never_calls_tk_from_https_worker(self):
         app = self._app()
         app._supervisor_state = SimpleNamespace(instance_id="supervisor")

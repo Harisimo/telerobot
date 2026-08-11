@@ -19,7 +19,11 @@ class WindowsLaunchPipelineTests(unittest.TestCase):
         self.calls = []
         self.cancelled_stages = set()
         self.abort = Mock(side_effect=lambda message: self.calls.append(("abort", message)))
-        self.start_backend = Mock(side_effect=lambda: self.calls.append("backend"))
+        self.start_backend = Mock(
+            side_effect=lambda settings: self.calls.append(
+                ("backend", settings.dataset_name)
+            )
+        )
         self.pipeline = WindowsLaunchPipeline(
             begin_launch=lambda: self._call("begin") or True,
             cancel_requested=lambda: self._cancel(),
@@ -57,7 +61,7 @@ class WindowsLaunchPipelineTests(unittest.TestCase):
             [
                 "begin", "scan", ("roles", "USB LIST"), "keepalive", ("arm", "USB LIST"),
                 ("cameras", "USB LIST"), "validate", "has_cameras", "runtime_settings",
-                "save_config", "calibration", "backend",
+                "save_config", "calibration", ("backend", "telerobot_data"),
             ],
         )
         self.abort.assert_not_called()

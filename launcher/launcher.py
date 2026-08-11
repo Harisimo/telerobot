@@ -143,6 +143,7 @@ from supervisor_runtime import (
 from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime
 from browser_camera_coordinator import BrowserCameraCoordinator
 from windows_backend_process import BackendProcessHandle, WindowsBackendProcess
+from windows_launch_pipeline import LaunchStatus, WindowsLaunchPipeline
 from browser_recording_target import BrowserRecordingTargetService
 from windows_supervisor_backend import WindowsSupervisorBackend
 from supervisor_state import SupervisorStateStore
@@ -475,6 +476,7 @@ class TelerobotLauncher(ctk.CTk):
         self._ai_log_queue = queue.Queue(maxsize=5000)
         self._backend_lifecycle = BackendLifecycle()
         self._windows_backend_process = None
+        self._windows_launch_pipeline = None
         # Launch preparation can take several seconds before the backend process
         # exists (camera probing, Media Foundation warmup, WSL attach).  Keep a
         # thread-safe cancellation latch so the web dashboard can stop that
@@ -1365,6 +1367,38 @@ class TelerobotLauncher(ctk.CTk):
         )
         self._windows_backend_process = runtime
         return runtime
+
+    def _launch_pipeline(self):
+        """Return the shared Tk-free owner of physical launch stage ordering."""
+        pipeline = getattr(self, "_windows_launch_pipeline", None)
+        if pipeline is not None:
+            return pipeline
+        pipeline = WindowsLaunchPipeline(
+            begin_launch=self._begin_physical_launch,
+            cancel_requested=self._cancel_startup_if_requested,
+            scan_windows_usb_devices=self.scan_windows_usb_devices,
+            prepare_camera_role_selection=self.prepare_camera_role_selection,
+            keep_wsl_alive_for_usbipd=self.keep_wsl_alive_for_usbipd,
+            setup_robot_arm=self.setup_robot_arm,
+            setup_physical_cameras=self.setup_physical_cameras,
+            validate_cameras_before_launch=self.validate_cameras_before_launch,
+            has_detected_cameras=lambda: bool(self.detected_cameras),
+            write_runtime_settings=lambda: self.write_runtime_settings(quiet=True),
+            save_config=self.save_config,
+            handle_first_time_calibration=self.handle_first_time_calibration_if_needed,
+            start_backend_server=self.start_backend_server,
+            stop_camera_bridge=self.stop_camera_bridge,
+            abort_launch=self.abort_launch,
+        )
+        self._windows_launch_pipeline = pipeline
+        return pipeline
+
+    def _begin_physical_launch(self):
+        """Enter launch state and refresh its camera-profile presentation."""
+        started = self.begin_launch()
+        if started:
+            self._refresh_camera_profile_controls()
+        return started
 
     def _on_backend_process_attached(self, handle: BackendProcessHandle):
         """Publish process ownership and UI state before stdout can be read."""
@@ -8548,11 +8582,12 @@ class TelerobotLauncher(ctk.CTk):
                 f"Calibration import failed: {type(e).__name__}: {e}\n"
             )
 
-    def start_backend_server(self):
+    def start_backend_server(self, settings=None):
         """Start the WSL telerobot backend process."""
-        settings = getattr(self, "_launcher_settings", None)
         if settings is None:
-            settings = self._settings_from_controls()
+            settings = getattr(self, "_launcher_settings", None)
+            if settings is None:
+                settings = self._settings_from_controls()
         self._backend_process().start(
             settings=settings,
             detected_port=self.detected_port,
@@ -8566,88 +8601,14 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         self._backend_launch_camera_profile = self._selected_camera_profile()
-        if not self.begin_launch():
+        result = self._launch_pipeline().launch(self._current_launcher_settings)
+        if result.status is LaunchStatus.STARTED:
+            return True
+        if result.status is LaunchStatus.CANCELLED:
             return False
-        self._refresh_camera_profile_controls()
-
-        if self._cancel_startup_if_requested():
+        if result.stage in {"begin", "camera_roles", "backend"}:
             return False
-
-        usbipd_out = self.scan_windows_usb_devices()
-        if self._cancel_startup_if_requested():
-            return False
-        if not self.prepare_camera_role_selection(usbipd_out):
-            self.abort_launch(
-                "Camera roles must be assigned in the Web Dashboard before "
-                "launching the server."
-            )
-            return False
-
-        if self._cancel_startup_if_requested():
-            return False
-
-        # Start WSL after camera role selection and keep it alive during USB attach.
-        self.keep_wsl_alive_for_usbipd()
-        if self._cancel_startup_if_requested():
-            return False
-
-        if not self.setup_robot_arm(usbipd_out):
-            if self._cancel_startup_if_requested():
-                return False
-            self.abort_launch(
-                "❌ Robot arm was not attached or no ttyACM/ttyUSB port was detected. Server launch aborted."
-            )
-            return
-
-        if self._cancel_startup_if_requested():
-            return False
-
-        if not self.setup_physical_cameras(usbipd_out):
-            if self._cancel_startup_if_requested():
-                return False
-            return
-
-        if self._cancel_startup_if_requested():
-            return False
-
-        if not self.validate_cameras_before_launch():
-            if self._cancel_startup_if_requested():
-                return False
-            return
-
-        if self._cancel_startup_if_requested():
-            return False
-
-        if not self._setting("no_cameras_mode") and not self.detected_cameras:
-            self.abort_launch(
-                "No usable camera was detected. Connect a camera and try again, "
-                "or enable No Cameras Mode if you want to run without cameras."
-            )
-            return
-
-        self.write_runtime_settings(quiet=True)
-        self.save_config()
-
-        if self._cancel_startup_if_requested():
-            return False
-
-        if self.handle_first_time_calibration_if_needed():
-            return
-
-        if self._cancel_startup_if_requested():
-            return False
-
-        try:
-            self.start_backend_server()
-        except Exception as exc:
-            try:
-                self.stop_camera_bridge()
-            except Exception:
-                pass
-            self.abort_launch(f"Backend failed to start: {type(exc).__name__}: {exc}")
-            return False
-
-        return True
+        return None
 
     def _validate_browser_recording_target(self, decision):
         """Validate a browser recording choice without committing launcher state."""

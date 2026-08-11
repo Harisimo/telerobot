@@ -78,7 +78,7 @@ class WindowsLaunchPipeline:
         write_runtime_settings: Callable[[], None],
         save_config: Callable[[], None],
         handle_first_time_calibration: Callable[[], bool],
-        start_backend_server: Callable[[], None],
+        start_backend_server: Callable[[LauncherSettings], None],
         stop_camera_bridge: Callable[[], None],
         abort_launch: Callable[[str], None],
     ):
@@ -117,10 +117,12 @@ class WindowsLaunchPipeline:
         self._stop_camera_bridge = stop_camera_bridge
         self._abort_launch = abort_launch
 
-    def launch(self, settings: LauncherSettings) -> LaunchResult:
+    def launch(
+        self, settings: LauncherSettings | Callable[[], LauncherSettings]
+    ) -> LaunchResult:
         """Run one launch with the same stage ordering as the desktop launcher."""
-        if not isinstance(settings, LauncherSettings):
-            raise TypeError("settings must be a LauncherSettings value")
+        if not isinstance(settings, LauncherSettings) and not callable(settings):
+            raise TypeError("settings must be LauncherSettings or a settings provider")
         if not self._begin_launch():
             return LaunchResult(LaunchStatus.FAILED, "begin")
         if self._cancelled("begin"):
@@ -160,7 +162,8 @@ class WindowsLaunchPipeline:
         if self._cancelled("camera_validation"):
             return LaunchResult(LaunchStatus.CANCELLED, "camera_validation")
 
-        if not settings.no_cameras_mode and not self._has_detected_cameras():
+        resolved_settings = self._resolve_settings(settings)
+        if not resolved_settings.no_cameras_mode and not self._has_detected_cameras():
             self._abort_launch(self._NO_CAMERA_ABORT)
             return LaunchResult(LaunchStatus.FAILED, "camera_presence")
 
@@ -174,7 +177,7 @@ class WindowsLaunchPipeline:
             return LaunchResult(LaunchStatus.CANCELLED, "calibration")
 
         try:
-            self._start_backend_server()
+            self._start_backend_server(resolved_settings)
         except Exception as exc:
             try:
                 self._stop_camera_bridge()
@@ -187,3 +190,12 @@ class WindowsLaunchPipeline:
     def _cancelled(self, _stage: str) -> bool:
         """Check an owned stop latch at one intentional hardware boundary."""
         return bool(self._cancel_requested())
+
+    @staticmethod
+    def _resolve_settings(
+        settings: LauncherSettings | Callable[[], LauncherSettings],
+    ) -> LauncherSettings:
+        resolved = settings() if callable(settings) else settings
+        if not isinstance(resolved, LauncherSettings):
+            raise TypeError("settings provider must return LauncherSettings")
+        return resolved

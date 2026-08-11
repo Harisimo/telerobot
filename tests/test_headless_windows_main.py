@@ -16,6 +16,14 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         self.assertIn("headless_windows_main.py", batch)
         self.assertNotIn("launcher.py\" --browser-only", batch)
 
+    def test_entrypoint_composes_camera_coordinator_and_preview_provider(self):
+        source = (
+            PROJECT_ROOT / "launcher" / "headless_windows_main.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("BrowserCameraCoordinator(", source)
+        self.assertIn("camera_coordinator=coordinator", source)
+        self.assertIn("camera_preview_provider=", source)
+
     def test_entrypoint_imports_without_tk_or_desktop_launcher(self):
         script = textwrap.dedent(
             f"""

@@ -2,8 +2,8 @@
 cd /d "%~dp0"
 
 echo TeLeRobot experimental Tk-free dashboard
-echo Current scope: Dummy/No Cameras mode only.
-echo Use Run_UI.bat for camera operation.
+echo Current scope: experimental browser supervisor and Windows camera roles.
+echo Use Run_UI.bat if this experimental path has any issue.
 echo.
 
 where pyw >nul 2>nul

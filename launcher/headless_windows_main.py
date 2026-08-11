@@ -25,13 +25,15 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-from camera_candidates import build_windows_camera_candidates
+from browser_camera_coordinator import BrowserCameraCoordinator
+from camera_candidates import build_windows_camera_candidates, camera_role_key
 from headless_browser_app import HeadlessBrowserApplication
 from headless_browser_supervisor import HeadlessBrowserSupervisor
 from headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
 from instance_guard import acquire_launcher_instance
 from launcher_settings import LauncherSettings
 from launcher_settings_repository import LauncherSettingsRepository
+from launcher_options import CAMERA_ROLE_PRESETS
 from supervisor_runtime import BackendLifecycle
 from usb import is_usbipd_busid, release_usbipd_devices_to_windows
 from windows_backend_process import WindowsBackendProcess
@@ -40,6 +42,14 @@ from windows_camera_bridge_pipeline import (
     windows_camera_source_ready,
 )
 from windows_camera_runtime import WindowsCameraRuntime
+from windows_camera_indices import (
+    MAX_WINDOWS_CAMERA_INDICES,
+    parse_available_windows_indices,
+    require_windows_index,
+    saved_windows_role_assignments,
+    windows_camera_preview_id,
+    windows_index_candidates,
+)
 from windows_physical_runtime import WindowsPhysicalRuntime
 
 
@@ -103,6 +113,32 @@ def build_application(*, exit_event: threading.Event | None = None) -> HeadlessB
     camera_runtime = WindowsCameraRuntime(
         role_store_path=RUNTIME_DIR / "windows_camera_roles.json"
     )
+    coordinator = BrowserCameraCoordinator(
+        runtime_dir=RUNTIME_DIR,
+        snapshot_script=ROOT_DIR / "launcher" / "camera_snapshot_windows.py",
+        root_dir=ROOT_DIR,
+        max_indices=MAX_WINDOWS_CAMERA_INDICES,
+        role_presets=CAMERA_ROLE_PRESETS,
+        selected_profile=lambda: _camera_profile(
+            holder["supervisor"].settings
+        )[:3],
+        load_roles=camera_runtime.load_roles,
+        saved_assignments=saved_windows_role_assignments,
+        windows_candidates=windows_index_candidates,
+        preview_id=windows_camera_preview_id,
+        role_key=camera_role_key,
+        require_index=require_windows_index,
+        parse_indices=parse_available_windows_indices,
+        save_roles=lambda assignments: camera_runtime.save_roles(
+            assignments,
+            role_presets=CAMERA_ROLE_PRESETS,
+            role_key=camera_role_key,
+        ),
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        start_callback=lambda _decision, _assignments: False,
+        log=log,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
     def stop_cameras() -> object:
         platform = holder.get("platform")
@@ -128,6 +164,7 @@ def build_application(*, exit_event: threading.Event | None = None) -> HeadlessB
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         max_attempts=2,
         retry_delay_seconds=0.75,
+        before_start=coordinator.stop_preview,
     )
 
     platform = HeadlessWindowsPlatform(
@@ -160,19 +197,11 @@ def build_application(*, exit_event: threading.Event | None = None) -> HeadlessB
     )
     holder["platform"] = platform
 
-    def launch(settings, cancel_event, payload, assignments) -> bool:
-        if not settings.no_cameras_mode:
-            log(
-                "Headless camera assignment is not enabled yet. Select No Cameras "
-                "Mode or use Run_UI.bat for camera operation.\n"
-            )
-            return False
-        return platform.launch_server(settings, cancel_event, payload, assignments)
-
     supervisor = HeadlessBrowserSupervisor(
         config_path=CONFIG_PATH,
-        launch_server=launch,
+        launch_server=platform.launch_server,
         stop_server=platform.stop_server,
+        camera_coordinator=coordinator,
         backend_process=platform.backend_process,
         request_exit=exit_event,
         log=None,
@@ -197,9 +226,20 @@ def build_application(*, exit_event: threading.Event | None = None) -> HeadlessB
         asset_dir=ASSET_DIR,
         authentication_required=False,
         secure_cookie=False,
+        camera_preview_provider=lambda preview_id: _read_camera_preview(preview_id),
     )
     holder["application"] = app
     return app
+
+
+def _read_camera_preview(preview_id: str) -> bytes | None:
+    if len(preview_id) != 16 or any(char not in "0123456789abcdef" for char in preview_id):
+        return None
+    path = RUNTIME_DIR / "camera_previews" / f"{preview_id}.jpg"
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
 
 
 def run_smoke_test() -> int:

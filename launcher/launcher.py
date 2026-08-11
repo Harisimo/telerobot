@@ -111,7 +111,11 @@ from process_runtime import (
     wsl_termination_argv,
 )
 from supervisor_api import FilteredLogBuffer, SupervisorAPIServer
-from supervisor_runtime import LauncherStateBridge, SupervisorCommandQueue
+from supervisor_runtime import (
+    BackendLifecycle,
+    LauncherStateBridge,
+    SupervisorCommandQueue,
+)
 from supervisor_state import SupervisorStateStore
 from instance_guard import acquire_launcher_instance
 from restart_handoff import (
@@ -284,6 +288,52 @@ ctk.set_default_color_theme("blue")
 
 
 class TelerobotLauncher(ctk.CTk):
+    # These compatibility views deliberately have no setters: BackendLifecycle
+    # is the single owner of server transition state, including timestamps,
+    # errors, shutdown generations, and the attached process identity.
+    def _lifecycle(self):
+        lifecycle = getattr(self, "_backend_lifecycle", None)
+        if lifecycle is None:
+            lifecycle = BackendLifecycle()
+            self._backend_lifecycle = lifecycle
+        return lifecycle
+
+    @property
+    def _shutdown_in_progress(self):
+        return self._lifecycle().snapshot()["shutdown_in_progress"]
+
+    @property
+    def _supervisor_shutdown_generation(self):
+        return self._lifecycle().snapshot()["shutdown_generation"]
+
+    @property
+    def _close_after_shutdown(self):
+        return self._lifecycle().snapshot()["close_after_shutdown"]
+
+    @property
+    def _backend_session_id(self):
+        return self._lifecycle().snapshot()["session_id"]
+
+    @property
+    def _supervisor_backend_ready(self):
+        return self._lifecycle().snapshot()["ready"]
+
+    @property
+    def _supervisor_server_started_at(self):
+        return self._lifecycle().snapshot()["started_at"]
+
+    @property
+    def _supervisor_server_stopped_at(self):
+        return self._lifecycle().snapshot()["stopped_at"]
+
+    @property
+    def _supervisor_last_exit_code(self):
+        return self._lifecycle().snapshot()["last_exit_code"]
+
+    @property
+    def _supervisor_last_error_code(self):
+        return self._lifecycle().snapshot()["last_error_code"]
+
     def __init__(self, browser_only=False, supervisor_command_token=None):
         super().__init__()
         self._browser_only = bool(browser_only)
@@ -336,22 +386,19 @@ class TelerobotLauncher(ctk.CTk):
         self._dataset_pose_executing = False
         self._dataset_pose_preview_data = None
         self._dataset_pose_verified_context = None
-        self._backend_session_id = None
         self._action_secret = None
         self._action_secret_path = None
         self._webxr_log_active = False
         self._webxr_log_queue = queue.Queue(maxsize=2000)
         self._webxr_log_stop = threading.Event()
         self._ai_log_queue = queue.Queue(maxsize=5000)
-        self._shutdown_in_progress = False
-        self._supervisor_shutdown_generation = 0
+        self._backend_lifecycle = BackendLifecycle()
         # Launch preparation can take several seconds before the backend process
         # exists (camera probing, Media Foundation warmup, WSL attach).  Keep a
         # thread-safe cancellation latch so the web dashboard can stop that
         # preparation immediately instead of waiting for a backend PID.
         self._startup_in_progress = False
         self._startup_stop_event = threading.Event()
-        self._close_after_shutdown = False
         self._root_destroy_expected = False
         self._ai_process_lock = threading.RLock()
         self._ai_helper_processes = {}
@@ -367,11 +414,6 @@ class TelerobotLauncher(ctk.CTk):
         self._camera_profile_requires_new_dataset = False
         self._terminal_log_compactor = NormalModeLogCompactor()
         self._robot_no_response_compacted = False
-        self._supervisor_backend_ready = False
-        self._supervisor_server_started_at = None
-        self._supervisor_server_stopped_at = None
-        self._supervisor_last_exit_code = None
-        self._supervisor_last_error_code = None
         self._supervisor_state = SupervisorStateStore()
         self._supervisor_logs = FilteredLogBuffer(capacity=2000)
         self._supervisor_ai_logs = FilteredLogBuffer(capacity=2000)
@@ -619,10 +661,7 @@ class TelerobotLauncher(ctk.CTk):
             stop_event.clear()
         self._cancel_pending_policy_launch()
         self._clear_action_secret()
-        self._backend_session_id = None
-        self._supervisor_backend_ready = False
-        self._supervisor_server_stopped_at = self._supervisor_timestamp()
-        self._supervisor_last_error_code = "launch_aborted"
+        self._lifecycle().abort(error_code="launch_aborted")
         self.stop_wsl_keepalive()
         self.log_to_terminal(message + "\n")
         self._show_server_idle_controls()
@@ -1313,6 +1352,7 @@ class TelerobotLauncher(ctk.CTk):
     def _cancel_browser_camera_start(self, *, stop_scan=False):
         """Cancel a paused browser launch; safe because hardware is untouched."""
         self._startup_in_progress = False
+        self._lifecycle().abort(error_code=None)
         stop_event = getattr(self, "_startup_stop_event", None)
         if stop_event is not None:
             stop_event.clear()
@@ -1415,6 +1455,10 @@ class TelerobotLauncher(ctk.CTk):
         # lets a following Stop request cancel it even if the Tk thread has
         # not yet dequeued the Start command.
         if action == "start" and result.get("status") == "accepted":
+            # HTTPS workers never touch Tk, but can safely establish the
+            # process-less lifecycle transition.  The owner later calls the
+            # same helper idempotently before hardware setup begins.
+            self._begin_backend_lifecycle()
             self._startup_in_progress = True
         # This method runs on the HTTPS worker thread. Never call Tk methods
         # (including ``after``) here: cross-thread Tcl calls can stall the
@@ -1427,6 +1471,17 @@ class TelerobotLauncher(ctk.CTk):
         if result.get("reason_code"):
             response["reason_code"] = result["reason_code"]
         return response
+
+    def _begin_backend_lifecycle(self):
+        """Enter process-less startup once, from HTTPS or the owner thread."""
+        lifecycle = self._lifecycle()
+        snapshot = lifecycle.snapshot()
+        if snapshot["status"] == "starting" and not snapshot["process_attached"]:
+            return True
+        if snapshot["status"] != "idle" or snapshot["shutdown_in_progress"]:
+            return False
+        lifecycle.begin()
+        return True
 
     def _startup_transition_active(self):
         """Whether a start has been accepted but is not yet backend-running."""
@@ -2186,14 +2241,12 @@ class TelerobotLauncher(ctk.CTk):
         if command_type == "server.start" and result.get("status") != "succeeded":
             self._startup_in_progress = False
             reason = result.get("reason_code") or "server_start_rejected"
-            self._supervisor_last_error_code = reason
+            self._backend_lifecycle.abort(error_code=reason)
             supervisor_logs = getattr(self, "_supervisor_logs", None)
             if supervisor_logs is not None:
                 supervisor_logs.append(
                     f"Remote dashboard start rejected: {reason}"
                 )
-        elif command_type == "server.start":
-            self._supervisor_last_error_code = None
         # Complete first so a state-rendering problem cannot leave a command
         # permanently shown as merely accepted in the browser.
         self._supervisor_commands.complete(command_id, result)
@@ -2250,19 +2303,13 @@ class TelerobotLauncher(ctk.CTk):
 
     def _publish_supervisor_observation(self):
         """Map current launcher-owned state into the read-only web snapshot."""
+        lifecycle = self._lifecycle().snapshot()
         process = getattr(self, "server_process", None)
         process_live = self._process_is_live(process)
         stop_event = getattr(self, "_startup_stop_event", None)
-        if self._shutdown_in_progress or (stop_event is not None and stop_event.is_set()):
+        server_status = lifecycle["status"]
+        if stop_event is not None and stop_event.is_set() and server_status == "starting":
             server_status = "stopping"
-        elif process_live:
-            server_status = (
-                "running" if self._supervisor_backend_ready else "starting"
-            )
-        elif self._startup_transition_active():
-            server_status = "starting"
-        else:
-            server_status = "idle"
 
         desired_width, desired_height, desired_fps = self._selected_camera_profile()
         desired_resolution = f"{desired_width}x{desired_height}"
@@ -2377,18 +2424,18 @@ class TelerobotLauncher(ctk.CTk):
         observation = {
             "server": {
                 "status": server_status,
-                "ready": bool(process_live and self._supervisor_backend_ready),
-                "session_id": self._backend_session_id,
-                "started_at": self._supervisor_server_started_at,
-                "stopped_at": self._supervisor_server_stopped_at,
-                "last_exit_code": self._supervisor_last_exit_code,
-                "last_error_code": self._supervisor_last_error_code,
+                "ready": bool(lifecycle["ready"]),
+                "session_id": lifecycle["session_id"],
+                "started_at": lifecycle["started_at"],
+                "stopped_at": lifecycle["stopped_at"],
+                "last_exit_code": lifecycle["last_exit_code"],
+                "last_error_code": lifecycle["last_error_code"],
                 "restart_pending": bool(self._camera_profile_restart_pending),
             },
             "robot": {
                 "status": (
                     "ready"
-                    if process_live and self._supervisor_backend_ready
+                    if lifecycle["ready"]
                     else (
                         "connecting"
                         if (process_live or self._startup_transition_active())
@@ -2698,11 +2745,6 @@ class TelerobotLauncher(ctk.CTk):
             return process.poll() is None
         except Exception:
             return False
-
-    @staticmethod
-    def _supervisor_timestamp():
-        """Return a compact UTC timestamp for the public lifecycle snapshot."""
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def _camera_profile_transition_active(self):
         return bool(
@@ -5956,9 +5998,8 @@ class TelerobotLauncher(ctk.CTk):
             self._set_launcher_settings(recording_enabled=previous)
 
     def _on_backend_ready(self):
-        self._supervisor_backend_ready = True
-        if getattr(self, "_supervisor_server_started_at", None) is None:
-            self._supervisor_server_started_at = self._supervisor_timestamp()
+        if not self._lifecycle().mark_ready(self.server_process):
+            return
         launch_profile = getattr(self, "_backend_launch_camera_profile", None)
         if launch_profile is not None:
             self._active_camera_profile = launch_profile
@@ -7112,10 +7153,10 @@ class TelerobotLauncher(ctk.CTk):
         if self.server_process is not process:
             return
         returncode = process.poll()
+        if not self._lifecycle().backend_exited(process, returncode):
+            return
         self.server_process = None
         self._clear_action_secret()
-        self._backend_session_id = None
-        self._supervisor_backend_ready = False
         self._dataset_pose_executing = False
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
@@ -7123,11 +7164,6 @@ class TelerobotLauncher(ctk.CTk):
         self._active_camera_profile = None
         self._backend_launch_camera_profile = None
         self._camera_profile_relaunching = False
-        self._supervisor_server_stopped_at = self._supervisor_timestamp()
-        self._supervisor_last_exit_code = returncode
-        self._supervisor_last_error_code = (
-            None if returncode == 0 else "backend_exit_unexpected"
-        )
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: backend stopped", text_color="gray"
@@ -7487,14 +7523,11 @@ class TelerobotLauncher(ctk.CTk):
 
     def begin_launch(self):
         """Prepare launcher UI/state for a new server launch."""
+        if not self._begin_backend_lifecycle():
+            return False
         self._startup_in_progress = True
         self.detected_port = "/dev/ttyACM0"
         self.detected_cameras = []
-        self._supervisor_backend_ready = False
-        self._supervisor_server_started_at = None
-        self._supervisor_server_stopped_at = None
-        self._supervisor_last_exit_code = None
-        self._supervisor_last_error_code = None
         compactor = getattr(self, "_terminal_log_compactor", None)
         if compactor is None:
             compactor = NormalModeLogCompactor()
@@ -7507,6 +7540,7 @@ class TelerobotLauncher(ctk.CTk):
         # A backend PID is not available yet, but this is already an active
         # server transition.  Make the desktop control a Stop button now.
         self._show_server_starting_controls()
+        return True
 
     def toggle_server(self):
         """Use the normal server button as a Launch/Stop state toggle."""
@@ -8746,10 +8780,10 @@ class TelerobotLauncher(ctk.CTk):
         mock_camera_flag = "1" if self._setting("no_cameras_mode") else "0"
         inference_only_flag = "1" if self._policy_start_after_backend else "0"
 
-        self._backend_session_id = uuid.uuid4().hex
+        backend_session_id = uuid.uuid4().hex
         self._action_secret = secrets.token_urlsafe(32)
         self._action_secret_path = self.runtime_dir / (
-            f"action_secret_{self._backend_session_id}.txt"
+            f"action_secret_{backend_session_id}.txt"
         )
         self._action_secret_path.write_text(self._action_secret, encoding="utf-8")
         try:
@@ -8768,8 +8802,9 @@ class TelerobotLauncher(ctk.CTk):
             f'{WSL_VENV_PATH}/bin/python -u -m telerobot.cli {dummy_flag}"'
         )
 
+        process = None
         try:
-            self.server_process = subprocess.Popen(
+            process = subprocess.Popen(
                 cmd,
                 shell=True,
                 stdout=subprocess.PIPE,
@@ -8779,9 +8814,16 @@ class TelerobotLauncher(ctk.CTk):
                 bufsize=1,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            self._lifecycle().attach_process(process, backend_session_id)
+            self.server_process = process
         except Exception:
+            if process is not None:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
             self._clear_action_secret()
-            self._backend_session_id = None
+            self._lifecycle().abort(error_code="backend_spawn_failed")
             raise
 
         self._startup_in_progress = False
@@ -8804,7 +8846,8 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         self._backend_launch_camera_profile = self._selected_camera_profile()
-        self.begin_launch()
+        if not self.begin_launch():
+            return False
         self._refresh_camera_profile_controls()
 
         if self._cancel_startup_if_requested():
@@ -9170,21 +9213,15 @@ class TelerobotLauncher(ctk.CTk):
 
     def _finish_supervisor_shutdown(self, event):
         """Apply only the current shutdown worker's completion."""
-        if (
-            not self._shutdown_in_progress
-            or event["generation"] != self._supervisor_shutdown_generation
+        if not self._lifecycle().finish_shutdown(
+            event["generation"],
+            errors=event["errors"],
+            exit_code=event["exit_code"],
         ):
             return
-        if event["had_process"]:
-            self._supervisor_last_exit_code = event["exit_code"]
         self._finish_shutdown(list(event["errors"]))
 
     def _finish_shutdown(self, errors):
-        self._shutdown_in_progress = False
-        self._supervisor_server_stopped_at = self._supervisor_timestamp()
-        self._supervisor_last_error_code = (
-            "shutdown_incomplete" if errors else None
-        )
         camera_restart_pending = getattr(
             self, "_camera_profile_restart_pending", False
         )
@@ -9242,18 +9279,18 @@ class TelerobotLauncher(ctk.CTk):
 
     def _request_shutdown(self, close_after=False):
         with self._ai_process_lock:
-            self._close_after_shutdown = self._close_after_shutdown or close_after
-            if self._shutdown_in_progress:
+            shutdown_request = self._lifecycle().request_shutdown(
+                close_after=close_after
+            )
+            if shutdown_request is None:
                 return
-            self._shutdown_in_progress = True
-            self._supervisor_shutdown_generation += 1
-            shutdown_generation = self._supervisor_shutdown_generation
+            process = shutdown_request.process
+            shutdown_generation = shutdown_request.generation
         self._startup_in_progress = False
         stop_event = getattr(self, "_startup_stop_event", None)
         if stop_event is not None:
             stop_event.clear()
         errors = []
-        process = self.server_process
         self._cancel_pending_policy_launch()
 
         with self._ai_process_lock:
@@ -9262,8 +9299,6 @@ class TelerobotLauncher(ctk.CTk):
             if getattr(self, "_train_process", None) == "starting":
                 self._train_process = None
         self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
-        self._backend_session_id = None
-        self._supervisor_backend_ready = False
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
         self.server_process = None

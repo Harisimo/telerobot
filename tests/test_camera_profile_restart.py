@@ -50,10 +50,12 @@ class CameraProfileRestartTests(unittest.TestCase):
     def _app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.server_process = LiveProcess()
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
+        app._backend_lifecycle.begin()
+        app._backend_lifecycle.attach_process(app.server_process, "session")
         app.camera_resolution_var = SimpleNamespace(get=lambda: "1280x960")
         app.camera_fps_var = SimpleNamespace(get=lambda: "60")
         app._active_camera_profile = (640, 480, 30)
-        app._shutdown_in_progress = False
         app._camera_profile_restart_pending = False
         app._camera_profile_relaunching = False
         app._camera_profile_requires_new_dataset = False
@@ -99,7 +101,7 @@ class CameraProfileRestartTests(unittest.TestCase):
 
     def test_all_required_operation_states_are_busy(self):
         cases = {
-            "shutdown": lambda app: setattr(app, "_shutdown_in_progress", True),
+            "shutdown": lambda app: app._lifecycle().request_shutdown(),
             "policy pending": lambda app: setattr(
                 app, "_policy_start_after_backend", True
             ),
@@ -174,10 +176,11 @@ class CameraProfileRestartTests(unittest.TestCase):
     def test_clean_shutdown_schedules_exactly_one_normal_launch(self):
         app = self._app()
         app.server_process = None
+        shutdown_request = app._lifecycle().request_shutdown()
+        app._lifecycle().finish_shutdown(shutdown_request.generation)
         app._camera_profile_restart_pending = True
         app._camera_profile_requires_new_dataset = True
         app._restart_after_shutdown = False
-        app._close_after_shutdown = False
         app.btn_launch = Mock()
         app.btn_estop = Mock()
         app.log_to_terminal = Mock()
@@ -196,10 +199,13 @@ class CameraProfileRestartTests(unittest.TestCase):
     def test_shutdown_error_never_relaunches(self):
         app = self._app()
         app.server_process = None
+        shutdown_request = app._lifecycle().request_shutdown()
+        app._lifecycle().finish_shutdown(
+            shutdown_request.generation, errors=("WSL shutdown: exit 1",)
+        )
         app._camera_profile_restart_pending = True
         app._camera_profile_requires_new_dataset = True
         app._restart_after_shutdown = False
-        app._close_after_shutdown = False
         app.btn_launch = Mock()
         app.btn_estop = Mock()
         app.launch_server = Mock()

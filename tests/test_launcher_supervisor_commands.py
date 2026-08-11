@@ -3,6 +3,7 @@ import queue
 import tempfile
 import types
 import unittest
+from datetime import datetime, timezone
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -26,11 +27,21 @@ fake_tkinter.TclError = getattr(
 launcher_module = import_module("launcher")
 
 
+def attached_lifecycle(process, session_id="session", *, ready=False, clock=None):
+    """Create the sole backend owner state required by a launcher test."""
+    lifecycle = launcher_module.BackendLifecycle(clock=clock)
+    lifecycle.begin()
+    lifecycle.attach_process(process, session_id)
+    if ready:
+        lifecycle.mark_ready(process)
+    return lifecycle
+
+
 class LauncherSupervisorCommandTests(unittest.TestCase):
     def _app(self, *, recording=False):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app.enable_dataset_var = SimpleNamespace(get=lambda: recording)
-        app._shutdown_in_progress = False
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
         app._supervisor_commands = Mock()
         app._publish_supervisor_observation = Mock()
         app.launch_server = Mock()
@@ -49,7 +60,6 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._supervisor_commands.take.side_effect = [command, None]
         app._execute_supervisor_command = Mock()
         app.after = Mock()
-        app._close_after_shutdown = False
 
         app._poll_supervisor_runtime()
 
@@ -113,7 +123,6 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
     def test_browser_owner_loop_finishes_shutdown_before_exiting(self):
         app = Mock()
-        app._close_after_shutdown = True
         app._root_destroy_expected = False
 
         def finish_after_two_cycles():
@@ -217,10 +226,10 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app = self._app()
         process = object()
         app.server_process = process
+        app._backend_lifecycle = attached_lifecycle(process)
         app._supervisor_events = queue.Queue()
         app._on_backend_ready = Mock()
         app._process_is_live = Mock(return_value=True)
-        app._shutdown_in_progress = False
 
         app._queue_supervisor_event(
             {
@@ -238,7 +247,9 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     def test_stale_backend_events_do_not_affect_replacement_process(self):
         app = self._app()
         old_process = Mock()
-        app.server_process = object()
+        replacement_process = object()
+        app.server_process = replacement_process
+        app._backend_lifecycle = attached_lifecycle(replacement_process)
         app._supervisor_events = queue.Queue()
         app._on_backend_ready = Mock()
         app._finish_backend_output = Mock()
@@ -611,7 +622,7 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     def test_web_server_start_pose_reuses_existing_confirmed_reset(self):
         app = self._app()
         app._camera_server_running = Mock(return_value=True)
-        app._backend_session_id = "session"
+        app._backend_lifecycle = attached_lifecycle(object())
         app._reset_executing = False
         app._camera_profile_busy_reason = Mock(return_value=None)
         app.return_to_server_start_pose = Mock(
@@ -829,14 +840,13 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
     def test_snapshot_reports_owned_lifecycle_and_configured_recording_state(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app.server_process = SimpleNamespace(poll=lambda: None)
-        app._shutdown_in_progress = False
-        app._supervisor_backend_ready = True
-        app._supervisor_server_started_at = "2026-07-30T10:00:00Z"
-        app._supervisor_server_stopped_at = None
-        app._supervisor_last_exit_code = None
-        app._supervisor_last_error_code = None
-        app._backend_session_id = "session"
+        process = SimpleNamespace(poll=lambda: None)
+        app.server_process = process
+        app._backend_lifecycle = attached_lifecycle(
+            process,
+            ready=True,
+            clock=lambda: datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
+        )
         app._active_camera_profile = None
         app.detected_cameras = []
         app._dataset_validation_state = "not_validated"

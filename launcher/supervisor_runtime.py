@@ -123,11 +123,16 @@ class BackendLifecycle:
             self._session_id = session_id
             return identity
 
-    def abort(self, *, error_code: str = "launch_aborted") -> bool:
+    def abort(self, *, error_code: str | None = "launch_aborted") -> bool:
         """Abort process-less launch preparation and restore the idle state."""
-        if not isinstance(error_code, str) or not error_code:
-            raise ValueError("error_code must be a non-empty string")
+        if error_code is not None and (
+            not isinstance(error_code, str) or not error_code
+        ):
+            raise ValueError("error_code must be a non-empty string or None")
         with self._lock:
+            if self._status == self._IDLE and self._process is None:
+                self._last_error_code = error_code
+                return True
             if self._status != self._STARTING or self._process is not None:
                 return False
             self._status = self._IDLE
@@ -136,6 +141,12 @@ class BackendLifecycle:
             self._stopped_at = self._timestamp()
             self._last_error_code = error_code
             return True
+
+    @property
+    def process(self) -> object | None:
+        """Return the currently owned process for the single lifecycle owner."""
+        with self._lock:
+            return self._process
 
     def mark_ready(self, identity: BackendProcessIdentity | object) -> bool:
         """Mark the currently attached backend ready if ``identity`` matches."""

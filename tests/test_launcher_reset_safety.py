@@ -27,7 +27,9 @@ class LauncherResetSafetyTests(unittest.TestCase):
     def test_reset_signature_matches_backend_verifier(self):
         launcher = object.__new__(launcher_module.TelerobotLauncher)
         launcher._action_secret = "s" * 64
-        launcher._backend_session_id = "session"
+        launcher._backend_lifecycle = launcher_module.BackendLifecycle()
+        launcher._backend_lifecycle.begin()
+        launcher._backend_lifecycle.attach_process(object(), "session")
         preview = {
             "current_state": [0.0] * 6,
             "target_state": [1.0] * 6,

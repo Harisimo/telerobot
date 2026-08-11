@@ -35,6 +35,16 @@ camera_candidates = import_module("camera_candidates")
 usb = import_module("usb")
 
 
+def attached_lifecycle(process, session_id="session", *, ready=False):
+    """Create the sole backend owner state required by a launcher test."""
+    lifecycle = launcher_module.BackendLifecycle()
+    lifecycle.begin()
+    lifecycle.attach_process(process, session_id)
+    if ready:
+        lifecycle.mark_ready(process)
+    return lifecycle
+
+
 class LauncherUsabilityTests(unittest.TestCase):
     def test_ai_logs_are_flushed_in_one_batched_ui_update(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
@@ -42,7 +52,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._ai_log_queue = launcher_module.queue.Queue(maxsize=10)
         app._remove_ai_progress_line = Mock()
         app._append_ai_progress_line = Mock()
-        app._close_after_shutdown = False
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
         app.after = Mock()
 
         app.log_ai("first\n")
@@ -343,10 +353,10 @@ class LauncherUsabilityTests(unittest.TestCase):
         app._ai_process_lock = threading.RLock()
         app._policy_process = None
         app._policy_start_after_pose = False
-        app._backend_session_id = "session"
         app._action_secret = "secret"
         app.server_process = Mock()
         app.server_process.poll.return_value = None
+        app._backend_lifecycle = attached_lifecycle(app.server_process)
         app._check_offline_compatibility = Mock(
             return_value=(True, "Compatible", None)
         )
@@ -383,6 +393,10 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_backend_ready_continues_pending_policy_launch(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
+        app.server_process = Mock()
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
+        app._backend_lifecycle.begin()
+        app._backend_lifecycle.attach_process(app.server_process, "session")
         app._policy_start_after_backend = True
         app._inference_launch_recording_value = True
         app.enable_dataset_var = Mock()
@@ -834,7 +848,7 @@ class LauncherUsabilityTests(unittest.TestCase):
     def _browser_camera_command_app(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._browser_only = True
-        app._shutdown_in_progress = False
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
         app._supervisor_camera_scan_status = "idle"
         app._supervisor_camera_candidates = []
         app._supervisor_pending_camera_start = None

@@ -55,18 +55,18 @@ class Result:
 class LauncherShutdownSafetyTests(unittest.TestCase):
     def _launcher(self, failing_stage=None):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app._shutdown_in_progress = False
-        app._supervisor_shutdown_generation = 0
-        app._close_after_shutdown = False
+        app._backend_lifecycle = launcher_module.BackendLifecycle()
         app._ai_process_lock = threading.RLock()
         app._ai_helper_processes = {}
         app._train_run_id = "training"
         app._train_stop_requested = False
-        app._backend_session_id = "session"
         app._action_secret = "secret"
         app._action_secret_path = None
         app._supervisor_events = queue.Queue()
         app.server_process = Mock(pid=4321)
+        app.server_process.poll.return_value = 0
+        app._backend_lifecycle.begin()
+        app._backend_lifecycle.attach_process(app.server_process, "session")
         app.btn_estop = Mock()
         app.btn_launch = Mock()
         app.log_to_terminal = Mock()
@@ -580,8 +580,11 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
                 app, calls = self._launcher(failing_stage)
                 worker_calls = []
 
-                def worker(process, errors, _shutdown_generation):
+                def worker(process, errors, shutdown_generation):
                     worker_calls.append(process)
+                    app._lifecycle().finish_shutdown(
+                        shutdown_generation, errors=errors
+                    )
                     app._finish_shutdown(errors)
 
                 app._shutdown_worker = worker
@@ -643,8 +646,9 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
             return result
 
         app._run_shutdown_command = fake_run
+        shutdown_request = app._lifecycle().request_shutdown()
         launcher_module.TelerobotLauncher._shutdown_worker(
-            app, app.server_process, errors, 1
+            app, shutdown_request.process, errors, shutdown_request.generation
         )
         app._drain_supervisor_events()
 
@@ -654,8 +658,11 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
     def test_stale_shutdown_event_cannot_finish_newer_shutdown(self):
         app, _calls = self._launcher()
-        app._shutdown_in_progress = True
-        app._supervisor_shutdown_generation = 2
+        first_request = app._lifecycle().request_shutdown()
+        app._lifecycle().finish_shutdown(first_request.generation)
+        app._lifecycle().begin()
+        app._lifecycle().attach_process(app.server_process, "session-2")
+        app._lifecycle().request_shutdown()
         app._finish_shutdown = Mock()
         app._queue_supervisor_event(
             {

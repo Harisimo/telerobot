@@ -64,6 +64,14 @@ class SupervisorRuntimeTests(unittest.TestCase):
         self.assertFalse(lifecycle.abort())
         self.assertEqual(lifecycle.snapshot()["status"], "starting")
 
+    def test_idle_abort_can_update_or_clear_a_rejected_start_reason(self):
+        lifecycle = self._lifecycle()
+
+        self.assertTrue(lifecycle.abort(error_code="server_busy"))
+        self.assertEqual(lifecycle.snapshot()["last_error_code"], "server_busy")
+        self.assertTrue(lifecycle.abort(error_code=None))
+        self.assertIsNone(lifecycle.snapshot()["last_error_code"])
+
     def test_lifecycle_shutdown_is_exactly_once_and_generation_guarded(self):
         lifecycle = self._lifecycle()
         process = object()

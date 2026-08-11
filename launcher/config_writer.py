@@ -121,8 +121,6 @@ def camera_config_value(cam):
 
 def save_launcher_config(config, config_path):
     """Write config.yaml from a plain launcher configuration snapshot."""
-    speed = 100
-    smoothing = 5
     if config.no_cameras:
         cameras_block = "cameras: {}\n"
         arm_cameras = "\n    cameras: []"
@@ -181,8 +179,6 @@ arms:
     gripper_speed_factor: 20.0
 
 teleop:
-  speed: {speed}
-  smoothing: {smoothing}
   workspace_scale: "{config.precision}"
   gripper_trigger_mode: "{config.gripper_trigger_mode}"
   motion_smoothing: "{config.motion_smoothing}"

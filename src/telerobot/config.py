@@ -74,8 +74,6 @@ class DatasetConfig:
 @dataclass
 class TeleopConfig:
     """Configuration for VR teleoperation behavior."""
-    speed: float = 100.0
-    smoothing: float = 5.0
     workspace_scale: str = "1:1 (Normal)"
     position_scale: float = 1.0
     rotation_scale: float = 1.0
@@ -175,8 +173,6 @@ def load_config(path: str | Path) -> RobotConfig:
     default_position_scale, default_rotation_scale = precision_mode_to_scales(workspace_scale)
 
     teleop_cfg = TeleopConfig(
-        speed=teleop_section.get("speed", 100.0),
-        smoothing=teleop_section.get("smoothing", 5.0),
         workspace_scale=workspace_scale,
         position_scale=teleop_section.get("position_scale", default_position_scale),
         rotation_scale=teleop_section.get("rotation_scale", default_rotation_scale),

@@ -39,6 +39,8 @@ class RecordingConfigTests(unittest.TestCase):
             content = config_path.read_text(encoding="utf-8")
 
         self.assertIn("robot:\n  id: single_arm\n  fps: 30\n", content)
+        self.assertNotIn("\n  speed:", content)
+        self.assertNotIn("\n  smoothing:", content)
 
     def test_recording_uses_new_safe_child_below_recorded_category(self):
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:

@@ -1,0 +1,135 @@
+"""Tk-free application wrapper for the browser supervisor and HTTPS API."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+try:
+    from .headless_browser_supervisor import HeadlessBrowserSupervisor
+    from .supervisor_api import SupervisorAPIServer
+except ImportError:  # pragma: no cover - direct imports from launcher/.
+    from headless_browser_supervisor import HeadlessBrowserSupervisor
+    from supervisor_api import SupervisorAPIServer
+
+
+class HeadlessBrowserApplication:
+    """Own exactly one supervisor owner loop and one management API server."""
+
+    def __init__(
+        self,
+        supervisor: HeadlessBrowserSupervisor,
+        *,
+        api_factory: Callable[..., object] = SupervisorAPIServer,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        command_token: str | None = None,
+        ssl_context: object | None = None,
+        public_base_url: str | None = None,
+        asset_dir: str | Path | None = None,
+        secure_cookie: bool = False,
+        authentication_required: bool = True,
+        camera_preview_provider: Callable[[str], bytes | None] | None = None,
+        calibration_export_provider: Callable[[], Mapping | None] | None = None,
+        join_timeout: float = 5.0,
+    ) -> None:
+        if not isinstance(supervisor, HeadlessBrowserSupervisor):
+            raise TypeError("supervisor must be a HeadlessBrowserSupervisor")
+        if not callable(api_factory):
+            raise TypeError("api_factory must be callable")
+        self.supervisor = supervisor
+        self._join_timeout = float(join_timeout)
+        self._lock = threading.RLock()
+        self._started = False
+        self.api = api_factory(
+            supervisor.host.state_store,
+            log_buffer=supervisor.host.log_buffer,
+            ai_log_buffer=supervisor.host.ai_log_buffer,
+            host=host,
+            port=port,
+            command_token=command_token,
+            command_dispatch=supervisor.dispatch_command,
+            camera_preview_provider=camera_preview_provider,
+            calibration_export_provider=calibration_export_provider,
+            secure_cookie=secure_cookie,
+            authentication_required=authentication_required,
+            ssl_context=ssl_context,
+            public_base_url=public_base_url,
+            asset_dir=asset_dir,
+        )
+
+    @property
+    def started(self) -> bool:
+        with self._lock:
+            return self._started
+
+    @property
+    def address(self) -> tuple[str, int] | None:
+        with self._lock:
+            return self.api.address if self._started else None
+
+    def start(self) -> tuple[str, int]:
+        """Start the sole owner before exposing its command API."""
+        with self._lock:
+            if self._started:
+                return self.api.address
+            if self.supervisor.start() is not True:
+                raise RuntimeError("Headless supervisor owner is already running")
+            try:
+                address = self.api.start()
+            except Exception:
+                try:
+                    self.api.stop()
+                finally:
+                    self.supervisor.stop()
+                    self.supervisor.join(self._join_timeout)
+                raise
+            self._started = True
+            return address
+
+    def stop(self) -> bool:
+        """Close command admission, then stop and join the sole owner loop."""
+        with self._lock:
+            if not self._started:
+                return False
+            lifecycle = self.supervisor.backend.lifecycle.snapshot()
+            if lifecycle.get("status") != "idle":
+                raise RuntimeError(
+                    "Cannot stop the headless application while the backend is active"
+                )
+            self._started = False
+            failure = None
+            try:
+                self.api.stop()
+            except Exception as exc:  # finish owner cleanup before propagating
+                failure = exc
+            try:
+                self.supervisor.stop()
+            finally:
+                self.supervisor.join(self._join_timeout)
+            if failure is not None:
+                raise failure
+            return True
+
+    def snapshot(self) -> dict[str, Any]:
+        return self.supervisor.host.snapshot()
+
+    def logs(self, *, after: int = 0, limit: int = 200) -> dict[str, Any]:
+        return self.supervisor.host.log_buffer.read(after=after, limit=limit)
+
+    def ai_logs(self, *, after: int = 0, limit: int = 200) -> dict[str, Any]:
+        return self.supervisor.host.ai_log_buffer.read(after=after, limit=limit)
+
+    def dispatch_command(
+        self, action: str, envelope: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return self.supervisor.dispatch_command(action, envelope)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, _type, _value, _traceback):
+        self.stop()

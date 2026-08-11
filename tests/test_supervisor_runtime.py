@@ -1,5 +1,8 @@
+import json
 import sys
+import threading
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -7,6 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from supervisor_runtime import (  # noqa: E402
+    BackendLifecycle,
     LauncherStateBridge,
     SupervisorCommandQueue,
 )
@@ -14,6 +18,99 @@ from supervisor_state import SupervisorStateStore  # noqa: E402
 
 
 class SupervisorRuntimeTests(unittest.TestCase):
+    def _lifecycle(self):
+        timestamps = iter(
+            [
+                datetime(2026, 8, 11, 10, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 8, 11, 10, 0, 1, tzinfo=timezone.utc),
+                datetime(2026, 8, 11, 10, 0, 2, tzinfo=timezone.utc),
+            ]
+        )
+        return BackendLifecycle(clock=lambda: next(timestamps))
+
+    def test_lifecycle_owns_current_process_and_rejects_stale_events(self):
+        lifecycle = self._lifecycle()
+        process = object()
+
+        self.assertIsNone(lifecycle.begin())
+        self.assertIsNone(lifecycle.snapshot()["session_id"])
+        identity = lifecycle.attach_process(process, "session-1")
+        self.assertFalse(lifecycle.mark_ready(object()))
+        self.assertTrue(lifecycle.mark_ready(identity))
+        self.assertFalse(lifecycle.backend_exited(object(), 7))
+        self.assertTrue(lifecycle.backend_exited(process, 0))
+
+        snapshot = lifecycle.snapshot()
+        self.assertEqual(snapshot["status"], "idle")
+        self.assertFalse(snapshot["ready"])
+        self.assertIsNone(snapshot["session_id"])
+        self.assertEqual(snapshot["started_at"], "2026-08-11T10:00:00Z")
+        self.assertEqual(snapshot["stopped_at"], "2026-08-11T10:00:01Z")
+        self.assertEqual(snapshot["last_exit_code"], 0)
+        self.assertIsNone(snapshot["last_error_code"])
+        self.assertFalse(snapshot["process_attached"])
+        json.dumps(snapshot, allow_nan=False)
+
+    def test_lifecycle_abort_only_applies_to_processless_launch_preparation(self):
+        lifecycle = self._lifecycle()
+
+        lifecycle.begin()
+        self.assertTrue(lifecycle.abort())
+        self.assertEqual(lifecycle.snapshot()["last_error_code"], "launch_aborted")
+        self.assertEqual(lifecycle.snapshot()["stopped_at"], "2026-08-11T10:00:00Z")
+
+        lifecycle.begin()
+        lifecycle.attach_process(object(), "session-2")
+        self.assertFalse(lifecycle.abort())
+        self.assertEqual(lifecycle.snapshot()["status"], "starting")
+
+    def test_lifecycle_shutdown_is_exactly_once_and_generation_guarded(self):
+        lifecycle = self._lifecycle()
+        process = object()
+        lifecycle.begin()
+        identity = lifecycle.attach_process(process, "session-1")
+
+        request = lifecycle.request_shutdown()
+        self.assertIsNotNone(request)
+        self.assertIs(request.process, process)
+        self.assertEqual(request.generation, 1)
+        self.assertIsNone(lifecycle.request_shutdown(close_after=True))
+        self.assertFalse(lifecycle.backend_exited(identity, 9))
+        self.assertFalse(lifecycle.finish_shutdown(0, exit_code=9))
+        self.assertTrue(lifecycle.finish_shutdown(1, errors=("WSL shutdown",), exit_code=9))
+
+        snapshot = lifecycle.snapshot()
+        self.assertEqual(snapshot["status"], "idle")
+        self.assertFalse(snapshot["shutdown_in_progress"])
+        self.assertEqual(snapshot["shutdown_generation"], 1)
+        self.assertTrue(snapshot["close_after_shutdown"])
+        self.assertEqual(snapshot["last_exit_code"], 9)
+        self.assertEqual(snapshot["last_error_code"], "shutdown_incomplete")
+
+    def test_lifecycle_allows_only_one_concurrent_shutdown_worker(self):
+        lifecycle = BackendLifecycle()
+        lifecycle.begin()
+        lifecycle.attach_process(object(), "session")
+        barrier = threading.Barrier(8)
+        requests = []
+        requests_lock = threading.Lock()
+
+        def request_shutdown():
+            barrier.wait()
+            request = lifecycle.request_shutdown()
+            if request is not None:
+                with requests_lock:
+                    requests.append(request)
+
+        workers = [threading.Thread(target=request_shutdown) for _ in range(8)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].generation, 1)
+
     def test_queue_checks_instance_and_processes_a_command_once(self):
         commands = SupervisorCommandQueue("boot", capacity=1)
         bad = commands.submit(

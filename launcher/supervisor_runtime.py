@@ -11,12 +11,253 @@ import hashlib
 import json
 import threading
 from collections import OrderedDict, deque
-from typing import Any, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping
 
 try:
     from .supervisor_state import SupervisorStateStore
 except ImportError:  # pragma: no cover - direct launcher imports
     from supervisor_state import SupervisorStateStore
+
+
+@dataclass(frozen=True)
+class BackendProcessIdentity:
+    """Opaque identity for one attached backend process.
+
+    A PID is deliberately not used for lifecycle ownership: operating systems
+    may reuse PIDs, while a late worker event must never be allowed to change
+    the state of a newer backend process.
+    """
+
+    sequence: int
+
+
+@dataclass(frozen=True)
+class ShutdownRequest:
+    """The process and generation captured by one shutdown transition."""
+
+    process: object | None
+    generation: int
+
+    def __iter__(self):
+        """Allow callers to unpack a request as ``process, generation``."""
+        yield self.process
+        yield self.generation
+
+
+class BackendLifecycle:
+    """Thread-safe, Tk-free lifecycle owner for one backend process.
+
+    The owner keeps the actual process private.  Asynchronous readers must use
+    the opaque identity returned from :meth:`attach_process` (or the exact
+    process object for compatibility with existing reader callbacks).  This
+    rejects delayed readiness and exit events from a previous process.
+
+    All public methods return plain values and :meth:`snapshot` intentionally
+    contains no process object, Tk state, or secret material.
+    """
+
+    _IDLE = "idle"
+    _STARTING = "starting"
+    _RUNNING = "running"
+    _STOPPING = "stopping"
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ):
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.RLock()
+        self._process: object | None = None
+        self._process_identity: BackendProcessIdentity | None = None
+        self._process_sequence = 0
+        self._status = self._IDLE
+        self._ready = False
+        self._started_at: str | None = None
+        self._stopped_at: str | None = None
+        self._session_id: str | None = None
+        self._shutdown_in_progress = False
+        self._shutdown_generation = 0
+        self._shutdown_had_process = False
+        self._last_exit_code: int | None = None
+        self._last_error_code: str | None = None
+        self._close_after_shutdown = False
+
+    def begin(self) -> None:
+        """Begin launch preparation before a backend session/process exists.
+
+        Preparation is a real active state even before a process exists.  A
+        caller must finish or abort the previous transition before beginning
+        another one.
+        """
+        with self._lock:
+            if self._status != self._IDLE or self._shutdown_in_progress:
+                raise RuntimeError("Backend lifecycle is already active")
+            self._status = self._STARTING
+            self._ready = False
+            self._started_at = None
+            self._stopped_at = None
+            self._session_id = None
+            self._last_exit_code = None
+            self._last_error_code = None
+
+    def attach_process(
+        self, process: object, session_id: str
+    ) -> BackendProcessIdentity:
+        """Attach a process/session created during ``begin`` and return its identity."""
+        if process is None:
+            raise ValueError("process must not be None")
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id must be a non-empty string")
+        with self._lock:
+            if self._status != self._STARTING or self._shutdown_in_progress:
+                raise RuntimeError("A process can only attach while starting")
+            if self._process is not None:
+                raise RuntimeError("A backend process is already attached")
+            self._process_sequence += 1
+            identity = BackendProcessIdentity(self._process_sequence)
+            self._process = process
+            self._process_identity = identity
+            self._session_id = session_id
+            return identity
+
+    def abort(self, *, error_code: str = "launch_aborted") -> bool:
+        """Abort process-less launch preparation and restore the idle state."""
+        if not isinstance(error_code, str) or not error_code:
+            raise ValueError("error_code must be a non-empty string")
+        with self._lock:
+            if self._status != self._STARTING or self._process is not None:
+                return False
+            self._status = self._IDLE
+            self._ready = False
+            self._session_id = None
+            self._stopped_at = self._timestamp()
+            self._last_error_code = error_code
+            return True
+
+    def mark_ready(self, identity: BackendProcessIdentity | object) -> bool:
+        """Mark the currently attached backend ready if ``identity`` matches."""
+        with self._lock:
+            if (
+                self._status != self._STARTING
+                or self._shutdown_in_progress
+                or not self._matches_process(identity)
+            ):
+                return False
+            self._status = self._RUNNING
+            self._ready = True
+            if self._started_at is None:
+                self._started_at = self._timestamp()
+            return True
+
+    def backend_exited(
+        self,
+        identity: BackendProcessIdentity | object,
+        exit_code: int | None,
+    ) -> bool:
+        """Record an exit only when it belongs to the current backend."""
+        if exit_code is not None and (
+            isinstance(exit_code, bool) or not isinstance(exit_code, int)
+        ):
+            raise ValueError("exit_code must be an integer or None")
+        with self._lock:
+            if self._shutdown_in_progress or not self._matches_process(identity):
+                return False
+            self._clear_process_ownership()
+            self._status = self._IDLE
+            self._ready = False
+            self._session_id = None
+            self._stopped_at = self._timestamp()
+            self._last_exit_code = exit_code
+            self._last_error_code = (
+                None if exit_code == 0 else "backend_exit_unexpected"
+            )
+            return True
+
+    def request_shutdown(self, *, close_after: bool = False) -> ShutdownRequest | None:
+        """Start shutdown once and capture the process owned by this generation.
+
+        Repeated callers only latch ``close_after``; they receive ``None`` and
+        must not start another worker.
+        """
+        with self._lock:
+            self._close_after_shutdown = self._close_after_shutdown or bool(close_after)
+            if self._shutdown_in_progress:
+                return None
+            self._shutdown_in_progress = True
+            self._shutdown_generation += 1
+            request = ShutdownRequest(self._process, self._shutdown_generation)
+            self._shutdown_had_process = self._process is not None
+            self._clear_process_ownership()
+            self._status = self._STOPPING
+            self._ready = False
+            self._session_id = None
+            return request
+
+    def finish_shutdown(
+        self,
+        generation: int,
+        *,
+        errors: object = (),
+        exit_code: int | None = None,
+    ) -> bool:
+        """Finish only the active shutdown generation and return whether applied."""
+        if isinstance(generation, bool) or not isinstance(generation, int):
+            raise ValueError("generation must be an integer")
+        if exit_code is not None and (
+            isinstance(exit_code, bool) or not isinstance(exit_code, int)
+        ):
+            raise ValueError("exit_code must be an integer or None")
+        with self._lock:
+            if not self._shutdown_in_progress or generation != self._shutdown_generation:
+                return False
+            self._shutdown_in_progress = False
+            self._status = self._IDLE
+            self._ready = False
+            self._stopped_at = self._timestamp()
+            if self._shutdown_had_process:
+                self._last_exit_code = exit_code
+            self._last_error_code = "shutdown_incomplete" if bool(errors) else None
+            self._shutdown_had_process = False
+            return True
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a defensive, JSON-safe snapshot of the lifecycle state."""
+        with self._lock:
+            return {
+                "status": self._status,
+                "ready": self._ready,
+                "session_id": self._session_id,
+                "started_at": self._started_at,
+                "stopped_at": self._stopped_at,
+                "last_exit_code": self._last_exit_code,
+                "last_error_code": self._last_error_code,
+                "shutdown_in_progress": self._shutdown_in_progress,
+                "shutdown_generation": self._shutdown_generation,
+                "close_after_shutdown": self._close_after_shutdown,
+                "process_attached": self._process is not None,
+            }
+
+    def _matches_process(self, identity: BackendProcessIdentity | object) -> bool:
+        return self._process_identity is not None and (
+            identity is self._process or identity is self._process_identity
+        )
+
+    def _clear_process_ownership(self) -> None:
+        self._process = None
+        self._process_identity = None
+
+    def _timestamp(self) -> str:
+        value = self._clock()
+        if not isinstance(value, datetime):
+            raise TypeError("clock must return a datetime")
+        if value.tzinfo is None:
+            raise ValueError("clock must return a timezone-aware datetime")
+        return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace(
+            "+00:00", "Z"
+        )
 
 
 class SupervisorCommandQueue:

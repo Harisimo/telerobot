@@ -118,6 +118,19 @@ directly with:
 Run_Desktop_UI.bat
 ```
 
+An experimental supervisor that has no Tk/desktop dependency is available as:
+
+```text
+Run_Headless_UI_Experimental.bat
+```
+
+It supports the browser dashboard, Windows camera scanning and role previews,
+saved camera roles, backend Start/Stop, and orderly Exit. Until it has completed
+a real robot-and-camera validation, keep `Run_UI.bat` as the normal launcher.
+For the validation, confirm in order: camera role scan, server Start, both camera
+streams, teleoperation at 30 Hz, one saved episode, server Stop, then dashboard
+Exit. If any step fails, return to `Run_UI.bat` and retain the terminal log.
+
 or directly:
 
 ```powershell

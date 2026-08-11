@@ -1,0 +1,329 @@
+"""Small, Tk-free composition shell for the browser supervisor.
+
+This is intentionally *not* a replacement launcher yet.  It joins the plain
+services that have already been extracted from :mod:`launcher` while leaving
+USB discovery, Windows camera bridge startup, calibration, and the desktop
+fallback with their current owner.  An embedding application supplies those
+physical callbacks; this shell owns the command loop and no Tk objects.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+try:
+    from .browser_camera_coordinator import BrowserCameraCoordinator
+    from .browser_recording_target import BrowserRecordingTargetService
+    from .launcher_settings import LauncherSettings
+    from .launcher_settings_repository import LauncherSettingsRepository
+    from .supervisor_host import SupervisorHost
+    from .supervisor_runtime import BackendLifecycle, ShutdownRequest
+    from .windows_backend_process import WindowsBackendProcess
+    from .windows_supervisor_backend import WindowsSupervisorBackend
+except ImportError:  # pragma: no cover - direct imports from launcher/.
+    from browser_camera_coordinator import BrowserCameraCoordinator
+    from browser_recording_target import BrowserRecordingTargetService
+    from launcher_settings import LauncherSettings
+    from launcher_settings_repository import LauncherSettingsRepository
+    from supervisor_host import SupervisorHost
+    from supervisor_runtime import BackendLifecycle, ShutdownRequest
+    from windows_backend_process import WindowsBackendProcess
+    from windows_supervisor_backend import WindowsSupervisorBackend
+
+
+_SUPPORTED_COMMANDS = frozenset(
+    {
+        "server.start",
+        "server.stop",
+        "camera.scan",
+        "camera.roles",
+        "camera.assignment.cancel",
+    }
+)
+
+
+class HeadlessBrowserSupervisor:
+    """Compose the reusable browser lifecycle pieces without importing Tk.
+
+    ``launch_server`` is deliberately an injected physical-platform adapter.
+    It receives the immutable settings, cancellation event, command payload,
+    and resolved camera assignments.  The legacy launcher remains that
+    adapter until its USB/camera setup can be moved without changing robot
+    behavior.  ``backend_process`` is optional, but when supplied must share
+    this composition's lifecycle; its stdout events can then be sent to
+    :meth:`queue_event` directly.
+    """
+
+    def __init__(
+        self,
+        *,
+        config_path: str | Path,
+        launch_server: Callable[
+            [LauncherSettings, object, Mapping[str, Any], Sequence[Mapping[str, object]]],
+            bool,
+        ],
+        stop_server: Callable[[ShutdownRequest], None],
+        camera_coordinator: BrowserCameraCoordinator | None = None,
+        backend_process: WindowsBackendProcess | None = None,
+        profile_requires_new_dataset: bool = False,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        if not callable(launch_server) or not callable(stop_server):
+            raise TypeError("launch_server and stop_server must be callable")
+        if log is not None and not callable(log):
+            raise TypeError("log must be callable")
+
+        self.settings_repository = LauncherSettingsRepository(Path(config_path))
+        self.recording_target = BrowserRecordingTargetService(Path(config_path))
+        self._settings = self.settings_repository.load()
+        self._profile_requires_new_dataset = bool(profile_requires_new_dataset)
+        self._launch_server = launch_server
+        self._stop_server = stop_server
+        self._camera = camera_coordinator
+        self._external_log = log
+        self._last_error: str | None = None
+        lifecycle = (
+            backend_process.lifecycle
+            if backend_process is not None
+            else BackendLifecycle()
+        )
+        self.backend_process = backend_process
+        self.backend = WindowsSupervisorBackend(
+            launch_server=self._launch_after_preflight,
+            stop_server=self._stop_server,
+            settings_provider=lambda: self._settings,
+            lifecycle=lifecycle,
+            busy_reason=self._busy_reason,
+        )
+        if backend_process is not None and backend_process.lifecycle is not self.backend.lifecycle:
+            raise ValueError("backend_process must share the supervisor lifecycle")
+
+        self.host = SupervisorHost(
+            execute_command=self._execute_command,
+            build_observation=self._build_observation,
+            apply_event=self._apply_event,
+            recover=self._recover,
+            on_start_accepted=self.backend.accept_start_request,
+            on_stop_requested=self.backend.request_stop_cancellation,
+            lifecycle=self.backend.lifecycle,
+        )
+        if self._camera is not None:
+            # The coordinator owns scan state only.  It consumes its pending
+            # launch before calling this exact-once continuation.
+            self._camera.start_callback = self._resume_camera_start
+            self._camera.event_sink = self.queue_event
+            self._camera.log = self._log
+
+    @property
+    def settings(self) -> LauncherSettings:
+        """Return the immutable desired configuration for the next launch."""
+        return self._settings
+
+    @property
+    def supported_commands(self) -> frozenset[str]:
+        """Expose the intentionally small command surface of this shell."""
+        return _SUPPORTED_COMMANDS
+
+    def start(self) -> bool:
+        """Start the owner thread once."""
+        return self.host.start()
+
+    def stop(self) -> None:
+        """Stop the owner thread and release only the assignment preview."""
+        self.host.stop()
+        if self._camera is not None:
+            self._camera.stop_preview()
+
+    def join(self, timeout: float | None = None) -> bool:
+        return self.host.join(timeout)
+
+    def run_once(self) -> bool:
+        return self.host.run_once()
+
+    def queue_event(self, event: Mapping[str, Any]) -> None:
+        self.host.queue_event(event)
+
+    def dispatch_command(self, action: str, envelope: Mapping[str, Any]) -> dict[str, Any]:
+        return self.host.dispatch_command(action, envelope)
+
+    def update_settings(self, **changes: Any) -> LauncherSettings:
+        """Persist a desired-settings change made by a trusted embedding host."""
+        if self.backend.lifecycle.snapshot()["status"] != "idle":
+            raise RuntimeError("Settings cannot change during a server transition")
+        self._settings = self._settings.updated(**changes)
+        self.settings_repository.save(self._settings)
+        return self._settings
+
+    def _busy_reason(self) -> str | None:
+        if self._camera is not None and self._camera.state.pending_start is not None:
+            return "camera_assignment_active"
+        return None
+
+    def _execute_command(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+        command_type = command.get("type")
+        if command_type not in _SUPPORTED_COMMANDS:
+            return {"status": "rejected", "reason_code": "unsupported_headless_command"}
+        if command_type == "server.start":
+            return self._start(command)
+        if command_type == "server.stop":
+            return self._stop_command(command)
+        if self._camera is None:
+            return {"status": "rejected", "reason_code": "camera_workflow_unavailable"}
+        if command_type == "camera.scan":
+            if self.backend.lifecycle.snapshot()["status"] != "idle":
+                return {"status": "rejected", "reason_code": "server_must_be_stopped"}
+            return self._scan_cameras()
+        if command_type == "camera.assignment.cancel":
+            launch_id = command.get("payload", {}).get("launch_id")
+            return (
+                {"status": "succeeded"}
+                if self._camera.cancel(launch_id, stop_scan=True)
+                else {"status": "rejected", "reason_code": "stale_camera_assignment"}
+            )
+        payload = command.get("payload", {})
+        assignments = payload.get("assignments", []) if isinstance(payload, Mapping) else []
+        launch_id = payload.get("launch_id") if isinstance(payload, Mapping) else None
+        return self._camera.apply_roles(launch_id, assignments)
+
+    def _start(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+        payload = command.get("payload", {})
+        if not isinstance(payload, Mapping):
+            return {"status": "rejected", "reason_code": "invalid_command"}
+        if self._settings.recording_enabled:
+            validation = self.recording_target.validate(
+                self._settings,
+                payload,
+                profile_requires_new_dataset=self._profile_requires_new_dataset,
+            )
+            if not validation.accepted:
+                return {"status": "rejected", "reason_code": validation.reason_code}
+        if not self._settings.no_cameras_mode:
+            if self._camera is None:
+                return {"status": "rejected", "reason_code": "camera_workflow_unavailable"}
+            return (
+                {"status": "succeeded", "reason_code": "camera_role_assignment_required"}
+                if self._camera.queue_start(payload)
+                else {"status": "failed", "reason_code": "camera_scan_failed"}
+            )
+        return self._start_backend(payload, ())
+
+    def _stop_command(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
+        if self._camera is not None and self._camera.state.pending_start is not None:
+            self._camera.cancel(stop_scan=True)
+            # Consume a pre-launch cancellation latch that was set by the host.
+            self.backend.execute_command(command)
+            self._log("Paused camera-role launch cancelled.\n")
+            return {"status": "succeeded"}
+        return self.backend.execute_command(command)
+
+    def _scan_cameras(self) -> Mapping[str, Any]:
+        assert self._camera is not None
+        if self._camera.state.scan_status == "running":
+            return {"status": "rejected", "reason_code": "camera_scan_active"}
+        self._camera.state.scan_status = "running"
+        self._camera.state.candidates = []
+        if self._camera.start_scan():
+            return {"status": "succeeded"}
+        self._camera.state.scan_status = "failed"
+        return {"status": "failed", "reason_code": "camera_scan_failed"}
+
+    def _resume_camera_start(
+        self, recording_decision: Mapping[str, object], assignments: list[dict]
+    ) -> bool:
+        return self._start_backend(recording_decision, assignments).get("status") == "succeeded"
+
+    def _start_backend(
+        self,
+        decision: Mapping[str, object],
+        assignments: Sequence[Mapping[str, object]],
+    ) -> Mapping[str, Any]:
+        if self._settings.recording_enabled:
+            prepared = self.recording_target.prepare(
+                self._settings,
+                decision,
+                profile_requires_new_dataset=self._profile_requires_new_dataset,
+            )
+            if not prepared.accepted:
+                return {"status": "rejected", "reason_code": prepared.reason_code}
+            self._settings = prepared.settings
+            self._profile_requires_new_dataset = prepared.profile_requires_new_dataset
+            self.settings_repository.save(self._settings)
+            if prepared.log_message:
+                self._log(prepared.log_message)
+        payload = {**dict(decision), "camera_assignments": [dict(item) for item in assignments]}
+        return self.backend.execute_command({"type": "server.start", "payload": payload})
+
+    def _launch_after_preflight(
+        self, settings: LauncherSettings, cancel_event: object, payload: Mapping[str, Any]
+    ) -> bool:
+        assignments = payload.get("camera_assignments", [])
+        if not isinstance(assignments, list):
+            raise ValueError("camera_assignments must be a list")
+        return bool(self._launch_server(settings, cancel_event, payload, assignments))
+
+    def _apply_event(self, event: Mapping[str, Any]) -> None:
+        event_type = event.get("type")
+        if event_type == "camera_scan_finished" and self._camera is not None:
+            self._camera.apply_scan_event(event)
+        elif event_type == "camera_probe_finished" and self._camera is not None:
+            self._camera.apply_probe_event(event)
+        elif event_type == "backend_output":
+            self._log(str(event.get("line", "")))
+        elif event_type == "backend_ready":
+            self.backend.lifecycle.mark_ready(event["identity"])
+        elif event_type == "backend_exited":
+            process = event["identity"]
+            exit_code = getattr(event.get("process"), "returncode", None)
+            self.backend.lifecycle.backend_exited(process, exit_code)
+        elif event_type == "shutdown_finished":
+            self.backend.lifecycle.finish_shutdown(
+                int(event["generation"]),
+                errors=event.get("errors", ()),
+                exit_code=event.get("exit_code"),
+            )
+        else:
+            raise ValueError(f"Unknown supervisor event: {event_type}")
+
+    def _build_observation(self) -> Mapping[str, Any]:
+        lifecycle = self.backend.lifecycle.snapshot()
+        recording = self.recording_target.describe(
+            self._settings,
+            profile_requires_new_dataset=self._profile_requires_new_dataset,
+        )
+        cameras = []
+        if self._camera is not None:
+            cameras = [
+                {
+                    key: candidate.get(key)
+                    for key in ("key", "role", "windows_index", "recognized", "preview_status")
+                }
+                for candidate in self._camera.state.candidates
+            ]
+        return {
+            "server": lifecycle,
+            "recording": {
+                "status": "configured" if self._settings.recording_enabled else "disabled",
+                "dataset_id": self._settings.repository_id,
+            },
+            "dataset": {
+                "status": "idle",
+                "repository_id": self._settings.repository_id,
+                "name": self._settings.dataset_name,
+                "fresh_target_required": self._profile_requires_new_dataset,
+            },
+            "settings": {"desired": dict(vars(self._settings))},
+            "cameras": cameras,
+            "interlocks": ([{"code": self._last_error}] if self._last_error else []),
+            "recording_target": recording.as_dict(),
+        }
+
+    def _recover(self, exc: Exception) -> None:
+        self._last_error = type(exc).__name__
+        self._log(f"Headless supervisor event failed: {type(exc).__name__}: {exc}\n")
+
+    def _log(self, line: str) -> None:
+        self.host.log_buffer.append(line)
+        if self._external_log is not None:
+            self._external_log(line)

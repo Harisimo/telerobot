@@ -91,6 +91,42 @@ class SupervisorHostTests(unittest.TestCase):
         host.run_once()
         self.assertEqual(executed, ["server.stop"])
 
+    def test_rejected_stop_does_not_latch_cancellation(self):
+        cancelled = threading.Event()
+        host = self._host(on_stop_requested=cancelled.set, command_capacity=1)
+        host.submit_command(
+            {
+                "command_id": "start-1",
+                "type": "server.start",
+                "supervisor_instance_id": host.state_store.instance_id,
+            }
+        )
+
+        response = host.dispatch_command("stop", {"command_id": "stop-1"})
+
+        self.assertEqual(response["status"], "rejected")
+        self.assertFalse(cancelled.is_set())
+
+    def test_failed_recovery_cannot_strand_a_command_result(self):
+        def fail_command(_command):
+            raise RuntimeError("command failed")
+
+        host = self._host(
+            execute_command=fail_command,
+            recover=lambda _exc: (_ for _ in ()).throw(RuntimeError("log failed")),
+        )
+        command = {
+            "command_id": "start-1",
+            "type": "server.start",
+            "supervisor_instance_id": host.state_store.instance_id,
+        }
+        self.assertEqual(host.submit_command(command)["status"], "accepted")
+
+        self.assertTrue(host.run_once())
+        replay = host.submit_command(command)
+        self.assertEqual(replay["status"], "already_applied")
+        self.assertEqual(replay["result"]["status"], "failed")
+
     def test_owner_thread_stops_and_joins_cleanly(self):
         published = threading.Event()
         host = SupervisorHost(
@@ -104,6 +140,8 @@ class SupervisorHostTests(unittest.TestCase):
         self.assertTrue(host.start())
         self.assertFalse(host.start())
         self.assertTrue(published.wait(1))
+        with self.assertRaises(RuntimeError):
+            host.run_once()
         host.stop()
         self.assertTrue(host.join(1))
         self.assertFalse(host.is_running)

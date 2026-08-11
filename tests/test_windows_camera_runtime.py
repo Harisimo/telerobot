@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -104,6 +105,53 @@ class WindowsCameraRuntimeTests(unittest.TestCase):
             ">> Waiting briefly for Windows camera preview handles to release...\n",
             logs,
         )
+
+    def test_role_store_persists_atomically_and_resolves_saved_vidpid(self):
+        with tempfile.TemporaryDirectory() as parent:
+            store = Path(parent) / "camera_roles.json"
+            runtime = WindowsCameraRuntime(role_store_path=store)
+            assignments = [
+                {"key": "0c45:64ab|wrist|1-2", "role": "right_wrist"},
+                {"key": "ignore", "role": "not-a-role"},
+            ]
+
+            runtime.save_roles(
+                assignments,
+                role_presets=("right_wrist", "overhead", "disabled"),
+                role_key=lambda camera: camera["key"],
+            )
+
+            self.assertEqual(
+                runtime.load_roles(), {"0c45:64ab|wrist|1-2": "right_wrist"}
+            )
+            self.assertEqual(
+                runtime.saved_vidpid_for_role("right_wrist"), "0c45:64ab"
+            )
+            self.assertFalse(store.with_suffix(".tmp").exists())
+
+    def test_enabled_buses_use_role_selection_or_candidate_fallback(self):
+        selected = WindowsCameraRuntime.enabled_camera_buses(
+            "unused",
+            roles_prompted=True,
+            pending_roles=(
+                {"busid": "1-2", "role": "right_wrist"},
+                {"busid": "2-3", "role": "disabled"},
+            ),
+            build_candidates=lambda *_args: self.fail("fallback should not run"),
+            is_busid=lambda _value: True,
+        )
+        fallback = WindowsCameraRuntime.enabled_camera_buses(
+            "usb list",
+            roles_prompted=False,
+            pending_roles=(),
+            build_candidates=lambda output, predicate: [
+                {"busid": "4-5"}, {"busid": ""}
+            ],
+            is_busid=lambda _value: True,
+        )
+
+        self.assertEqual(selected, ["1-2"])
+        self.assertEqual(fallback, ["4-5"])
 
 
 if __name__ == "__main__":

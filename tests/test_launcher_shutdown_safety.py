@@ -56,7 +56,9 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
     def _launcher(self, failing_stage=None):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._backend_lifecycle = launcher_module.BackendLifecycle()
-        app._windows_camera_runtime = launcher_module.WindowsCameraRuntime()
+        app._windows_camera_runtime = launcher_module.WindowsCameraRuntime(
+            role_store_path=launcher_module.CAMERA_ROLES_PATH
+        )
         app._ai_process_lock = threading.RLock()
         app._ai_helper_processes = {}
         app._train_run_id = "training"

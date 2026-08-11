@@ -7,6 +7,7 @@ steps shared by desktop and browser-only launcher modes.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 import urllib.parse
@@ -18,7 +19,7 @@ from typing import Callable, Mapping, MutableMapping, Sequence
 class WindowsCameraRuntime:
     """Own live Windows camera bridge credentials and process bookkeeping."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, role_store_path: Path | None = None) -> None:
         self.processes: dict[str, object] = {}
         self.tokens: dict[str, str] = {}
         self.ports: dict[str, int] = {}
@@ -29,6 +30,90 @@ class WindowsCameraRuntime:
         self.last_fps = 30
         self.last_quality = 50
         self.released_at: float | None = None
+        self.role_store_path = role_store_path
+
+    def load_roles(self, *, role_store_path: Path | None = None) -> dict[str, str]:
+        """Read persisted role mappings, treating a missing/bad file as empty."""
+        path = self._role_store(role_store_path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return {}
+
+    def save_roles(
+        self,
+        assignments: Sequence[Mapping[str, object]],
+        *,
+        role_presets: Sequence[str],
+        role_key: Callable[[Mapping[str, object]], str],
+        role_store_path: Path | None = None,
+    ) -> None:
+        """Atomically merge valid camera-role assignments into the role store."""
+        path = self._role_store(role_store_path)
+        roles = self.load_roles(role_store_path=path)
+        allowed_roles = set(role_presets)
+        for camera in assignments:
+            key = role_key(camera)
+            role = camera.get("role")
+            if key and role in allowed_roles:
+                roles[key] = role
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(roles, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        temporary.replace(path)
+
+    def saved_vidpid_for_role(
+        self,
+        role: str,
+        *,
+        roles: Mapping[str, object] | None = None,
+        role_store_path: Path | None = None,
+    ) -> str:
+        """Return the stable saved USB VID:PID for one role, if available."""
+        saved_roles = (
+            roles
+            if roles is not None
+            else self.load_roles(role_store_path=role_store_path)
+        )
+        for key, saved_role in saved_roles.items():
+            if saved_role != role:
+                continue
+            vidpid = str(key).split("|", 1)[0].strip().lower()
+            if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", vidpid):
+                return vidpid
+        return ""
+
+    @staticmethod
+    def enabled_camera_buses(
+        usbipd_out: str,
+        *,
+        roles_prompted: bool,
+        pending_roles: Sequence[Mapping[str, object]],
+        build_candidates: Callable[
+            [str, Callable[[str], bool]], Sequence[Mapping[str, object]]
+        ],
+        is_busid: Callable[[str], bool],
+    ) -> list[str]:
+        """Return selected buses, falling back to all Windows camera candidates."""
+        if roles_prompted:
+            return [
+                str(item["busid"])
+                for item in pending_roles
+                if item.get("busid") and item.get("role") != "disabled"
+            ]
+        return [
+            str(camera["busid"])
+            for camera in build_candidates(usbipd_out, is_busid)
+            if camera.get("busid")
+        ]
+
+    def _role_store(self, configured: Path | None) -> Path:
+        path = configured or self.role_store_path
+        if path is None:
+            raise ValueError("role_store_path is required for role persistence")
+        return Path(path)
 
     def set_profile(self, width: int, height: int, fps: int, quality: int) -> None:
         self.last_width = int(width)

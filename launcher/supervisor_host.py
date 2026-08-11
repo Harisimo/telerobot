@@ -81,6 +81,7 @@ class SupervisorHost:
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._thread_lock = threading.RLock()
+        self._cycle_lock = threading.Lock()
         self._cycle = SupervisorOwnerCycle(
             self._drain_events,
             self._publish_observation,
@@ -129,7 +130,15 @@ class SupervisorHost:
 
     def run_once(self) -> bool:
         """Run one ordered owner cycle; useful for deterministic tests/hosts."""
-        return self._cycle.run()
+        thread = self.owner_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and threading.current_thread() is not thread
+        ):
+            raise RuntimeError("Only the supervisor owner thread may run a live cycle")
+        with self._cycle_lock:
+            return self._cycle.run()
 
     def queue_event(self, event: Mapping[str, Any]) -> None:
         """Queue a plain worker completion event and wake the owner loop."""
@@ -153,15 +162,20 @@ class SupervisorHost:
             envelope.get("command_id"), str
         ):
             return {"status": "rejected", "reason_code": "invalid_command"}
-        if action == "stop" and self._on_stop_requested is not None:
-            self._on_stop_requested()
         command = {
             "command_id": envelope["command_id"],
             "type": f"server.{action}" if action in {"start", "stop"} else action,
             "supervisor_instance_id": self.state_store.instance_id,
             "payload": dict(envelope.get("payload", {})),
         }
-        result = self.submit_command(command)
+        # Do not wake the owner until an accepted Stop has synchronously
+        # latched startup cancellation. A rejected command must have no side
+        # effects, and the owner must never overtake the cancellation latch.
+        result = self.command_queue.submit(command)
+        if result.get("status") == "accepted":
+            if action == "stop" and self._on_stop_requested is not None:
+                self._on_stop_requested()
+            self._wake_event.set()
         response = {"status": result["status"], "operation_id": command["command_id"]}
         if result.get("reason_code"):
             response["reason_code"] = result["reason_code"]
@@ -196,12 +210,17 @@ class SupervisorHost:
             command = self.command_queue.take()
             if command is None:
                 return
+            failure = None
             try:
                 result = self._execute_command(command)
                 if not isinstance(result, Mapping):
                     raise TypeError("execute_command must return a mapping")
             except Exception as exc:
+                failure = exc
                 result = {"status": "failed", "reason_code": type(exc).__name__}
-                self._recover(exc)
             self.command_queue.complete(command["command_id"], result)
-
+            if failure is not None:
+                try:
+                    self._recover(failure)
+                except Exception:
+                    pass

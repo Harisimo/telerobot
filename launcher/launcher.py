@@ -303,7 +303,7 @@ class TelerobotLauncher(ctk.CTk):
     def _camera_runtime(self):
         runtime = getattr(self, "_windows_camera_runtime", None)
         if runtime is None:
-            runtime = WindowsCameraRuntime()
+            runtime = WindowsCameraRuntime(role_store_path=CAMERA_ROLES_PATH)
             self._windows_camera_runtime = runtime
         return runtime
 
@@ -355,7 +355,9 @@ class TelerobotLauncher(ctk.CTk):
         self.runtime_dir = RUNTIME_DIR
         self.last_camera_buses = []
         self.wsl_keepalive_process = None
-        self._windows_camera_runtime = WindowsCameraRuntime()
+        self._windows_camera_runtime = WindowsCameraRuntime(
+            role_store_path=CAMERA_ROLES_PATH
+        )
         self.health_rows = {}
         self._supervisor_calibration_state = {
             "status": "idle",
@@ -7388,34 +7390,20 @@ class TelerobotLauncher(ctk.CTk):
         return False
 
     def _load_camera_roles(self):
-        try:
-            data = json.loads(CAMERA_ROLES_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            return {}
+        return self._camera_runtime().load_roles()
 
     def _saved_camera_vidpid_for_role(self, role):
         """Return the stable USB identity saved for a camera role, if known."""
-        for key, saved_role in self._load_camera_roles().items():
-            if saved_role != role:
-                continue
-            vidpid = str(key).split("|", 1)[0].strip().lower()
-            if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", vidpid):
-                return vidpid
-        return ""
+        return self._camera_runtime().saved_vidpid_for_role(
+            role, roles=self._load_camera_roles()
+        )
 
     def _save_camera_roles(self, assignments):
-        roles = self._load_camera_roles()
-        for camera in assignments:
-            key = camera_role_key(camera)
-            role = camera.get("role")
-            if key and role in CAMERA_ROLE_PRESETS:
-                roles[key] = role
-        temporary = CAMERA_ROLES_PATH.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(roles, indent=2, sort_keys=True), encoding="utf-8"
+        return self._camera_runtime().save_roles(
+            assignments,
+            role_presets=CAMERA_ROLE_PRESETS,
+            role_key=camera_role_key,
         )
-        temporary.replace(CAMERA_ROLES_PATH)
 
     def prompt_camera_assignment_before_attach(self, camera_candidates):
         """Prompt for camera roles before cameras are attached to WSL."""
@@ -7519,18 +7507,15 @@ class TelerobotLauncher(ctk.CTk):
         non-disabled roles. Otherwise, it falls back to all Windows-detected
         camera candidates.
         """
-        if getattr(self, "camera_roles_prompted_before_attach", False):
-            return [
-                item.get("busid")
-                for item in getattr(self, "pending_camera_roles", [])
-                if item.get("busid") and item.get("role") != "disabled"
-            ]
-
-        return [
-            cam.get("busid")
-            for cam in build_windows_camera_candidates(usbipd_out, is_usbipd_busid)
-            if cam.get("busid")
-        ]
+        return self._camera_runtime().enabled_camera_buses(
+            usbipd_out,
+            roles_prompted=bool(
+                getattr(self, "camera_roles_prompted_before_attach", False)
+            ),
+            pending_roles=getattr(self, "pending_camera_roles", []),
+            build_candidates=build_windows_camera_candidates,
+            is_busid=is_usbipd_busid,
+        )
 
     def begin_launch(self):
         """Prepare launcher UI/state for a new server launch."""

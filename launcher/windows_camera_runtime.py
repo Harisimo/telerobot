@@ -1,0 +1,203 @@
+"""Tk-free ownership of Windows camera bridge runtime state.
+
+This intentionally does not discover cameras or start bridge workers yet.
+It owns only credentials/process bookkeeping and the bounded cleanup/handoff
+steps shared by desktop and browser-only launcher modes.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Callable, Mapping, MutableMapping, Sequence
+
+
+class WindowsCameraRuntime:
+    """Own live Windows camera bridge credentials and process bookkeeping."""
+
+    def __init__(self) -> None:
+        self.processes: dict[str, object] = {}
+        self.tokens: dict[str, str] = {}
+        self.ports: dict[str, int] = {}
+        # Preserve the launcher's established safe 480p defaults before a
+        # bridge has been started (including mocked bridge-start tests).
+        self.last_width = 640
+        self.last_height = 480
+        self.last_fps = 30
+        self.last_quality = 50
+        self.released_at: float | None = None
+
+    def set_profile(self, width: int, height: int, fps: int, quality: int) -> None:
+        self.last_width = int(width)
+        self.last_height = int(height)
+        self.last_fps = int(fps)
+        self.last_quality = int(quality)
+
+    def register_bridge(self, role: str, process: object, token: str, port: int) -> None:
+        self.processes[str(role)] = process
+        self.tokens[str(role)] = str(token)
+        self.ports[str(role)] = int(port)
+
+    def redact(self, text: object) -> str:
+        """Remove known and query-string bridge credentials from text."""
+        redacted = str(text)
+        for token in self.tokens.values():
+            if token:
+                redacted = redacted.replace(token, "REDACTED")
+        return re.sub(
+            r"([?&]token=)[^&\s\"']+",
+            r"\1REDACTED",
+            redacted,
+            flags=re.IGNORECASE,
+        )
+
+    def scrub_credentials(
+        self,
+        cameras: Sequence[MutableMapping[str, object]],
+        config_path: Path | object,
+        *,
+        log: Callable[[str], None],
+    ) -> None:
+        """Remove stopped bridge URLs from in-memory and persisted config state."""
+        for camera in cameras:
+            for key in ("index", "video_index"):
+                value = camera.get(key)
+                if isinstance(value, str) and "token=" in value.lower():
+                    camera[key] = self.redact(value)
+        try:
+            if config_path.exists():
+                content = config_path.read_text(encoding="utf-8")
+                scrubbed = self.redact(content)
+                if scrubbed != content:
+                    config_path.write_text(scrubbed, encoding="utf-8")
+        except OSError:
+            log(
+                ">> WARNING: could not scrub stopped camera-service credentials "
+                "from config.yaml.\n"
+            )
+
+    def stop(
+        self,
+        *,
+        cameras: Sequence[MutableMapping[str, object]],
+        config_path: Path | object,
+        log: Callable[[str], None],
+        orphan_cleanup: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        urlopen: Callable[..., object] = urllib.request.urlopen,
+        urlencode: Callable[[Mapping[str, str]], str] = urllib.parse.urlencode,
+    ) -> bool:
+        """Stop each tracked bridge, scrub credentials, and clear ownership.
+
+        The graceful authenticated endpoint is attempted before bounded process
+        termination. Cleanup failures are deliberately isolated per process.
+        """
+        stopped_any = False
+        for role, process in list(self.processes.items()):
+            if process is None:
+                continue
+            stopped_any = True
+            token = self.tokens.get(role)
+            port = self.ports.get(role)
+            if token and port:
+                try:
+                    shutdown_url = (
+                        f"http://127.0.0.1:{int(port)}/shutdown?"
+                        + urlencode({"token": token})
+                    )
+                    with urlopen(shutdown_url, timeout=1.0):
+                        pass
+                except Exception:
+                    pass
+            try:
+                process.wait(timeout=3)
+            except Exception:
+                try:
+                    process.terminate()
+                    process.wait(timeout=2)
+                except Exception:
+                    try:
+                        process.kill()
+                        process.wait(timeout=2)
+                    except Exception:
+                        pass
+
+        self.scrub_credentials(cameras, config_path, log=log)
+        self.processes.clear()
+        self.tokens.clear()
+        self.ports.clear()
+        if orphan_cleanup is not None:
+            try:
+                orphan_cleanup()
+            except Exception:
+                pass
+        if stopped_any:
+            self.released_at = clock()
+            log(">> Windows Native Camera Service stopped.\n")
+        return stopped_any
+
+    def settle_preview_handoff(
+        self,
+        *,
+        preview_process: object | None,
+        preview_released_at: float | None,
+        preview_settle_seconds: float,
+        bridge_settle_seconds: float,
+        is_process_live: Callable[[object | None], bool],
+        stop_preview: Callable[[], None],
+        log: Callable[[str], None],
+        stop_event: object | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Give preview and previous bridge handles bounded time to release."""
+        if is_process_live(preview_process):
+            log(">> Releasing Windows camera previews before native capture...\n")
+            stop_preview()
+
+        self._wait_remaining(
+            preview_settle_seconds,
+            preview_released_at,
+            clock=clock,
+            sleep=sleep,
+            stop_event=stop_event,
+            log=log,
+            message=(
+                ">> Waiting briefly for Windows camera preview handles to release...\n"
+            ),
+        )
+        self._wait_remaining(
+            bridge_settle_seconds,
+            self.released_at,
+            clock=clock,
+            sleep=sleep,
+            stop_event=stop_event,
+            log=log,
+        )
+
+    @staticmethod
+    def _wait_remaining(
+        settle_seconds: float,
+        released_at: float | None,
+        *,
+        clock: Callable[[], float],
+        sleep: Callable[[float], None],
+        stop_event: object | None,
+        log: Callable[[str], None],
+        message: str | None = None,
+    ) -> None:
+        if released_at is None:
+            return
+        remaining = float(settle_seconds) - (clock() - released_at)
+        if remaining <= 0:
+            return
+        if message:
+            log(message)
+        wait = getattr(stop_event, "wait", None)
+        if callable(wait):
+            wait(remaining)
+        else:
+            sleep(remaining)

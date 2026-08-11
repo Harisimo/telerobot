@@ -13,6 +13,7 @@ from supervisor_runtime import (  # noqa: E402
     BackendLifecycle,
     LauncherStateBridge,
     SupervisorCommandQueue,
+    SupervisorOwnerCycle,
 )
 from supervisor_state import SupervisorStateStore  # noqa: E402
 
@@ -118,6 +119,45 @@ class SupervisorRuntimeTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].generation, 1)
+
+    def test_owner_cycle_runs_bounded_stages_in_safety_order(self):
+        calls = []
+        cycle = SupervisorOwnerCycle(
+            lambda: calls.append("events"),
+            lambda: calls.append("publish"),
+            lambda: calls.append("commands"),
+            lambda _exc: calls.append("recover"),
+        )
+
+        self.assertTrue(cycle.run())
+        self.assertEqual(calls, ["events", "publish", "commands"])
+
+    def test_owner_cycle_stops_after_a_stage_failure_and_recovers_once(self):
+        calls = []
+
+        def fail_publish():
+            calls.append("publish")
+            raise RuntimeError("unavailable")
+
+        cycle = SupervisorOwnerCycle(
+            lambda: calls.append("events"),
+            fail_publish,
+            lambda: calls.append("commands"),
+            lambda exc: calls.append(f"recover:{type(exc).__name__}"),
+        )
+
+        self.assertFalse(cycle.run())
+        self.assertEqual(calls, ["events", "publish", "recover:RuntimeError"])
+
+    def test_owner_cycle_swallows_a_recovery_failure(self):
+        cycle = SupervisorOwnerCycle(
+            lambda: (_ for _ in ()).throw(RuntimeError("events")),
+            lambda: self.fail("publish should not run"),
+            lambda: self.fail("commands should not run"),
+            lambda _exc: (_ for _ in ()).throw(RuntimeError("recovery")),
+        )
+
+        self.assertFalse(cycle.run())
 
     def test_queue_checks_instance_and_processes_a_command_once(self):
         commands = SupervisorCommandQueue("boot", capacity=1)

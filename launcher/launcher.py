@@ -115,7 +115,9 @@ from supervisor_runtime import (
     BackendLifecycle,
     LauncherStateBridge,
     SupervisorCommandQueue,
+    SupervisorOwnerCycle,
 )
+from windows_camera_runtime import WindowsCameraRuntime
 from supervisor_state import SupervisorStateStore
 from instance_guard import acquire_launcher_instance
 from restart_handoff import (
@@ -298,6 +300,79 @@ class TelerobotLauncher(ctk.CTk):
             self._backend_lifecycle = lifecycle
         return lifecycle
 
+    def _camera_runtime(self):
+        runtime = getattr(self, "_windows_camera_runtime", None)
+        if runtime is None:
+            runtime = WindowsCameraRuntime()
+            self._windows_camera_runtime = runtime
+        return runtime
+
+    # Compatibility views retain the established launcher API while the
+    # Tk-free runtime is the sole owner of bridge process/credential state.
+    @property
+    def camera_bridge_processes(self):
+        return self._camera_runtime().processes
+
+    @camera_bridge_processes.setter
+    def camera_bridge_processes(self, value):
+        self._camera_runtime().processes = dict(value)
+
+    @property
+    def camera_bridge_tokens(self):
+        return self._camera_runtime().tokens
+
+    @camera_bridge_tokens.setter
+    def camera_bridge_tokens(self, value):
+        self._camera_runtime().tokens = dict(value)
+
+    @property
+    def camera_bridge_ports(self):
+        return self._camera_runtime().ports
+
+    @camera_bridge_ports.setter
+    def camera_bridge_ports(self, value):
+        self._camera_runtime().ports = dict(value)
+
+    @property
+    def _camera_bridge_released_at(self):
+        return self._camera_runtime().released_at
+
+    @_camera_bridge_released_at.setter
+    def _camera_bridge_released_at(self, value):
+        self._camera_runtime().released_at = value
+
+    @property
+    def camera_bridge_last_width(self):
+        return self._camera_runtime().last_width
+
+    @camera_bridge_last_width.setter
+    def camera_bridge_last_width(self, value):
+        self._camera_runtime().last_width = int(value)
+
+    @property
+    def camera_bridge_last_height(self):
+        return self._camera_runtime().last_height
+
+    @camera_bridge_last_height.setter
+    def camera_bridge_last_height(self, value):
+        self._camera_runtime().last_height = int(value)
+
+    @property
+    def camera_bridge_last_fps(self):
+        return self._camera_runtime().last_fps
+
+    @camera_bridge_last_fps.setter
+    def camera_bridge_last_fps(self, value):
+        self._camera_runtime().last_fps = int(value)
+
+    @property
+    def camera_bridge_last_quality(self):
+        return self._camera_runtime().last_quality
+
+    @camera_bridge_last_quality.setter
+    def camera_bridge_last_quality(self, value):
+        self._camera_runtime().last_quality = int(value)
+
     @property
     def _shutdown_in_progress(self):
         return self._lifecycle().snapshot()["shutdown_in_progress"]
@@ -346,9 +421,7 @@ class TelerobotLauncher(ctk.CTk):
         self.runtime_dir = RUNTIME_DIR
         self.last_camera_buses = []
         self.wsl_keepalive_process = None
-        self.camera_bridge_processes = {}
-        self.camera_bridge_tokens = {}
-        self.camera_bridge_ports = {}
+        self._windows_camera_runtime = WindowsCameraRuntime()
         self.health_rows = {}
         self._supervisor_calibration_state = {
             "status": "idle",
@@ -1528,20 +1601,24 @@ class TelerobotLauncher(ctk.CTk):
 
     def _run_supervisor_cycle(self):
         """Apply one bounded supervisor cycle without scheduling another."""
-        try:
-            self._drain_supervisor_events()
+        SupervisorOwnerCycle(
+            self._drain_supervisor_events,
             # A malformed/transient observation must never prevent an already
             # accepted dashboard command from reaching the desktop UI.
-            self._publish_supervisor_observation_safe()
-            self._drain_supervisor_commands()
-        except Exception as exc:
-            try:
-                self.log_to_terminal(
-                    "Remote dashboard command pump recovered from: "
-                    f"{type(exc).__name__}: {exc}\n"
-                )
-            except Exception:
-                pass
+            self._publish_supervisor_observation_safe,
+            self._drain_supervisor_commands,
+            self._recover_supervisor_cycle,
+        ).run()
+
+    def _recover_supervisor_cycle(self, exc):
+        """Report a failed owner cycle without allowing recovery to propagate."""
+        try:
+            self.log_to_terminal(
+                "Remote dashboard command pump recovered from: "
+                f"{type(exc).__name__}: {exc}\n"
+            )
+        except Exception:
+            pass
 
     def _queue_supervisor_event(self, event):
         """Publish one internal worker event without invoking any UI API."""
@@ -7793,45 +7870,8 @@ class TelerobotLauncher(ctk.CTk):
         return arm_ready
 
     def stop_camera_bridge(self):
-        processes = getattr(self, "camera_bridge_processes", {})
-        stopped_any = False
-
-        for role, proc in list(processes.items()):
-            if proc is None:
-                continue
-            stopped_any = True
-            token = getattr(self, "camera_bridge_tokens", {}).get(role)
-            port = getattr(self, "camera_bridge_ports", {}).get(role)
-            if token and port:
-                try:
-                    shutdown_url = (
-                        f"http://127.0.0.1:{int(port)}/shutdown?"
-                        + urllib.parse.urlencode({"token": token})
-                    )
-                    with urllib.request.urlopen(shutdown_url, timeout=1.0):
-                        pass
-                except Exception:
-                    pass
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-
-        self._scrub_camera_bridge_tokens()
-        self.camera_bridge_processes.clear()
-        self.camera_bridge_tokens.clear()
-        self.camera_bridge_ports.clear()
-
-        # Kill orphaned bridge child processes too. py.exe can leave python.exe children behind.
-        try:
+        def cleanup_orphans():
+            # py.exe can leave python.exe bridge children behind.
             ps_cmd = (
                 "Get-CimInstance Win32_Process | "
                 "Where-Object { $_.CommandLine -match 'camera_bridge_windows.py' } | "
@@ -7844,45 +7884,28 @@ class TelerobotLauncher(ctk.CTk):
                 timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-        except Exception:
-            pass
 
-        if stopped_any:
-            self._camera_bridge_released_at = time.monotonic()
-            self.log_to_terminal(">> Windows Native Camera Service stopped.\n")
+        return self._camera_runtime().stop(
+            cameras=getattr(self, "detected_cameras", []),
+            config_path=CONFIG_PATH,
+            log=self.log_to_terminal,
+            orphan_cleanup=cleanup_orphans,
+            clock=time.monotonic,
+            urlopen=urllib.request.urlopen,
+            urlencode=urllib.parse.urlencode,
+        )
 
     def _redact_camera_tokens(self, text):
         """Remove live Bridge credentials from persisted or displayed text."""
-        redacted = str(text)
-        for token in getattr(self, "camera_bridge_tokens", {}).values():
-            if token:
-                redacted = redacted.replace(str(token), "REDACTED")
-        return re.sub(
-            r"([?&]token=)[^&\s\"']+",
-            r"\1REDACTED",
-            redacted,
-            flags=re.IGNORECASE,
-        )
+        return self._camera_runtime().redact(text)
 
     def _scrub_camera_bridge_tokens(self):
         """Scrub stopped Bridge credentials from config and launcher camera state."""
-        for camera in getattr(self, "detected_cameras", []):
-            for key in ("index", "video_index"):
-                value = camera.get(key)
-                if isinstance(value, str) and "token=" in value.lower():
-                    camera[key] = self._redact_camera_tokens(value)
-
-        try:
-            if CONFIG_PATH.exists():
-                content = CONFIG_PATH.read_text(encoding="utf-8")
-                scrubbed = self._redact_camera_tokens(content)
-                if scrubbed != content:
-                    CONFIG_PATH.write_text(scrubbed, encoding="utf-8")
-        except OSError:
-            self.log_to_terminal(
-                ">> WARNING: could not scrub stopped camera-service credentials "
-                "from config.yaml.\n"
-            )
+        return self._camera_runtime().scrub_credentials(
+            getattr(self, "detected_cameras", []),
+            CONFIG_PATH,
+            log=self.log_to_terminal,
+        )
 
     def _settle_windows_camera_preview_handoff(self):
         """Release a preview worker and briefly settle before native capture.
@@ -7893,41 +7916,20 @@ class TelerobotLauncher(ctk.CTk):
         on the first enumerated camera.  This barrier is deliberately bounded
         and never treats an unverified stream as ready.
         """
-        preview = getattr(self, "_supervisor_camera_preview_process", None)
-        if self._process_is_live(preview):
-            self.log_to_terminal(
-                ">> Releasing Windows camera previews before native capture...\n"
-            )
-            self._stop_supervisor_camera_preview()
-
-        released_at = getattr(
-            self, "_supervisor_camera_preview_released_at", None
+        return self._camera_runtime().settle_preview_handoff(
+            preview_process=getattr(self, "_supervisor_camera_preview_process", None),
+            preview_released_at=getattr(
+                self, "_supervisor_camera_preview_released_at", None
+            ),
+            preview_settle_seconds=CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS,
+            bridge_settle_seconds=CAMERA_BRIDGE_RELEASE_SETTLE_SECONDS,
+            is_process_live=self._process_is_live,
+            stop_preview=self._stop_supervisor_camera_preview,
+            log=self.log_to_terminal,
+            stop_event=getattr(self, "_startup_stop_event", None),
+            clock=time.monotonic,
+            sleep=time.sleep,
         )
-        if released_at is not None:
-            remaining = CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS - (
-                time.monotonic() - released_at
-            )
-            if remaining > 0:
-                self.log_to_terminal(
-                    ">> Waiting briefly for Windows camera preview handles to release...\n"
-                )
-                stop_event = getattr(self, "_startup_stop_event", None)
-                if stop_event is not None:
-                    stop_event.wait(remaining)
-                else:
-                    time.sleep(remaining)
-
-        bridge_released_at = getattr(self, "_camera_bridge_released_at", None)
-        if bridge_released_at is not None:
-            bridge_remaining = CAMERA_BRIDGE_RELEASE_SETTLE_SECONDS - (
-                time.monotonic() - bridge_released_at
-            )
-            if bridge_remaining > 0:
-                stop_event = getattr(self, "_startup_stop_event", None)
-                if stop_event is not None:
-                    stop_event.wait(bridge_remaining)
-                else:
-                    time.sleep(bridge_remaining)
 
     def start_camera_bridges(self, role_indices):
         """Start one Windows-native camera service per selected camera role.
@@ -7952,10 +7954,9 @@ class TelerobotLauncher(ctk.CTk):
             self.get_bridge_ui_settings()
         )
 
-        self.camera_bridge_last_width = bridge_width
-        self.camera_bridge_last_height = bridge_height
-        self.camera_bridge_last_fps = bridge_fps
-        self.camera_bridge_last_quality = bridge_quality
+        self._camera_runtime().set_profile(
+            bridge_width, bridge_height, bridge_fps, bridge_quality
+        )
 
         base_port = 8766
         successful = {}
@@ -8120,9 +8121,7 @@ class TelerobotLauncher(ctk.CTk):
                 break
 
             if started:
-                self.camera_bridge_processes[role] = proc
-                self.camera_bridge_tokens[role] = token
-                self.camera_bridge_ports[role] = port
+                self._camera_runtime().register_bridge(role, proc, token, port)
                 successful[role] = video_url
                 self.log_to_terminal(f"  Camera ready for '{role}' on port {port}.\n")
             else:

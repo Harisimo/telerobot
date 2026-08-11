@@ -271,6 +271,46 @@ class BackendLifecycle:
         )
 
 
+class SupervisorOwnerCycle:
+    """Run one bounded supervisor-owner cycle without a UI dependency.
+
+    The owner supplies the bounded drain/publish callbacks.  Keeping their
+    ordering here means desktop and headless hosts can share the same safety
+    boundary: worker events first, a conservative state publication second,
+    then accepted commands.  A failure stops the rest of that cycle and is
+    offered to the recovery callback without allowing recovery itself to leak.
+    """
+
+    def __init__(
+        self,
+        drain_events: Callable[[], None],
+        publish_safely: Callable[[], None],
+        drain_commands: Callable[[], None],
+        recover: Callable[[Exception], None],
+    ):
+        callbacks = (drain_events, publish_safely, drain_commands, recover)
+        if not all(callable(callback) for callback in callbacks):
+            raise TypeError("Supervisor cycle callbacks must be callable")
+        self._drain_events = drain_events
+        self._publish_safely = publish_safely
+        self._drain_commands = drain_commands
+        self._recover = recover
+
+    def run(self) -> bool:
+        """Run the ordered cycle and report whether all three stages completed."""
+        try:
+            self._drain_events()
+            self._publish_safely()
+            self._drain_commands()
+        except Exception as exc:
+            try:
+                self._recover(exc)
+            except Exception:
+                pass
+            return False
+        return True
+
+
 class SupervisorCommandQueue:
     """Bounded exact-once handoff for supported supervisor write commands."""
 

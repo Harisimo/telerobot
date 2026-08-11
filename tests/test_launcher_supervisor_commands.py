@@ -988,13 +988,14 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._ckpt_valid = False
         app._camera_profile_restart_pending = False
         app._camera_profile_requires_new_dataset = False
-        app._supervisor_dataset_summary = "Episodes: 4\nFrames: 120\nStatus: PASS"
-        app.ds_status_label = SimpleNamespace(
-            cget=lambda _name: "Dataset Status: Valid"
+        app._supervisor_view_state = launcher_module.HeadlessSupervisorState(
+            dataset_status_text="Dataset Status: Valid",
+            dataset_summary_text="Episodes: 4\nFrames: 120\nStatus: PASS",
         )
-        app.enable_dataset_var = SimpleNamespace(get=lambda: True)
-        app.dataset_name_var = SimpleNamespace(get=lambda: "recording")
-        app.train_policy_var = SimpleNamespace(get=lambda: "act")
+        app._supervisor_view_state.training.policy = "act"
+        app._launcher_settings = launcher_module.LauncherSettings(
+            recording_enabled=True, dataset_name="recording"
+        )
         app._selected_camera_profile = Mock(return_value=(640, 480, 30))
         app._camera_profile_busy_reason = Mock(return_value=None)
         app.current_runtime_settings = Mock(return_value={})
@@ -1029,6 +1030,23 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
                 "resolution_options": ["640x480", "960x720", "1280x960"],
                 "fps_options": [15, 20, 30, 60],
             },
+        )
+
+    def test_dataset_change_resets_headless_pose_projection(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._supervisor_view_state = launcher_module.HeadlessSupervisorState(
+            dataset_pose_status="Dataset start pose: ready"
+        )
+        app.dataset_path_var = SimpleNamespace(get=lambda: "/datasets/new")
+        app._on_policy_runtime_context_changed = Mock()
+        app._refresh_trained_run_choices = Mock()
+
+        app._on_dataset_runtime_context_changed()
+
+        self.assertEqual(app._supervisor_view_state.dataset_path, "/datasets/new")
+        self.assertEqual(
+            app._supervisor_view_state.dataset_pose_status,
+            "Dataset start pose: not prepared",
         )
 
 

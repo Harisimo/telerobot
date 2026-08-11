@@ -37,6 +37,26 @@ from usb import (
 # Tcl_DoOneEvent's stable DONT_WAIT bit.  Keep this local so launcher tests and
 # future headless environments do not require Python's optional _tkinter module.
 _TK_DONT_WAIT = 2
+
+
+class _SupervisorTextMirror:
+    """Mirror label text into plain supervisor state before touching Tk."""
+
+    def __init__(self, state, field, widget):
+        self._state = state
+        self._field = field
+        self._widget = widget
+
+    def configure(self, *args, **kwargs):
+        if "text" in kwargs:
+            setattr(self._state, self._field, str(kwargs["text"]))
+        return self._widget.configure(*args, **kwargs)
+
+    config = configure
+
+    def __getattr__(self, name):
+        return getattr(self._widget, name)
+
 from log_filters import (
     NormalModeLogCompactor,
     is_live_telemetry_line,
@@ -113,6 +133,7 @@ from process_runtime import (
 )
 from supervisor_api import FilteredLogBuffer, SupervisorAPIServer
 from supervisor_host import SupervisorHost
+from supervisor_view_state import HeadlessSupervisorState
 from supervisor_runtime import (
     BackendLifecycle,
     LauncherStateBridge,
@@ -121,6 +142,7 @@ from supervisor_runtime import (
 )
 from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime
 from windows_backend_process import BackendProcessHandle, WindowsBackendProcess
+from browser_recording_target import BrowserRecordingTargetService
 from windows_supervisor_backend import WindowsSupervisorBackend
 from supervisor_state import SupervisorStateStore
 from instance_guard import acquire_launcher_instance
@@ -311,6 +333,33 @@ class TelerobotLauncher(ctk.CTk):
             self._windows_camera_runtime = runtime
         return runtime
 
+    def _supervisor_view(self):
+        state = getattr(self, "_supervisor_view_state", None)
+        if state is None:
+            state = HeadlessSupervisorState()
+            self._supervisor_view_state = state
+        return state
+
+    def _set_supervisor_view_value(self, field, value, widget_name=None):
+        """Update a plain projection value, then mirror an optional Tk variable."""
+        setattr(self._supervisor_view(), field, value)
+        widget = getattr(self, widget_name, None) if widget_name else None
+        if widget is not None:
+            widget.set(value)
+
+    def _set_supervisor_view_text(self, field, widget_name, *, text, **options):
+        """Update plain display text before mirroring it to an optional widget."""
+        setattr(self._supervisor_view(), field, str(text))
+        widget = getattr(self, widget_name, None)
+        if widget is not None:
+            widget.configure(text=text, **options)
+
+    def _set_training_view_value(self, field, value, widget_name=None):
+        setattr(self._supervisor_view().training, field, value)
+        widget = getattr(self, widget_name, None) if widget_name else None
+        if widget is not None:
+            widget.set(value)
+
     def _camera_assignments(self):
         state = getattr(self, "_windows_camera_assignments", None)
         if state is None:
@@ -347,6 +396,7 @@ class TelerobotLauncher(ctk.CTk):
             role_store_path=CAMERA_ROLES_PATH
         )
         self.health_rows = {}
+        self._supervisor_view_state = HeadlessSupervisorState()
         self._supervisor_calibration_state = {
             "status": "idle",
             "message": "Calibration maintenance is ready.",
@@ -472,6 +522,16 @@ class TelerobotLauncher(ctk.CTk):
                 control.trace_add("write", self._sync_settings_from_controls)
         self.dataset_path_var.trace_add("write", self._on_dataset_runtime_context_changed)
         self.ckpt_path_var.trace_add("write", self._on_checkpoint_path_changed)
+        for control_name in (
+            "train_policy_var",
+            "train_batch_var",
+            "train_preset_var",
+            "train_resume_var",
+            "train_output_var",
+        ):
+            getattr(self, control_name).trace_add(
+                "write", self._sync_supervisor_training_from_controls
+            )
         self.camera_bridge_var.trace_add(
             "write", self._on_policy_runtime_context_changed
         )
@@ -493,6 +553,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _on_checkpoint_path_changed(self, *_args):
         """Invalidate motion context and inspect a settled checkpoint path."""
+        self._supervisor_view().checkpoint_path = self.ckpt_path_var.get().strip()
         self._stop_policy_rollout(announce=False)
         self._ckpt_valid = False
         pending = getattr(self, "_checkpoint_inspection_after_id", None)
@@ -513,6 +574,14 @@ class TelerobotLauncher(ctk.CTk):
             ),
         )
 
+    def _sync_supervisor_training_from_controls(self, *_args):
+        training = self._supervisor_view().training
+        training.policy = self.train_policy_var.get()
+        training.batch_size = self.train_batch_var.get()
+        training.preset = self.train_preset_var.get()
+        training.resume = bool(self.train_resume_var.get())
+        training.output_name = self.train_output_var.get().strip()
+
     def _inspect_checkpoint_if_unchanged(self, expected_path):
         self._checkpoint_inspection_after_id = None
         current = self.ckpt_path_var.get().strip()
@@ -524,11 +593,15 @@ class TelerobotLauncher(ctk.CTk):
         self._stop_policy_rollout(announce=False)
 
     def _on_dataset_runtime_context_changed(self, *_args):
+        self._supervisor_view().dataset_path = self.dataset_path_var.get().strip()
         self._on_policy_runtime_context_changed()
         self._policy_start_after_pose = False
         self._latest_motion_audit_report = None
         self._dataset_pose_verified_context = None
         self._refresh_trained_run_choices()
+        self._supervisor_view().dataset_pose_status = (
+            "Dataset start pose: not prepared"
+        )
         if hasattr(self, "dataset_pose_status_label"):
             self.dataset_pose_status_label.configure(
                 text="Dataset start pose: not prepared", text_color="gray"
@@ -2053,7 +2126,9 @@ class TelerobotLauncher(ctk.CTk):
                             "reason_code": "validation_active",
                         }
                     else:
-                        self.dataset_path_var.set(str(selected))
+                        self._set_supervisor_view_value(
+                            "dataset_path", str(selected), "dataset_path_var"
+                        )
                         self._select_latest_trained_run_for_current_dataset()
                         self._dataset_validation_state = "not_validated"
                         self.validate_selected_dataset()
@@ -2083,7 +2158,9 @@ class TelerobotLauncher(ctk.CTk):
                             destination = destination_root / f"{source.name}_{time.strftime('%Y%m%d_%H%M%S')}"
                         shutil.copytree(source, destination)
                         self._supervisor_dataset_library_refresh_at = 0.0
-                        self.dataset_path_var.set(str(destination))
+                        self._set_supervisor_view_value(
+                            "dataset_path", str(destination), "dataset_path_var"
+                        )
                         self._select_latest_trained_run_for_current_dataset()
                         self._dataset_validation_state = "not_validated"
                         self.log_ai(f"Imported dataset to: {destination}\n")
@@ -2130,11 +2207,21 @@ class TelerobotLauncher(ctk.CTk):
                 elif self._process_is_live(getattr(self, "_train_process", None)):
                     result = {"status": "rejected", "reason_code": "training_active"}
                 else:
-                    self.train_policy_var.set(payload["policy"])
-                    self.train_batch_var.set(str(payload["batch_size"]))
-                    self.train_preset_var.set(payload["preset"])
-                    self.train_resume_var.set(payload["resume"])
-                    self.train_output_var.set(output_name)
+                    self._set_training_view_value(
+                        "policy", payload["policy"], "train_policy_var"
+                    )
+                    self._set_training_view_value(
+                        "batch_size", str(payload["batch_size"]), "train_batch_var"
+                    )
+                    self._set_training_view_value(
+                        "preset", payload["preset"], "train_preset_var"
+                    )
+                    self._set_training_view_value(
+                        "resume", payload["resume"], "train_resume_var"
+                    )
+                    self._set_training_view_value(
+                        "output_name", output_name, "train_output_var"
+                    )
                     result = {"status": "succeeded"}
             elif command_type == "training.start":
                 if self._process_is_live(getattr(self, "_train_process", None)):
@@ -2167,7 +2254,9 @@ class TelerobotLauncher(ctk.CTk):
                     result = {"status": "succeeded"}
             elif command_type == "checkpoint.select_path":
                 requested = command.get("payload", {}).get("path", "").strip()
-                self.ckpt_path_var.set(to_wsl_path(requested))
+                self._set_supervisor_view_value(
+                    "checkpoint_path", to_wsl_path(requested), "ckpt_path_var"
+                )
                 self._checkpoint_last_inspected = None
                 self.inspect_checkpoint_basic()
                 result = {
@@ -2382,6 +2471,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _build_supervisor_observation(self):
         """Build a plain dashboard observation from current launcher state."""
+        view = self._supervisor_view()
         lifecycle = self._lifecycle().snapshot()
         process = getattr(self, "server_process", None)
         process_live = self._process_is_live(process)
@@ -2419,11 +2509,7 @@ class TelerobotLauncher(ctk.CTk):
                 }
             )
 
-        dataset_path = (
-            self.dataset_path_var.get().strip()
-            if hasattr(self, "dataset_path_var")
-            else ""
-        )
+        dataset_path = view.dataset_path.strip()
         validation_raw = getattr(self, "_dataset_validation_state", "not_validated")
         validation_status = {
             "valid": "succeeded",
@@ -2434,9 +2520,8 @@ class TelerobotLauncher(ctk.CTk):
             validation_status = "running"
         deep_progress = None
         if getattr(self, "_deep_validation_active", False):
-            try:
-                deep_progress = self.deep_progress_label.cget("text")
-            except Exception:
+            deep_progress = view.validation_progress_text
+            if deep_progress is None:
                 deep_progress = "Deep validation is running"
         training_live = self._process_is_live(getattr(self, "_train_process", None))
         policy_live = self._process_is_live(getattr(self, "_policy_process", None))
@@ -2489,16 +2574,8 @@ class TelerobotLauncher(ctk.CTk):
                 }
             )
         dataset_library = self._supervisor_dataset_library()
-        try:
-            dataset_status_text = self.ds_status_label.cget("text")
-        except Exception:
-            dataset_status_text = "Dataset Status: Not selected"
-        summary_text = getattr(self, "_supervisor_dataset_summary", None)
-        if summary_text is None:
-            try:
-                summary_text = self.ds_summary_label.cget("text")
-            except Exception:
-                summary_text = "None selected"
+        dataset_status_text = view.dataset_status_text
+        summary_text = view.dataset_summary_text
 
         observation = {
             "server": {
@@ -2559,11 +2636,7 @@ class TelerobotLauncher(ctk.CTk):
             "training": {
                 "status": training_status,
                 "run_id": self._train_run_id,
-                "policy_type": (
-                    self.train_policy_var.get()
-                    if hasattr(self, "train_policy_var")
-                    else None
-                ),
+                "policy_type": view.training.policy,
                 "progress": {
                     "step": getattr(self, "_train_step", 0),
                     "total": getattr(self, "_train_total", 0),
@@ -2575,11 +2648,7 @@ class TelerobotLauncher(ctk.CTk):
             },
             "checkpoint": {
                 "status": "succeeded" if self._ckpt_valid else "idle",
-                "selection": (
-                    self.ckpt_path_var.get().strip()
-                    if hasattr(self, "ckpt_path_var")
-                    else None
-                ),
+                "selection": view.checkpoint_path.strip() or None,
             },
             "policy": {
                 "status": policy_status,
@@ -2617,62 +2686,28 @@ class TelerobotLauncher(ctk.CTk):
                     "recording_target": self._browser_recording_target(),
                     "dataset_library": dataset_library,
                     "training_config": {
-                        "policy": (
-                            self.train_policy_var.get()
-                            if hasattr(self, "train_policy_var")
-                            else "ACT (Recommended)"
-                        ),
+                        "policy": view.training.policy,
                         "policy_options": list(TRAINING_POLICIES),
-                        "batch_size": (
-                            self.train_batch_var.get()
-                            if hasattr(self, "train_batch_var")
-                            else "8"
-                        ),
+                        "batch_size": view.training.batch_size,
                         "batch_size_options": list(TRAINING_BATCH_SIZES),
-                        "preset": (
-                            self.train_preset_var.get()
-                            if hasattr(self, "train_preset_var")
-                            else "Quick Test: 200 steps"
-                        ),
+                        "preset": view.training.preset,
                         "preset_options": list(TRAINING_PRESETS),
-                        "resume": bool(
-                            hasattr(self, "train_resume_var")
-                            and self.train_resume_var.get()
-                        ),
-                        "output_name": (
-                            self.train_output_var.get().strip()
-                            if hasattr(self, "train_output_var")
-                            else "telerobot_training_run"
-                        ),
+                        "resume": bool(view.training.resume),
+                        "output_name": view.training.output_name.strip(),
                         "output_available": bool(getattr(self, "_actual_output_dir", None)),
                     },
                     "trained_runs": {
-                        "selected": (
-                            self.trained_run_var.get()
-                            if hasattr(self, "trained_run_var")
-                            else ""
-                        ),
+                        "selected": view.selected_trained_run,
                         "choices": [
                             {"label": label, "checkpoint": checkpoint}
                             for label, checkpoint in getattr(
                                 self, "_trained_run_choices", {}
                             ).items()
                         ],
-                        "checkpoint_details": (
-                            self.ckpt_status_label.cget("text")
-                            if hasattr(self, "ckpt_status_label")
-                            else "Checkpoint Status: Not selected"
-                        ),
-                        "start_pose_status": (
-                            self.dataset_pose_status_label.cget("text")
-                            if hasattr(self, "dataset_pose_status_label")
-                            else "Dataset start pose: not prepared"
-                        ),
+                        "checkpoint_details": view.checkpoint_details,
+                        "start_pose_status": view.dataset_pose_status,
                     },
-                    "system_health": {
-                        label: widget.cget("text")
-                        for label, widget in getattr(self, "health_rows", {}).items()
-                    },
+                    "system_health": dict(view.system_health),
                     "calibration": dict(
                         getattr(
                             self,
@@ -3289,6 +3324,7 @@ class TelerobotLauncher(ctk.CTk):
             value_label = ctk.CTkLabel(row, text="Not checked", anchor="w")
             value_label.pack(side="left", fill="x", expand=True)
             self.health_rows[label] = value_label
+            self._supervisor_view().system_health[label] = "Not checked"
 
         health_buttons = ctk.CTkFrame(self.frame_health, fg_color="transparent")
         health_buttons.pack(fill="x", padx=10, pady=(0, 10))
@@ -3431,6 +3467,7 @@ class TelerobotLauncher(ctk.CTk):
             self.btn_toggle_health.configure(text="Show System Health / Repair")
 
     def set_health_status(self, label, value):
+        self._supervisor_view().system_health[label] = str(value)
         row = getattr(self, "health_rows", {}).get(label)
         if row is not None:
             row.configure(text=str(value))
@@ -3776,11 +3813,15 @@ class TelerobotLauncher(ctk.CTk):
             command=self._toggle_deep_validation,
         )
         self.btn_deep_validate.pack(side="left", padx=(0, 5))
-        self.deep_progress_label = ctk.CTkLabel(
-            selection_frame,
-            text="",
-            font=("", 10),
-            text_color="gray",
+        self.deep_progress_label = _SupervisorTextMirror(
+            self._supervisor_view(),
+            "validation_progress_text",
+            ctk.CTkLabel(
+                selection_frame,
+                text="",
+                font=("", 10),
+                text_color="gray",
+            ),
         )
         # Internal progress target only; routine motion-audit text stays out of the UI.
 
@@ -3788,15 +3829,23 @@ class TelerobotLauncher(ctk.CTk):
         ctk.CTkLabel(
             selection_frame, text="Dataset Summary", font=("", 12, "bold")
         ).pack(anchor="w", padx=12, pady=(10, 2))
-        self.ds_summary_label = ctk.CTkLabel(
-            selection_frame, text="None selected", font=("", 11), justify="left"
+        self.ds_summary_label = _SupervisorTextMirror(
+            self._supervisor_view(),
+            "dataset_summary_text",
+            ctk.CTkLabel(
+                selection_frame, text="None selected", font=("", 11), justify="left"
+            ),
         )
         self.ds_summary_label.pack(anchor="w", padx=12)
-        self.ds_status_label = ctk.CTkLabel(
-            selection_frame,
-            text="Dataset Status: Not selected",
-            font=("", 11),
-            text_color="gray",
+        self.ds_status_label = _SupervisorTextMirror(
+            self._supervisor_view(),
+            "dataset_status_text",
+            ctk.CTkLabel(
+                selection_frame,
+                text="Dataset Status: Not selected",
+                font=("", 11),
+                text_color="gray",
+            ),
         )
         self.ds_status_label.pack(anchor="w", padx=12, pady=(5, 12))
 
@@ -3936,11 +3985,15 @@ class TelerobotLauncher(ctk.CTk):
             width=320,
             placeholder_text="/home/.../checkpoints/005000",
         ).pack(anchor="w")
-        self.ckpt_status_label = ctk.CTkLabel(
-            right,
-            text="Checkpoint Status: Not selected",
-            font=("", 11),
-            text_color="gray",
+        self.ckpt_status_label = _SupervisorTextMirror(
+            self._supervisor_view(),
+            "checkpoint_details",
+            ctk.CTkLabel(
+                right,
+                text="Checkpoint Status: Not selected",
+                font=("", 11),
+                text_color="gray",
+            ),
         )
         self.ckpt_status_label.pack(anchor="w", pady=(5, 0))
 
@@ -3954,11 +4007,15 @@ class TelerobotLauncher(ctk.CTk):
         )
         # This remains available as a deliberate manual recovery/repositioning
         # action; autonomous inference also performs it before every start.
-        self.dataset_pose_status_label = ctk.CTkLabel(
-            right,
-            text="Dataset start pose: not prepared",
-            font=("", 10),
-            text_color="gray",
+        self.dataset_pose_status_label = _SupervisorTextMirror(
+            self._supervisor_view(),
+            "dataset_pose_status",
+            ctk.CTkLabel(
+                right,
+                text="Dataset start pose: not prepared",
+                font=("", 10),
+                text_color="gray",
+            ),
         )
 
         pr = ctk.CTkFrame(right, fg_color="transparent")
@@ -4214,7 +4271,9 @@ class TelerobotLauncher(ctk.CTk):
             initialdir=start_dir,
         )
         if folder:
-            self.dataset_path_var.set(folder)
+            self._set_supervisor_view_value(
+                "dataset_path", folder, "dataset_path_var"
+            )
             self.ds_status_label.configure(
                 text="Dataset Status: Selected, validating...", text_color="gray"
             )
@@ -4260,7 +4319,9 @@ class TelerobotLauncher(ctk.CTk):
 
         try:
             shutil.copytree(src, dest)
-            self.dataset_path_var.set(str(dest))
+            self._set_supervisor_view_value(
+                "dataset_path", str(dest), "dataset_path_var"
+            )
             self.ds_status_label.configure(
                 text="Dataset Status: Imported, validating...", text_color="gray"
             )
@@ -4531,20 +4592,25 @@ class TelerobotLauncher(ctk.CTk):
 
     def _update_progress_label(self, text):
         """Update the deep validation progress label."""
-        if hasattr(self, "deep_progress_label") and self.deep_progress_label:
-            self.deep_progress_label.configure(text=text)
+        self._set_supervisor_view_text(
+            "validation_progress_text", "deep_progress_label", text=text
+        )
 
     def _display_deep_dataset_summary(self, data):
         """Update Dataset Summary from the current native deep-validation report."""
         summary = format_deep_dataset_summary(data)
         self._supervisor_dataset_summary = summary
-        self.ds_summary_label.configure(text=summary)
+        self._set_supervisor_view_text(
+            "dataset_summary_text", "ds_summary_label", text=summary
+        )
 
     def _display_quick_summary(self, summary):
         """Update the Dataset Summary label from quick validation result."""
         display = format_quick_dataset_summary(summary)
         self._supervisor_dataset_summary = display
-        self.ds_summary_label.configure(text=display)
+        self._set_supervisor_view_text(
+            "dataset_summary_text", "ds_summary_label", text=display
+        )
 
     def motion_quality_audit(self, expected_path=None):
         """Run the read-only dataset motion audit in a background thread."""
@@ -5151,7 +5217,9 @@ class TelerobotLauncher(ctk.CTk):
             wsl_folder = to_wsl_path(folder)
             self.ckpt_path_frame.pack(fill="x", pady=(0, 4))
             self._checkpoint_last_inspected = None
-            self.ckpt_path_var.set(wsl_folder)
+            self._set_supervisor_view_value(
+                "checkpoint_path", wsl_folder, "ckpt_path_var"
+            )
             self.inspect_checkpoint_basic()
 
     def inspect_checkpoint_basic(self):
@@ -5161,13 +5229,17 @@ class TelerobotLauncher(ctk.CTk):
         # Normalize to WSL path
         wsl_ckpt = to_wsl_path(ckpt)
         if wsl_ckpt != ckpt:
-            self.ckpt_path_var.set(wsl_ckpt)
+            self._set_supervisor_view_value(
+                "checkpoint_path", wsl_ckpt, "ckpt_path_var"
+            )
         # Resolve pretrained_model subfolder
         if wsl_ckpt.endswith("/pretrained_model") or wsl_ckpt.endswith(
             "\\pretrained_model"
         ):
             wsl_ckpt = "/".join(wsl_ckpt.replace("\\", "/").rstrip("/").split("/")[:-1])
-            self.ckpt_path_var.set(wsl_ckpt)
+            self._set_supervisor_view_value(
+                "checkpoint_path", wsl_ckpt, "ckpt_path_var"
+            )
 
         # Validate using WSL test
         config_path = f"{wsl_ckpt}/pretrained_model/config.json"
@@ -5243,7 +5315,9 @@ class TelerobotLauncher(ctk.CTk):
         if wsl_ckpt.endswith("/pretrained_model"):
             wsl_ckpt = wsl_ckpt.rsplit("/", 1)[0]
         if wsl_ckpt != ckpt:
-            self.ckpt_path_var.set(wsl_ckpt)
+            self._set_supervisor_view_value(
+                "checkpoint_path", wsl_ckpt, "ckpt_path_var"
+            )
 
         # Determine checkpoint name for display
         ckpt_name = wsl_ckpt.rsplit("/", 1)[-1]
@@ -6438,7 +6512,9 @@ class TelerobotLauncher(ctk.CTk):
         """Select the reviewed default batch size for the chosen policy."""
         policy = TRAINING_POLICIES.get(policy_label)
         if policy and hasattr(self, "train_batch_var"):
-            self.train_batch_var.set(str(policy["batch_size"]))
+            self._set_training_view_value(
+                "batch_size", str(policy["batch_size"]), "train_batch_var"
+            )
 
     def _inspect_training_resume_checkpoint(self, checkpoint, prepare=False):
         """Run the no-hardware checkpoint resume inspector in WSL."""
@@ -6573,7 +6649,9 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai(
                 f"⚠️ Output folder already exists; using {output_dir}\n"
             )
-            self.train_output_var.set(output_name)  # Update UI
+            self._set_training_view_value(
+                "output_name", output_name, "train_output_var"
+            )
         self._actual_output_dir = output_dir  # Store for Open Output Folder
 
         log_path = f"{log_dir}/{output_name}.log"
@@ -6943,7 +7021,9 @@ class TelerobotLauncher(ctk.CTk):
                 else "Select a dataset first"
             )
             if hasattr(self, "trained_run_var"):
-                self.trained_run_var.set(text)
+                self._set_supervisor_view_value(
+                    "selected_trained_run", text, "trained_run_var"
+                )
             if menu is not None:
                 menu.configure(values=[text], state="disabled")
             return
@@ -6958,7 +7038,9 @@ class TelerobotLauncher(ctk.CTk):
         if selected is None:
             selected = next(iter(choices))
         if hasattr(self, "trained_run_var"):
-            self.trained_run_var.set(selected)
+            self._set_supervisor_view_value(
+                "selected_trained_run", selected, "trained_run_var"
+            )
         if menu is not None:
             menu.configure(values=list(choices), state="normal")
         if should_load:
@@ -6969,7 +7051,9 @@ class TelerobotLauncher(ctk.CTk):
         if not checkpoint:
             return
         self._checkpoint_last_inspected = None
-        self.ckpt_path_var.set(checkpoint)
+        self._set_supervisor_view_value(
+            "checkpoint_path", checkpoint, "ckpt_path_var"
+        )
         self.inspect_checkpoint_basic()
 
     def _select_latest_trained_run_for_current_dataset(self):
@@ -7020,7 +7104,9 @@ class TelerobotLauncher(ctk.CTk):
         if not isinstance(dataset_path, str) or not Path(dataset_path).is_dir():
             return False
         if self.dataset_path_var.get().strip() != dataset_path:
-            self.dataset_path_var.set(dataset_path)
+            self._set_supervisor_view_value(
+                "dataset_path", dataset_path, "dataset_path_var"
+            )
             self.log_ai("Trained Run: associated dataset selected automatically.\n")
             self.after(0, self.validate_selected_dataset)
         return True
@@ -7051,9 +7137,13 @@ class TelerobotLauncher(ctk.CTk):
             and Path(dataset_path).is_dir()
             and self.dataset_path_var.get().strip() != dataset_path
         ):
-            self.dataset_path_var.set(dataset_path)
+            self._set_supervisor_view_value(
+                "dataset_path", dataset_path, "dataset_path_var"
+            )
         self._checkpoint_last_inspected = None
-        self.ckpt_path_var.set(checkpoint_path)
+        self._set_supervisor_view_value(
+            "checkpoint_path", checkpoint_path, "ckpt_path_var"
+        )
         self.inspect_checkpoint_basic()
         # Keep the visible trained-run dropdown synchronized with the concrete
         # checkpoint selected after training completion.
@@ -8842,91 +8932,61 @@ class TelerobotLauncher(ctk.CTk):
 
     def _validate_browser_recording_target(self, decision):
         """Validate a browser recording choice without committing launcher state."""
-        self._browser_recording_start_error = "recording_target_confirmation_required"
-        if not isinstance(decision, dict):
-            return False
-        requested = self._setting("dataset_name").strip()
-        if not requested or recording_dataset_dirname(requested) != requested:
-            self._browser_recording_start_error = "invalid_dataset_name"
-            return False
-        repo_id = self._setting("repository_id").strip()
-        root = recording_dataset_root(CONFIG_PATH, repo_id, requested)
-        exists = root.exists()
-        info_path = root / "meta" / "info.json"
-        requires_fresh = bool(getattr(self, "_camera_profile_requires_new_dataset", False))
-        mode = decision.get("recording_mode")
-
-        if mode == "resume":
-            if not exists or not info_path.is_file() or requires_fresh:
-                self._browser_recording_start_error = (
-                    "recording_resume_unavailable"
-                )
-                return False
-            return True
-
-        if mode != "new":
-            return False
-        new_name = decision.get("new_dataset_name", "").strip()
-        if not new_name or recording_dataset_dirname(new_name) != new_name:
-            self._browser_recording_start_error = "invalid_dataset_name"
-            return False
-        new_root = recording_dataset_root(CONFIG_PATH, repo_id, new_name)
-        if new_root.exists():
-            self._browser_recording_start_error = "dataset_already_exists"
-            return False
-        return True
+        result = self._recording_target_service().validate(
+            self._current_launcher_settings(),
+            decision,
+            profile_requires_new_dataset=bool(
+                getattr(self, "_camera_profile_requires_new_dataset", False)
+            ),
+        )
+        self._browser_recording_start_error = (
+            result.reason_code or "recording_target_confirmation_required"
+        )
+        return result.accepted
 
     def _prepare_browser_recording_target(self, decision):
         """Commit a previously validated browser recording choice at launch time."""
         if not self._validate_browser_recording_target(decision):
             return False
-        mode = decision.get("recording_mode")
-        requested = self._setting("dataset_name").strip()
-        if mode == "resume":
-            self.log_to_terminal(f"Dataset recording will resume: {requested}\n")
-            return True
-
-        new_name = decision["new_dataset_name"].strip()
-        self._set_launcher_settings(dataset_name=new_name)
-        self._camera_profile_requires_new_dataset = False
-        self.log_to_terminal(f"New dataset selected: {new_name}\n")
+        settings = self._current_launcher_settings()
+        result = self._recording_target_service().prepare(
+            settings,
+            decision,
+            profile_requires_new_dataset=bool(
+                getattr(self, "_camera_profile_requires_new_dataset", False)
+            ),
+        )
+        if not result.accepted:
+            self._browser_recording_start_error = result.reason_code
+            return False
+        if result.settings is not settings:
+            self._set_launcher_settings(dataset_name=result.settings.dataset_name)
+        self._camera_profile_requires_new_dataset = (
+            result.profile_requires_new_dataset
+        )
+        if result.log_message:
+            self.log_to_terminal(result.log_message)
         return True
 
     def _browser_recording_target(self):
         """Describe the next recording launch without mutating files or configuration."""
-        if not self._setting("recording_enabled"):
-            return {"enabled": False, "decision": "not_required"}
-        requested = self._setting("dataset_name").strip()
-        if not requested or recording_dataset_dirname(requested) != requested:
-            return {"enabled": True, "decision": "invalid_name"}
-        try:
-            repository_id = self._setting("repository_id").strip()
-            root = recording_dataset_root(CONFIG_PATH, repository_id, requested)
-            exists = root.exists()
-            valid_dataset = (root / "meta" / "info.json").is_file()
-        except OSError:
-            return {"enabled": True, "decision": "unavailable"}
-        if not exists:
-            return {"enabled": True, "decision": "new", "dataset_name": requested}
-        if not valid_dataset:
-            return {"enabled": True, "decision": "unavailable", "dataset_name": requested}
-        if getattr(self, "_camera_profile_requires_new_dataset", False):
-            return {
-                "enabled": True,
-                "decision": "new_required",
-                "dataset_name": requested,
-                "suggested_new_name": next_available_recording_name(
-                    CONFIG_PATH, repository_id, requested
-                ),
-            }
-        return {
-            "enabled": True,
-            "decision": "resume_or_new",
-            "dataset_name": requested,
-            "suggested_new_name": next_available_recording_name(
-                CONFIG_PATH, repository_id, requested
+        return self._recording_target_service().describe(
+            self._current_launcher_settings(),
+            profile_requires_new_dataset=bool(
+                getattr(self, "_camera_profile_requires_new_dataset", False)
             ),
-        }
+        ).as_dict()
+
+    def _current_launcher_settings(self):
+        settings = getattr(self, "_launcher_settings", None)
+        return settings if settings is not None else self._settings_from_controls()
+
+    def _recording_target_service(self):
+        service = getattr(self, "_browser_recording_target_service", None)
+        if service is None:
+            service = BrowserRecordingTargetService(CONFIG_PATH)
+            self._browser_recording_target_service = service
+        return service
 
     def confirm_recording_dataset_target(self):
         """Confirm resume or choose a fresh name before hardware setup begins."""

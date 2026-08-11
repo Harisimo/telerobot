@@ -1,8 +1,8 @@
 """Tk-free runtime primitives for the Windows supervisor boundary.
 
-This module deliberately owns neither a process nor hardware. A launcher may
-publish plain, already-redacted observations and consume bounded, authenticated
-requests on its own thread.
+This module owns only process identity and control-plane transitions; it never
+touches hardware or UI objects. A launcher may publish plain, already-redacted
+observations and consume bounded, authenticated requests on its owner thread.
 """
 
 from __future__ import annotations

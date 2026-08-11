@@ -307,72 +307,6 @@ class TelerobotLauncher(ctk.CTk):
             self._windows_camera_runtime = runtime
         return runtime
 
-    # Compatibility views retain the established launcher API while the
-    # Tk-free runtime is the sole owner of bridge process/credential state.
-    @property
-    def camera_bridge_processes(self):
-        return self._camera_runtime().processes
-
-    @camera_bridge_processes.setter
-    def camera_bridge_processes(self, value):
-        self._camera_runtime().processes = dict(value)
-
-    @property
-    def camera_bridge_tokens(self):
-        return self._camera_runtime().tokens
-
-    @camera_bridge_tokens.setter
-    def camera_bridge_tokens(self, value):
-        self._camera_runtime().tokens = dict(value)
-
-    @property
-    def camera_bridge_ports(self):
-        return self._camera_runtime().ports
-
-    @camera_bridge_ports.setter
-    def camera_bridge_ports(self, value):
-        self._camera_runtime().ports = dict(value)
-
-    @property
-    def _camera_bridge_released_at(self):
-        return self._camera_runtime().released_at
-
-    @_camera_bridge_released_at.setter
-    def _camera_bridge_released_at(self, value):
-        self._camera_runtime().released_at = value
-
-    @property
-    def camera_bridge_last_width(self):
-        return self._camera_runtime().last_width
-
-    @camera_bridge_last_width.setter
-    def camera_bridge_last_width(self, value):
-        self._camera_runtime().last_width = int(value)
-
-    @property
-    def camera_bridge_last_height(self):
-        return self._camera_runtime().last_height
-
-    @camera_bridge_last_height.setter
-    def camera_bridge_last_height(self, value):
-        self._camera_runtime().last_height = int(value)
-
-    @property
-    def camera_bridge_last_fps(self):
-        return self._camera_runtime().last_fps
-
-    @camera_bridge_last_fps.setter
-    def camera_bridge_last_fps(self, value):
-        self._camera_runtime().last_fps = int(value)
-
-    @property
-    def camera_bridge_last_quality(self):
-        return self._camera_runtime().last_quality
-
-    @camera_bridge_last_quality.setter
-    def camera_bridge_last_quality(self, value):
-        self._camera_runtime().last_quality = int(value)
-
     @property
     def _shutdown_in_progress(self):
         return self._lifecycle().snapshot()["shutdown_in_progress"]
@@ -2394,7 +2328,7 @@ class TelerobotLauncher(ctk.CTk):
         cameras = []
         for camera in getattr(self, "detected_cameras", []):
             role = camera.get("role") or camera.get("name") or "unknown"
-            camera_process = getattr(self, "camera_bridge_processes", {}).get(role)
+            camera_process = self._camera_runtime().processes.get(role)
             cameras.append(
                 {
                     "role": role,
@@ -8188,9 +8122,10 @@ class TelerobotLauncher(ctk.CTk):
 
             urls = self.start_camera_bridges(role_indices)
             # Re-read bridge settings AFTER start for fresh values
-            bridge_width = int(getattr(self, "camera_bridge_last_width", 640))
-            bridge_height = int(getattr(self, "camera_bridge_last_height", 480))
-            bridge_fps = int(getattr(self, "camera_bridge_last_fps", 30))
+            runtime = self._camera_runtime()
+            bridge_width = runtime.last_width
+            bridge_height = runtime.last_height
+            bridge_fps = runtime.last_fps
             expected_roles = {role for role, _index in role_indices}
             missing_roles = sorted(expected_roles.difference(urls))
             unexpected_roles = sorted(set(urls).difference(expected_roles))

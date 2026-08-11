@@ -56,6 +56,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
     def _launcher(self, failing_stage=None):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._backend_lifecycle = launcher_module.BackendLifecycle()
+        app._windows_camera_runtime = launcher_module.WindowsCameraRuntime()
         app._ai_process_lock = threading.RLock()
         app._ai_helper_processes = {}
         app._train_run_id = "training"
@@ -362,10 +363,10 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app, _calls = self._launcher()
         process = Mock()
         process.wait.return_value = 0
-        app.camera_bridge_processes = {"workspace": process}
-        app.camera_bridge_tokens = {"workspace": "secret token"}
-        app.camera_bridge_ports = {"workspace": 8766}
-        app._scrub_camera_bridge_tokens = Mock()
+        runtime = app._camera_runtime()
+        runtime.processes = {"workspace": process}
+        runtime.tokens = {"workspace": "secret token"}
+        runtime.ports = {"workspace": 8766}
         response = Mock()
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
@@ -385,16 +386,17 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         process.wait.assert_called_once_with(timeout=3)
         process.terminate.assert_not_called()
         process.kill.assert_not_called()
-        self.assertEqual(app.camera_bridge_processes, {})
-        self.assertEqual(app._camera_bridge_released_at, 42.0)
+        self.assertEqual(runtime.processes, {})
+        self.assertEqual(runtime.released_at, 42.0)
 
     def test_bridge_retries_once_when_health_never_receives_a_frame(self):
         app, _calls = self._launcher()
         app.stop_camera_bridge = Mock()
         app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
-        app.camera_bridge_processes = {}
-        app.camera_bridge_tokens = {}
-        app.camera_bridge_ports = {}
+        runtime = app._camera_runtime()
+        runtime.processes = {}
+        runtime.tokens = {}
+        runtime.ports = {}
         first = Mock()
         first.poll.return_value = None
         second = Mock()
@@ -440,9 +442,10 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app, _calls = self._launcher()
         app.stop_camera_bridge = Mock()
         app.get_bridge_ui_settings = Mock(return_value=(640, 480, 30, 50))
-        app.camera_bridge_processes = {}
-        app.camera_bridge_tokens = {}
-        app.camera_bridge_ports = {}
+        runtime = app._camera_runtime()
+        runtime.processes = {}
+        runtime.tokens = {}
+        runtime.ports = {}
         first = Mock()
         first.poll.return_value = None
         second = Mock()
@@ -543,7 +546,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
     def test_bridge_tokens_are_scrubbed_from_config_and_memory(self):
         app, _calls = self._launcher()
         token = "camera-secret-value"
-        app.camera_bridge_tokens = {"wrist": token}
+        app._camera_runtime().tokens = {"wrist": token}
         app.detected_cameras = [
             {
                 "index": f"http://127.0.0.1:8766/video.mjpg?token={token}",

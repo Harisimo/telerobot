@@ -14,6 +14,8 @@ import re
 import secrets
 import threading
 import uuid
+
+from launcher_options import CAMERA_ROLE_PRESETS, TELEOP_SETTING_OPTIONS
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -664,14 +666,7 @@ class SupervisorAPIServer:
                 )
         elif action == "camera.roles":
             assignments = payload.get("assignments") if isinstance(payload, dict) else None
-            valid_roles = {
-                "disabled",
-                "right_wrist",
-                "left_wrist",
-                "workspace",
-                "side",
-                "overhead",
-            }
+            valid_roles = set(CAMERA_ROLE_PRESETS)
             if (
                 not isinstance(payload, dict)
                 or set(payload) not in ({"assignments"}, {"assignments", "launch_id"})
@@ -722,25 +717,13 @@ class SupervisorAPIServer:
             ):
                 raise _RequestError("invalid_payload", "Launcher toggles must be boolean values")
         elif action == "teleop.settings":
-            options = {
-                "workspace_scale": {"1:1 (Normal)", "2:1 (Delicate)"},
-                "gripper_trigger_mode": {
-                    "Press Trigger to Close",
-                    "Press Trigger to Open",
-                },
-                "motion_smoothing": {
-                    "Off",
-                    "Light",
-                    "Balanced",
-                    "Smooth",
-                    "Very Smooth",
-                },
-                "gripper_speed_mode": {"Normal", "Slow"},
-            }
             if (
                 not isinstance(payload, dict)
-                or set(payload) != set(options)
-                or any(payload[key] not in values for key, values in options.items())
+                or set(payload) != set(TELEOP_SETTING_OPTIONS)
+                or any(
+                    payload[key] not in values
+                    for key, values in TELEOP_SETTING_OPTIONS.items()
+                )
             ):
                 raise _RequestError(
                     "invalid_payload",

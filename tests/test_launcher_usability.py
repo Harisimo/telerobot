@@ -258,12 +258,14 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_quick_validation_read_error_uses_shared_error_handler(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app._to_wsl_path = Mock(return_value="/dataset")
         app.after = lambda _delay, callback: callback()
         app._on_validation_error = Mock()
         result = SimpleNamespace(returncode=1, stdout="", stderr="not found")
 
-        with patch.object(launcher_module.subprocess, "run", return_value=result):
+        with (
+            patch.object(launcher_module, "to_wsl_path", return_value="/dataset"),
+            patch.object(launcher_module.subprocess, "run", return_value=result),
+        ):
             app._run_validation_thread("C:/dataset")
 
         app._on_validation_error.assert_called_once_with(
@@ -272,12 +274,16 @@ class LauncherUsabilityTests(unittest.TestCase):
 
     def test_validation_exception_message_survives_deferred_ui_callback(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
-        app._to_wsl_path = Mock(side_effect=RuntimeError("conversion failed"))
         callbacks = []
         app.after = lambda _delay, callback: callbacks.append(callback)
         app._on_validation_error = Mock()
 
-        app._run_validation_thread("C:/dataset")
+        with patch.object(
+            launcher_module,
+            "to_wsl_path",
+            side_effect=RuntimeError("conversion failed"),
+        ):
+            app._run_validation_thread("C:/dataset")
         callbacks[0]()
 
         app._on_validation_error.assert_called_once_with("conversion failed")
@@ -682,7 +688,7 @@ class LauncherUsabilityTests(unittest.TestCase):
                 roles = app._load_camera_roles()
 
         self.assertEqual(
-            roles[app._camera_role_key(assignments[0])], "right_wrist"
+            roles[launcher_module.camera_role_key(assignments[0])], "right_wrist"
         )
 
     def test_saved_camera_roles_skip_assignment_prompt(self):
@@ -701,17 +707,21 @@ class LauncherUsabilityTests(unittest.TestCase):
                 "busid": "6-3",
             },
         ]
-        app.build_windows_camera_candidates = Mock(return_value=cameras)
         app._load_camera_roles = Mock(
             return_value={
-                app._camera_role_key(cameras[0]): "right_wrist",
-                app._camera_role_key(cameras[1]): "overhead",
+                launcher_module.camera_role_key(cameras[0]): "right_wrist",
+                launcher_module.camera_role_key(cameras[1]): "overhead",
             }
         )
         app.prompt_camera_assignment_before_attach = Mock()
         app.log_to_terminal = Mock()
 
-        self.assertTrue(app.prepare_camera_role_selection("usbipd output"))
+        with patch.object(
+            launcher_module,
+            "build_windows_camera_candidates",
+            return_value=cameras,
+        ):
+            self.assertTrue(app.prepare_camera_role_selection("usbipd output"))
 
         app.prompt_camera_assignment_before_attach.assert_not_called()
         self.assertEqual(
@@ -791,12 +801,16 @@ class LauncherUsabilityTests(unittest.TestCase):
             "usb_name": "Wrist Camera",
             "busid": "6-1",
         }
-        app.build_windows_camera_candidates = Mock(return_value=[camera])
         app._load_camera_roles = Mock(return_value={})
         app.prompt_camera_assignment_before_attach = Mock()
         app.log_to_terminal = Mock()
 
-        self.assertTrue(app.prepare_camera_role_selection("usbipd output"))
+        with patch.object(
+            launcher_module,
+            "build_windows_camera_candidates",
+            return_value=[camera],
+        ):
+            self.assertTrue(app.prepare_camera_role_selection("usbipd output"))
 
         app.prompt_camera_assignment_before_attach.assert_called_once_with([camera])
 
@@ -1529,14 +1543,13 @@ class LauncherUsabilityTests(unittest.TestCase):
         )
 
     def test_wsl_unc_checkpoint_path_converts_without_wslpath(self):
-        app = object.__new__(launcher_module.TelerobotLauncher)
         unc_path = (
             r"\\wsl.localhost\Ubuntu-24.04\home\pavlo\telerobot_outputs"
             r"\train\run\checkpoints\000200"
         )
 
         with patch.object(launcher_module.subprocess, "run") as run:
-            converted = app._to_wsl_path(unc_path)
+            converted = launcher_module.to_wsl_path(unc_path)
 
         self.assertEqual(
             converted,
@@ -1545,10 +1558,8 @@ class LauncherUsabilityTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_launcher_uses_shared_windows_path_conversion(self):
-        app = object.__new__(launcher_module.TelerobotLauncher)
-
         self.assertEqual(
-            app._to_wsl_path(r"D:\robot data\run"),
+            launcher_module.to_wsl_path(r"D:\robot data\run"),
             "/mnt/d/robot data/run",
         )
 
@@ -1634,13 +1645,13 @@ class LauncherUsabilityTests(unittest.TestCase):
         checkpoint = "/home/pavlo/train/run/checkpoints/050000"
         app.ckpt_path_var = Mock()
         app.ckpt_path_var.get.return_value = checkpoint
-        app._to_wsl_path = Mock(return_value=checkpoint)
         app.ckpt_status_label = Mock()
         app.update_ai_button_states = Mock()
         app.inspect_checkpoint = Mock()
         result = SimpleNamespace(returncode=0)
 
         with (
+            patch.object(launcher_module, "to_wsl_path", return_value=checkpoint),
             patch.object(launcher_module.subprocess, "run", return_value=result),
             patch.object(
                 launcher_module.subprocess, "CREATE_NO_WINDOW", 0, create=True

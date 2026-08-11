@@ -637,16 +637,20 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     def test_web_manual_checkpoint_path_reuses_checkpoint_inspection(self):
         app = self._app()
         app.ckpt_path_var = Mock()
-        app._to_wsl_path = Mock(return_value="/home/pavlo/run/checkpoints/050000")
         app._ckpt_valid = True
         app.inspect_checkpoint_basic = Mock()
 
-        app._execute_supervisor_command(
-            {
-                **self._command("checkpoint.select_path"),
-                "payload": {"path": "C:/run/checkpoints/050000"},
-            }
-        )
+        with patch.object(
+            launcher_module,
+            "to_wsl_path",
+            return_value="/home/pavlo/run/checkpoints/050000",
+        ):
+            app._execute_supervisor_command(
+                {
+                    **self._command("checkpoint.select_path"),
+                    "payload": {"path": "C:/run/checkpoints/050000"},
+                }
+            )
 
         app.ckpt_path_var.set.assert_called_once_with(
             "/home/pavlo/run/checkpoints/050000"

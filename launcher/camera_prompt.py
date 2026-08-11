@@ -1,6 +1,8 @@
 import copy
 import customtkinter as ctk
 
+from launcher_options import CAMERA_ROLE_PRESETS, DEFAULT_CAMERA_ROLE_ORDER
+
 
 def prompt_camera_assignment_window(parent, camera_candidates):
     """Show camera role assignment popup and return pending role assignments.
@@ -14,8 +16,8 @@ def prompt_camera_assignment_window(parent, camera_candidates):
     if not camera_candidates:
         return []
 
-    role_values = ["disabled", "right_wrist", "left_wrist", "workspace", "side", "overhead"]
-    default_roles = ["right_wrist", "workspace", "side", "overhead", "left_wrist"]
+    role_values = list(CAMERA_ROLE_PRESETS)
+    default_roles = list(DEFAULT_CAMERA_ROLE_ORDER)
     candidates = copy.deepcopy(camera_candidates)
 
     win = ctk.CTkToplevel(parent)

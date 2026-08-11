@@ -7,6 +7,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from launcher_settings import LauncherSettings  # noqa: E402
+from launcher_options import TELEOP_SETTING_OPTIONS  # noqa: E402
 
 
 class LauncherSettingsTests(unittest.TestCase):
@@ -19,6 +20,9 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(settings.camera_fps, "30")
         self.assertTrue(settings.recording_enabled)
         self.assertEqual(settings.dataset_name, "telerobot_data")
+        for field, options in TELEOP_SETTING_OPTIONS.items():
+            with self.subTest(field=field):
+                self.assertIn(getattr(settings, field), options)
 
     def test_updates_do_not_mutate_an_in_flight_snapshot(self):
         original = LauncherSettings()

@@ -64,6 +64,13 @@ from config_writer import (
     recording_dataset_root,
 )
 from launcher_settings import LauncherSettings
+from launcher_options import (
+    CAMERA_FPS_PRESETS,
+    CAMERA_RESOLUTION_PRESETS,
+    CAMERA_ROLE_PRESETS,
+    TELEOP_SETTING_DEFAULTS,
+    TELEOP_SETTING_OPTIONS,
+)
 from training_configuration import (
     TRAINING_BATCH_SIZES,
     TRAINING_POLICIES,
@@ -202,27 +209,6 @@ CAMERA_PREVIEW_RELEASE_SETTLE_SECONDS = 1.5
 CAMERA_BRIDGE_RELEASE_SETTLE_SECONDS = 1.5
 CAMERA_BRIDGE_HANDOFF_RETRY_DELAY_SECONDS = 1.5
 CAMERA_BRIDGE_HANDOFF_MAX_ATTEMPTS = 2
-CAMERA_RESOLUTION_PRESETS = ("640x480", "960x720", "1280x960")
-CAMERA_FPS_PRESETS = ("15", "20", "30", "60")
-CAMERA_ROLE_PRESETS = (
-    "disabled",
-    "right_wrist",
-    "left_wrist",
-    "workspace",
-    "side",
-    "overhead",
-)
-TELEOP_SETTING_OPTIONS = {
-    "workspace_scale": ("1:1 (Normal)", "2:1 (Delicate)"),
-    "gripper_trigger_mode": (
-        "Press Trigger to Close",
-        "Press Trigger to Open",
-    ),
-    "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
-    "gripper_speed_mode": ("Normal", "Slow"),
-}
-
-
 def windows_camera_source_ready(info, required_fps=30):
     """Accept an active MSMF stream without inventing a content rate.
 
@@ -625,14 +611,6 @@ class TelerobotLauncher(ctk.CTk):
             "signature": signature,
         }
 
-    def is_usbipd_busid(self, value):
-        """Return True only for real usbipd BUSIDs like '1-4' or '2-2'.
-
-        usbipd list may also contain persisted device GUIDs. Those are not valid
-        for --busid attach and must be ignored.
-        """
-        return is_usbipd_busid(value)
-
     def abort_launch(self, message):
         """Abort server launch cleanly and restore launcher buttons."""
         self._startup_in_progress = False
@@ -699,10 +677,6 @@ class TelerobotLauncher(ctk.CTk):
         if hasattr(self, "btn_return_start"):
             self.btn_return_start.configure(state="disabled")
         self.btn_launch.configure(state="disabled", text="SHUTTING DOWN WSL...")
-
-    def camera_config_index(self, cam):
-        """Return a numeric OpenCV camera index for config.yaml."""
-        return camera_config_index(cam)
 
     def current_runtime_settings(self):
         """Return launcher-controlled live teleop settings."""
@@ -925,7 +899,7 @@ class TelerobotLauncher(ctk.CTk):
         temporary.write_text(
             json.dumps(normalized, indent=4, allow_nan=False), encoding="utf-8"
         )
-        source_wsl = self._to_wsl_path(str(temporary))
+        source_wsl = to_wsl_path(str(temporary))
         try:
             command = (
                 "set -e; "
@@ -1035,7 +1009,7 @@ class TelerobotLauncher(ctk.CTk):
         saved_roles = self._load_camera_roles()
         self._supervisor_camera_candidates = []
         for camera in windows_index_candidates(available):
-            key = self._camera_role_key(camera)
+            key = camera_role_key(camera)
             self._supervisor_camera_candidates.append(
                 {
                     **camera,
@@ -1098,7 +1072,7 @@ class TelerobotLauncher(ctk.CTk):
             self._supervisor_camera_candidates = [
                 {
                     **camera,
-                    "key": self._camera_role_key(camera),
+                    "key": camera_role_key(camera),
                     "role": saved_roles[camera["windows_index"]],
                     "recognized": True,
                     "preview_status": "not_required",
@@ -2063,7 +2037,7 @@ class TelerobotLauncher(ctk.CTk):
                     result = {"status": "succeeded"}
             elif command_type == "checkpoint.select_path":
                 requested = command.get("payload", {}).get("path", "").strip()
-                self.ckpt_path_var.set(self._to_wsl_path(requested))
+                self.ckpt_path_var.set(to_wsl_path(requested))
                 self._checkpoint_last_inspected = None
                 self.inspect_checkpoint_basic()
                 result = {
@@ -2832,7 +2806,7 @@ class TelerobotLauncher(ctk.CTk):
             [
                 "wsl.exe",
                 f"{WSL_VENV_PATH}/bin/python",
-                self._to_wsl_path(str(helper)),
+                to_wsl_path(str(helper)),
             ],
             capture_output=True,
             text=True,
@@ -3046,11 +3020,13 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(row_prec, text="Workspace Scale:").pack(side="left")
 
-        self.precision_var = ctk.StringVar(value="1:1 (Normal)")
+        self.precision_var = ctk.StringVar(
+            value=TELEOP_SETTING_DEFAULTS["workspace_scale"]
+        )
         ctk.CTkOptionMenu(
             row_prec,
             variable=self.precision_var,
-            values=["1:1 (Normal)", "2:1 (Delicate)"],
+            values=list(TELEOP_SETTING_OPTIONS["workspace_scale"]),
             command=self.on_runtime_setting_changed,
         ).pack(side="left", padx=10)
 
@@ -3059,11 +3035,13 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(row_gripper, text="Gripper Trigger Mode:").pack(side="left")
 
-        self.gripper_trigger_mode_var = ctk.StringVar(value="Press Trigger to Open")
+        self.gripper_trigger_mode_var = ctk.StringVar(
+            value=TELEOP_SETTING_DEFAULTS["gripper_trigger_mode"]
+        )
         ctk.CTkOptionMenu(
             row_gripper,
             variable=self.gripper_trigger_mode_var,
-            values=["Press Trigger to Close", "Press Trigger to Open"],
+            values=list(TELEOP_SETTING_OPTIONS["gripper_trigger_mode"]),
             command=self.on_runtime_setting_changed,
         ).pack(side="left", padx=10)
 
@@ -3072,11 +3050,13 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(row_smoothing, text="Motion Smoothing:").pack(side="left")
 
-        self.motion_smoothing_var = ctk.StringVar(value="Balanced")
+        self.motion_smoothing_var = ctk.StringVar(
+            value=TELEOP_SETTING_DEFAULTS["motion_smoothing"]
+        )
         ctk.CTkOptionMenu(
             row_smoothing,
             variable=self.motion_smoothing_var,
-            values=["Off", "Light", "Balanced", "Smooth", "Very Smooth"],
+            values=list(TELEOP_SETTING_OPTIONS["motion_smoothing"]),
             command=self.on_runtime_setting_changed,
         ).pack(side="left", padx=10)
 
@@ -3085,11 +3065,13 @@ class TelerobotLauncher(ctk.CTk):
 
         ctk.CTkLabel(row_gripper_speed, text="Gripper Speed:").pack(side="left")
 
-        self.gripper_speed_mode_var = ctk.StringVar(value="Normal")
+        self.gripper_speed_mode_var = ctk.StringVar(
+            value=TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
+        )
         ctk.CTkOptionMenu(
             row_gripper_speed,
             variable=self.gripper_speed_mode_var,
-            values=["Normal", "Slow"],
+            values=list(TELEOP_SETTING_OPTIONS["gripper_speed_mode"]),
             command=self.on_runtime_setting_changed,
         ).pack(side="left", padx=10)
 
@@ -4205,7 +4187,7 @@ class TelerobotLauncher(ctk.CTk):
         """Quick metadata-only validation. Reads meta/info.json via WSL cat.
         No video decoding, no frame iteration. Should finish in seconds."""
         try:
-            ds_path_wsl = self._to_wsl_path(ds_path)
+            ds_path_wsl = to_wsl_path(ds_path)
             info_path_wsl = ds_path_wsl.rstrip("/") + "/meta/info.json"
 
             # Step 1: Read meta/info.json
@@ -4469,10 +4451,10 @@ class TelerobotLauncher(ctk.CTk):
             argv = [
                 "wsl.exe",
                 f"{WSL_VENV_PATH}/bin/python",
-                self._to_wsl_path(
+                to_wsl_path(
                     str(project_root / "scripts" / "audit_dataset_motion.py")
                 ),
-                self._to_wsl_path(ds_path),
+                to_wsl_path(ds_path),
                 "--json",
             ]
             proc = subprocess.Popen(
@@ -4646,9 +4628,9 @@ class TelerobotLauncher(ctk.CTk):
         Reads stdout line by line, sends to UI. 1800s timeout. Supports cancel."""
         all_output = []
         try:
-            ds_path_wsl = self._to_wsl_path(ds_path)
+            ds_path_wsl = to_wsl_path(ds_path)
             project_root = Path(__file__).resolve().parent.parent
-            script_wsl = self._to_wsl_path(
+            script_wsl = to_wsl_path(
                 str(project_root / "scripts" / "validate_dataset.py")
             )
             venv_python = f"{WSL_VENV_PATH}/bin/python"
@@ -5036,7 +5018,7 @@ class TelerobotLauncher(ctk.CTk):
             initialdir=start_dir if start_dir else ".",
         )
         if folder:
-            wsl_folder = self._to_wsl_path(folder)
+            wsl_folder = to_wsl_path(folder)
             self.ckpt_path_frame.pack(fill="x", pady=(0, 4))
             self._checkpoint_last_inspected = None
             self.ckpt_path_var.set(wsl_folder)
@@ -5047,7 +5029,7 @@ class TelerobotLauncher(ctk.CTk):
         if not ckpt:
             return
         # Normalize to WSL path
-        wsl_ckpt = self._to_wsl_path(ckpt)
+        wsl_ckpt = to_wsl_path(ckpt)
         if wsl_ckpt != ckpt:
             self.ckpt_path_var.set(wsl_ckpt)
         # Resolve pretrained_model subfolder
@@ -5127,7 +5109,7 @@ class TelerobotLauncher(ctk.CTk):
             self.log_ai("No checkpoint selected.\n")
             return
 
-        wsl_ckpt = self._to_wsl_path(ckpt).replace("\\", "/").rstrip("/")
+        wsl_ckpt = to_wsl_path(ckpt).replace("\\", "/").rstrip("/")
         if wsl_ckpt.endswith("/pretrained_model"):
             wsl_ckpt = wsl_ckpt.rsplit("/", 1)[0]
         if wsl_ckpt != ckpt:
@@ -5246,7 +5228,7 @@ class TelerobotLauncher(ctk.CTk):
         threading.Thread(target=self._prepare_server_start_reset, daemon=True).start()
 
     def _reset_helper_argv(self, preview=False):
-        script = self._to_wsl_path(
+        script = to_wsl_path(
             str(Path(__file__).resolve().parent.parent / "scripts" / "_request_server_reset.py")
         )
         argv = [
@@ -5462,7 +5444,7 @@ class TelerobotLauncher(ctk.CTk):
         self.btn_return_start.configure(state="normal" if running else "disabled")
 
     def _dataset_pose_helper_argv(self, target, digest, preview=False):
-        script = self._to_wsl_path(
+        script = to_wsl_path(
             str(
                 Path(__file__).resolve().parent.parent
                 / "scripts"
@@ -5869,9 +5851,9 @@ class TelerobotLauncher(ctk.CTk):
             )
             return
 
-        checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())
+        checkpoint = to_wsl_path(self.ckpt_path_var.get().strip())
         project_root = Path(__file__).resolve().parent.parent
-        script = self._to_wsl_path(
+        script = to_wsl_path(
             str(project_root / "scripts" / "run_policy_rollout.py")
         )
         audit = getattr(self, "_latest_motion_audit_report", None) or {}
@@ -6149,7 +6131,7 @@ class TelerobotLauncher(ctk.CTk):
         if not ckpt or not getattr(self, "_ckpt_valid", False):
             return False, "Checkpoint not valid", None
 
-        wsl_ckpt = self._to_wsl_path(ckpt).replace("\\", "/").rstrip("/")
+        wsl_ckpt = to_wsl_path(ckpt).replace("\\", "/").rstrip("/")
         if wsl_ckpt.endswith("/pretrained_model"):
             wsl_ckpt = wsl_ckpt.rsplit("/", 1)[0]
         config_path = f"{wsl_ckpt}/pretrained_model/config.json"
@@ -6166,7 +6148,7 @@ class TelerobotLauncher(ctk.CTk):
             return False, "Dataset not validated", None
 
         # Read dataset info.json
-        ds_wsl = self._to_wsl_path(ds_path)
+        ds_wsl = to_wsl_path(ds_path)
         info_path = ds_wsl.rstrip("/") + "/meta/info.json"
         try:
             ds_info = self._read_wsl_json(info_path)
@@ -6328,7 +6310,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def _inspect_training_resume_checkpoint(self, checkpoint, prepare=False):
         """Run the no-hardware checkpoint resume inspector in WSL."""
-        project_wsl = self._to_wsl_path(str(ROOT_DIR))
+        project_wsl = to_wsl_path(str(ROOT_DIR))
         command = build_resume_inspector_command(
             project_wsl, WSL_VENV_PATH, checkpoint, prepare=prepare
         )
@@ -6374,7 +6356,7 @@ class TelerobotLauncher(ctk.CTk):
             return
 
         ds_raw = self.dataset_path_var.get()
-        ds_path = self._to_wsl_path(ds_raw)
+        ds_path = to_wsl_path(ds_raw)
         if not ds_path:
             self.train_progress_label.configure(
                 text="Training: no dataset selected", text_color="red"
@@ -6385,7 +6367,7 @@ class TelerobotLauncher(ctk.CTk):
         resume_step = 0
         resume_config_path = None
         if resume_requested:
-            checkpoint = self._to_wsl_path(self.ckpt_path_var.get().strip())
+            checkpoint = to_wsl_path(self.ckpt_path_var.get().strip())
             if not checkpoint:
                 self.train_progress_label.configure(
                     text="Training: select a checkpoint to resume", text_color="red"
@@ -6498,7 +6480,7 @@ class TelerobotLauncher(ctk.CTk):
             import subprocess as _sp
 
             training_tail = []
-            project_wsl = self._to_wsl_path(str(ROOT_DIR))
+            project_wsl = to_wsl_path(str(ROOT_DIR))
             train_bin = f"{WSL_VENV_PATH}/bin/lerobot-train"
             train_arguments = build_lerobot_training_arguments(
                 policy_type,
@@ -6837,7 +6819,7 @@ class TelerobotLauncher(ctk.CTk):
             if menu is not None:
                 menu.configure(values=[text], state="disabled")
             return
-        current = self._to_wsl_path(
+        current = to_wsl_path(
             self.ckpt_path_var.get().strip() if hasattr(self, "ckpt_path_var") else ""
         ).rstrip("/")
         selected = next(
@@ -6926,7 +6908,7 @@ class TelerobotLauncher(ctk.CTk):
         compatible, _reason, _camera_map = self._check_offline_compatibility()
         if not compatible:
             return False
-        checkpoint = normalize_checkpoint_path(self._to_wsl_path(checkpoint))
+        checkpoint = normalize_checkpoint_path(to_wsl_path(checkpoint))
         if checkpoint.endswith("/pretrained_model"):
             checkpoint = checkpoint.rsplit("/", 1)[0]
         self._remember_training_run(
@@ -6948,10 +6930,6 @@ class TelerobotLauncher(ctk.CTk):
         # Keep the visible trained-run dropdown synchronized with the concrete
         # checkpoint selected after training completion.
         self._refresh_trained_run_choices()
-
-    def _to_wsl_path(self, path):
-        """Convert Windows and WSL UNC paths to Linux paths."""
-        return to_wsl_path(path)
 
     def log_to_terminal(self, text):
         clean_text = text.strip("\r\n")
@@ -7296,7 +7274,7 @@ class TelerobotLauncher(ctk.CTk):
             camera_specs.append(
                 {
                     "name": cam.get("name", "camera"),
-                    "index": self.camera_config_index(cam),
+                    "index": camera_config_index(cam),
                     "width": int(cam.get("width", 640)),
                     "height": int(cam.get("height", 480)),
                     "fps": int(cam.get("fps", 30)),
@@ -7367,14 +7345,6 @@ class TelerobotLauncher(ctk.CTk):
 
         return False
 
-    def clean_camera_friendly_name(self, name):
-        """Clean duplicated/cluttered camera names from usbipd/V4L2 output."""
-        return clean_camera_friendly_name(name)
-
-    @staticmethod
-    def _camera_role_key(camera):
-        return camera_role_key(camera)
-
     def _load_camera_roles(self):
         try:
             data = json.loads(CAMERA_ROLES_PATH.read_text(encoding="utf-8"))
@@ -7395,26 +7365,15 @@ class TelerobotLauncher(ctk.CTk):
     def _save_camera_roles(self, assignments):
         roles = self._load_camera_roles()
         for camera in assignments:
-            key = self._camera_role_key(camera)
+            key = camera_role_key(camera)
             role = camera.get("role")
-            if key and role in {
-                "disabled",
-                "right_wrist",
-                "left_wrist",
-                "workspace",
-                "side",
-                "overhead",
-            }:
+            if key and role in CAMERA_ROLE_PRESETS:
                 roles[key] = role
         temporary = CAMERA_ROLES_PATH.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(roles, indent=2, sort_keys=True), encoding="utf-8"
         )
         temporary.replace(CAMERA_ROLES_PATH)
-
-    def build_windows_camera_candidates(self, usbipd_out):
-        """Build camera candidate list from Windows usbipd output before WSL attach."""
-        return build_windows_camera_candidates(usbipd_out, self.is_usbipd_busid)
 
     def prompt_camera_assignment_before_attach(self, camera_candidates):
         """Prompt for camera roles before cameras are attached to WSL."""
@@ -7447,11 +7406,11 @@ class TelerobotLauncher(ctk.CTk):
 
             # Preserve friendlier Windows-side name if available.
             if pending[i].get("usb_name"):
-                new_cam["usb_name"] = self.clean_camera_friendly_name(
+                new_cam["usb_name"] = clean_camera_friendly_name(
                     pending[i]["usb_name"]
                 )
             elif new_cam.get("usb_name"):
-                new_cam["usb_name"] = self.clean_camera_friendly_name(
+                new_cam["usb_name"] = clean_camera_friendly_name(
                     new_cam["usb_name"]
                 )
 
@@ -7541,7 +7500,7 @@ class TelerobotLauncher(ctk.CTk):
 
         return [
             cam.get("busid")
-            for cam in self.build_windows_camera_candidates(usbipd_out)
+            for cam in build_windows_camera_candidates(usbipd_out, is_usbipd_busid)
             if cam.get("busid")
         ]
 
@@ -7693,13 +7652,15 @@ class TelerobotLauncher(ctk.CTk):
             )
             return False
 
-        camera_candidates = self.build_windows_camera_candidates(usbipd_out)
+        camera_candidates = build_windows_camera_candidates(
+            usbipd_out, is_usbipd_busid
+        )
         if not camera_candidates:
             return True
 
         saved_roles = self._load_camera_roles()
         for camera in camera_candidates:
-            camera["saved_role"] = saved_roles.get(self._camera_role_key(camera))
+            camera["saved_role"] = saved_roles.get(camera_role_key(camera))
         restored = [
             {
                 "role": camera.get("saved_role"),
@@ -7737,13 +7698,13 @@ class TelerobotLauncher(ctk.CTk):
             )
             return
         usbipd_out = self.scan_windows_usb_devices()
-        candidates = self.build_windows_camera_candidates(usbipd_out)
+        candidates = build_windows_camera_candidates(usbipd_out, is_usbipd_busid)
         if not candidates:
             self.log_to_terminal("No Windows cameras were detected.\n")
             return
         saved_roles = self._load_camera_roles()
         for camera in candidates:
-            camera["saved_role"] = saved_roles.get(self._camera_role_key(camera))
+            camera["saved_role"] = saved_roles.get(camera_role_key(camera))
         self.prompt_camera_assignment_before_attach(candidates)
         self.last_camera_buses = [
             item.get("busid")
@@ -7769,7 +7730,7 @@ class TelerobotLauncher(ctk.CTk):
             for line in usbipd_out.splitlines():
                 if "1a86:55d3" in line or "CH34" in line:
                     parts = line.split()
-                    if parts and self.is_usbipd_busid(parts[0]):
+                    if parts and is_usbipd_busid(parts[0]):
                         arm_busid = parts[0]
                         break
 
@@ -8374,7 +8335,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def wsl_project_path(self):
         """Return ROOT_DIR as a WSL /mnt/... path."""
-        return self._to_wsl_path(ROOT_DIR)
+        return to_wsl_path(ROOT_DIR)
 
     def calibration_missing(self):
         """Return True when no usable LeRobot calibration JSON file exists."""
@@ -8585,7 +8546,7 @@ class TelerobotLauncher(ctk.CTk):
         try:
             desktop_win = Path.home() / "Desktop"
             export_win = desktop_win / "telerobot_calibration_backup"
-            export_wsl = self._to_wsl_path(export_win)
+            export_wsl = to_wsl_path(export_win)
 
             cmd = (
                 f"rm -rf '{export_wsl}' && "
@@ -8722,7 +8683,7 @@ class TelerobotLauncher(ctk.CTk):
             )
             return
 
-        source_wsl = self._to_wsl_path(source_path)
+        source_wsl = to_wsl_path(source_path)
         self.log_to_terminal(f"Calibration import source mode: {mode}\n")
         self.log_to_terminal(f"Calibration import source: {source_path}\n")
         self.log_to_terminal(f"Calibration import WSL source: {source_wsl}\n")
@@ -8815,7 +8776,7 @@ class TelerobotLauncher(ctk.CTk):
             self._action_secret_path.chmod(0o600)
         except OSError:
             pass
-        wsl_action_secret_path = self._to_wsl_path(str(self._action_secret_path))
+        wsl_action_secret_path = to_wsl_path(str(self._action_secret_path))
 
         cmd = (
             f"wsl -- bash -c \"cd '{wsl_path}' && export PYTHONUNBUFFERED=1 && "

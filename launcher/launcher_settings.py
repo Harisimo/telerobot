@@ -1,14 +1,16 @@
 from dataclasses import dataclass, replace
 
+from launcher_options import TELEOP_SETTING_DEFAULTS
+
 
 @dataclass(frozen=True)
 class LauncherSettings:
     """Desired launcher inputs, independent of any desktop or browser UI."""
 
-    workspace_scale: str = "1:1 (Normal)"
-    gripper_trigger_mode: str = "Press Trigger to Open"
-    motion_smoothing: str = "Balanced"
-    gripper_speed_mode: str = "Normal"
+    workspace_scale: str = TELEOP_SETTING_DEFAULTS["workspace_scale"]
+    gripper_trigger_mode: str = TELEOP_SETTING_DEFAULTS["gripper_trigger_mode"]
+    motion_smoothing: str = TELEOP_SETTING_DEFAULTS["motion_smoothing"]
+    gripper_speed_mode: str = TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
     dummy_mode: bool = False
     no_cameras_mode: bool = False
     debug_logs: bool = False

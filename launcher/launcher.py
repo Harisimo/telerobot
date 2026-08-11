@@ -6010,8 +6010,11 @@ class TelerobotLauncher(ctk.CTk):
         if previous is not None:
             self._set_launcher_settings(recording_enabled=previous)
 
-    def _on_backend_ready(self):
-        if not self._lifecycle().mark_ready(self.server_process):
+    def _on_backend_ready(self, identity=None):
+        """Apply ready presentation only for the attached lifecycle identity."""
+        if not self._lifecycle().mark_ready(
+            identity if identity is not None else self.server_process
+        ):
             return
         launch_profile = getattr(self, "_backend_launch_camera_profile", None)
         if launch_profile is not None:
@@ -7119,7 +7122,8 @@ class TelerobotLauncher(ctk.CTk):
             except Exception:
                 self._webxr_log_stop.wait(0.5)
 
-    def read_process_output(self, process):
+    def read_process_output(self, process, identity):
+        """Forward one backend's output with its immutable lifecycle identity."""
         for line in iter(process.stdout.readline, ""):
             if line:
                 self._queue_supervisor_event(
@@ -7127,14 +7131,24 @@ class TelerobotLauncher(ctk.CTk):
                 )
                 if "Starting teleop loop" in line:
                     self._queue_supervisor_event(
-                        {"type": "backend_ready", "process": process}
+                        {
+                            "type": "backend_ready",
+                            "process": process,
+                            "identity": identity,
+                        }
                     )
         process.stdout.close()
         try:
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
-        self._queue_supervisor_event({"type": "backend_exited", "process": process})
+        self._queue_supervisor_event(
+            {
+                "type": "backend_exited",
+                "process": process,
+                "identity": identity,
+            }
+        )
 
     def _finish_supervisor_backend_output(self, event):
         """Apply one backend output line on the supervisor owner."""
@@ -7149,24 +7163,26 @@ class TelerobotLauncher(ctk.CTk):
             and not self._shutdown_in_progress
             and self._process_is_live(process)
         ):
-            self._on_backend_ready()
+            self._on_backend_ready(event.get("identity"))
 
     def _finish_supervisor_backend_exit(self, event):
         """Apply exit only to the process that still owns the lifecycle."""
         process = event["process"]
         if self.server_process is process:
-            self._finish_backend_output(process)
+            self._finish_backend_output(process, event.get("identity"))
 
-    def _finish_backend_output(self, process):
+    def _finish_backend_output(self, process, identity=None):
         """Flush buffered output before applying backend-exit UI state."""
         self._flush_terminal_log_compactor()
-        self._handle_backend_exit(process)
+        self._handle_backend_exit(process, identity)
 
-    def _handle_backend_exit(self, process):
+    def _handle_backend_exit(self, process, identity=None):
         if self.server_process is not process:
             return
         returncode = process.poll()
-        if not self._lifecycle().backend_exited(process, returncode):
+        if not self._lifecycle().backend_exited(
+            identity if identity is not None else process, returncode
+        ):
             return
         self.server_process = None
         self._clear_action_secret()
@@ -8733,7 +8749,7 @@ class TelerobotLauncher(ctk.CTk):
                 bufsize=1,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            self._lifecycle().attach_process(process, backend_session_id)
+            identity = self._lifecycle().attach_process(process, backend_session_id)
             self.server_process = process
         except Exception:
             if process is not None:
@@ -8755,7 +8771,9 @@ class TelerobotLauncher(ctk.CTk):
         self._start_webxr_log_mirror(self._action_secret)
 
         threading.Thread(
-            target=self.read_process_output, args=(self.server_process,), daemon=True
+            target=self.read_process_output,
+            args=(self.server_process, identity),
+            daemon=True,
         ).start()
 
     def launch_server(self, *, recording_target_confirmed=False):

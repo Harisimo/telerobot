@@ -225,6 +225,7 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
     def test_backend_ready_output_is_applied_as_a_supervisor_event(self):
         app = self._app()
         process = object()
+        identity = object()
         app.server_process = process
         app._backend_lifecycle = attached_lifecycle(process)
         app._supervisor_events = queue.Queue()
@@ -238,11 +239,13 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
                 "line": "Starting teleop loop.\n",
             }
         )
-        app._queue_supervisor_event({"type": "backend_ready", "process": process})
+        app._queue_supervisor_event(
+            {"type": "backend_ready", "process": process, "identity": identity}
+        )
         app._drain_supervisor_events()
 
         app.log_to_terminal.assert_called_once_with("Starting teleop loop.\n")
-        app._on_backend_ready.assert_called_once_with()
+        app._on_backend_ready.assert_called_once_with(identity)
 
     def test_stale_backend_events_do_not_affect_replacement_process(self):
         app = self._app()
@@ -264,6 +267,33 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app.log_to_terminal.assert_not_called()
         app._on_backend_ready.assert_not_called()
         app._finish_backend_output.assert_not_called()
+
+    def test_backend_reader_attaches_identity_to_ready_and_exit_events(self):
+        app = self._app()
+        process = SimpleNamespace(
+            stdout=SimpleNamespace(
+                readline=iter(["Starting teleop loop\n", ""]).__next__,
+                close=Mock(),
+            ),
+            wait=Mock(),
+        )
+        identity = object()
+        app._supervisor_events = queue.Queue()
+
+        app.read_process_output(process, identity)
+
+        events = [app._supervisor_events.get_nowait() for _ in range(3)]
+        self.assertEqual(events[0]["type"], "backend_output")
+        self.assertEqual(events[1], {
+            "type": "backend_ready",
+            "process": process,
+            "identity": identity,
+        })
+        self.assertEqual(events[2], {
+            "type": "backend_exited",
+            "process": process,
+            "identity": identity,
+        })
 
     def test_web_start_uses_existing_launcher_start_on_tk_thread(self):
         app = self._app()

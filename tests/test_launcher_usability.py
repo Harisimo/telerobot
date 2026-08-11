@@ -396,7 +396,7 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.server_process = Mock()
         app._backend_lifecycle = launcher_module.BackendLifecycle()
         app._backend_lifecycle.begin()
-        app._backend_lifecycle.attach_process(app.server_process, "session")
+        identity = app._backend_lifecycle.attach_process(app.server_process, "session")
         app._policy_start_after_backend = True
         app._inference_launch_recording_value = True
         app.enable_dataset_var = Mock()
@@ -406,8 +406,9 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.log_ai = Mock()
         app.start_policy_rollout = Mock()
 
-        app._on_backend_ready()
+        app._on_backend_ready(identity)
 
+        self.assertTrue(app._backend_lifecycle.snapshot()["ready"])
         app.enable_dataset_var.set.assert_called_once_with(True)
         app.save_config.assert_called_once_with()
         app.start_policy_rollout.assert_called_once_with()

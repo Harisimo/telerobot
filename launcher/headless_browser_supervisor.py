@@ -22,6 +22,12 @@ try:
     from .supervisor_runtime import BackendLifecycle, ShutdownRequest
     from .windows_backend_process import WindowsBackendProcess
     from .windows_supervisor_backend import WindowsSupervisorBackend
+    from .launcher_options import (
+        CAMERA_FPS_PRESETS,
+        CAMERA_RESOLUTION_PRESETS,
+        TELEOP_SETTING_OPTIONS,
+    )
+    from .config_writer import recording_dataset_dirname
 except ImportError:  # pragma: no cover - direct imports from launcher/.
     from browser_camera_coordinator import BrowserCameraCoordinator
     from browser_recording_target import BrowserRecordingTargetService
@@ -31,6 +37,12 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
     from supervisor_runtime import BackendLifecycle, ShutdownRequest
     from windows_backend_process import WindowsBackendProcess
     from windows_supervisor_backend import WindowsSupervisorBackend
+    from launcher_options import (
+        CAMERA_FPS_PRESETS,
+        CAMERA_RESOLUTION_PRESETS,
+        TELEOP_SETTING_OPTIONS,
+    )
+    from config_writer import recording_dataset_dirname
 
 
 _SUPPORTED_COMMANDS = frozenset(
@@ -40,6 +52,10 @@ _SUPPORTED_COMMANDS = frozenset(
         "camera.scan",
         "camera.roles",
         "camera.assignment.cancel",
+        "camera.profile",
+        "launcher.toggles",
+        "teleop.settings",
+        "recording.config",
     }
 )
 
@@ -169,6 +185,22 @@ class HeadlessBrowserSupervisor:
             return self._start(command)
         if command_type == "server.stop":
             return self._stop_command(command)
+        if command_type in {
+            "camera.profile",
+            "launcher.toggles",
+            "recording.config",
+        }:
+            reason = self._settings_change_interlock()
+            if reason is not None:
+                return {"status": "rejected", "reason_code": reason}
+        if command_type == "camera.profile":
+            return self._set_camera_profile(command.get("payload"))
+        if command_type == "launcher.toggles":
+            return self._set_launcher_toggles(command.get("payload"))
+        if command_type == "teleop.settings":
+            return self._set_teleop_settings(command.get("payload"))
+        if command_type == "recording.config":
+            return self._set_recording_config(command.get("payload"))
         if self._camera is None:
             return {"status": "rejected", "reason_code": "camera_workflow_unavailable"}
         if command_type == "camera.scan":
@@ -186,6 +218,82 @@ class HeadlessBrowserSupervisor:
         assignments = payload.get("assignments", []) if isinstance(payload, Mapping) else []
         launch_id = payload.get("launch_id") if isinstance(payload, Mapping) else None
         return self._camera.apply_roles(launch_id, assignments)
+
+    def _settings_change_interlock(self) -> str | None:
+        """Keep persisted launch settings stable across active transitions."""
+        if self._camera is not None and self._camera.state.pending_start is not None:
+            return "camera_assignment_active"
+        if self.backend.lifecycle.snapshot()["status"] != "idle":
+            return "server_must_be_stopped"
+        return None
+
+    def _set_camera_profile(self, payload: object) -> Mapping[str, Any]:
+        if not isinstance(payload, Mapping):
+            return {"status": "rejected", "reason_code": "unsupported_camera_profile"}
+        resolution = payload.get("resolution")
+        fps = payload.get("fps")
+        if (
+            resolution not in CAMERA_RESOLUTION_PRESETS
+            or str(fps) not in CAMERA_FPS_PRESETS
+        ):
+            return {"status": "rejected", "reason_code": "unsupported_camera_profile"}
+        self._persist_settings(camera_resolution=resolution, camera_fps=str(fps))
+        return {"status": "succeeded"}
+
+    def _set_launcher_toggles(self, payload: object) -> Mapping[str, Any]:
+        expected = {"dummy_mode", "no_cameras_mode", "debug_logs"}
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != expected
+            or any(not isinstance(value, bool) for value in payload.values())
+        ):
+            return {"status": "rejected", "reason_code": "invalid_payload"}
+        self._persist_settings(**dict(payload))
+        return {"status": "succeeded"}
+
+    def _set_teleop_settings(self, payload: object) -> Mapping[str, Any]:
+        if not isinstance(payload, Mapping) or any(
+            payload.get(key) not in values
+            for key, values in TELEOP_SETTING_OPTIONS.items()
+        ):
+            return {"status": "rejected", "reason_code": "unsupported_teleop_setting"}
+        # The legacy dashboard validates the exact key set at its HTTP edge.
+        # Preserve its owner-side option validation here, then persist only the
+        # four immutable settings it actually consumes.
+        changes = {key: payload[key] for key in TELEOP_SETTING_OPTIONS}
+        self._persist_settings(**changes)
+        return {"status": "succeeded"}
+
+    def _set_recording_config(self, payload: object) -> Mapping[str, Any]:
+        expected = {"enabled", "dataset_name", "repository_id", "push_to_hub"}
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != expected
+            or not isinstance(payload["enabled"], bool)
+            or not isinstance(payload["dataset_name"], str)
+            or not 1 <= len(payload["dataset_name"].strip()) <= 120
+            or not isinstance(payload["repository_id"], str)
+            or len(payload["repository_id"].strip()) > 255
+            or not isinstance(payload["push_to_hub"], bool)
+            or (payload["push_to_hub"] and not payload["repository_id"].strip())
+        ):
+            return {"status": "rejected", "reason_code": "invalid_payload"}
+        requested_name = payload["dataset_name"].strip()
+        normalized_name = recording_dataset_dirname(requested_name)
+        if normalized_name != requested_name:
+            return {"status": "rejected", "reason_code": "invalid_dataset_name"}
+        self._persist_settings(
+            recording_enabled=payload["enabled"],
+            dataset_name=normalized_name,
+            repository_id=payload["repository_id"].strip(),
+            push_to_hub=payload["push_to_hub"],
+        )
+        return {"status": "succeeded"}
+
+    def _persist_settings(self, **changes: Any) -> LauncherSettings:
+        self._settings = self._settings.updated(**changes)
+        self.settings_repository.save(self._settings)
+        return self._settings
 
     def _start(self, command: Mapping[str, Any]) -> Mapping[str, Any]:
         payload = command.get("payload", {})

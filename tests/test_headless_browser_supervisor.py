@@ -67,6 +67,27 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
     def _command(action, command_id):
         return {"command_id": command_id, "payload": {}}
 
+    @staticmethod
+    def _apply(supervisor, command_type, payload, command_id):
+        submitted = supervisor.host.submit_command(
+            {
+                "command_id": command_id,
+                "type": command_type,
+                "supervisor_instance_id": supervisor.host.state_store.instance_id,
+                "payload": payload,
+            }
+        )
+        assert submitted["status"] == "accepted"
+        supervisor.run_once()
+        return supervisor.host.submit_command(
+            {
+                "command_id": command_id,
+                "type": command_type,
+                "supervisor_instance_id": supervisor.host.state_store.instance_id,
+                "payload": payload,
+            }
+        )["result"]
+
     def test_imports_when_tk_modules_are_blocked(self):
         script = textwrap.dedent(
             """
@@ -109,11 +130,10 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
     def test_unsupported_commands_are_explicitly_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             supervisor, _launches = self._supervisor(directory)
-            envelope = {"command_id": "profile-1", "payload": {}}
             result = supervisor.host.submit_command(
                 {
-                    "command_id": "profile-1",
-                    "type": "camera.profile",
+                    "command_id": "policy-1",
+                    "type": "policy.start",
                     "supervisor_instance_id": supervisor.host.state_store.instance_id,
                     "payload": {},
                 }
@@ -122,13 +142,106 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             supervisor.run_once()
             replay = supervisor.host.submit_command(
                 {
-                    "command_id": "profile-1",
-                    "type": "camera.profile",
+                    "command_id": "policy-1",
+                    "type": "policy.start",
                     "supervisor_instance_id": supervisor.host.state_store.instance_id,
                     "payload": {},
                 }
             )
             self.assertEqual(replay["result"]["reason_code"], "unsupported_headless_command")
+
+    def test_dashboard_settings_commands_persist_immutable_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            toggles = self._apply(
+                supervisor,
+                "launcher.toggles",
+                {"dummy_mode": True, "no_cameras_mode": True, "debug_logs": True},
+                "toggles-1",
+            )
+            teleop = self._apply(
+                supervisor,
+                "teleop.settings",
+                {
+                    "workspace_scale": "2:1 (Delicate)",
+                    "gripper_trigger_mode": "Press Trigger to Close",
+                    "motion_smoothing": "Smooth",
+                    "gripper_speed_mode": "Slow",
+                },
+                "teleop-1",
+            )
+            profile = self._apply(
+                supervisor,
+                "camera.profile",
+                {"resolution": "960x720", "fps": 30},
+                "profile-1",
+            )
+            recording = self._apply(
+                supervisor,
+                "recording.config",
+                {
+                    "enabled": False,
+                    "dataset_name": "pick_plush_v1",
+                    "repository_id": "my_org/pick_plush_v1",
+                    "push_to_hub": False,
+                },
+                "recording-1",
+            )
+            self.assertEqual(
+                [toggles["status"], teleop["status"], profile["status"], recording["status"]],
+                ["succeeded"] * 4,
+            )
+            self.assertTrue(supervisor.settings.dummy_mode)
+            self.assertEqual(supervisor.settings.camera_resolution, "960x720")
+            self.assertEqual(supervisor.settings.camera_fps, "30")
+            self.assertEqual(supervisor.settings.dataset_name, "pick_plush_v1")
+
+    def test_settings_validation_and_idle_interlock_use_dashboard_reason_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            camera = _Camera()
+            supervisor, _launches = self._supervisor(directory, camera=camera)
+            self.assertEqual(
+                self._apply(
+                    supervisor,
+                    "camera.profile",
+                    {"resolution": "320x200", "fps": 30},
+                    "bad-profile",
+                )["reason_code"],
+                "unsupported_camera_profile",
+            )
+            self.assertEqual(
+                self._apply(
+                    supervisor,
+                    "teleop.settings",
+                    {"workspace_scale": "unsafe"},
+                    "bad-teleop",
+                )["reason_code"],
+                "unsupported_teleop_setting",
+            )
+            self.assertEqual(
+                self._apply(
+                    supervisor,
+                    "recording.config",
+                    {
+                        "enabled": False,
+                        "dataset_name": "../bad",
+                        "repository_id": "my_org/bad",
+                        "push_to_hub": False,
+                    },
+                    "bad-recording",
+                )["reason_code"],
+                "invalid_dataset_name",
+            )
+            camera.state.pending_start = {"launch_id": "launch-1"}
+            self.assertEqual(
+                self._apply(
+                    supervisor,
+                    "launcher.toggles",
+                    {"dummy_mode": False, "no_cameras_mode": False, "debug_logs": False},
+                    "blocked-toggles",
+                )["reason_code"],
+                "camera_assignment_active",
+            )
 
     def test_source_does_not_import_launcher_or_tk(self):
         source = (PROJECT_ROOT / "launcher" / "headless_browser_supervisor.py").read_text(encoding="utf-8")

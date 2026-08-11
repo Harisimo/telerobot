@@ -86,7 +86,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
 
             return run
 
-        app._clear_action_secret = stage("secret")
+        app._stop_webxr_log_mirror = stage("secret")
         app.stop_wsl_keepalive = stage("keepalive")
         app.stop_camera_bridge = stage("bridge")
         app.server_process.kill = stage("kill")
@@ -104,6 +104,45 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertEqual(result, 2)
         show.assert_called_once_with()
         launcher_class.assert_not_called()
+
+    def test_backend_start_delegates_one_immutable_settings_snapshot(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        app._launcher_settings = launcher_module.LauncherSettings(
+            dummy_mode=True, debug_logs=True
+        )
+        app.detected_port = "/dev/ttyACM9"
+        app._policy_start_after_backend = True
+        app._windows_backend_process = Mock()
+
+        result = app.start_backend_server()
+
+        self.assertIsNone(result)
+        app._windows_backend_process.start.assert_called_once_with(
+            settings=app._launcher_settings,
+            detected_port="/dev/ttyACM9",
+            inference_only=True,
+        )
+
+    def test_attached_process_view_is_published_before_running_controls(self):
+        app = object.__new__(launcher_module.TelerobotLauncher)
+        process = object()
+        path = Path("secret.txt")
+        app._windows_backend_process = types.SimpleNamespace(
+            action_secret="s" * 43, action_secret_path=path
+        )
+        app._startup_in_progress = True
+        observed = []
+        app._show_server_running_controls = lambda: observed.append(app.server_process)
+
+        app._on_backend_process_attached(
+            launcher_module.BackendProcessHandle(process, object(), "session")
+        )
+
+        self.assertEqual(observed, [process])
+        self.assertIs(app.server_process, process)
+        self.assertEqual(app._action_secret, "s" * 43)
+        self.assertIs(app._action_secret_path, path)
+        self.assertFalse(app._startup_in_progress)
 
     def test_successful_dashboard_handoff_does_not_open_a_second_browser_tab(self):
         token = "a" * 43
@@ -589,6 +628,17 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         app._begin_shutdown.assert_called_once_with(shutdown_request)
         self.assertIsNone(app._request_shutdown())
         app._begin_shutdown.assert_called_once_with(shutdown_request)
+
+    def test_shutdown_clears_launcher_action_secret_views(self):
+        app, _calls = self._launcher()
+        app._dataset_pose_verified_context = {"digest": "stale"}
+        with patch.object(launcher_module.threading, "Thread", ImmediateThread):
+            with patch.object(launcher_module.subprocess, "run", return_value=Result()):
+                app._request_shutdown()
+
+        self.assertIsNone(app._action_secret)
+        self.assertIsNone(app._action_secret_path)
+        self.assertIsNone(app._dataset_pose_verified_context)
 
     def test_failure_in_each_immediate_stage_does_not_skip_later_cleanup(self):
         for failing_stage in ("secret", "keepalive", "kill", "bridge"):

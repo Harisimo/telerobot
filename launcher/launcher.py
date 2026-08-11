@@ -566,6 +566,9 @@ class TelerobotLauncher(ctk.CTk):
     def _clear_action_secret(self):
         """Forget the session secret and remove any unconsumed handoff file."""
         self._backend_process().clear_action_secret()
+
+    def _on_backend_secret_cleared(self):
+        """Clear launcher views after the process owner drops its secret."""
         self._action_secret = None
         self._action_secret_path = None
         self._dataset_pose_verified_context = None
@@ -1481,6 +1484,39 @@ class TelerobotLauncher(ctk.CTk):
         )
         self._windows_supervisor_backend = backend
         return backend
+
+    def _backend_process(self):
+        """Return the shared Tk-free owner of the physical backend process."""
+        runtime = getattr(self, "_windows_backend_process", None)
+        if runtime is not None:
+            return runtime
+        runtime = WindowsBackendProcess(
+            root_dir=ROOT_DIR,
+            runtime_dir=getattr(self, "runtime_dir", RUNTIME_DIR),
+            wsl_venv_path=WSL_VENV_PATH,
+            lifecycle=self._lifecycle(),
+            emit_event=self._queue_supervisor_event,
+            stop_keepalive=self.stop_wsl_keepalive,
+            stop_camera=self.stop_camera_bridge,
+            stop_helpers=self._terminate_all_ai_processes,
+            on_attached=self._on_backend_process_attached,
+            on_secret_cleared=self._on_backend_secret_cleared,
+            start_log_mirror=self._start_webxr_log_mirror,
+            stop_log_mirror=self._stop_webxr_log_mirror,
+            process_factory=subprocess.Popen,
+            command_runner=self._run_shutdown_command,
+            thread_factory=threading.Thread,
+        )
+        self._windows_backend_process = runtime
+        return runtime
+
+    def _on_backend_process_attached(self, handle: BackendProcessHandle):
+        """Publish process ownership and UI state before stdout can be read."""
+        self.server_process = handle.process
+        self._action_secret = self._backend_process().action_secret
+        self._action_secret_path = self._backend_process().action_secret_path
+        self._startup_in_progress = False
+        self._show_server_running_controls()
 
     def _launch_server_from_supervisor_backend(
         self, settings, cancel_event, _payload
@@ -7151,31 +7187,7 @@ class TelerobotLauncher(ctk.CTk):
 
     def read_process_output(self, process, identity):
         """Forward one backend's output with its immutable lifecycle identity."""
-        for line in iter(process.stdout.readline, ""):
-            if line:
-                self._queue_supervisor_event(
-                    {"type": "backend_output", "process": process, "line": line}
-                )
-                if "Starting teleop loop" in line:
-                    self._queue_supervisor_event(
-                        {
-                            "type": "backend_ready",
-                            "process": process,
-                            "identity": identity,
-                        }
-                    )
-        process.stdout.close()
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-        self._queue_supervisor_event(
-            {
-                "type": "backend_exited",
-                "process": process,
-                "identity": identity,
-            }
-        )
+        return self._backend_process().read_stdout(process, identity)
 
     def _finish_supervisor_backend_output(self, event):
         """Apply one backend output line on the supervisor owner."""
@@ -8729,77 +8741,14 @@ class TelerobotLauncher(ctk.CTk):
 
     def start_backend_server(self):
         """Start the WSL telerobot backend process."""
-        wsl_path = (
-            str(ROOT_DIR)
-            .replace("\\", "/")
-            .replace("C:", "/mnt/c")
-            .replace("c:", "/mnt/c")
+        settings = getattr(self, "_launcher_settings", None)
+        if settings is None:
+            settings = self._settings_from_controls()
+        self._backend_process().start(
+            settings=settings,
+            detected_port=self.detected_port,
+            inference_only=bool(self._policy_start_after_backend),
         )
-        dummy_flag = "--dummy" if self._setting("dummy_mode") else ""
-        debug_flag = "1" if self._setting("debug_logs") else "0"
-        mock_camera_flag = "1" if self._setting("no_cameras_mode") else "0"
-        inference_only_flag = "1" if self._policy_start_after_backend else "0"
-
-        backend_session_id = uuid.uuid4().hex
-        self._action_secret = secrets.token_urlsafe(32)
-        self._action_secret_path = self.runtime_dir / (
-            f"action_secret_{backend_session_id}.txt"
-        )
-        self._action_secret_path.write_text(self._action_secret, encoding="utf-8")
-        try:
-            self._action_secret_path.chmod(0o600)
-        except OSError:
-            pass
-        wsl_action_secret_path = to_wsl_path(str(self._action_secret_path))
-
-        cmd = (
-            f"wsl -- bash -c \"cd '{wsl_path}' && export PYTHONUNBUFFERED=1 && "
-            f"export TELEROBOT_DEBUG={debug_flag} && export TELEROBOT_MOCK_CAMERAS={mock_camera_flag} && "
-            f"export TELEROBOT_INFERENCE_ONLY={inference_only_flag} && "
-            f"source {WSL_VENV_PATH}/bin/activate && PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && "
-            f"export TELEROBOT_PORT={self.detected_port} && "
-            f"export TELEROBOT_ACTION_SECRET_FILE='{wsl_action_secret_path}' && "
-            f'{WSL_VENV_PATH}/bin/python -u -m telerobot.cli {dummy_flag}"'
-        )
-
-        process = None
-        try:
-            process = subprocess.Popen(
-                cmd,
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            identity = self._lifecycle().attach_process(process, backend_session_id)
-            self.server_process = process
-        except Exception:
-            if process is not None:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
-            self._clear_action_secret()
-            self._lifecycle().abort(error_code="backend_spawn_failed")
-            raise
-
-        self._startup_in_progress = False
-
-        self._show_server_running_controls()
-
-        # The real server process now keeps WSL alive; stop the temporary USB attach keepalive.
-        self.stop_wsl_keepalive()
-
-        self._start_webxr_log_mirror(self._action_secret)
-
-        threading.Thread(
-            target=self.read_process_output,
-            args=(self.server_process, identity),
-            daemon=True,
-        ).start()
 
     def launch_server(self, *, recording_target_confirmed=False):
         if not recording_target_confirmed and not self.confirm_recording_dataset_target():
@@ -9125,52 +9074,8 @@ class TelerobotLauncher(ctk.CTk):
         )
 
     def _shutdown_worker(self, process, errors, shutdown_generation):
-        if process is not None and getattr(process, "pid", None):
-            self._safe_shutdown_stage(
-                errors,
-                "Windows backend process tree",
-                lambda: self._run_shutdown_command(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                    5,
-                ),
-            )
-
-        self._safe_shutdown_stage(
-            errors,
-            "WSL backend kill",
-            lambda: self._run_shutdown_command(
-                ["wsl", "--", "bash", "-lc", "pkill -9 -f '[t]elerobot' || true"],
-                8,
-            ),
-        )
-        self._safe_shutdown_stage(
-            errors, "AI helper process stop", self._terminate_all_ai_processes
-        )
-        result = self._safe_shutdown_stage(
-            errors,
-            "WSL shutdown",
-            lambda: self._run_shutdown_command(
-                ["wsl", "--shutdown"],
-                20,
-            ),
-        )
-        if result is not None and result.returncode != 0:
-            errors.append(f"WSL shutdown: exit {result.returncode}")
-        exit_code = None
-        if process is not None:
-            try:
-                exit_code = process.poll()
-            except Exception:
-                pass
-
-        self._queue_supervisor_event(
-            {
-                "type": "shutdown_finished",
-                "generation": shutdown_generation,
-                "errors": tuple(errors),
-                "had_process": process is not None,
-                "exit_code": exit_code,
-            }
+        return self._backend_process().shutdown_worker(
+            process, errors, shutdown_generation
         )
 
     def _finish_supervisor_shutdown(self, event):
@@ -9251,8 +9156,6 @@ class TelerobotLauncher(ctk.CTk):
 
     def _begin_shutdown(self, shutdown_request):
         """Run cleanup for one lifecycle-owned shutdown request."""
-        process = shutdown_request.process
-        shutdown_generation = shutdown_request.generation
         self._startup_in_progress = False
         stop_event = getattr(self, "_startup_stop_event", None)
         if stop_event is not None:
@@ -9265,31 +9168,23 @@ class TelerobotLauncher(ctk.CTk):
             self._train_run_id = None
             if getattr(self, "_train_process", None) == "starting":
                 self._train_process = None
-        self._safe_shutdown_stage(errors, "action secret cleanup", self._clear_action_secret)
         self._policy_start_after_pose = False
         self._policy_return_pose_after_stop = False
         self.server_process = None
         self._update_policy_server_button_visibility()
-        if process is not None:
-            self._safe_shutdown_stage(errors, "immediate backend kill", process.kill)
-        self._safe_shutdown_stage(errors, "WSL keepalive stop", self.stop_wsl_keepalive)
-        self._safe_shutdown_stage(
-            errors, "Windows camera service stop", self.stop_camera_bridge
-        )
-        self._safe_shutdown_stage(
-            errors, "server controls disable", self._show_server_stopping_controls
-        )
-        self._refresh_camera_profile_controls()
 
-        worker = threading.Thread(
-            target=self._shutdown_worker,
-            args=(process, errors, shutdown_generation),
-            daemon=False,
+        def present_stopping():
+            self._safe_shutdown_stage(
+                errors, "server controls disable", self._show_server_stopping_controls
+            )
+            self._refresh_camera_profile_controls()
+
+        self._backend_process().begin_shutdown(
+            shutdown_request,
+            errors=errors,
+            before_worker=present_stopping,
+            worker_target=self._shutdown_worker,
         )
-        try:
-            worker.start()
-        except Exception:
-            self._shutdown_worker(process, errors, shutdown_generation)
 
     def stop_server(self):
         self.log_to_terminal("\n>> Stopping Server immediately...\n")

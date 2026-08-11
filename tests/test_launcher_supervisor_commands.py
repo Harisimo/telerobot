@@ -374,6 +374,7 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
 
         events = [app._supervisor_events.get_nowait() for _ in range(3)]
         self.assertEqual(events[0]["type"], "backend_output")
+        self.assertIs(events[0]["identity"], identity)
         self.assertEqual(events[1], {
             "type": "backend_ready",
             "process": process,

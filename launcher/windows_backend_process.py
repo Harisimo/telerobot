@@ -58,6 +58,7 @@ class WindowsBackendProcess:
         stop_camera: Callable[[], None] | None = None,
         stop_helpers: Callable[[], None] | None = None,
         on_attached: Callable[[BackendProcessHandle], None] | None = None,
+        on_secret_cleared: Callable[[], None] | None = None,
         start_log_mirror: Callable[[str], None] | None = None,
         stop_log_mirror: Callable[[], None] | None = None,
         process_factory: Callable[..., object] = subprocess.Popen,
@@ -72,6 +73,8 @@ class WindowsBackendProcess:
             raise TypeError("Backend process dependencies must be callable")
         if on_attached is not None and not callable(on_attached):
             raise TypeError("on_attached must be callable")
+        if on_secret_cleared is not None and not callable(on_secret_cleared):
+            raise TypeError("on_secret_cleared must be callable")
         if not isinstance(lifecycle, BackendLifecycle):
             raise TypeError("lifecycle must be a BackendLifecycle")
         if not isinstance(wsl_venv_path, str) or not wsl_venv_path:
@@ -86,6 +89,7 @@ class WindowsBackendProcess:
         self._stop_camera = stop_camera or (lambda: None)
         self._stop_helpers = stop_helpers or (lambda: None)
         self._on_attached = on_attached or (lambda _handle: None)
+        self._on_secret_cleared = on_secret_cleared or (lambda: None)
         self._start_log_mirror = start_log_mirror or (lambda _secret: None)
         self._stop_log_mirror = stop_log_mirror or (lambda: None)
         self._process_factory = process_factory
@@ -181,7 +185,11 @@ class WindowsBackendProcess:
 
     def clear_action_secret(self) -> None:
         """Forget the secret and remove any unconsumed owner-only handoff."""
-        self._stop_log_mirror()
+        mirror_error = None
+        try:
+            self._stop_log_mirror()
+        except Exception as exc:
+            mirror_error = exc
         with self._secret_lock:
             path = self._action_secret_path
             self._action_secret = None
@@ -191,6 +199,9 @@ class WindowsBackendProcess:
                 path.unlink()
             except (FileNotFoundError, OSError):
                 pass
+        self._on_secret_cleared()
+        if mirror_error is not None:
+            raise mirror_error
 
     def read_stdout(
         self, process: object, identity: BackendProcessIdentity
@@ -233,6 +244,8 @@ class WindowsBackendProcess:
         request: ShutdownRequest,
         *,
         errors: list[str] | None = None,
+        before_worker: Callable[[], None] | None = None,
+        worker_target: Callable[[object | None, list[str], int], None] | None = None,
     ) -> object:
         """Run immediate cleanup, then start the captured shutdown worker."""
         if not isinstance(request, ShutdownRequest):
@@ -251,16 +264,21 @@ class WindowsBackendProcess:
         self._safe_stage(
             cleanup_errors, "Windows camera service stop", self._stop_camera
         )
+        if before_worker is not None:
+            self._safe_stage(
+                cleanup_errors, "shutdown presentation", before_worker
+            )
 
+        worker_callback = worker_target or self.shutdown_worker
         worker = self._thread_factory(
-            target=self._shutdown_worker,
+            target=worker_callback,
             args=(process, cleanup_errors, request.generation),
             daemon=False,
         )
         try:
             worker.start()
         except Exception:
-            self._shutdown_worker(process, cleanup_errors, request.generation)
+            worker_callback(process, cleanup_errors, request.generation)
         return worker
 
     def _create_action_secret(self, session_id: str) -> tuple[str, Path]:
@@ -325,7 +343,7 @@ class WindowsBackendProcess:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
-    def _shutdown_worker(
+    def shutdown_worker(
         self, process: object | None, errors: list[str], generation: int
     ) -> None:
         if process is not None and getattr(process, "pid", None):

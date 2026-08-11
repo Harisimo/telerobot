@@ -178,6 +178,29 @@ class WindowsBackendProcessTests(unittest.TestCase):
             )
             self.assertEqual(list((Path(temporary) / "runtime").iterdir()), [])
 
+    def test_clear_secret_notifies_view_even_when_mirror_stop_fails(self):
+        cleared = []
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, lifecycle = self._runtime(
+                temporary,
+                process_factory=lambda *_args, **_kwargs: FakeProcess(),
+                stop_log_mirror=lambda: (_ for _ in ()).throw(RuntimeError("mirror")),
+                on_secret_cleared=lambda: cleared.append(True),
+            )
+            lifecycle.begin()
+            runtime.start(
+                settings=LauncherSettings(), detected_port="/dev/ttyACM0"
+            )
+            secret_path = runtime.action_secret_path
+
+            with self.assertRaisesRegex(RuntimeError, "mirror"):
+                runtime.clear_action_secret()
+
+            self.assertEqual(cleared, [True])
+            self.assertIsNone(runtime.action_secret)
+            self.assertIsNone(runtime.action_secret_path)
+            self.assertFalse(secret_path.exists())
+
     def test_reader_start_failure_enters_normal_captured_shutdown(self):
         process = FakeProcess()
         events = []

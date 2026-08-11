@@ -1,0 +1,185 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
+
+from browser_camera_coordinator import BrowserCameraCoordinator  # noqa: E402
+
+
+class ImmediateThread:
+    def __init__(self, target, **_kwargs):
+        self.target = target
+
+    def start(self):
+        self.target()
+
+
+class FakeProcess:
+    def __init__(self, output="AVAILABLE\t1\n"):
+        self.output = output
+        self.killed = False
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def communicate(self, timeout=None):
+        return self.output, ""
+
+    def terminate(self):
+        self.killed = True
+
+    def kill(self):
+        self.killed = True
+
+
+class BrowserCameraCoordinatorTests(unittest.TestCase):
+    def _coordinator(self, root, **overrides):
+        events = overrides.pop("events", [])
+        starts = overrides.pop("starts", [])
+        defaults = dict(
+            runtime_dir=Path(root),
+            snapshot_script=Path(root) / "snapshot.py",
+            root_dir=Path(root),
+            max_indices=4,
+            role_presets=("disabled", "workspace", "right_wrist"),
+            selected_profile=lambda: (640, 480, 30),
+            load_roles=lambda: {},
+            saved_assignments=lambda roles, presets: [],
+            windows_candidates=lambda indexes: [
+                {"windows_index": index, "preview_id": f"preview{index}"}
+                for index in indexes
+            ],
+            preview_id=lambda index: f"preview{index}",
+            role_key=lambda camera: f"windows-index:{camera['windows_index']}",
+            require_index=lambda item: int(item["windows_index"]),
+            parse_indices=lambda output: [
+                int(line.split("\t")[1])
+                for line in output.splitlines()
+                if line.startswith("AVAILABLE\t")
+            ],
+            save_roles=Mock(),
+            event_sink=events.append,
+            start_callback=lambda decision, assignments: starts.append(
+                (decision, assignments)
+            )
+            or True,
+            log=Mock(),
+            process_factory=lambda *args, **kwargs: FakeProcess(),
+            thread_factory=ImmediateThread,
+            launch_id_factory=lambda: "launch-one",
+            clock=lambda: 10.0,
+        )
+        defaults.update(overrides)
+        return BrowserCameraCoordinator(**defaults), events, starts
+
+    def test_saved_assignment_probe_produces_data_only_worker_event(self):
+        with tempfile.TemporaryDirectory() as root:
+            processes = []
+
+            def process_factory(command, **_kwargs):
+                processes.append(command)
+                return FakeProcess()
+
+            coordinator, events, _starts = self._coordinator(
+                root,
+                saved_assignments=lambda roles, presets: [
+                    {"windows_index": 1, "role": "workspace"}
+                ],
+                process_factory=process_factory,
+            )
+
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+
+        self.assertIn("--probe-indices", processes[0])
+        self.assertEqual(events[0]["type"], "camera_probe_finished")
+        self.assertEqual(events[0]["generation"], 1)
+        self.assertEqual(coordinator.state.pending_start["scan_generation"], 1)
+
+    def test_stale_scan_event_cannot_replace_newer_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, _events, _starts = self._coordinator(root)
+            current = object()
+            coordinator.state.preview_process = current
+            coordinator.state.generation = 2
+            coordinator.state.candidates = [{"key": "newer"}]
+
+            outcome = coordinator.apply_scan_event(
+                {
+                    "process": object(),
+                    "generation": 1,
+                    "preview_dir": Path(root),
+                }
+            )
+
+        self.assertEqual(outcome, "stale")
+        self.assertEqual(coordinator.state.candidates, [{"key": "newer"}])
+        self.assertIs(coordinator.state.preview_process, current)
+
+    def test_roles_apply_is_ttl_bound_and_resumes_exactly_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            starts = []
+            now = [10.0]
+            coordinator, _events, _unused = self._coordinator(
+                root, starts=starts, clock=lambda: now[0]
+            )
+            coordinator.state.pending_start = {
+                "launch_id": "launch-one",
+                "recording_decision": {"recording_mode": "resume"},
+                "scan_generation": 3,
+            }
+            coordinator.state.launch_id = "launch-one"
+            coordinator.state.generation = 3
+            coordinator.state.completed_generation = 3
+            coordinator.state.completed_at = 10.0
+            coordinator.state.candidates = [
+                {"key": "windows-index:1", "windows_index": 1}
+            ]
+            assignment = [
+                {"key": "windows-index:1", "role": "workspace"}
+            ]
+
+            first = coordinator.apply_roles("launch-one", assignment)
+            second = coordinator.apply_roles("launch-one", assignment)
+
+        self.assertEqual(first, {"status": "succeeded"})
+        self.assertEqual(second["reason_code"], "stale_camera_assignment")
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(coordinator.state.pending_start)
+        self.assertEqual(coordinator.state.workflow, "idle")
+
+    def test_expired_assignment_and_stale_cancel_preserve_pending_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, _events, _starts = self._coordinator(
+                root, clock=lambda: 400.1, assignment_ttl=300
+            )
+            coordinator.state.pending_start = {
+                "launch_id": "launch-one",
+                "scan_generation": 1,
+            }
+            coordinator.state.completed_generation = 1
+            coordinator.state.completed_at = 100.0
+            coordinator.state.candidates = [
+                {"key": "windows-index:1", "windows_index": 1}
+            ]
+            result = coordinator.apply_roles(
+                "launch-one",
+                [{"key": "windows-index:1", "role": "workspace"}],
+            )
+
+            self.assertFalse(coordinator.cancel("wrong-launch"))
+
+        self.assertEqual(result["reason_code"], "camera_scan_expired")
+        self.assertIsNotNone(coordinator.state.pending_start)
+        self.assertEqual(coordinator.state.workflow, "awaiting_roles")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -603,6 +603,13 @@ exit /b 1
 '@ | Set-Content -Encoding ASCII $desktopBatPath
 Write-Ok "Updated Run_Desktop_UI.bat fallback"
 
+# The checked-in launchers verify an actual interpreter, not just the optional
+# py/pyw shim. Preserve those robust files instead of replacing them when setup
+# is rerun on a machine whose Python registration has changed.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_UI.bat") -Destination $batPath -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_Desktop_UI.bat") -Destination $desktopBatPath -Force
+Write-Ok "Applied runtime-verifying launcher templates"
+
 Write-Step "Verifying runtime imports"
 
 Invoke-WslScript @'

@@ -36,6 +36,7 @@ class HeadlessBrowserApplication:
         authentication_required: bool = True,
         camera_preview_provider: Callable[[str], bytes | None] | None = None,
         calibration_export_provider: Callable[[], Mapping | None] | None = None,
+        request_activity: Callable[[], None] | None = None,
         join_timeout: float = 5.0,
     ) -> None:
         if not isinstance(supervisor, HeadlessBrowserSupervisor):
@@ -66,6 +67,7 @@ class HeadlessBrowserApplication:
             command_dispatch=supervisor.dispatch_command,
             camera_preview_provider=camera_preview_provider,
             calibration_export_provider=calibration_export_provider,
+            request_activity=request_activity,
             secure_cookie=secure_cookie,
             authentication_required=authentication_required,
             ssl_context=ssl_context,

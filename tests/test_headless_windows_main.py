@@ -6,9 +6,23 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
+
+from headless_windows_main import DashboardPresenceMonitor  # noqa: E402
 
 
 class HeadlessWindowsMainTests(unittest.TestCase):
+    def test_presence_monitor_waits_for_first_ui_then_expires(self):
+        now = [10.0]
+        monitor = DashboardPresenceMonitor(60, clock=lambda: now[0])
+        now[0] = 1000.0
+        self.assertFalse(monitor.expired())
+        monitor.mark_seen()
+        now[0] += 59.9
+        self.assertFalse(monitor.expired())
+        now[0] += 0.1
+        self.assertTrue(monitor.expired())
+
     def test_experimental_batch_targets_headless_entrypoint_only(self):
         batch = (PROJECT_ROOT / "Run_Headless_UI_Experimental.bat").read_text(
             encoding="utf-8"

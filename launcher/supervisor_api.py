@@ -154,6 +154,7 @@ class SupervisorAPIServer:
         authentication_required: bool = True,
         ssl_context=None,
         public_base_url: str | None = None,
+        request_activity: Callable[[], None] | None = None,
     ):
         if host not in {"127.0.0.1", "0.0.0.0"}:
             raise ValueError("Supervisor API host is not supported")
@@ -178,6 +179,9 @@ class SupervisorAPIServer:
         self._authentication_required = bool(authentication_required)
         self._ssl_context = ssl_context
         self._public_base_url = public_base_url
+        if request_activity is not None and not callable(request_activity):
+            raise TypeError("request_activity must be callable")
+        self._request_activity = request_activity
         self._command_lock = threading.RLock()
         self._replay_cache: OrderedDict[str, tuple[str, dict, datetime]] = (
             OrderedDict()
@@ -253,6 +257,11 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/snapshot":
                     self._require_no_query(parsed.query)
                     self._authenticate()
+                    if api._request_activity is not None:
+                        try:
+                            api._request_activity()
+                        except Exception:
+                            pass
                     snapshot = dict(api.state_store.snapshot())
                     server_now = api._clock()
                     if server_now.tzinfo is None:

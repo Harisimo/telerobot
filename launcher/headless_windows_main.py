@@ -59,6 +59,29 @@ RUNTIME_DIR = ROOT_DIR / "_runtime"
 CONFIG_PATH = ROOT_DIR / "config.yaml"
 RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 ASSET_DIR = ROOT_DIR / "launcher" / "web_dashboard"
+UI_ABSENCE_TIMEOUT_SECONDS = 60.0
+
+
+class DashboardPresenceMonitor:
+    """Track dashboard polling without treating startup as an absent client."""
+
+    def __init__(self, timeout: float = UI_ABSENCE_TIMEOUT_SECONDS, *, clock=time.monotonic):
+        if float(timeout) <= 0:
+            raise ValueError("timeout must be positive")
+        self.timeout = float(timeout)
+        self.clock = clock
+        self._lock = threading.RLock()
+        self._last_seen: float | None = None
+
+    def mark_seen(self) -> None:
+        with self._lock:
+            self._last_seen = float(self.clock())
+
+    def expired(self) -> bool:
+        with self._lock:
+            return self._last_seen is not None and (
+                float(self.clock()) - self._last_seen >= self.timeout
+            )
 
 
 def _local_lan_ip() -> str:
@@ -85,11 +108,16 @@ def _wsl_venv_path() -> str:
     return f"/home/{username}/telerobot-venv-0.6"
 
 
-def build_application(*, exit_event: threading.Event | None = None) -> HeadlessBrowserApplication:
+def build_application(
+    *,
+    exit_event: threading.Event | None = None,
+    presence_monitor: DashboardPresenceMonitor | None = None,
+) -> HeadlessBrowserApplication:
     """Compose the real no-camera Windows application without importing Tk."""
     RUNTIME_DIR.mkdir(exist_ok=True)
     lifecycle = BackendLifecycle()
     exit_event = exit_event or threading.Event()
+    presence_monitor = presence_monitor or DashboardPresenceMonitor()
     holder: dict[str, object] = {}
 
     def log(line: str) -> None:
@@ -228,6 +256,7 @@ def build_application(*, exit_event: threading.Event | None = None) -> HeadlessB
         authentication_required=False,
         secure_cookie=False,
         camera_preview_provider=lambda preview_id: _read_camera_preview(preview_id),
+        request_activity=presence_monitor.mark_seen,
     )
     holder["application"] = app
     return app
@@ -309,14 +338,18 @@ def main(argv: list[str] | None = None) -> int:
 
     guard = acquire_launcher_instance()
     if guard is None:
-        return 2
+        webbrowser.open("https://127.0.0.1:8770/", new=2)
+        return 0
     exit_event = threading.Event()
+    presence_monitor = DashboardPresenceMonitor()
     app = None
     try:
         for signal_name in ("SIGINT", "SIGTERM"):
             if hasattr(signal, signal_name):
                 signal.signal(getattr(signal, signal_name), lambda *_args: exit_event.set())
-        app = build_application(exit_event=exit_event)
+        app = build_application(
+            exit_event=exit_event, presence_monitor=presence_monitor
+        )
         app.start()
         threading.Thread(
             target=webbrowser.open,
@@ -327,6 +360,21 @@ def main(argv: list[str] | None = None) -> int:
         app.supervisor.host.log_buffer.append(
             f"Remote dashboard: https://{_local_lan_ip()}:8770\n"
         )
+        def watch_presence() -> None:
+            while not exit_event.wait(1.0):
+                if presence_monitor.expired():
+                    app.supervisor.host.log_buffer.append(
+                        "No dashboard has been connected for 60 seconds; "
+                        "shutting down TeLeRobot.\n"
+                    )
+                    exit_event.set()
+                    return
+
+        threading.Thread(
+            target=watch_presence,
+            name="telerobot-dashboard-presence",
+            daemon=True,
+        ).start()
         exit_event.wait()
         app.shutdown(timeout=30)
         return 0

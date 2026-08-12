@@ -110,6 +110,27 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(snapshot_response.headers["Cache-Control"], "no-store")
         self.assertEqual(health_response.headers["Cache-Control"], "no-store")
 
+    def test_only_snapshot_reads_mark_dashboard_activity(self):
+        activity = []
+        api = SupervisorAPIServer(
+            self.store,
+            command_token="test-supervisor-token",
+            command_dispatch=lambda _action, _envelope: {"status": "accepted"},
+            request_activity=lambda: activity.append("snapshot"),
+        )
+        host, port = api.start()
+        base = f"http://{host}:{port}"
+        headers = {"X-Telerobot-Supervisor-Token": "test-supervisor-token"}
+        try:
+            urlopen(Request(base + "/healthz", headers=headers), timeout=3).read()
+            self.assertEqual(activity, [])
+            urlopen(
+                Request(base + "/api/v1/snapshot", headers=headers), timeout=3
+            ).read()
+            self.assertEqual(activity, ["snapshot"])
+        finally:
+            api.stop()
+
     def test_open_lan_mode_needs_no_token_for_reads_commands_or_link(self):
         open_api = SupervisorAPIServer(
             self.store,

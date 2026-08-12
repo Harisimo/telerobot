@@ -24,6 +24,13 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         self.assertIn("camera_coordinator=coordinator", source)
         self.assertIn("camera_preview_provider=", source)
 
+    def test_normal_launch_opens_the_local_browser_dashboard(self):
+        source = (
+            PROJECT_ROOT / "launcher" / "headless_windows_main.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("target=webbrowser.open", source)
+        self.assertIn('args=("https://127.0.0.1:8770/",)', source)
+
     def test_entrypoint_imports_without_tk_or_desktop_launcher(self):
         script = textwrap.dedent(
             f"""

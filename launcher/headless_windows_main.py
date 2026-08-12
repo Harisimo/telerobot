@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import webbrowser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -317,6 +318,12 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(getattr(signal, signal_name), lambda *_args: exit_event.set())
         app = build_application(exit_event=exit_event)
         app.start()
+        threading.Thread(
+            target=webbrowser.open,
+            args=("https://127.0.0.1:8770/",),
+            kwargs={"new": 2},
+            daemon=True,
+        ).start()
         app.supervisor.host.log_buffer.append(
             f"Remote dashboard: https://{_local_lan_ip()}:8770\n"
         )

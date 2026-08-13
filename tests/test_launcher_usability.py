@@ -904,7 +904,9 @@ class LauncherUsabilityTests(unittest.TestCase):
         app.launch_server.assert_not_called()
 
     def test_browser_scan_prompts_when_any_camera_is_not_recognized(self):
-        complete = launcher_module.TelerobotLauncher._browser_camera_roles_are_complete
+        complete = lambda candidates: launcher_module.CameraAssignmentState.roles_are_complete(
+            candidates, launcher_module.CAMERA_ROLE_PRESETS
+        )
         known_and_new = [
             {"role": "right_wrist", "recognized": True},
             {"role": "disabled", "recognized": False},

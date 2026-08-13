@@ -1,9 +1,8 @@
-"""Tk-free Windows dashboard entrypoint for dummy/no-camera operation.
+"""Tk-free Windows dashboard entrypoint for core teleoperation.
 
-This entrypoint is intentionally not the default yet.  It exercises the real
-HTTPS dashboard, owner loop, WSL backend process and orderly shutdown without
-importing the desktop launcher.  Camera-enabled operation remains on the
-established launcher until the browser camera coordinator is wired here.
+This entrypoint is intentionally not the default until the complete command
+surface has Tk-free owners. It already composes the real HTTPS dashboard,
+camera-role workflow, Windows camera bridges, WSL backend and orderly shutdown.
 """
 
 from __future__ import annotations

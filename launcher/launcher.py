@@ -1182,14 +1182,6 @@ class TelerobotLauncher(ctk.CTk):
         """
         return self._camera_coordinator().queue_start(recording_decision)
 
-    def _browser_camera_scan_is_fresh(self, pending_start):
-        """Require Continue to use previews from the current recent scan."""
-        return self._camera_coordinator().state.scan_is_fresh(
-            pending_start,
-            self._camera_coordinator().assignment_ttl,
-            self._camera_coordinator().clock(),
-        )
-
     def _cancel_browser_camera_start(self, *, stop_scan=False):
         """Cancel a paused browser launch; safe because hardware is untouched."""
         self._startup_in_progress = False
@@ -1198,11 +1190,6 @@ class TelerobotLauncher(ctk.CTk):
         if stop_event is not None:
             stop_event.clear()
         self._camera_coordinator().cancel(stop_scan=stop_scan)
-
-    @staticmethod
-    def _browser_camera_roles_are_complete(candidates):
-        """Return whether every just-scanned camera has a reusable saved role."""
-        return CameraAssignmentState.roles_are_complete(candidates, CAMERA_ROLE_PRESETS)
 
     def _browser_pending_roles_from_candidates(self):
         return self._camera_assignments().pending_roles()

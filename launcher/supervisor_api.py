@@ -26,8 +26,10 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 try:
     from .supervisor_state import SupervisorStateStore
+    from .supervisor_contract import ACTION_ENDPOINTS
 except ImportError:  # Support direct imports with launcher/ on sys.path.
     from supervisor_state import SupervisorStateStore
+    from supervisor_contract import ACTION_ENDPOINTS
 
 try:
     from .log_filters import is_live_telemetry_line
@@ -360,40 +362,7 @@ class SupervisorAPIServer:
                         self._authenticate()
                         self._session_established()
                         return
-                    actions = {
-                        "/api/v1/server/start": "start",
-                        "/api/v1/server/stop": "stop",
-                        "/api/v1/cameras/profile": "camera.profile",
-                        "/api/v1/cameras/profile/restart": "camera.profile.restart",
-                        "/api/v1/cameras/scan": "camera.scan",
-                        "/api/v1/cameras/roles": "camera.roles",
-                        "/api/v1/cameras/assignment/cancel": "camera.assignment.cancel",
-                        "/api/v1/launcher/toggles": "launcher.toggles",
-                        "/api/v1/teleop/settings": "teleop.settings",
-                        "/api/v1/recording/config": "recording.config",
-                        "/api/v1/datasets/select": "dataset.select",
-                        "/api/v1/datasets/import-path": "dataset.import_path",
-                        "/api/v1/validation/deep/start": "validation.deep.start",
-                        "/api/v1/validation/deep/cancel": "validation.deep.cancel",
-                        "/api/v1/training/config": "training.config",
-                        "/api/v1/training/start": "training.start",
-                        "/api/v1/training/stop": "training.stop",
-                        "/api/v1/training/output/open": "training.output.open",
-                        "/api/v1/checkpoints/select": "checkpoint.select",
-                        "/api/v1/checkpoints/select-path": "checkpoint.select_path",
-                        "/api/v1/policy/start": "policy.start",
-                        "/api/v1/policy/stop": "policy.stop",
-                        "/api/v1/policy/pose": "policy.pose",
-                        "/api/v1/server/reset-pose": "server.reset_pose",
-                        "/api/v1/calibration/import": "calibration.import",
-                        "/api/v1/calibration/delete": "calibration.delete",
-                        "/api/v1/health/refresh": "health.refresh",
-                        "/api/v1/health/repair": "health.repair",
-                        "/api/v1/health/certificates": "health.certificates",
-                        "/api/v1/launcher/restart": "launcher.restart",
-                        "/api/v1/launcher/exit": "launcher.exit",
-                    }
-                    action = actions.get(parsed.path)
+                    action = ACTION_ENDPOINTS.get(parsed.path)
                     if action is None:
                         if parsed.path in {
                             "/healthz",

@@ -1,10 +1,9 @@
 """Small, Tk-free composition shell for the browser supervisor.
 
-This is intentionally *not* a replacement launcher yet.  It joins the plain
-services that have already been extracted from :mod:`launcher` while leaving
-USB discovery, Windows camera bridge startup, calibration, and the desktop
-fallback with their current owner.  An embedding application supplies those
-physical callbacks; this shell owns the command loop and no Tk objects.
+This is intentionally *not* the default launcher until every dashboard command
+has a Tk-free owner. It joins the extracted physical and browser services while
+an embedding application supplies the concrete platform callbacks. This shell
+owns the command loop and no Tk objects.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ try:
         TELEOP_SETTING_OPTIONS,
     )
     from .config_writer import recording_dataset_dirname
+    from .supervisor_contract import HEADLESS_CORE_COMMANDS
 except ImportError:  # pragma: no cover - direct imports from launcher/.
     from browser_camera_coordinator import BrowserCameraCoordinator
     from browser_recording_target import BrowserRecordingTargetService
@@ -45,21 +45,9 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
         TELEOP_SETTING_OPTIONS,
     )
     from config_writer import recording_dataset_dirname
+    from supervisor_contract import HEADLESS_CORE_COMMANDS
 
 
-_SUPPORTED_COMMANDS = frozenset(
-    {
-        "server.start",
-        "server.stop",
-        "camera.scan",
-        "camera.roles",
-        "camera.assignment.cancel",
-        "camera.profile",
-        "launcher.toggles",
-        "teleop.settings",
-        "recording.config",
-    }
-)
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
 _OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
@@ -156,7 +144,7 @@ class HeadlessBrowserSupervisor:
     @property
     def supported_commands(self) -> frozenset[str]:
         """Expose the intentionally small command surface of this shell."""
-        commands = _SUPPORTED_COMMANDS
+        commands = HEADLESS_CORE_COMMANDS
         if self._camera is None:
             commands -= {
                 "camera.scan",

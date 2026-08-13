@@ -1,0 +1,63 @@
+# TeLeRobot cleanup boundary
+
+This freezes the functional boundary before the remaining launcher
+extractions. The machine-readable command catalog is
+`launcher/supervisor_contract.py`.
+
+## Already Tk-free
+
+- Server Start/Stop and cancellation ownership.
+- Windows USB, camera bridge, camera-role and backend-process lifecycles.
+- Camera profile while stopped, launcher toggles and teleoperation settings.
+- Recording configuration and new/resume target validation.
+- Dashboard/API/log ownership, Exit intent and disconnected-dashboard shutdown.
+
+## Part 2: dataset and validation
+
+| Commands | Current desktop dependencies | Target owner |
+| --- | --- | --- |
+| `dataset.select`, `dataset.import_path` | Dataset path/status widgets and local discovery | Dataset workspace service |
+| `validation.deep.start`, `validation.deep.cancel` | Progress labels, worker/process fields and summary rendering | Dataset validation controller |
+
+The service owns paths, validation state and results. Desktop and browser
+render the same plain state; neither owns filesystem or worker transitions.
+
+## Part 3: advanced workflows
+
+| Commands | Current desktop dependencies | Target owner |
+| --- | --- | --- |
+| `training.*` | Training controls, subprocess and progress parsing | Training controller |
+| `checkpoint.*` | Selection widgets, metadata inspection and dataset association | Checkpoint service |
+| `policy.*`, `server.reset_pose` | Policy process, pose interlocks and status labels | Policy controller |
+| `calibration.*` | Dialog/status state and WSL file operations | Calibration service |
+| `health.*` | Health widgets, repair commands and certificates | Health service |
+
+Each controller exposes plain observation data and command results. Tk may
+render those values but must not own subprocesses, files or interlocks.
+
+## Part 4: final application lifecycle
+
+- Move live camera-profile restart into the Tk-free backend lifecycle.
+- Implement headless restart handoff and retain orderly Exit.
+- Make `Run_UI.bat` target the Tk-free entrypoint.
+- Delete the hidden-Tk browser-only owner loop, duplicate command/state pumps
+  and compatibility state once all commands use shared controllers.
+- Keep `Run_Desktop_UI.bat` as an optional thin presentation adapter until the
+  complete hardware test passes.
+
+## Safety contracts
+
+- One serialized owner for hardware lifecycle and each worker subprocess.
+- Stop latches synchronously while Start is at a bounded setup stage.
+- Stale process identities and scan/shutdown generations cannot mutate a replacement session.
+- Robot teleoperation remains fixed at 30 Hz and outside the supervisor loop.
+- Camera metrics report distinct content, not negotiated or delivery fiction.
+- Dataset failures discard only the active episode, never earlier episodes.
+- Credentials, action secrets and camera tokens never enter public state or logs.
+
+## Completion gate
+
+Cleanup is complete only when all catalog commands have a Tk-free owner,
+`Run_UI.bat` uses it, the desktop file contains presentation adapters rather
+than duplicated workflows, automated regressions pass, and the final hardware
+test protocol is ready. Hardware validation follows the code cleanup.

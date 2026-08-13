@@ -32,6 +32,11 @@ from headless_browser_supervisor import HeadlessBrowserSupervisor
 from headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
 from dataset_validation_controller import DatasetValidationController
 from dataset_workspace import DatasetWorkspaceService
+from training_checkpoint_controller import TrainingCheckpointController
+from training_runtime import build_resume_inspector_command, parse_resume_inspector_result
+from training_runs import completed_checkpoint_candidate
+from calibration_service import CalibrationService
+from health_service import SystemHealthService
 from instance_guard import acquire_launcher_instance
 from launcher_settings import LauncherSettings
 from launcher_settings_repository import LauncherSettingsRepository
@@ -54,6 +59,7 @@ from windows_camera_indices import (
     windows_index_candidates,
 )
 from windows_physical_runtime import WindowsPhysicalRuntime
+from process_runtime import taskkill_argv, wsl_termination_argv
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -236,6 +242,102 @@ def build_application(
         to_wsl_path=to_wsl_path,
     )
 
+    wsl_home = str(Path(_wsl_venv_path()).parent)
+
+    def wsl_file_exists(path: str) -> bool:
+        result = subprocess.run(
+            ["wsl.exe", "--", "test", "-f", path], capture_output=True,
+            timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.returncode == 0
+
+    def read_wsl_json(path: str) -> object:
+        result = subprocess.run(
+            ["wsl.exe", "--", "cat", "--", path], capture_output=True, text=True,
+            timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            raise FileNotFoundError(path)
+        return json.loads(result.stdout)
+
+    def inspect_resume(checkpoint: str, prepare: bool) -> object:
+        result = subprocess.run(
+            build_resume_inspector_command(
+                to_wsl_path(str(ROOT_DIR)), _wsl_venv_path(), checkpoint, prepare
+            ), capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return parse_resume_inspector_result(result.returncode, result.stdout, result.stderr)
+
+    def terminate_training(process: object) -> None:
+        try:
+            subprocess.run(
+                taskkill_argv(process), capture_output=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def open_wsl_folder(path: str) -> bool:
+        result = subprocess.run(
+            ["wsl.exe", "wslpath", "-w", path], capture_output=True, text=True,
+            timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        windows_path = (result.stdout or "").strip()
+        if result.returncode != 0 or not windows_path:
+            return False
+        os.startfile(windows_path)
+        return True
+        command = wsl_termination_argv("training")
+        if command is not None:
+            try:
+                subprocess.run(
+                    command, capture_output=True, timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+
+    training = TrainingCheckpointController(
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        project_wsl=to_wsl_path(str(ROOT_DIR)), venv_path=_wsl_venv_path(),
+        output_root=f"{wsl_home}/telerobot_outputs", to_wsl_path=to_wsl_path,
+        registry_path=RUNTIME_DIR / "training_run_links.json",
+        checkpoint_file_exists=wsl_file_exists, read_json=read_wsl_json,
+        resume_inspector=inspect_resume,
+        output_exists=lambda path: subprocess.run(
+            ["wsl.exe", "--", "test", "-d", path], capture_output=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).returncode == 0,
+        checkpoint_resolver=lambda output, step: (
+            completed_checkpoint_candidate(output, step)
+            if wsl_file_exists(
+                completed_checkpoint_candidate(output, step) + "/pretrained_model/model.safetensors"
+            ) else None
+        ),
+        terminate_process=terminate_training,
+        output_opener=open_wsl_folder,
+    )
+    calibration = CalibrationService(
+        runtime_dir=RUNTIME_DIR, wsl_home=wsl_home, to_wsl_path=to_wsl_path,
+    )
+
+    def firewall_exists(name: str) -> bool:
+        result = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={name}"],
+            capture_output=True, text=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.returncode == 0 and "No rules match" not in (result.stdout or "")
+
+    health = SystemHealthService(
+        root_dir=ROOT_DIR, wsl_venv_path=_wsl_venv_path(), to_wsl_path=to_wsl_path,
+        firewall_rule_exists=firewall_exists, local_lan_ip=_local_lan_ip,
+    )
+
     supervisor = HeadlessBrowserSupervisor(
         config_path=CONFIG_PATH,
         launch_server=platform.launch_server,
@@ -243,6 +345,9 @@ def build_application(
         camera_coordinator=coordinator,
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
+        training=training,
+        calibration=calibration,
+        health=health,
         backend_process=platform.backend_process,
         request_exit=exit_event,
         log=None,
@@ -268,6 +373,7 @@ def build_application(
         authentication_required=False,
         secure_cookie=False,
         camera_preview_provider=lambda preview_id: _read_camera_preview(preview_id),
+        calibration_export_provider=calibration.export,
         request_activity=presence_monitor.mark_seen,
     )
     holder["application"] = app

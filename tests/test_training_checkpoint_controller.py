@@ -1,0 +1,108 @@
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
+
+from training_checkpoint_controller import TrainingCheckpointController  # noqa: E402
+
+
+class _Process:
+    def __init__(self, lines=(), returncode=0):
+        self.stdout = self
+        self._lines = iter(lines)
+        self.returncode = returncode
+        self.killed = False
+
+    def readline(self):
+        return next(self._lines, "")
+
+    def wait(self):
+        return self.returncode
+
+    def poll(self):
+        return None if not self.killed else -9
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+class TrainingCheckpointControllerTests(unittest.TestCase):
+    def make_controller(self, root, *, process=None, exists=None, read_json=None, resolver=None):
+        self.events = []
+        return TrainingCheckpointController(
+            event_sink=self.events.append, project_wsl="/project", venv_path="/venv",
+            output_root="/outputs", to_wsl_path=lambda value: value.replace("C:", "/mnt/c"),
+            registry_path=Path(root) / "links.json",
+            process_factory=lambda *_args, **_kwargs: process or _Process(),
+            checkpoint_file_exists=exists or (lambda _path: False),
+            read_json=read_json, checkpoint_resolver=resolver,
+        )
+
+    @staticmethod
+    def config():
+        return {"policy": "ACT (Recommended)", "batch_size": "8", "preset": "Quick Test: 200 steps", "resume": False, "output_name": "demo"}
+
+    def test_config_rejects_unsafe_values_and_locks_while_active(self):
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root)
+            invalid = dict(self.config(), output_name="bad name")
+            self.assertEqual(controller.configure(invalid).reason_code, "invalid_training_config")
+            self.assertTrue(controller.configure(self.config()).accepted)
+            controller._snapshot = controller._snapshot.__class__(status="running")
+            self.assertEqual(controller.configure(self.config()).reason_code, "training_active")
+
+    def test_checkpoint_selection_normalises_and_formats_details(self):
+        checkpoint = "/runs/demo/checkpoints/000200"
+        files = {f"{checkpoint}/pretrained_model/config.json", f"{checkpoint}/pretrained_model/model.safetensors"}
+        def read_json(path):
+            if path.endswith("training_step.json"):
+                return {"step": 199}
+            return {"type": "act", "input_features": {"observation.state": {"shape": [6]}, "observation.images.wrist": {}}, "output_features": {"action": {"shape": [6]}}}
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root, exists=files.__contains__, read_json=read_json)
+            result = controller.select_checkpoint_path(checkpoint + "/pretrained_model")
+            self.assertTrue(result.accepted)
+            snapshot = controller.snapshot()
+            self.assertEqual(snapshot.checkpoint_path, checkpoint)
+            self.assertIn("Step: 199", snapshot.checkpoint_details)
+            self.assertIn("Cameras: wrist", snapshot.checkpoint_details)
+
+    def test_training_emits_events_and_completion_remembers_checkpoint(self):
+        process = _Process(["step: 200 loss: 0.25 100%| 200/200 [00:00, 3.0step/s]\n"])
+        checkpoint = "/outputs/train/demo/checkpoints/000200"
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root, process=process, resolver=lambda _out, _step: checkpoint)
+            self.assertTrue(controller.configure(self.config()).accepted)
+            self.assertTrue(controller.start(dataset_path="/datasets/demo", dataset_valid=True).accepted)
+            for _ in range(100):
+                if any(event["type"] == "training_finished" for event in self.events):
+                    break
+                time.sleep(0.01)
+            for event in self.events:
+                controller.apply_event(event)
+            snapshot = controller.snapshot()
+            self.assertEqual(snapshot.status, "succeeded")
+            self.assertEqual(snapshot.step, 200)
+            self.assertEqual(snapshot.checkpoint_path, checkpoint)
+            self.assertTrue(controller.trained_run_choices("/datasets/demo"))
+
+    def test_stop_terminates_live_process(self):
+        process = _Process()
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root, process=process)
+            controller.configure(self.config())
+            controller._snapshot = controller._snapshot.__class__(status="running")
+            controller._process = process
+            self.assertTrue(controller.stop().accepted)
+            self.assertTrue(process.killed)
+            self.assertTrue(controller.snapshot().stop_requested)
+
+
+if __name__ == "__main__":
+    unittest.main()

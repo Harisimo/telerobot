@@ -17,6 +17,12 @@ try:
     from .browser_recording_target import BrowserRecordingTargetService
     from .dataset_validation_controller import DatasetValidationController
     from .dataset_workspace import DatasetWorkspaceService
+    from .training_checkpoint_controller import TrainingCheckpointController
+    from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
+    from .calibration_service import CalibrationService
+    from .health_service import SystemHealthService
+    from .training_configuration import TRAINING_POLICIES, TRAINING_BATCH_SIZES, TRAINING_PRESETS
+    from .maintenance_guard import mutation_rejection
     from .launcher_settings import LauncherSettings
     from .launcher_settings_repository import LauncherSettingsRepository
     from .supervisor_host import SupervisorHost
@@ -36,6 +42,12 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
     from browser_recording_target import BrowserRecordingTargetService
     from dataset_validation_controller import DatasetValidationController
     from dataset_workspace import DatasetWorkspaceService
+    from training_checkpoint_controller import TrainingCheckpointController
+    from policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
+    from calibration_service import CalibrationService
+    from health_service import SystemHealthService
+    from training_configuration import TRAINING_POLICIES, TRAINING_BATCH_SIZES, TRAINING_PRESETS
+    from maintenance_guard import mutation_rejection
     from launcher_settings import LauncherSettings
     from launcher_settings_repository import LauncherSettingsRepository
     from supervisor_host import SupervisorHost
@@ -53,7 +65,7 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
 
 
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
-_OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews"})
+_OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews", "calibration-export"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
 
 
@@ -81,6 +93,11 @@ class HeadlessBrowserSupervisor:
         camera_coordinator: BrowserCameraCoordinator | None = None,
         dataset_workspace: DatasetWorkspaceService | None = None,
         dataset_validation: DatasetValidationController | None = None,
+        training: TrainingCheckpointController | None = None,
+        policy_pose: PolicyPoseController | None = None,
+        policy_readiness: Callable[[], PolicyPoseReadiness] | None = None,
+        calibration: CalibrationService | None = None,
+        health: SystemHealthService | None = None,
         backend_process: WindowsBackendProcess | None = None,
         request_exit: object | None = None,
         profile_requires_new_dataset: bool = False,
@@ -107,6 +124,13 @@ class HeadlessBrowserSupervisor:
             raise ValueError("dataset workspace and validation must be configured together")
         self._datasets = dataset_workspace
         self._validation = dataset_validation
+        self._training = training
+        self._policy_pose = policy_pose
+        self._policy_readiness = policy_readiness
+        self._calibration = calibration
+        self._health = health
+        if (policy_pose is None) != (policy_readiness is None):
+            raise ValueError("policy controller and readiness provider must be configured together")
         self._request_exit = exit_callback
         # Optional HTTP resources belong to the application composition, not
         # this lifecycle owner.  The application explicitly enables them only
@@ -157,6 +181,17 @@ class HeadlessBrowserSupervisor:
         commands = HEADLESS_CORE_COMMANDS
         if self._datasets is not None:
             commands |= PART_2_COMMANDS
+        if self._training is not None:
+            commands |= {
+                "training.config", "training.start", "training.stop", "training.output.open",
+                "checkpoint.select", "checkpoint.select_path",
+            }
+        if self._policy_pose is not None:
+            commands |= {"policy.start", "policy.stop", "policy.pose", "server.reset_pose"}
+        if self._calibration is not None:
+            commands |= {"calibration.import", "calibration.delete"}
+        if self._health is not None:
+            commands |= {"health.refresh", "health.repair", "health.certificates"}
         if self._camera is None:
             commands -= {
                 "camera.scan",
@@ -192,6 +227,8 @@ class HeadlessBrowserSupervisor:
         """Stop the owner thread and release only the assignment preview."""
         if self._validation is not None:
             self._validation.shutdown()
+        if self._training is not None:
+            self._training.shutdown()
         self.host.stop()
         if self._camera is not None:
             self._camera.stop_preview()
@@ -218,7 +255,7 @@ class HeadlessBrowserSupervisor:
 
     def update_settings(self, **changes: Any) -> LauncherSettings:
         """Persist a desired-settings change made by a trusted embedding host."""
-        if self.backend.lifecycle.snapshot()["status"] != "idle":
+        if mutation_rejection(self.backend.lifecycle.snapshot()["status"] != "idle"):
             raise RuntimeError("Settings cannot change during a server transition")
         self._settings = self._settings.updated(**changes)
         self.settings_repository.save(self._settings)
@@ -262,6 +299,14 @@ class HeadlessBrowserSupervisor:
             return self._set_recording_config(command.get("payload"))
         if command_type in PART_2_COMMANDS:
             return self._execute_dataset_command(command_type, command.get("payload"))
+        if command_type.startswith("training.") or command_type.startswith("checkpoint."):
+            return self._execute_training_command(command_type, command.get("payload"))
+        if command_type.startswith("policy.") or command_type == "server.reset_pose":
+            return self._execute_policy_command(command_type, command.get("payload"))
+        if command_type.startswith("calibration."):
+            return self._execute_calibration_command(command_type, command.get("payload"))
+        if command_type.startswith("health."):
+            return self._execute_health_command(command_type)
         if self._camera is None:
             return {"status": "rejected", "reason_code": "camera_workflow_unavailable"}
         if command_type == "camera.scan":
@@ -279,6 +324,80 @@ class HeadlessBrowserSupervisor:
         assignments = payload.get("assignments", []) if isinstance(payload, Mapping) else []
         launch_id = payload.get("launch_id") if isinstance(payload, Mapping) else None
         return self._camera.apply_roles(launch_id, assignments)
+
+    @staticmethod
+    def _operation_result(result: object) -> Mapping[str, Any]:
+        accepted = bool(getattr(result, "accepted", False))
+        response = {"status": "succeeded" if accepted else "rejected"}
+        reason = getattr(result, "reason_code", None)
+        if reason:
+            response["reason_code"] = reason
+        return response
+
+    def _execute_training_command(self, command_type: str, payload: object) -> Mapping[str, Any]:
+        assert self._training is not None
+        payload = payload if isinstance(payload, Mapping) else {}
+        if command_type == "training.config":
+            return self._operation_result(self._training.configure(payload))
+        if command_type == "training.start":
+            path = self._datasets.selected_path if self._datasets is not None else None
+            valid = self._validation is not None and self._validation.snapshot().status == "succeeded"
+            return self._operation_result(self._training.start(
+                dataset_path=str(path or ""), dataset_valid=valid,
+                confirm_batch_change=bool(payload.get("confirm_batch_change", False)),
+            ))
+        if command_type == "training.stop":
+            return self._operation_result(self._training.stop())
+        if command_type == "training.output.open":
+            return self._operation_result(self._training.open_output())
+        if command_type == "checkpoint.select":
+            path = self._datasets.selected_path if self._datasets is not None else None
+            return self._operation_result(
+                self._training.select_trained_run(str(payload.get("label", "")), str(path or ""))
+            )
+        return self._operation_result(
+            self._training.select_checkpoint_path(str(payload.get("path", "")))
+        )
+
+    def _execute_policy_command(self, command_type: str, payload: object) -> Mapping[str, Any]:
+        assert self._policy_pose is not None and self._policy_readiness is not None
+        readiness = self._policy_readiness()
+        acknowledged = isinstance(payload, Mapping) and payload.get("pose_notice_acknowledged") is True
+        if command_type == "policy.start":
+            result = self._policy_pose.request_policy_start(readiness, pose_notice_acknowledged=acknowledged)
+        elif command_type == "policy.stop":
+            result = self._policy_pose.request_policy_stop()
+        elif command_type == "policy.pose":
+            result = self._policy_pose.request_dataset_pose(readiness, pose_notice_acknowledged=acknowledged)
+        else:
+            result = self._policy_pose.request_server_reset(readiness, pose_notice_acknowledged=acknowledged)
+        return self._operation_result(result)
+
+    def _execute_calibration_command(self, command_type: str, payload: object) -> Mapping[str, Any]:
+        assert self._calibration is not None
+        if self.backend.lifecycle.snapshot()["status"] != "idle":
+            return {"status": "rejected", "reason_code": "server_must_be_stopped"}
+        try:
+            if command_type == "calibration.import":
+                payload = payload if isinstance(payload, Mapping) else {}
+                self._calibration.import_document(payload.get("filename"), payload.get("content"))
+            else:
+                self._calibration.delete()
+            return {"status": "succeeded"}
+        except Exception as exc:
+            return {"status": "failed", "reason_code": type(exc).__name__}
+
+    def _execute_health_command(self, command_type: str) -> Mapping[str, Any]:
+        assert self._health is not None
+        if command_type != "health.refresh" and mutation_rejection(
+            self.backend.lifecycle.snapshot()["status"] != "idle"
+        ):
+            return {"status": "rejected", "reason_code": "server_must_be_stopped"}
+        if command_type == "health.refresh":
+            self._health.refresh()
+            return {"status": "succeeded"}
+        result = self._health.repair_install() if command_type == "health.repair" else self._health.ensure_certificates()
+        return {"status": "succeeded" if result.succeeded else "failed", **({} if result.succeeded else {"reason_code": "health_operation_failed"})}
 
     def _execute_dataset_command(
         self, command_type: str, payload: object
@@ -492,6 +611,8 @@ class HeadlessBrowserSupervisor:
             )
         elif event_type == "dataset_validation_finished" and self._validation is not None:
             self._validation.apply_event(event)
+        elif event_type in {"training_progress", "training_finished"} and self._training is not None:
+            self._training.apply_event(event)
         else:
             raise ValueError(f"Unknown supervisor event: {event_type}")
 
@@ -578,6 +699,30 @@ class HeadlessBrowserSupervisor:
         desired["dataset_library"] = (
             self._datasets.library() if self._datasets is not None else []
         )
+        training_snapshot = self._training.snapshot() if self._training is not None else None
+        if training_snapshot is not None:
+            desired["training_config"] = {
+                "policy": training_snapshot.policy_type,
+                "batch_size": training_snapshot.batch_size,
+                "preset": training_snapshot.preset,
+                "resume": training_snapshot.resume,
+                "output_name": training_snapshot.output_name,
+                "policy_options": list(TRAINING_POLICIES),
+                "batch_size_options": list(TRAINING_BATCH_SIZES),
+                "preset_options": list(TRAINING_PRESETS),
+            }
+            desired["trained_runs"] = (
+                self._training.trained_run_choices(str(selected_dataset))
+                if selected_dataset else {}
+            )
+        if self._health is not None:
+            desired["system_health"] = dict(self._health.status)
+        if self._calibration is not None:
+            desired["calibration"] = self._calibration.state.as_dict()
+        advanced = training_snapshot.as_dict() if training_snapshot is not None else {
+            "training": {"status": "idle"}, "checkpoint": {"status": "idle"}
+        }
+        policy_snapshot = self._policy_pose.snapshot() if self._policy_pose is not None else None
         return {
             "server": lifecycle,
             "recording": {
@@ -592,6 +737,13 @@ class HeadlessBrowserSupervisor:
                 "fresh_target_required": self._profile_requires_new_dataset,
             },
             "validation": validation,
+            "training": advanced["training"],
+            "checkpoint": advanced["checkpoint"],
+            "policy": {
+                "status": policy_snapshot.policy_state if policy_snapshot else "idle",
+                "pose_status": policy_snapshot.pose_state if policy_snapshot else "not_prepared",
+                "reset_status": policy_snapshot.reset_state if policy_snapshot else "idle",
+            },
             "settings": {"desired": desired, "applied": {}, "revisions": {}},
             "cameras": [],
             "interlocks": ([{"code": self._last_error}] if self._last_error else []),

@@ -57,6 +57,7 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
             self.assertIn("remote-link", reads)
             self.assertIn("webxr-link", reads)
             self.assertNotIn("camera-previews", reads)
+            self.assertNotIn("calibration-export", reads)
 
             preview_app = self._app(
                 directory,
@@ -67,6 +68,11 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
             self.assertIn("camera-previews", reads)
             self.assertNotIn("remote-link", reads)
             self.assertNotIn("webxr-link", reads)
+
+            export_app = self._app(
+                directory, calibration_export_provider=lambda: None
+            )
+            self.assertIn("calibration-export", export_app.supervisor.supported_reads)
 
     def test_malformed_public_url_does_not_advertise_links(self):
         with tempfile.TemporaryDirectory() as directory:

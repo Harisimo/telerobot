@@ -29,6 +29,13 @@ render the same plain state; neither owns filesystem or worker transitions.
 
 ## Part 3: advanced workflows
 
+Implemented as Tk-free services: `TrainingCheckpointController`,
+`PolicyPoseController`, `CalibrationService`, and `SystemHealthService`.
+Training/checkpoint and maintenance services are composed into the headless
+Windows application. Policy/pose remains capability-hidden until Part 4 binds
+its signed backend-action transport; the controller already owns all movement
+interlocks and stale-context rejection.
+
 | Commands | Current desktop dependencies | Target owner |
 | --- | --- | --- |
 | `training.*` | Training controls, subprocess and progress parsing | Training controller |

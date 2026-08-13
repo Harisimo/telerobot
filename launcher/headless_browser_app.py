@@ -56,6 +56,8 @@ class HeadlessBrowserApplication:
             supported_reads.update({"remote-link", "webxr-link"})
         if camera_preview_provider is not None:
             supported_reads.add("camera-previews")
+        if calibration_export_provider is not None:
+            supported_reads.add("calibration-export")
         supervisor.configure_read_capabilities(supported_reads)
         self.api = api_factory(
             supervisor.host.state_store,

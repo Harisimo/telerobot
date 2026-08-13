@@ -1,9 +1,8 @@
-"""Small, Tk-free composition shell for the browser supervisor.
+"""Tk-free composition shell for the default browser supervisor.
 
-This is intentionally *not* the default launcher until every dashboard command
-has a Tk-free owner. It joins the extracted physical and browser services while
-an embedding application supplies the concrete platform callbacks. This shell
-owns the command loop and no Tk objects.
+It joins the extracted physical and browser services while the Windows
+entrypoint supplies concrete platform callbacks. This shell owns the command
+loop and no Tk objects.
 """
 
 from __future__ import annotations

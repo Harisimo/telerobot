@@ -1,8 +1,7 @@
-"""Tk-free Windows dashboard entrypoint for core teleoperation.
+"""Default Tk-free Windows dashboard entrypoint for TeLeRobot.
 
-This entrypoint is intentionally not the default until the complete command
-surface has Tk-free owners. It already composes the real HTTPS dashboard,
-camera-role workflow, Windows camera bridges, WSL backend and orderly shutdown.
+It composes the complete dashboard command surface, camera-role workflow,
+Windows camera bridges, WSL backend, advanced workflows and orderly shutdown.
 """
 
 from __future__ import annotations

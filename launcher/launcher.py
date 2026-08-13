@@ -7463,8 +7463,8 @@ class TelerobotLauncher(ctk.CTk):
     def prepare_camera_role_selection(self, usbipd_out):
         """Prepare camera roles before any camera is attached or opened.
 
-        Returns ``False`` when browser-only mode needs an explicit dashboard
-        assignment.  The desktop launcher retains its existing Tk prompt.
+        Returns ``False`` when a browser-supervised start needs an explicit
+        dashboard assignment. The desktop launcher retains its existing Tk prompt.
         """
         if self._setting("no_cameras_mode"):
             return True

@@ -8,7 +8,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from headless_windows_main import DashboardPresenceMonitor  # noqa: E402
+from headless_windows_main import (  # noqa: E402
+    DashboardPresenceMonitor,
+    build_application,
+)
+from supervisor_contract import ALL_COMMANDS  # noqa: E402
 
 
 class HeadlessWindowsMainTests(unittest.TestCase):
@@ -36,6 +40,11 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         self.assertIn("BrowserCameraCoordinator(", source)
         self.assertIn("camera_coordinator=coordinator", source)
         self.assertIn("camera_preview_provider=", source)
+
+    def test_default_composition_exposes_the_complete_dashboard_contract(self):
+        app = build_application()
+        self.assertEqual(app.supervisor.supported_commands, ALL_COMMANDS)
+        app.supervisor.stop()
 
     def test_normal_launch_opens_the_local_browser_dashboard(self):
         source = (

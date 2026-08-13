@@ -125,13 +125,15 @@ Run_Headless_UI_Experimental.bat
 
 Both batch files now use the same Tk-free supervisor. For validation, confirm in
 order: camera role scan, server Start, both camera streams, teleoperation at
-30 Hz, one saved episode, server Stop, then dashboard Exit. If a browser-only
+30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
 workflow fails, use `Run_Desktop_UI.bat` and retain the terminal log.
+The complete physical acceptance procedure is in
+[`docs/FINAL_HARDWARE_VALIDATION.md`](docs/FINAL_HARDWARE_VALIDATION.md).
 
 or directly:
 
 ```powershell
-python launcher\launcher.py
+python launcher\headless_windows_main.py
 ```
 
 The launcher now handles:

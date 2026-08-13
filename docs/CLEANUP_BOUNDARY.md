@@ -32,9 +32,8 @@ render the same plain state; neither owns filesystem or worker transitions.
 Implemented as Tk-free services: `TrainingCheckpointController`,
 `PolicyPoseController`, `CalibrationService`, and `SystemHealthService`.
 Training/checkpoint and maintenance services are composed into the headless
-Windows application. Policy/pose remains capability-hidden until Part 4 binds
-its signed backend-action transport; the controller already owns all movement
-interlocks and stale-context rejection.
+Windows application. Policy/pose/reset now use the signed backend-action
+transport; the controller owns movement interlocks and stale-context rejection.
 
 | Commands | Current desktop dependencies | Target owner |
 | --- | --- | --- |
@@ -55,11 +54,19 @@ restart, orderly Exit and process restart are composed there. The obsolete
 hidden-Tk browser owner loop has been removed; `Run_Desktop_UI.bat` remains the
 explicit presentation fallback.
 
-- Move live camera-profile restart into the Tk-free backend lifecycle.
-- Implement headless restart handoff and retain orderly Exit.
-- Remove remaining desktop-adapter duplication after the final regression pass.
-- Keep `Run_Desktop_UI.bat` as an optional thin presentation adapter until the
-  complete hardware test passes.
+- Live camera-profile restart is coordinated through the Tk-free lifecycle.
+- Process restart and orderly Exit are owned by the headless entrypoint.
+- `Run_Desktop_UI.bat` remains an explicit recovery interface until the final
+  hardware protocol passes; it is not part of the normal runtime path.
+
+## Part 5: closure
+
+The default composition exposes every command in the machine-readable catalog.
+The configured WSL environment passes the complete automated suite, and
+`docs/FINAL_HARDWARE_VALIDATION.md` records the remaining physical acceptance
+test. No further code deletion was made merely to reduce line count: the
+remaining desktop and `browser_only` branches are still used by the fallback
+adapter or the Windows camera path.
 
 ## Safety contracts
 

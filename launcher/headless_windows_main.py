@@ -30,10 +30,13 @@ from camera_candidates import build_windows_camera_candidates, camera_role_key
 from headless_browser_app import HeadlessBrowserApplication
 from headless_browser_supervisor import HeadlessBrowserSupervisor
 from headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
+from dataset_validation_controller import DatasetValidationController
+from dataset_workspace import DatasetWorkspaceService
 from instance_guard import acquire_launcher_instance
 from launcher_settings import LauncherSettings
 from launcher_settings_repository import LauncherSettingsRepository
 from launcher_options import CAMERA_ROLE_PRESETS
+from path_utils import to_wsl_path
 from supervisor_runtime import BackendLifecycle
 from usb import is_usbipd_busid, release_usbipd_devices_to_windows
 from windows_backend_process import WindowsBackendProcess
@@ -225,11 +228,21 @@ def build_application(
     )
     holder["platform"] = platform
 
+    dataset_workspace = DatasetWorkspaceService(ROOT_DIR / "datasets")
+    dataset_validation = DatasetValidationController(
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        project_root=ROOT_DIR,
+        wsl_venv_path=_wsl_venv_path(),
+        to_wsl_path=to_wsl_path,
+    )
+
     supervisor = HeadlessBrowserSupervisor(
         config_path=CONFIG_PATH,
         launch_server=platform.launch_server,
         stop_server=platform.stop_server,
         camera_coordinator=coordinator,
+        dataset_workspace=dataset_workspace,
+        dataset_validation=dataset_validation,
         backend_process=platform.backend_process,
         request_exit=exit_event,
         log=None,

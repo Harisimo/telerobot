@@ -14,6 +14,11 @@ extractions. The machine-readable command catalog is
 
 ## Part 2: dataset and validation
 
+Implemented by `DatasetWorkspaceService` and `DatasetValidationController`.
+The headless dashboard now owns the project dataset library, confined selection,
+safe import, automatic quick metadata/motion validation, deep validation,
+cancellation and generation-safe result publication without Tk.
+
 | Commands | Current desktop dependencies | Target owner |
 | --- | --- | --- |
 | `dataset.select`, `dataset.import_path` | Dataset path/status widgets and local discovery | Dataset workspace service |

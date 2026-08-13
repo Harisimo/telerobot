@@ -15,6 +15,8 @@ from typing import Any
 try:
     from .browser_camera_coordinator import BrowserCameraCoordinator
     from .browser_recording_target import BrowserRecordingTargetService
+    from .dataset_validation_controller import DatasetValidationController
+    from .dataset_workspace import DatasetWorkspaceService
     from .launcher_settings import LauncherSettings
     from .launcher_settings_repository import LauncherSettingsRepository
     from .supervisor_host import SupervisorHost
@@ -28,10 +30,12 @@ try:
         TELEOP_SETTING_OPTIONS,
     )
     from .config_writer import recording_dataset_dirname
-    from .supervisor_contract import HEADLESS_CORE_COMMANDS
+    from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
 except ImportError:  # pragma: no cover - direct imports from launcher/.
     from browser_camera_coordinator import BrowserCameraCoordinator
     from browser_recording_target import BrowserRecordingTargetService
+    from dataset_validation_controller import DatasetValidationController
+    from dataset_workspace import DatasetWorkspaceService
     from launcher_settings import LauncherSettings
     from launcher_settings_repository import LauncherSettingsRepository
     from supervisor_host import SupervisorHost
@@ -45,7 +49,7 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
         TELEOP_SETTING_OPTIONS,
     )
     from config_writer import recording_dataset_dirname
-    from supervisor_contract import HEADLESS_CORE_COMMANDS
+    from supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
 
 
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
@@ -75,6 +79,8 @@ class HeadlessBrowserSupervisor:
         ],
         stop_server: Callable[[ShutdownRequest], None],
         camera_coordinator: BrowserCameraCoordinator | None = None,
+        dataset_workspace: DatasetWorkspaceService | None = None,
+        dataset_validation: DatasetValidationController | None = None,
         backend_process: WindowsBackendProcess | None = None,
         request_exit: object | None = None,
         profile_requires_new_dataset: bool = False,
@@ -97,6 +103,10 @@ class HeadlessBrowserSupervisor:
         self._launch_server = launch_server
         self._stop_server = stop_server
         self._camera = camera_coordinator
+        if (dataset_workspace is None) != (dataset_validation is None):
+            raise ValueError("dataset workspace and validation must be configured together")
+        self._datasets = dataset_workspace
+        self._validation = dataset_validation
         self._request_exit = exit_callback
         # Optional HTTP resources belong to the application composition, not
         # this lifecycle owner.  The application explicitly enables them only
@@ -145,6 +155,8 @@ class HeadlessBrowserSupervisor:
     def supported_commands(self) -> frozenset[str]:
         """Expose the intentionally small command surface of this shell."""
         commands = HEADLESS_CORE_COMMANDS
+        if self._datasets is not None:
+            commands |= PART_2_COMMANDS
         if self._camera is None:
             commands -= {
                 "camera.scan",
@@ -178,6 +190,8 @@ class HeadlessBrowserSupervisor:
 
     def stop(self) -> None:
         """Stop the owner thread and release only the assignment preview."""
+        if self._validation is not None:
+            self._validation.shutdown()
         self.host.stop()
         if self._camera is not None:
             self._camera.stop_preview()
@@ -246,6 +260,8 @@ class HeadlessBrowserSupervisor:
             return self._set_teleop_settings(command.get("payload"))
         if command_type == "recording.config":
             return self._set_recording_config(command.get("payload"))
+        if command_type in PART_2_COMMANDS:
+            return self._execute_dataset_command(command_type, command.get("payload"))
         if self._camera is None:
             return {"status": "rejected", "reason_code": "camera_workflow_unavailable"}
         if command_type == "camera.scan":
@@ -263,6 +279,44 @@ class HeadlessBrowserSupervisor:
         assignments = payload.get("assignments", []) if isinstance(payload, Mapping) else []
         launch_id = payload.get("launch_id") if isinstance(payload, Mapping) else None
         return self._camera.apply_roles(launch_id, assignments)
+
+    def _execute_dataset_command(
+        self, command_type: str, payload: object
+    ) -> Mapping[str, Any]:
+        assert self._datasets is not None and self._validation is not None
+        if command_type == "validation.deep.cancel":
+            return (
+                {"status": "succeeded"}
+                if self._validation.cancel_deep()
+                else {"status": "rejected", "reason_code": "validation_not_active"}
+            )
+        if self._validation.active:
+            return {"status": "rejected", "reason_code": "validation_active"}
+        if command_type == "validation.deep.start":
+            path = self._datasets.selected_path
+            if path is None or not path.is_dir():
+                return {"status": "rejected", "reason_code": "dataset_not_found"}
+            return (
+                {"status": "succeeded"}
+                if self._validation.start_deep(path)
+                else {"status": "rejected", "reason_code": "validation_active"}
+            )
+        path = payload.get("path") if isinstance(payload, Mapping) else None
+        result = (
+            self._datasets.select(path)
+            if command_type == "dataset.select"
+            else self._datasets.import_path(path)
+        )
+        if not result.accepted:
+            return {"status": "rejected", "reason_code": result.reason_code}
+        assert result.path is not None
+        if not self._validation.start_quick(result.path):
+            return {"status": "failed", "reason_code": "validation_start_failed"}
+        self._log(
+            ("Imported and selected" if result.imported else "Selected")
+            + f" dataset: {result.path}\n"
+        )
+        return {"status": "succeeded"}
 
     def _settings_change_interlock(self) -> str | None:
         """Keep persisted launch settings stable across active transitions."""
@@ -436,6 +490,8 @@ class HeadlessBrowserSupervisor:
                 errors=event.get("errors", ()),
                 exit_code=event.get("exit_code"),
             )
+        elif event_type == "dataset_validation_finished" and self._validation is not None:
+            self._validation.apply_event(event)
         else:
             raise ValueError(f"Unknown supervisor event: {event_type}")
 
@@ -513,6 +569,15 @@ class HeadlessBrowserSupervisor:
             },
             "recording_target": recording.as_dict(),
         }
+        validation = (
+            self._validation.snapshot().as_dict()
+            if self._validation is not None
+            else {"status": "idle", "mode": "", "progress": {}, "summary": {}}
+        )
+        selected_dataset = self._datasets.selected_path if self._datasets is not None else None
+        desired["dataset_library"] = (
+            self._datasets.library() if self._datasets is not None else []
+        )
         return {
             "server": lifecycle,
             "recording": {
@@ -520,11 +585,13 @@ class HeadlessBrowserSupervisor:
                 "dataset_id": self._settings.repository_id,
             },
             "dataset": {
-                "status": "idle",
+                "status": validation["status"],
+                "path": str(selected_dataset) if selected_dataset else "",
                 "repository_id": self._settings.repository_id,
                 "name": self._settings.dataset_name,
                 "fresh_target_required": self._profile_requires_new_dataset,
             },
+            "validation": validation,
             "settings": {"desired": desired, "applied": {}, "revisions": {}},
             "cameras": [],
             "interlocks": ([{"code": self._last_error}] if self._last_error else []),

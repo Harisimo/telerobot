@@ -49,11 +49,15 @@ render those values but must not own subprocesses, files or interlocks.
 
 ## Part 4: final application lifecycle
 
+The normal `Run_UI.bat` and installer template now launch the Tk-free Windows
+entrypoint. Signed policy/pose/reset transport, controlled camera-profile
+restart, orderly Exit and process restart are composed there. The obsolete
+hidden-Tk browser owner loop has been removed; `Run_Desktop_UI.bat` remains the
+explicit presentation fallback.
+
 - Move live camera-profile restart into the Tk-free backend lifecycle.
 - Implement headless restart handoff and retain orderly Exit.
-- Make `Run_UI.bat` target the Tk-free entrypoint.
-- Delete the hidden-Tk browser-only owner loop, duplicate command/state pumps
-  and compatibility state once all commands use shared controllers.
+- Remove remaining desktop-adapter duplication after the final regression pass.
 - Keep `Run_Desktop_UI.bat` as an optional thin presentation adapter until the
   complete hardware test passes.
 

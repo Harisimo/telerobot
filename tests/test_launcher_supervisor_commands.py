@@ -67,25 +67,6 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         app._execute_supervisor_command.assert_called_once_with(command)
         app.after.assert_called_once_with(200, app._poll_supervisor_runtime)
 
-    def test_browser_owner_loop_runs_cycles_without_tk_after(self):
-        app = Mock()
-        app._root_destroy_expected = False
-        app.tk.dooneevent.return_value = 0
-
-        def stop_after_two_cycles():
-            if app._run_supervisor_cycle.call_count >= 2:
-                app._root_destroy_expected = True
-
-        app._run_supervisor_cycle.side_effect = stop_after_two_cycles
-
-        launcher_module._run_browser_supervisor_loop(
-            app, tick_seconds=0, sleep_seconds=0
-        )
-
-        app.tk.dooneevent.assert_called_once()
-        self.assertEqual(app._run_supervisor_cycle.call_count, 2)
-        app.after.assert_not_called()
-
     def test_browser_lifecycle_presentation_does_not_touch_hidden_controls(self):
         app = object.__new__(launcher_module.TelerobotLauncher)
         app._browser_only = True
@@ -121,72 +102,6 @@ class LauncherSupervisorCommandTests(unittest.TestCase):
         ):
             control.configure.assert_not_called()
             control.set.assert_not_called()
-
-    def test_browser_owner_loop_finishes_shutdown_before_exiting(self):
-        app = Mock()
-        app._root_destroy_expected = False
-
-        def finish_after_two_cycles():
-            if app._run_supervisor_cycle.call_count >= 2:
-                app._root_destroy_expected = True
-
-        app._run_supervisor_cycle.side_effect = finish_after_two_cycles
-        app.tk.dooneevent.return_value = 0
-
-        launcher_module._run_browser_supervisor_loop(
-            app, tick_seconds=0, sleep_seconds=0
-        )
-
-        self.assertEqual(app._run_supervisor_cycle.call_count, 2)
-
-    def test_browser_owner_loop_bounds_continuous_tk_events(self):
-        app = Mock()
-        app._root_destroy_expected = False
-        app.tk.dooneevent.return_value = 1
-
-        def stop_after_two_cycles():
-            if app._run_supervisor_cycle.call_count >= 2:
-                app._root_destroy_expected = True
-
-        app._run_supervisor_cycle.side_effect = stop_after_two_cycles
-
-        launcher_module._run_browser_supervisor_loop(
-            app, tick_seconds=0, sleep_seconds=0, max_tk_events=3
-        )
-
-        self.assertEqual(app._run_supervisor_cycle.call_count, 2)
-        self.assertEqual(app.tk.dooneevent.call_count, 3)
-
-    def test_browser_owner_loop_uses_the_shared_host_when_present(self):
-        app = Mock()
-        app._root_destroy_expected = False
-        app._supervisor_host = Mock()
-        app.tk.dooneevent.return_value = 0
-
-        def finish_after_two_cycles():
-            if app._supervisor_host.run_once.call_count >= 2:
-                app._root_destroy_expected = True
-
-        app._supervisor_host.run_once.side_effect = finish_after_two_cycles
-
-        launcher_module._run_browser_supervisor_loop(
-            app, tick_seconds=0, sleep_seconds=0
-        )
-
-        self.assertEqual(app._supervisor_host.run_once.call_count, 2)
-        app._run_supervisor_cycle.assert_not_called()
-
-    def test_browser_owner_loop_does_not_hide_unexpected_tcl_failure(self):
-        app = Mock()
-        app._root_destroy_expected = False
-        app.tk.dooneevent.side_effect = launcher_module.tkinter.TclError(
-            "unexpected"
-        )
-
-        with self.assertRaises(launcher_module.tkinter.TclError):
-            launcher_module._run_browser_supervisor_loop(
-                app, tick_seconds=0, sleep_seconds=0
-            )
 
     def test_dashboard_command_completes_when_final_state_publish_fails(self):
         app = self._app()

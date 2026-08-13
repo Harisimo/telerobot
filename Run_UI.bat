@@ -3,13 +3,13 @@ cd /d "%~dp0"
 
 py -3 -c "import sys" >nul 2>nul
 if %errorlevel%==0 (
-    start "" pyw -3 "%~dp0launcher\launcher.py" --browser-only
+    start "" pyw -3 "%~dp0launcher\headless_windows_main.py"
     exit /b
 )
 
 python -c "import sys" >nul 2>nul
 if %errorlevel%==0 (
-    start "" pythonw "%~dp0launcher\launcher.py" --browser-only
+    start "" pythonw "%~dp0launcher\headless_windows_main.py"
     exit /b
 )
 

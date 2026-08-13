@@ -98,6 +98,8 @@ class HeadlessBrowserSupervisor:
         policy_readiness: Callable[[], PolicyPoseReadiness] | None = None,
         calibration: CalibrationService | None = None,
         health: SystemHealthService | None = None,
+        camera_profile_restart: Callable[[object], Mapping[str, Any]] | None = None,
+        launcher_restart: Callable[[], Mapping[str, Any]] | None = None,
         backend_process: WindowsBackendProcess | None = None,
         request_exit: object | None = None,
         profile_requires_new_dataset: bool = False,
@@ -129,6 +131,9 @@ class HeadlessBrowserSupervisor:
         self._policy_readiness = policy_readiness
         self._calibration = calibration
         self._health = health
+        self._camera_profile_restart = camera_profile_restart
+        self._launcher_restart = launcher_restart
+
         if (policy_pose is None) != (policy_readiness is None):
             raise ValueError("policy controller and readiness provider must be configured together")
         self._request_exit = exit_callback
@@ -170,6 +175,11 @@ class HeadlessBrowserSupervisor:
             self._camera.event_sink = self.queue_event
             self._camera.log = self._log
 
+    def set_restart_coordinator(self, coordinator: object) -> None:
+        if self.host.is_running:
+            raise RuntimeError("Cannot configure restart coordinator while running")
+        self._restart_coordinator = coordinator
+
     @property
     def settings(self) -> LauncherSettings:
         """Return the immutable desired configuration for the next launch."""
@@ -192,6 +202,10 @@ class HeadlessBrowserSupervisor:
             commands |= {"calibration.import", "calibration.delete"}
         if self._health is not None:
             commands |= {"health.refresh", "health.repair", "health.certificates"}
+        if self._camera_profile_restart is not None:
+            commands |= {"camera.profile.restart"}
+        if self._launcher_restart is not None:
+            commands |= {"launcher.restart"}
         if self._camera is None:
             commands -= {
                 "camera.scan",
@@ -229,6 +243,8 @@ class HeadlessBrowserSupervisor:
             self._validation.shutdown()
         if self._training is not None:
             self._training.shutdown()
+        if self._policy_pose is not None:
+            self._policy_pose.shutdown()
         self.host.stop()
         if self._camera is not None:
             self._camera.stop_preview()
@@ -241,6 +257,32 @@ class HeadlessBrowserSupervisor:
 
     def queue_event(self, event: Mapping[str, Any]) -> None:
         self.host.queue_event(event)
+
+    def configure_policy_pose(
+        self,
+        controller: PolicyPoseController,
+        readiness: Callable[[], PolicyPoseReadiness],
+    ) -> None:
+        """Bind the concrete signed transport before the owner starts."""
+        if self.host.is_running:
+            raise RuntimeError("Cannot configure policy transport while running")
+        if not isinstance(controller, PolicyPoseController) or not callable(readiness):
+            raise TypeError("A policy controller and readiness callback are required")
+        self._policy_pose = controller
+        self._policy_readiness = readiness
+
+    def configure_restart_commands(
+        self,
+        *,
+        camera_profile_restart: Callable[[object], Mapping[str, Any]],
+        launcher_restart: Callable[[], Mapping[str, Any]],
+    ) -> None:
+        if self.host.is_running:
+            raise RuntimeError("Cannot configure restart commands while running")
+        if not callable(camera_profile_restart) or not callable(launcher_restart):
+            raise TypeError("Restart callbacks must be callable")
+        self._camera_profile_restart = camera_profile_restart
+        self._launcher_restart = launcher_restart
 
     def dispatch_command(self, action: str, envelope: Mapping[str, Any]) -> dict[str, Any]:
         command_type = (
@@ -260,6 +302,9 @@ class HeadlessBrowserSupervisor:
         self._settings = self._settings.updated(**changes)
         self.settings_repository.save(self._settings)
         return self._settings
+
+    def persist_camera_profile(self, resolution: str, fps: int) -> None:
+        self._persist_settings(camera_resolution=resolution, camera_fps=str(fps))
 
     def _busy_reason(self) -> str | None:
         if self._camera is not None and self._camera.state.pending_start is not None:
@@ -281,6 +326,12 @@ class HeadlessBrowserSupervisor:
             assert self._request_exit is not None
             self._request_exit()
             return {"status": "succeeded"}
+        if command_type == "launcher.restart":
+            assert self._launcher_restart is not None
+            return dict(self._launcher_restart())
+        if command_type == "camera.profile.restart":
+            assert self._camera_profile_restart is not None
+            return dict(self._camera_profile_restart(command.get("payload")))
         if command_type in {
             "camera.profile",
             "launcher.toggles",
@@ -609,10 +660,39 @@ class HeadlessBrowserSupervisor:
                 errors=event.get("errors", ()),
                 exit_code=event.get("exit_code"),
             )
+            restart = getattr(self, "_restart_coordinator", None)
+            if restart is not None:
+                result = restart.finish_backend_shutdown(event.get("errors", ()))
+                if result.status == "succeeded":
+                    profile = restart.claim_camera_relaunch()
+                    if profile is not None:
+                        launched = self._start(
+                            {"type": "server.start", "payload": {}}
+                        ).get("status") == "succeeded"
+                        restart.finish_camera_relaunch(launched)
         elif event_type == "dataset_validation_finished" and self._validation is not None:
             self._validation.apply_event(event)
         elif event_type in {"training_progress", "training_finished"} and self._training is not None:
             self._training.apply_event(event)
+        elif event_type == "policy_pose_finished" and self._policy_pose is not None:
+            readiness = event["readiness"]
+            error = event.get("error")
+            if event.get("operation") == "dataset_pose":
+                self._policy_pose.complete_dataset_pose(
+                    readiness, verified=bool(event.get("verified")), error=error
+                )
+            elif event.get("operation") == "reset":
+                self._policy_pose.complete_server_reset(
+                    readiness, verified=bool(event.get("verified")), error=error
+                )
+            elif event.get("operation") == "policy":
+                self._policy_pose.complete_policy(
+                    error=None if event.get("verified") else str(error or "policy_failed")
+                )
+            else:
+                raise ValueError("Unknown policy operation")
+        elif event_type == "policy_pose_progress" and self._policy_pose is not None:
+            self._log(str(event.get("line", "")) + "\n")
         else:
             raise ValueError(f"Unknown supervisor event: {event_type}")
 

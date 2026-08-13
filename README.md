@@ -109,27 +109,24 @@ After setup, the recommended way to start TeLeRobot is:
 Run_UI.bat
 ```
 
-`Run_UI.bat` starts the Windows supervisor in the background and opens the
-browser interface automatically. If the browser dashboard cannot start, the
-desktop interface is shown as a fallback. You can also open the fallback
-directly with:
+`Run_UI.bat` starts the Tk-free Windows supervisor in the background and opens
+the browser interface automatically. The desktop interface is an explicit
+fallback and can be opened with:
 
 ```text
 Run_Desktop_UI.bat
 ```
 
-An experimental supervisor that has no Tk/desktop dependency is available as:
+The former experimental launcher remains as a compatibility alias:
 
 ```text
 Run_Headless_UI_Experimental.bat
 ```
 
-It supports the browser dashboard, Windows camera scanning and role previews,
-saved camera roles, backend Start/Stop, and orderly Exit. Until it has completed
-a real robot-and-camera validation, keep `Run_UI.bat` as the normal launcher.
-For the validation, confirm in order: camera role scan, server Start, both camera
-streams, teleoperation at 30 Hz, one saved episode, server Stop, then dashboard
-Exit. If any step fails, return to `Run_UI.bat` and retain the terminal log.
+Both batch files now use the same Tk-free supervisor. For validation, confirm in
+order: camera role scan, server Start, both camera streams, teleoperation at
+30 Hz, one saved episode, server Stop, then dashboard Exit. If a browser-only
+workflow fails, use `Run_Desktop_UI.bat` and retain the terminal log.
 
 or directly:
 

@@ -189,10 +189,9 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
         self.assertIs(app._action_secret_path, path)
         self.assertFalse(app._startup_in_progress)
 
-    def test_successful_dashboard_handoff_does_not_open_a_second_browser_tab(self):
+    def test_desktop_handoff_consumes_token_and_enters_mainloop(self):
         token = "a" * 43
         app = Mock()
-        app._root_destroy_expected = True
         guard = Mock()
         with tempfile.TemporaryDirectory() as temporary:
             runtime_dir = Path(temporary)
@@ -212,22 +211,18 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
                 ) as launcher_class,
             ):
                 result = launcher_module.run_launcher(
-                    ["--browser-only", f"--dashboard-handoff={handoff_id}"]
+                    [f"--dashboard-handoff={handoff_id}"]
                 )
 
         self.assertEqual(result, 0)
         launcher_class.assert_called_once_with(
-            browser_only=True, supervisor_command_token=token
+            browser_only=False, supervisor_command_token=token
         )
-        app.withdraw.assert_called_once_with()
-        app.open_web_dashboard.assert_not_called()
-        app.after.assert_not_called()
-        app.mainloop.assert_not_called()
+        app.mainloop.assert_called_once_with()
         guard.close.assert_called_once_with()
 
-    def test_regular_browser_only_launch_still_opens_the_dashboard(self):
+    def test_legacy_browser_only_argument_no_longer_hides_desktop(self):
         app = Mock()
-        app._root_destroy_expected = True
         guard = Mock()
         with tempfile.TemporaryDirectory() as temporary:
             launcher_module._launcher_instance_guard = None
@@ -245,10 +240,7 @@ class LauncherShutdownSafetyTests(unittest.TestCase):
                 result = launcher_module.run_launcher(["--browser-only"])
 
         self.assertEqual(result, 0)
-        app.withdraw.assert_called_once_with()
-        app.open_web_dashboard.assert_called_once_with()
-        app.after.assert_not_called()
-        app.mainloop.assert_not_called()
+        app.mainloop.assert_called_once_with()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows process-tree behavior")
     def test_output_deadline_terminates_tree_and_unregisters_process(self):

@@ -40,7 +40,8 @@ from health_service import SystemHealthService
 from instance_guard import acquire_launcher_instance
 from launcher_settings import LauncherSettings
 from launcher_settings_repository import LauncherSettingsRepository
-from launcher_options import CAMERA_ROLE_PRESETS
+from launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
+from policy_runtime import evaluate_offline_compatibility
 from path_utils import to_wsl_path
 from supervisor_runtime import BackendLifecycle
 from usb import is_usbipd_busid, release_usbipd_devices_to_windows
@@ -60,6 +61,9 @@ from windows_camera_indices import (
 )
 from windows_physical_runtime import WindowsPhysicalRuntime
 from process_runtime import taskkill_argv, wsl_termination_argv
+from policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
+from policy_pose_transport import PolicyPoseTransport, dataset_pose_digest
+from restart_coordinator import RestartCoordinator
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -119,12 +123,14 @@ def _wsl_venv_path() -> str:
 def build_application(
     *,
     exit_event: threading.Event | None = None,
+    restart_event: threading.Event | None = None,
     presence_monitor: DashboardPresenceMonitor | None = None,
 ) -> HeadlessBrowserApplication:
     """Compose the real no-camera Windows application without importing Tk."""
     RUNTIME_DIR.mkdir(exist_ok=True)
     lifecycle = BackendLifecycle()
     exit_event = exit_event or threading.Event()
+    restart_event = restart_event or threading.Event()
     presence_monitor = presence_monitor or DashboardPresenceMonitor()
     holder: dict[str, object] = {}
 
@@ -280,6 +286,15 @@ def build_application(
                 process.kill()
             except Exception:
                 pass
+        command = wsl_termination_argv("training")
+        if command is not None:
+            try:
+                subprocess.run(
+                    command, capture_output=True, timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
 
     def open_wsl_folder(path: str) -> bool:
         result = subprocess.run(
@@ -291,15 +306,6 @@ def build_application(
             return False
         os.startfile(windows_path)
         return True
-        command = wsl_termination_argv("training")
-        if command is not None:
-            try:
-                subprocess.run(
-                    command, capture_output=True, timeout=8,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            except Exception:
-                pass
 
     training = TrainingCheckpointController(
         event_sink=lambda event: holder["supervisor"].queue_event(event),
@@ -353,6 +359,109 @@ def build_application(
         log=None,
     )
     holder["supervisor"] = supervisor
+
+    def pose_target() -> list[float]:
+        report = dataset_validation.motion_audit()
+        pose = report.get("inference_start_pose", {})
+        target = pose.get("target") if isinstance(pose, dict) else None
+        if not isinstance(target, list) or len(target) != 6:
+            raise RuntimeError("Validated dataset start pose is unavailable")
+        return [float(value) for value in target]
+
+    transport = PolicyPoseTransport(
+        project_root=ROOT_DIR, wsl_venv_path=_wsl_venv_path(),
+        backend_process=platform.backend_process,
+        event_sink=supervisor.queue_event,
+        checkpoint_path=lambda: training.snapshot().checkpoint_path,
+        dataset_pose_target=pose_target,
+        policy_camera_map=lambda: {},
+        dataset_fps=lambda: (
+            dataset_validation.snapshot().summary.get("motion_audit", {})
+            .get("dataset", {}).get("fps", dataset_validation.snapshot().summary.get("fps", 30))
+        ),
+    )
+    policy = PolicyPoseController(
+        prepare_dataset_pose=transport.prepare_dataset_pose,
+        start_policy=transport.start_policy,
+        stop_policy=transport.stop_policy,
+        reset_server_pose=transport.reset_server_pose,
+        cancel_dataset_pose=transport.cancel_dataset_pose,
+    )
+
+    def policy_readiness() -> PolicyPoseReadiness:
+        lifecycle_state = lifecycle.snapshot()
+        selected = dataset_workspace.selected_path
+        validation_state = dataset_validation.snapshot()
+        target = pose_target() if selected and validation_state.status == "succeeded" else []
+        digest = dataset_pose_digest(str(selected), target) if target else ""
+        compatible = False
+        checkpoint = training.snapshot().checkpoint_path
+        if checkpoint and selected:
+            try:
+                config = read_wsl_json(checkpoint + "/pretrained_model/config.json")
+                dataset_info = json.loads(
+                    (selected / "meta" / "info.json").read_text(encoding="utf-8")
+                )
+                compatible = bool(evaluate_offline_compatibility(config, dataset_info)[0])
+            except Exception:
+                compatible = False
+        return PolicyPoseReadiness(
+            backend_session_id=lifecycle_state.get("session_id"),
+            backend_ready=bool(lifecycle_state.get("ready")),
+            checkpoint_valid=training.snapshot().checkpoint_valid,
+            dataset_valid=validation_state.status == "succeeded",
+            dataset_path=str(selected or ""), dataset_digest=digest,
+            action_authorized=bool(platform.backend_process.action_secret),
+            compatible=compatible, operation_busy=transport.active,
+        )
+
+    supervisor.configure_policy_pose(policy, policy_readiness)
+
+    restart = RestartCoordinator(
+        lifecycle_snapshot=lifecycle.snapshot,
+        request_shutdown=lambda: supervisor.backend.execute_command(
+            {"type": "server.stop", "payload": {}}
+        ).get("status") == "succeeded",
+        profile_supported=lambda resolution, fps: (
+            resolution in CAMERA_RESOLUTION_PRESETS
+            and str(fps) in CAMERA_FPS_PRESETS
+        ),
+        current_profile=lambda: (
+            supervisor.settings.camera_resolution, int(supervisor.settings.camera_fps)
+        ),
+        persist_profile=supervisor.persist_camera_profile,
+        restore_profile=supervisor.persist_camera_profile,
+        recording_active=lambda: supervisor.settings.recording_enabled,
+        interlock_reason=lambda: (
+            "camera_assignment_active"
+            if coordinator.state.pending_start is not None else None
+        ),
+    )
+
+    def camera_profile_restart(payload: object) -> dict[str, str]:
+        if not isinstance(payload, dict):
+            return {"status": "rejected", "reason_code": "unsupported_camera_profile"}
+        return restart.request_camera_profile_restart(
+            payload.get("resolution"), payload.get("fps"),
+            confirmed=payload.get("confirmed"),
+        ).as_dict()
+
+    # Application restart is intentionally a clean exit in the unauthenticated
+    # dashboard: Run_UI reopens an existing supervisor, while a full process
+    # successor handoff adds no value without a session token to preserve.
+    def launcher_restart() -> dict[str, str]:
+        if lifecycle.snapshot()["status"] != "idle":
+            return {"status": "rejected", "reason_code": "server_must_be_stopped"}
+        restart_event.set()
+        exit_event.set()
+        return {"status": "succeeded"}
+
+    supervisor.configure_restart_commands(
+        camera_profile_restart=camera_profile_restart,
+        launcher_restart=launcher_restart,
+    )
+    supervisor.set_restart_coordinator(restart)
+    holder["restart"] = restart
 
     cert_path = ROOT_DIR / "ssl_cert" / "server.crt"
     key_path = ROOT_DIR / "ssl_cert" / "server.key"
@@ -459,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
         webbrowser.open("https://127.0.0.1:8770/", new=2)
         return 0
     exit_event = threading.Event()
+    restart_event = threading.Event()
     presence_monitor = DashboardPresenceMonitor()
     app = None
     try:
@@ -466,8 +576,11 @@ def main(argv: list[str] | None = None) -> int:
             if hasattr(signal, signal_name):
                 signal.signal(getattr(signal, signal_name), lambda *_args: exit_event.set())
         app = build_application(
-            exit_event=exit_event, presence_monitor=presence_monitor
+            exit_event=exit_event, restart_event=restart_event,
+            presence_monitor=presence_monitor
         )
+        if restart_event.is_set():
+            raise RuntimeError("restart event was set before application startup")
         app.start()
         threading.Thread(
             target=webbrowser.open,
@@ -495,6 +608,16 @@ def main(argv: list[str] | None = None) -> int:
         ).start()
         exit_event.wait()
         app.shutdown(timeout=30)
+        if restart_event.is_set():
+            guard.close()
+            try:
+                subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve())],
+                    cwd=str(ROOT_DIR),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                return 1
         return 0
     except Exception as exc:
         RUNTIME_DIR.mkdir(exist_ok=True)

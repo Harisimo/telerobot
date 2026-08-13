@@ -1,9 +1,8 @@
 @echo off
 cd /d "%~dp0"
 
-echo TeLeRobot experimental Tk-free dashboard
-echo Current scope: experimental browser supervisor and Windows camera roles.
-echo Use Run_UI.bat if this experimental path has any issue.
+echo TeLeRobot Tk-free dashboard compatibility launcher
+echo Run_UI.bat now uses the same entrypoint.
 echo.
 
 py -3 -c "import sys" >nul 2>nul

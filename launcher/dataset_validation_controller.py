@@ -92,6 +92,12 @@ class DatasetValidationController:
         with self._lock:
             return self._snapshot
 
+    def motion_audit(self) -> Mapping[str, Any]:
+        """Return the validated motion report, or an empty mapping."""
+        summary = self.snapshot().summary
+        report = summary.get("motion_audit") if isinstance(summary, Mapping) else None
+        return dict(report) if isinstance(report, Mapping) else {}
+
     def start_quick(self, dataset_path: str | Path) -> bool:
         return self._start("quick", dataset_path, self._run_quick)
 

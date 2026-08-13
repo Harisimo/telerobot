@@ -36,7 +36,6 @@ from usb import (
 
 # Tcl_DoOneEvent's stable DONT_WAIT bit.  Keep this local so launcher tests and
 # future headless environments do not require Python's optional _tkinter module.
-_TK_DONT_WAIT = 2
 
 
 class _SupervisorTextMirror:
@@ -7434,8 +7433,6 @@ class TelerobotLauncher(ctk.CTk):
         _release_launcher_instance_guard()
         try:
             argv = [sys.executable, str(Path(__file__).resolve())]
-            if self._browser_only:
-                argv.append("--browser-only")
             if handoff_id is not None:
                 # This identifier is not a secret.  The token itself stays in
                 # a short-lived owner-only runtime file and is consumed once.
@@ -8499,33 +8496,6 @@ class TelerobotLauncher(ctk.CTk):
         self._request_shutdown(close_after=True)
 
 
-def _run_browser_supervisor_loop(
-    app, *, tick_seconds=0.2, sleep_seconds=0.02, max_tk_events=20
-):
-    """Run browser supervision without letting Tk timers starve commands."""
-    next_cycle_at = time.monotonic()
-    while True:
-        now = time.monotonic()
-        if now >= next_cycle_at:
-            host = app.__dict__.get("_supervisor_host")
-            if host is not None:
-                host.run_once()
-            else:
-                app._run_supervisor_cycle()
-            next_cycle_at = now + tick_seconds
-        if getattr(app, "_root_destroy_expected", False) is True:
-            return
-        try:
-            for _ in range(max_tk_events):
-                if not app.tk.dooneevent(_TK_DONT_WAIT):
-                    break
-        except tkinter.TclError:
-            if getattr(app, "_root_destroy_expected", False) is True:
-                return
-            raise
-        time.sleep(sleep_seconds)
-
-
 def run_launcher(argv=None):
     """Acquire the process guard before any launcher window is constructed."""
     global _launcher_instance_guard
@@ -8542,20 +8512,10 @@ def run_launcher(argv=None):
         _show_existing_launcher_message()
         return 2
     try:
-        browser_only = "--browser-only" in args
         app = TelerobotLauncher(
-            browser_only=browser_only, supervisor_command_token=handoff_token
+            browser_only=False, supervisor_command_token=handoff_token
         )
-        if browser_only:
-            app.withdraw()
-            # Only a regular browser-only launch opens a page.  A successful
-            # restart handoff retains the original tab and it reconnects as
-            # soon as the successor has rebound port 8770.
-            if handoff_token is None:
-                app.open_web_dashboard()
-            _run_browser_supervisor_loop(app)
-        else:
-            app.mainloop()
+        app.mainloop()
     finally:
         _release_launcher_instance_guard()
     return 0

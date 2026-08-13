@@ -103,6 +103,25 @@ class PolicyPoseController:
         with self._lock:
             return self._snapshot
 
+    def shutdown(self) -> None:
+        """Cancel any pending or active robot operation during app teardown."""
+        with self._lock:
+            policy_active = self._snapshot.policy_state in {"running", "stopping"}
+            pose_active = self._snapshot.pose_state == "preparing"
+            self._pending_policy_context = None
+            self._pose_context = None
+            self._reset_context = None
+            self._prepared_context = None
+            self._snapshot = PolicyPoseSnapshot()
+        callback = self._stop_policy if policy_active else (
+            self._cancel_dataset_pose if pose_active else None
+        )
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
     def request_policy_start(
         self, readiness: PolicyPoseReadiness, *, pose_notice_acknowledged: bool
     ) -> PolicyPoseResult:

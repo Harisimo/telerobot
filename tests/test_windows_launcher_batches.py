@@ -18,6 +18,13 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             self.assertNotIn("where pyw", text, name)
             self.assertNotIn("where pythonw", text, name)
             self.assertIn("Setup_TeLeRobot.bat", text, name)
+        self.assertIn(
+            "headless_windows_main.py",
+            (ROOT / "Run_UI.bat").read_text(encoding="utf-8"),
+        )
+        self.assertNotIn(
+            "--browser-only", (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
+        )
 
     def test_setup_preserves_runtime_verifying_templates(self):
         setup = (ROOT / "install" / "setup_windows.ps1").read_text(
@@ -30,6 +37,12 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             self.assertIn(
                 'py -3 -c "import sys"', template.read_text(encoding="utf-8")
             )
+        self.assertIn(
+            "headless_windows_main.py",
+            (ROOT / "install" / "launcher_templates" / "Run_UI.bat").read_text(
+                encoding="utf-8"
+            ),
+        )
 
 
 if __name__ == "__main__":

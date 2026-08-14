@@ -37,7 +37,12 @@ AFRAME.registerComponent('websocket-panel', {
     this.onResetButtonAction = this.onResetButtonAction.bind(this);
     this.onPassthroughButtonAction = this.onPassthroughButtonAction.bind(this);
     this.onLockButtonAction = this.onLockButtonAction.bind(this);
+    this.onCameraVisibilityToggle = this.onCameraVisibilityToggle.bind(this);
+    this.onTerminalVisibilityToggle = this.onTerminalVisibilityToggle.bind(this);
+    this.onCameraRefresh = this.onCameraRefresh.bind(this);
     this.onConnectionChange = this.onConnectionChange.bind(this);
+    this.cameraVisible = this.loadVisibility('telerobot.cameraPanelVisible');
+    this.terminalVisible = this.loadVisibility('telerobot.terminalPanelVisible');
     
     this.createPanel();
     
@@ -227,7 +232,92 @@ AFRAME.registerComponent('websocket-panel', {
     this.lockButton.addEventListener('button-action', this.onLockButtonAction);
     this.panel.appendChild(this.lockButton);
 
+    this.createWindowControls();
+
     this.el.appendChild(this.panel);
+  },
+
+  loadVisibility: function(key) {
+    try { return window.localStorage.getItem(key) !== 'false'; }
+    catch (_error) { return true; }
+  },
+
+  createWindowControls: function() {
+    const width = 0.42;
+    const height = 0.72;
+    this.windowControls = document.createElement('a-box');
+    this.windowControls.setAttribute('position', '0.48 0 0');
+    this.windowControls.setAttribute('width', width);
+    this.windowControls.setAttribute('height', height);
+    this.windowControls.setAttribute('depth', '0.02');
+    this.windowControls.setAttribute('color', '#263238');
+    this.windowControls.setAttribute('opacity', '0.95');
+
+    const title = document.createElement('a-text');
+    title.setAttribute('value', 'Windows');
+    title.setAttribute('align', 'center');
+    title.setAttribute('position', '0 0.28 0.015');
+    title.setAttribute('width', '0.65');
+    this.windowControls.appendChild(title);
+
+    const addButton = (text, y, callback) => {
+      const button = document.createElement('a-entity');
+      button.setAttribute('vr-button', {
+        width: 0.34, height: 0.14, color: '#455A64',
+        hoverColor: '#607D8B', pressedColor: '#263238', text, textWidth: 0.7
+      });
+      button.setAttribute('position', `0 ${y} 0.015`);
+      button.addEventListener('button-action', callback);
+      this.windowControls.appendChild(button);
+      return button;
+    };
+    this.cameraVisibilityButton = addButton(
+      this.cameraVisible ? 'Hide Cameras' : 'Show Cameras', 0.12,
+      this.onCameraVisibilityToggle
+    );
+    this.terminalVisibilityButton = addButton(
+      this.terminalVisible ? 'Hide Log' : 'Show Log', -0.06,
+      this.onTerminalVisibilityToggle
+    );
+    this.cameraRefreshButton = addButton('Refresh Cameras', -0.24, this.onCameraRefresh);
+    this.panel.appendChild(this.windowControls);
+    this.applyWindowVisibility();
+  },
+
+  applyWindowVisibility: function() {
+    const cameras = document.querySelector('#panel-container');
+    const terminal = document.querySelector('#terminal-panel');
+    if (cameras) cameras.setAttribute('visible', this.cameraVisible);
+    if (terminal) terminal.setAttribute('visible', this.terminalVisible);
+    const cameraButton = this.cameraVisibilityButton?.components['vr-button'];
+    const terminalButton = this.terminalVisibilityButton?.components['vr-button'];
+    if (cameraButton) cameraButton.setText(this.cameraVisible ? 'Hide Cameras' : 'Show Cameras');
+    if (terminalButton) terminalButton.setText(this.terminalVisible ? 'Hide Log' : 'Show Log');
+  },
+
+  onCameraVisibilityToggle: function() {
+    this.cameraVisible = !this.cameraVisible;
+    try { window.localStorage.setItem('telerobot.cameraPanelVisible', String(this.cameraVisible)); }
+    catch (_error) {}
+    this.applyWindowVisibility();
+  },
+
+  onTerminalVisibilityToggle: function() {
+    this.terminalVisible = !this.terminalVisible;
+    try { window.localStorage.setItem('telerobot.terminalPanelVisible', String(this.terminalVisible)); }
+    catch (_error) {}
+    this.applyWindowVisibility();
+  },
+
+  onCameraRefresh: async function() {
+    const button = this.cameraRefreshButton?.components['vr-button'];
+    if (button) { button.setDisabled(true); button.setText('Refreshing...'); }
+    try {
+      const panel = document.querySelector('#panel-container')?.components['video-panel'];
+      if (panel) await panel.refresh();
+    } finally {
+      if (button) { button.setDisabled(false); button.setText('Refresh Cameras'); }
+    }
   },
 
   onConnectButtonAction: async function(event) {
@@ -467,6 +557,9 @@ AFRAME.registerComponent('websocket-panel', {
     if (this.lockButton) {
       this.lockButton.removeEventListener('button-action', this.onLockButtonAction);
     }
+    if (this.cameraVisibilityButton) this.cameraVisibilityButton.removeEventListener('button-action', this.onCameraVisibilityToggle);
+    if (this.terminalVisibilityButton) this.terminalVisibilityButton.removeEventListener('button-action', this.onTerminalVisibilityToggle);
+    if (this.cameraRefreshButton) this.cameraRefreshButton.removeEventListener('button-action', this.onCameraRefresh);
     
     if (this.panel && this.panel.parentNode) {
       this.panel.parentNode.removeChild(this.panel);

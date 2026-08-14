@@ -42,6 +42,8 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "Streaming video encoding active",
     "Web dashboard:",
     "Remote dashboard executing:",
+    "Remote dashboard queued:",
+    "Headless supervisor event failed:",
     "Map:",
 
     # Detailed USB/camera startup noise.
@@ -62,6 +64,11 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     # Bridge camera per-device startup/ready details.
     "Starting bridge for",
     "Bridge ready for",
+    "Preparing selected cameras for Windows-native capture",
+    "Camera ready for '",
+    "Connecting camera '",
+    "Retrying camera '",
+    "after native preview handoff",
     "USB controller bandwidth",
     "URL cameras will be opened by TeLeRobot",
     "Camera configured: OpenCV-validated MJPG",

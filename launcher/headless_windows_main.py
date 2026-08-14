@@ -63,6 +63,7 @@ from process_runtime import taskkill_argv, wsl_termination_argv
 from policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
 from policy_pose_transport import PolicyPoseTransport, dataset_pose_digest
 from restart_coordinator import RestartCoordinator
+from webxr_log_mirror import WebXRLogMirror
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -132,6 +133,7 @@ def build_application(
     restart_event = restart_event or threading.Event()
     presence_monitor = presence_monitor or DashboardPresenceMonitor()
     holder: dict[str, object] = {}
+    log_mirror = WebXRLogMirror(lambda: holder["supervisor"].host.log_buffer)
 
     def log(line: str) -> None:
         supervisor = holder.get("supervisor")
@@ -182,10 +184,33 @@ def build_application(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
+    def cleanup_orphan_camera_bridges() -> None:
+        # A killed parent can leave a child bridge holding Media Foundation.
+        command = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { ($_.Name -like 'python*.exe' -or $_.Name -eq 'py.exe') "
+            "-and $_.CommandLine -match 'camera_bridge_windows.py' } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+            "-ErrorAction SilentlyContinue }"
+        )
+
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
     def stop_cameras() -> object:
         platform = holder.get("platform")
         cameras = getattr(platform, "detected_cameras", [])
-        return camera_runtime.stop(cameras=cameras, config_path=CONFIG_PATH, log=log)
+        return camera_runtime.stop(
+            cameras=cameras,
+            config_path=CONFIG_PATH,
+            log=log,
+            orphan_cleanup=cleanup_orphan_camera_bridges,
+        )
 
     bridge_dependencies = BridgeLaunchDependencies(
         bridge_script=ROOT_DIR / "launcher" / "camera_bridge_windows.py",
@@ -206,6 +231,8 @@ def build_application(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         max_attempts=2,
         retry_delay_seconds=0.75,
+        # Only release the preview here. Orphan discovery uses CIM and can
+        # block on restricted Windows accounts, so it belongs to shutdown.
         before_start=coordinator.stop_preview,
     )
 
@@ -221,7 +248,11 @@ def build_application(
         camera_runtime=camera_runtime,
         bridge_dependencies=bridge_dependencies,
         backend_owner_factory=WindowsBackendProcess,
-        backend_owner_kwargs={},
+        backend_owner_kwargs={
+            "start_log_mirror": log_mirror.start,
+            "stop_log_mirror": log_mirror.stop,
+            "public_host": _local_lan_ip(),
+        },
         camera_buses=lambda usb, roles: camera_runtime.enabled_camera_buses(
             usb,
             roles_prompted=bool(roles),
@@ -558,6 +589,7 @@ def run_smoke_test() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--restart-successor", action="store_true")
     args = parser.parse_args(argv)
     if args.smoke_test:
         return run_smoke_test()
@@ -581,12 +613,13 @@ def main(argv: list[str] | None = None) -> int:
         if restart_event.is_set():
             raise RuntimeError("restart event was set before application startup")
         app.start()
-        threading.Thread(
-            target=webbrowser.open,
-            args=("https://127.0.0.1:8770/",),
-            kwargs={"new": 2},
-            daemon=True,
-        ).start()
+        if not args.restart_successor:
+            threading.Thread(
+                target=webbrowser.open,
+                args=("https://127.0.0.1:8770/",),
+                kwargs={"new": 2},
+                daemon=True,
+            ).start()
         app.supervisor.host.log_buffer.append(
             f"Remote dashboard: https://{_local_lan_ip()}:8770\n"
         )
@@ -611,7 +644,11 @@ def main(argv: list[str] | None = None) -> int:
             guard.close()
             try:
                 subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve())],
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "--restart-successor",
+                    ],
                     cwd=str(ROOT_DIR),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )

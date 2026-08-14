@@ -22,6 +22,9 @@ AFRAME.registerComponent('video-panel', {
     this.videoStreams = [];
     this.streamDimensions = {};  // Store video dimensions as they load
     this.streamsReady = 0;
+    this.refreshing = false;
+    this.refresh = this.refresh.bind(this);
+    this.checkCameraHealth = this.checkCameraHealth.bind(this);
     
     // Wait for scene to be fully loaded
     if (this.el.sceneEl.hasLoaded) {
@@ -29,6 +32,7 @@ AFRAME.registerComponent('video-panel', {
     } else {
       this.el.sceneEl.addEventListener('loaded', () => this.createUnifiedPanel());
     }
+    this.healthTimer = window.setInterval(this.checkCameraHealth, 2000);
   },
 
   createUnifiedPanel: async function() {
@@ -153,6 +157,8 @@ AFRAME.registerComponent('video-panel', {
       planeEl: null,
       textEl: null,
       ready: false,
+      lastVideoTime: -1,
+      stalledChecks: 0,
       width: 640,
       height: 480
     };
@@ -422,6 +428,7 @@ AFRAME.registerComponent('video-panel', {
    * Remove all panels
    */
   clearPanels: function() {
+    WebRTCManager.disconnectAll();
     // Clean up video elements
     this.videoStreams.forEach(stream => {
       if (stream.videoEl && stream.videoEl.parentNode) {
@@ -441,7 +448,42 @@ AFRAME.registerComponent('video-panel', {
    * Refresh panels (re-fetch cameras and recreate)
    */
   refresh: async function() {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    try {
+      this.clearPanels();
+      await this.createUnifiedPanel();
+    } finally {
+      this.refreshing = false;
+    }
+  },
+
+  checkCameraHealth: async function() {
+    if (this.refreshing) return;
+    const cameras = await WebRTCManager.getCameras();
+    // During a server restart the endpoint is temporarily unavailable. Keep
+    // the existing panels in place instead of making them disappear.
+    if (!cameras.length) return;
+    const expected = this.sortCameras(cameras.slice()).join('|');
+    const current = this.videoStreams.map(stream => stream.cameraName).join('|');
+    const stale = Object.values(WebRTCManager.connections).some(pc =>
+      ['failed', 'disconnected', 'closed'].includes(pc.iceConnectionState)
+    );
+    const stalled = this.videoStreams.some(stream => {
+      const videoTime = Number(stream.videoEl?.currentTime || 0);
+      if (videoTime > stream.lastVideoTime + 0.01) {
+        stream.lastVideoTime = videoTime;
+        stream.stalledChecks = 0;
+        return false;
+      }
+      stream.stalledChecks += 1;
+      return stream.ready && stream.stalledChecks >= 2;
+    });
+    if (expected !== current || stale || stalled) await this.refresh();
+  },
+
+  remove: function() {
+    if (this.healthTimer) window.clearInterval(this.healthTimer);
     this.clearPanels();
-    await this.createUnifiedPanel();
   }
 });

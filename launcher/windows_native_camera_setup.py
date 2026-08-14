@@ -48,7 +48,7 @@ class WindowsNativeCameraSetup:
             )
             return WindowsNativeCameraSetupResult(True)
 
-        log(">> Windows Native Camera Service Active: cameras remain on Windows.\n")
+        log("✅ Windows Native Camera Service Active: cameras remain on Windows.\n")
         if camera_buses:
             log(">> Preparing selected cameras for Windows-native capture...\n")
             release_cameras(camera_buses)

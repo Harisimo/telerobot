@@ -136,11 +136,10 @@ class WindowsCameraBridgePipeline:
                 except OSError:
                     pass
 
-                suffix = "" if attempt == 0 else f" (retry {attempt})"
-                log(
-                    f"Starting bridge for '{role}' -> Windows camera index "
-                    f"{camera_index} on port {port}{suffix}...\n"
-                )
+                if attempt == 0:
+                    log(f"  Connecting camera '{role}'...\n")
+                else:
+                    log(f"  Retrying camera '{role}'...\n")
                 command = self._command(
                     executable=executable,
                     bridge_script=bridge_script,
@@ -199,7 +198,7 @@ class WindowsCameraBridgePipeline:
                 self._unlink(token_path)
                 if started:
                     break
-                self._stop_process(process)
+                self._stop_process(process, fast=self._cancelled(stop_event))
                 if saw_health and attempt + 1 < max_attempts:
                     retry_reason = "no frames" if not saw_frames else "no active recent frames"
                     log(
@@ -260,7 +259,7 @@ class WindowsCameraBridgePipeline:
             pass
 
     @staticmethod
-    def _stop_process(process: object | None) -> None:
+    def _stop_process(process: object | None, *, fast: bool = False) -> None:
         if process is None:
             return
         try:
@@ -268,7 +267,7 @@ class WindowsCameraBridgePipeline:
         except Exception:
             pass
         try:
-            process.wait(timeout=2)
+            process.wait(timeout=0.25 if fast else 2)
         except Exception:
             try:
                 process.kill()

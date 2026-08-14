@@ -1587,10 +1587,30 @@ def main():
                     now_reset = time.perf_counter()
 
                     if recording and not reset_action_active:
-                        log_message(
-                            logger,
-                            "Reset blocked while an episode is recording. Save or discard the episode first.",
-                        )
+                        try:
+                            _close_episode_before_reset(
+                                dataset,
+                                logger,
+                                discard=False,
+                                reset_callback=_reset_after_recording,
+                            )
+                        except Exception as e:
+                            log_message(
+                                logger,
+                                f"Episode save failed; reset was not started: {type(e).__name__}: {e}",
+                            )
+                        else:
+                            cadence_summary = format_recording_camera_cadence(
+                                recording_camera_cadence
+                            )
+                            if cadence_summary:
+                                log_message(logger, cadence_summary)
+                            recording_camera_cadence.clear()
+                            recording = False
+                            _publish_dataset_state()
+                            last_reset_time = now_reset
+                        reset_action_active = True
+                        continue
 
                     # Safety guard:
                     # Accept reset only on the rising edge of a reset action,

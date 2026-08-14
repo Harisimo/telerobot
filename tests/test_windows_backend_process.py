@@ -109,6 +109,7 @@ class WindowsBackendProcessTests(unittest.TestCase):
                 ),
                 stop_keepalive=lambda: order.append("keepalive"),
                 start_log_mirror=lambda secret: order.append(("mirror", secret)),
+                public_host="192.168.1.25",
             )
             lifecycle.begin()
             handle = runtime.start(
@@ -130,6 +131,7 @@ class WindowsBackendProcessTests(unittest.TestCase):
             self.assertIn("export TELEROBOT_DEBUG=1", command)
             self.assertIn("export TELEROBOT_MOCK_CAMERAS=1", command)
             self.assertIn("export TELEROBOT_INFERENCE_ONLY=1", command)
+            self.assertIn("export TELEROBOT_LAN_IP='192.168.1.25'", command)
             self.assertIn("export TELEROBOT_PORT=/dev/ttyACM0", command)
             self.assertIn(
                 f"TELEROBOT_ACTION_SECRET_FILE='/mnt/c/runtime/{secret_path.name}'",
@@ -315,7 +317,7 @@ class WindowsBackendProcessTests(unittest.TestCase):
                 "generation": request.generation,
                 "errors": (),
                 "had_process": True,
-                "exit_code": 9,
+                "exit_code": 0,
             },
         )
 

@@ -218,15 +218,16 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertNotIn('list.replaceChildren();\n    for (const camera of assignment.candidates || [])', script)
         self.assertIn("document.activeElement !== select", script)
 
-    def test_camera_assignment_continue_waits_for_supervisor_transition(self):
+    def test_camera_assignment_continue_closes_after_command_acceptance(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn("cameraAssignmentSubmitting", script)
         self.assertIn("if (fromDialog) state.cameraAssignmentSubmitting = true", script)
         self.assertIn("Waiting for the server launch to continue", script)
-        # Closing remains in the snapshot-driven dialog renderer, after the
-        # supervisor reports that it is no longer awaiting role assignment.
+        # The accepted command closes the modal immediately so native camera
+        # startup retries do not trap the user behind an obsolete prompt.
         self.assertIn("state.cameraAssignmentDialogActive && !waiting", script)
-        self.assertNotIn("state.cameraAssignmentDialogActive = false;\n        const dialog = byId(\"camera-assignment-dialog\")", script)
+        self.assertIn("state.cameraAssignmentClosedLaunchId = launchId", script)
+        self.assertIn('const dialog = byId("camera-assignment-dialog")', script)
 
     def test_camera_assignment_ignores_late_scanning_snapshots_after_resume(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
@@ -234,6 +235,11 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("cameraAssignmentClosedLaunchId", script)
         self.assertIn("snapshot.revision < state.revision) return", script)
         self.assertIn("launchId !== state.cameraAssignmentClosedLaunchId", script)
+
+    def test_dashboard_refreshes_the_existing_tab_after_program_restart(self):
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("if (isNewInstance)", script)
+        self.assertIn("window.location.reload()", script)
 
     def test_dashboard_exposes_browser_calibration_maintenance(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")

@@ -1,3 +1,4 @@
+import os
 import socket
 import sys
 import threading
@@ -16,6 +17,10 @@ WebXRServer = webxr_server.WebXRServer
 
 
 class WebXRStartupHandshakeTests(unittest.TestCase):
+    def test_configured_windows_lan_ip_wins_over_wsl_route_probe(self):
+        with patch.dict(os.environ, {"TELEROBOT_LAN_IP": "192.168.8.112"}):
+            self.assertEqual(webxr_server.get_local_ip(), "192.168.8.112")
+
     def test_reports_socket_bind_failure_to_setup_caller(self):
         """A busy port is returned synchronously instead of escaping a thread."""
         held_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -53,6 +53,14 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         self.assertIn("target=webbrowser.open", source)
         self.assertIn('args=("https://127.0.0.1:8770/",)', source)
 
+    def test_restart_successor_reuses_the_existing_browser_tab(self):
+        source = (
+            PROJECT_ROOT / "launcher" / "headless_windows_main.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('parser.add_argument("--restart-successor"', source)
+        self.assertIn("if not args.restart_successor:", source)
+        self.assertIn('"--restart-successor",', source)
+
     def test_entrypoint_imports_without_tk_or_desktop_launcher(self):
         script = textwrap.dedent(
             f"""

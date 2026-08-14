@@ -1365,6 +1365,7 @@ class TelerobotLauncher(ctk.CTk):
             process_factory=subprocess.Popen,
             command_runner=self._run_shutdown_command,
             thread_factory=threading.Thread,
+            public_host=self._local_lan_ip(),
         )
         self._windows_backend_process = runtime
         return runtime

@@ -18,13 +18,12 @@
     <script src="js/webrtc-manager.js"></script>
     <script src="js/components/laser-visibility.js"></script>
     <script src="js/components/look-at-headset.js"></script>
-    <script src="js/components/video-panel.js?v=3"></script>
+    <script src="js/components/video-panel.js?v=4"></script>
     <script src="js/components/controller-axes.js"></script>
     <script src="js/components/vr-button.js?v=2"></script>
-    <script src="js/components/websocket-panel.js?v=7"></script>
+    <script src="js/components/websocket-panel.js?v=8"></script>
     <script src="js/components/dataset-panel.js?v=5"></script>
-    <script src="js/components/terminal-panel.js?v=3"></script>
-    <script src="js/components/panel-visibility.js?v=2"></script>
+    <script src="js/components/terminal-panel.js?v=4"></script>
     <script src="js/components/passthrough-manager.js"></script>
   </head>
   <body>
@@ -47,11 +46,8 @@
       <!-- Dataset recording panel -->
       <a-entity id="dataset-panel" dataset-panel></a-entity>
 
-      <!-- Read-only mirror of the desktop Control Center terminal -->
+      <!-- Read-only mirror of the filtered TeLeRobot System Log -->
       <a-entity id="terminal-panel" terminal-panel></a-entity>
-
-      <!-- Always-visible controls for hiding and restoring windows -->
-      <a-entity id="panel-visibility" panel-visibility></a-entity>
 
       <!-- Left hand controller with laser ray -->
       <a-entity 

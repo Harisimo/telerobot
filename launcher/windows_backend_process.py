@@ -7,6 +7,7 @@ lifecycle identity, stdout events, and ordered shutdown cleanup.
 
 from __future__ import annotations
 
+import ipaddress
 import secrets
 import subprocess
 import threading
@@ -67,6 +68,7 @@ class WindowsBackendProcess:
         session_id_factory: Callable[[], str] | None = None,
         secret_factory: Callable[[], str] | None = None,
         path_to_wsl: Callable[[object], str] = to_wsl_path,
+        public_host: str | None = None,
     ):
         callbacks = (emit_event, process_factory, thread_factory, path_to_wsl)
         if not all(callable(callback) for callback in callbacks):
@@ -79,6 +81,14 @@ class WindowsBackendProcess:
             raise TypeError("lifecycle must be a BackendLifecycle")
         if not isinstance(wsl_venv_path, str) or not wsl_venv_path:
             raise ValueError("wsl_venv_path must be a non-empty string")
+        if public_host is not None:
+            try:
+                parsed_host = ipaddress.ip_address(public_host)
+            except ValueError as exc:
+                raise ValueError("public_host must be an IP address") from exc
+            if parsed_host.is_unspecified:
+                raise ValueError("public_host must not be an unspecified address")
+            public_host = str(parsed_host)
 
         self.root_dir = Path(root_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
@@ -98,6 +108,7 @@ class WindowsBackendProcess:
         self._session_id_factory = session_id_factory or (lambda: uuid.uuid4().hex)
         self._secret_factory = secret_factory or (lambda: secrets.token_urlsafe(32))
         self._path_to_wsl = path_to_wsl
+        self._public_host = public_host
         self._secret_lock = threading.RLock()
         self._action_secret: str | None = None
         self._action_secret_path: Path | None = None
@@ -311,11 +322,17 @@ class WindowsBackendProcess:
         debug_flag = "1" if settings.debug_logs else "0"
         mock_camera_flag = "1" if settings.no_cameras_mode else "0"
         inference_only_flag = "1" if inference_only else "0"
+        public_host_export = (
+            f"export TELEROBOT_LAN_IP='{self._public_host}' && "
+            if self._public_host is not None
+            else ""
+        )
         return (
             f"wsl -- bash -c \"cd '{wsl_path}' && export PYTHONUNBUFFERED=1 && "
             f"export TELEROBOT_DEBUG={debug_flag} && "
             f"export TELEROBOT_MOCK_CAMERAS={mock_camera_flag} && "
             f"export TELEROBOT_INFERENCE_ONLY={inference_only_flag} && "
+            f"{public_host_export}"
             f"source {self.wsl_venv_path}/bin/activate && "
             "PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && "
             "export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && "
@@ -371,8 +388,11 @@ class WindowsBackendProcess:
         if result is not None and getattr(result, "returncode", 0) != 0:
             errors.append(f"WSL shutdown: exit {result.returncode}")
 
-        exit_code = None
-        if process is not None:
+        # A requested shutdown deliberately kills the backend process, so its
+        # OS return code is commonly non-zero even when every cleanup stage
+        # succeeded.  Report that intentional, clean stop as exit code 0.
+        exit_code = 0 if process is not None and not errors else None
+        if process is not None and errors:
             try:
                 exit_code = process.poll()
             except Exception:

@@ -33,6 +33,21 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("telerobotRecordingCues?.recordingStarted()", panel)
         self.assertIn("telerobotRecordingCues?.recordingStopped()", panel)
 
+    def test_camera_reconnect_and_window_controls_share_settings_panel(self):
+        index = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        video = (WEB_UI / "js" / "components" / "video-panel.js").read_text(
+            encoding="utf-8"
+        )
+        settings = (
+            WEB_UI / "js" / "components" / "websocket-panel.js"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("panel-visibility.js", index)
+        self.assertNotIn('id="panel-visibility"', index)
+        self.assertIn("checkCameraHealth", video)
+        self.assertIn("WebRTCManager.disconnectAll()", video)
+        self.assertIn("Refresh Cameras", settings)
+        self.assertIn("createWindowControls", settings)
+
 
 if __name__ == "__main__":
     unittest.main()

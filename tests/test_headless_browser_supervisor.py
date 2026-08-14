@@ -110,6 +110,27 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_normal_logs_hide_technical_lines_but_debug_logs_keep_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            hidden = [
+                "Remote dashboard queued: server.start",
+                "  Camera ready for 'workspace' on port 8766.",
+                "  Connecting camera 'workspace'...",
+            ]
+            for line in hidden:
+                supervisor.host.log_buffer.append(line)
+            self.assertEqual(
+                supervisor.host.log_buffer.read(after=0, limit=20)["entries"], []
+            )
+            supervisor.update_settings(debug_logs=True)
+            line = hidden[0]
+            supervisor.host.log_buffer.append(line)
+            self.assertEqual(
+                supervisor.host.log_buffer.read(after=0, limit=20)["entries"][0]["line"],
+                line,
+            )
+
     def test_direct_camera_free_start_uses_host_backend_and_immutable_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             supervisor, launches = self._supervisor(directory)

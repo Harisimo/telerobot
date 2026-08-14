@@ -87,11 +87,14 @@
     const serverTimeMs = Date.parse(snapshot.server_time);
     if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
     const isNewInstance = state.instanceId && state.instanceId !== snapshot.supervisor_instance_id;
+    if (isNewInstance) {
+      window.location.reload();
+      return;
+    }
     // Polls and command completion requests can finish out of order. A stale
     // scanning snapshot must never reopen a dialog already closed by a newer
     // terminal assignment snapshot.
     if (state.instanceId === snapshot.supervisor_instance_id && snapshot.revision < state.revision) return;
-    if (isNewInstance) { state.cursor = 0; state.aiCursor = 0; state.logs = []; state.aiLogs = []; state.logTelemetry = ""; state.aiLogTelemetry = ""; replaceLogText(byId("log-output"), ""); replaceLogText(byId("ai-log-output"), ""); }
     state.instanceId = snapshot.supervisor_instance_id; state.revision = snapshot.revision;
     byId("instance-id").textContent = text(snapshot.supervisor_instance_id); byId("revision").textContent = text(snapshot.revision); byId("generated-at").textContent = formatTime(snapshot.generated_at);
     operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
@@ -697,6 +700,13 @@
       const launchId = state.cameraAssignment.launch_id;
       await postCommand("/api/v1/cameras/roles", launchId ? { assignments, launch_id: launchId } : { assignments }, (snapshot) => ["idle", "failed", "succeeded", "cancelled", "starting", "running"].includes(snapshot.server?.status));
       accepted = true;
+      if (fromDialog) {
+        state.cameraAssignmentDialogActive = false;
+        state.cameraAssignmentClosedLaunchId = launchId;
+        state.cameraAssignmentOpenLaunchId = null;
+        const dialog = byId("camera-assignment-dialog");
+        if (dialog.open) dialog.close();
+      }
       state.cameraRolesDirty = false;
       setCameraRoleStatus(fromDialog ? "Camera roles saved. Waiting for the server launch to continue..." : "Camera roles saved for the next launch.");
       window.clearTimeout(state.timer);

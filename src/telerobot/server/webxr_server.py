@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+import ipaddress
 import logging
 import os
 import re
@@ -25,6 +26,14 @@ from telerobot.logger import log_message
 WEBXR_STARTUP_TIMEOUT_SECONDS = 10.0
 
 def get_local_ip():
+    configured = os.environ.get("TELEROBOT_LAN_IP", "").strip()
+    if configured:
+        try:
+            address = ipaddress.ip_address(configured)
+            if address.version == 4 and not address.is_unspecified:
+                return str(address)
+        except ValueError:
+            pass
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))

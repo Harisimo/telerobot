@@ -28,6 +28,8 @@ try:
     from .supervisor_runtime import BackendLifecycle, ShutdownRequest
     from .windows_backend_process import WindowsBackendProcess
     from .windows_supervisor_backend import WindowsSupervisorBackend
+    from .supervisor_api import FilteredLogBuffer
+    from .log_filters import should_hide_log_line
     from .launcher_options import (
         CAMERA_FPS_PRESETS,
         CAMERA_RESOLUTION_PRESETS,
@@ -53,6 +55,8 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
     from supervisor_runtime import BackendLifecycle, ShutdownRequest
     from windows_backend_process import WindowsBackendProcess
     from windows_supervisor_backend import WindowsSupervisorBackend
+    from supervisor_api import FilteredLogBuffer
+    from log_filters import should_hide_log_line
     from launcher_options import (
         CAMERA_FPS_PRESETS,
         CAMERA_RESOLUTION_PRESETS,
@@ -158,6 +162,14 @@ class HeadlessBrowserSupervisor:
         if backend_process is not None and backend_process.lifecycle is not self.backend.lifecycle:
             raise ValueError("backend_process must share the supervisor lifecycle")
 
+        def filter_control_log(line: str) -> str | None:
+            clean = str(line).strip("\r\n")
+            if not clean or should_hide_log_line(
+                clean, debug_enabled=self._settings.debug_logs
+            ):
+                return None
+            return clean
+
         self.host = SupervisorHost(
             execute_command=self._execute_command,
             build_observation=self._build_observation,
@@ -166,6 +178,9 @@ class HeadlessBrowserSupervisor:
             on_start_accepted=self.backend.accept_start_request,
             on_stop_requested=self.backend.request_stop_cancellation,
             lifecycle=self.backend.lifecycle,
+            log_buffer=FilteredLogBuffer(
+                capacity=2000, filter_line=filter_control_log
+            ),
         )
         if self._camera is not None:
             # The coordinator owns scan state only.  It consumes its pending

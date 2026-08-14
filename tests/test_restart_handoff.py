@@ -51,7 +51,7 @@ class RestartHandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             handoff_id = create_restart_handoff(root, TOKEN)
-            argv = ["python", "launcher.py", f"--dashboard-handoff={handoff_id}"]
+            argv = ["python", "headless_windows_main.py", f"--dashboard-handoff={handoff_id}"]
 
             self.assertNotIn(TOKEN, argv)
             self.assertEqual(consume_restart_handoff(root, handoff_id), TOKEN)

@@ -110,12 +110,7 @@ Run_UI.bat
 ```
 
 `Run_UI.bat` starts the Tk-free Windows supervisor in the background and opens
-the browser interface automatically. The desktop interface is an explicit
-fallback and can be opened with:
-
-```text
-Run_Desktop_UI.bat
-```
+the browser interface automatically.
 
 The former experimental launcher remains as a compatibility alias:
 
@@ -126,7 +121,7 @@ Run_Headless_UI_Experimental.bat
 Both batch files now use the same Tk-free supervisor. For validation, confirm in
 order: camera role scan, server Start, both camera streams, teleoperation at
 30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
-workflow fails, use `Run_Desktop_UI.bat` and retain the terminal log.
+workflow fails, enable Debug Logs and retain the System Log output.
 The complete physical acceptance procedure is in
 [`docs/FINAL_HARDWARE_VALIDATION.md`](docs/FINAL_HARDWARE_VALIDATION.md).
 
@@ -159,8 +154,9 @@ launcher/
 Important launcher files:
 
 ```text
-launcher/launcher.py              Main GUI and launch orchestration
-launcher/camera_prompt.py         Camera role assignment popup
+launcher/headless_windows_main.py Tk-free Windows supervisor entrypoint
+launcher/headless_browser_supervisor.py Browser command and state owner
+launcher/headless_windows_platform.py Physical Windows launch composition
 launcher/camera_candidates.py     Windows usbipd camera candidate parsing
 launcher/config_writer.py         config.yaml generation
 launcher/log_filters.py           Launcher terminal log filtering

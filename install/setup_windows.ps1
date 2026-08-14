@@ -400,7 +400,7 @@ cmd /c "$PythonCmd -m pip install --upgrade pip"
 if (Test-Path $WinReq) {
     cmd /c "$PythonCmd -m pip install -r `"$WinReq`""
 } else {
-    cmd /c "$PythonCmd -m pip install customtkinter pyyaml"
+    cmd /c "$PythonCmd -m pip install pyyaml"
 }
 
 if ($LASTEXITCODE -ne 0) {
@@ -567,48 +567,17 @@ exit /b 1
 
 Write-Ok "Updated Run_UI.bat"
 
-$desktopBatPath = Join-Path $ProjectRootWin "Run_Desktop_UI.bat"
-@'
-@echo off
-cd /d "%~dp0"
-
-where pyw >nul 2>nul
-if %errorlevel%==0 (
-    start "" pyw -3 "%~dp0launcher\launcher.py"
-    exit /b
-)
-
-where pythonw >nul 2>nul
-if %errorlevel%==0 (
-    start "" pythonw "%~dp0launcher\launcher.py"
-    exit /b
-)
-
-where py >nul 2>nul
-if %errorlevel%==0 (
-    start "" py -3 "%~dp0launcher\launcher.py"
-    exit /b
-)
-
-where python >nul 2>nul
-if %errorlevel%==0 (
-    start "" python "%~dp0launcher\launcher.py"
-    exit /b
-)
-
-echo Python launcher not found.
-echo Install Python 3.11+ and make sure it is available from PATH.
-pause
-exit /b 1
-'@ | Set-Content -Encoding ASCII $desktopBatPath
-Write-Ok "Updated Run_Desktop_UI.bat fallback"
-
 # The checked-in launchers verify an actual interpreter, not just the optional
 # py/pyw shim. Preserve those robust files instead of replacing them when setup
 # is rerun on a machine whose Python registration has changed.
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_UI.bat") -Destination $batPath -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_Desktop_UI.bat") -Destination $desktopBatPath -Force
 Write-Ok "Applied runtime-verifying launcher templates"
+
+$obsoleteDesktopBat = Join-Path $ProjectRootWin "Run_Desktop_UI.bat"
+if (Test-Path -LiteralPath $obsoleteDesktopBat) {
+    Remove-Item -LiteralPath $obsoleteDesktopBat -Force
+    Write-Ok "Removed obsolete desktop launcher"
+}
 
 Write-Step "Verifying runtime imports"
 

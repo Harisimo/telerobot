@@ -287,12 +287,13 @@ if (Get-Command py -ErrorAction SilentlyContinue) {
 }
 
 if ($PythonCmd) {
+    # Also remove the legacy desktop-UI dependency from older installations.
     cmd /c "$PythonCmd -m pip uninstall customtkinter pyyaml -y"
 
     if ($LASTEXITCODE -ne 0) {
         Write-Warn "Windows Python package uninstall returned a non-zero exit code. Packages may already be absent."
     } else {
-        Write-Ok "Uninstalled Windows Python packages: customtkinter, pyyaml"
+        Write-Ok "Uninstalled Windows Python packages: legacy customtkinter, pyyaml"
     }
 } else {
     Write-Skip "Windows Python not found"

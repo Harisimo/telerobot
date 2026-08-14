@@ -1,4 +1,3 @@
-customtkinter
 pyyaml
 opencv-python
 winrt-runtime

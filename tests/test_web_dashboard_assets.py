@@ -110,15 +110,12 @@ class WebDashboardAssetTests(unittest.TestCase):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
-        for element_id in (
-            "dashboard-qr", "webxr-qr", "dashboard-readiness",
-            "backend-readiness", "webxr-readiness", "camera-readiness",
-            "robot-readiness",
-        ):
+        for element_id in ("dashboard-qr", "webxr-qr"):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("/api/v1/qr/dashboard.svg", script)
         self.assertIn("/api/v1/qr/webxr.svg", script)
-        self.assertIn("renderConnectionReadiness", script)
+        self.assertNotIn("Dashboard: Connected", index)
+        self.assertNotIn("renderConnectionReadiness", script)
         self.assertIn("same non-guest Wi-Fi", index)
         self.assertIn(".qr-grid", styles)
 
@@ -129,21 +126,16 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("run Setup_TeLeRobot.bat for missing Windows packages", index)
         self.assertIn("See Last maintenance in the status list", script)
 
-    def test_dashboard_distinguishes_control_target_from_distinct_camera_fps(self):
+    def test_dashboard_keeps_runtime_quality_in_logs_instead_of_duplicate_panels(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
-        for element_id in (
-            "session-quality-title", "quality-control-rate", "quality-workspace-fps",
-            "quality-wrist-fps", "quality-recording-state", "quality-saved-episodes",
-            "quality-last-cadence",
-        ):
-            self.assertIn(f'id="{element_id}"', index)
-        self.assertIn("30 Hz fixed target", index)
-        self.assertIn("visually distinct frames, not repeated deliveries", index)
-        self.assertIn("renderRuntimeTelemetry", script)
-        self.assertIn("runtime_telemetry", script)
-        self.assertIn(".quality-grid", styles)
+        self.assertNotIn("Live Session Quality", index)
+        self.assertNotIn("Dashboard: Connected", index)
+        self.assertNotIn("renderRuntimeTelemetry", script)
+        self.assertNotIn(".quality-grid", styles)
+        self.assertIn('id="live-telemetry"', index)
+        self.assertIn('setConnectionStatus("", "connected")', script)
 
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
@@ -183,7 +175,8 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("progressText(training.progress)", script)
         self.assertNotIn("[object Object]", script)
         self.assertIn('status("supervisor", "unavailable")', script)
-        self.assertIn("Connected — controls are ready", script)
+        self.assertIn('setConnectionStatus("", "connected")', script)
+        self.assertIn("TeLeRobot is temporarily unavailable. Reconnecting…", script)
         for lifecycle_field in (
             "server.started_at",
             "server.stopped_at",

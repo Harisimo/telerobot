@@ -21,6 +21,7 @@
     const node = byId("connection-status");
     node.textContent = message;
     node.dataset.state = status;
+    node.hidden = !message;
   }
   function responseError(result, statusCode) {
     const reason = result?.error?.code || result?.reason_code;
@@ -110,70 +111,6 @@
   const status = (name, value) => { const node = byId(`${name}-status`); const valueText = text(value || "unknown"); node.textContent = valueText; node.dataset.status = valueText.toLowerCase(); };
   const formatTime = (value) => { if (!value) return "—"; const date = new Date(value); return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString(); };
   const operation = (name, values) => { status(name, values.status); detail(byId(`${name}-details`), values.rows); };
-  function setReadiness(id, label, value, readiness = "idle") {
-    const node = byId(id);
-    node.textContent = `${label}: ${value}`;
-    node.dataset.state = readiness;
-  }
-  function renderConnectionReadiness(snapshot, desired) {
-    const server = snapshot.server || {};
-    const startup = snapshot.startup || {};
-    const robot = snapshot.robot || {};
-    const cameras = snapshot.cameras || [];
-    const toggles = desired.launcher_toggles || {};
-    const live = server.status === "running" || server.ready;
-    const working = ["starting", "stopping"].includes(server.status);
-    const failed = server.status === "failed";
-    setReadiness("dashboard-readiness", "Dashboard", "Connected", "ready");
-    const backendText = server.ready ? "Ready" : (working ? (startup.message || `${server.status}…`) : (failed ? "Needs attention" : "Stopped"));
-    setReadiness("backend-readiness", "Robot server", backendText, server.ready ? "ready" : (working ? "working" : (failed ? "attention" : "idle")));
-    setReadiness("webxr-readiness", "WebXR", server.ready ? "Ready" : (working ? "Starting…" : "Starts with server"), server.ready ? "ready" : (working ? "working" : "idle"));
-    const cameraText = toggles.no_cameras_mode ? "Disabled" : (cameras.length ? `${cameras.length} connected` : (live || working ? "Connecting…" : "Stopped"));
-    setReadiness("camera-readiness", "Cameras", cameraText, cameras.length ? "ready" : (live || working ? "working" : "idle"));
-    const robotReady = Boolean(server.ready && !toggles.dummy_mode);
-    const robotText = toggles.dummy_mode ? "Test mode" : (robotReady ? "Connected" : (working ? "Connecting…" : (robot.status === "failed" ? "Needs attention" : "Stopped")));
-    setReadiness("robot-readiness", "Robot", robotText, robotReady ? "ready" : (working ? "working" : (robot.status === "failed" ? "attention" : "idle")));
-  }
-  function renderRuntimeTelemetry(telemetry, recording, cameras, server) {
-    const target = Number(telemetry.control_target_hz) || 30;
-    const active = Boolean(telemetry.session_active || server.ready || server.status === "running");
-    const session = byId("quality-session-state");
-    session.textContent = active ? "Live session" : "Server stopped";
-    session.dataset.state = active ? "ready" : "idle";
-    byId("quality-control-rate").textContent = `${target} Hz fixed target`;
-
-    const rates = { ...(telemetry.camera_distinct_fps || {}) };
-    for (const camera of cameras || []) {
-      const role = String(camera.role || camera.name || "").toLowerCase().replaceAll(" ", "_");
-      const fps = Number(camera.capture_fps);
-      if (role && Number.isFinite(fps) && rates[role] === undefined) rates[role] = fps;
-    }
-    const showRate = (id, role) => {
-      const node = byId(id);
-      const fps = Number(rates[role]);
-      node.textContent = Number.isFinite(fps) ? `${fps.toFixed(1)} distinct FPS` : "Waiting for motion…";
-      node.dataset.state = Number.isFinite(fps) ? (fps >= 29 ? "ready" : "working") : "idle";
-    };
-    showRate("quality-workspace-fps", "workspace");
-    showRate("quality-wrist-fps", "right_wrist");
-
-    const recordingState = telemetry.recording_status || recording.status || "disabled";
-    const recordingLabels = { disabled: "Disabled", configured: "Ready", recording: "Recording now", finalized: "Episode saved", failed: "Recording failed" };
-    const recordingNode = byId("quality-recording-state");
-    recordingNode.textContent = recordingLabels[recordingState] || String(recordingState);
-    recordingNode.dataset.state = recordingState === "recording" || recordingState === "failed" ? "attention" : (recordingState === "finalized" ? "ready" : "idle");
-    byId("quality-saved-episodes").textContent = String(Number(telemetry.saved_episodes) || 0);
-
-    const savedRates = telemetry.last_saved_camera_fps || {};
-    const savedParts = [];
-    if (Number.isFinite(Number(savedRates.right_wrist))) savedParts.push(`Wrist ${Number(savedRates.right_wrist).toFixed(1)} FPS`);
-    if (Number.isFinite(Number(savedRates.workspace))) savedParts.push(`Workspace ${Number(savedRates.workspace).toFixed(1)} FPS`);
-    const last = byId("quality-last-cadence");
-    last.textContent = savedParts.length ? savedParts.join(" · ") : "No episode cadence yet";
-    const numericRates = Object.values(savedRates).map(Number).filter(Number.isFinite);
-    const minimum = numericRates.length ? Math.min(...numericRates) : null;
-    last.dataset.state = minimum === null ? "idle" : (minimum >= 29 ? "ready" : (minimum >= 24 ? "working" : "attention"));
-  }
   function renderSnapshot(snapshot) {
     const serverTimeMs = Date.parse(snapshot.server_time);
     if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
@@ -193,7 +130,6 @@
     const desired = snapshot.settings?.desired || {};
     applyCapabilities(desired.capabilities);
     state.cameraAssignment = desired.camera_assignment || {};
-    renderConnectionReadiness(snapshot, desired);
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
     const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server); renderStartupProgress(snapshot.startup || {}, server);
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
@@ -208,7 +144,6 @@
     renderCameraRoles(desired.camera_assignment || {}, server.status);
     renderTeleop(desired, desired.teleop_options || {});
     state.recordingTarget = desired.recording_target || {};
-    renderRuntimeTelemetry(desired.runtime_telemetry || {}, recording, snapshot.cameras || [], server);
     renderRecordingConfig(desired.recording_config || {}, server.status);
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderTraining(desired.training_config || {}, training, validation);
@@ -1198,7 +1133,7 @@
       await loadConnectionGuide();
       renderLogs(await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`));
       renderLogs(await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`), "ai");
-      setConnectionStatus("Connected — controls are ready", "connected");
+      setConnectionStatus("", "connected");
       state.retryMs = POLL_MS;
     } catch (error) {
       if (state.shutdownRequested) return;

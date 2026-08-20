@@ -530,48 +530,10 @@ if (-not (Test-Path $runtimeDir)) {
 Write-Step "Updating Run_UI.bat"
 
 $batPath = Join-Path $ProjectRootWin "Run_UI.bat"
-
-@'
-@echo off
-cd /d "%~dp0"
-
-where pyw >nul 2>nul
-if %errorlevel%==0 (
-    start "" pyw -3 "%~dp0launcher\headless_windows_main.py"
-    exit /b
-)
-
-where pythonw >nul 2>nul
-if %errorlevel%==0 (
-    start "" pythonw "%~dp0launcher\headless_windows_main.py"
-    exit /b
-)
-
-where py >nul 2>nul
-if %errorlevel%==0 (
-    start "" py -3 "%~dp0launcher\headless_windows_main.py"
-    exit /b
-)
-
-where python >nul 2>nul
-if %errorlevel%==0 (
-    start "" python "%~dp0launcher\headless_windows_main.py"
-    exit /b
-)
-
-echo Python launcher not found.
-echo Install Python 3.11+ and make sure it is available from PATH.
-pause
-exit /b 1
-'@ | Set-Content -Encoding ASCII $batPath
-
-Write-Ok "Updated Run_UI.bat"
-
-# The checked-in launchers verify an actual interpreter, not just the optional
-# py/pyw shim. Preserve those robust files instead of replacing them when setup
-# is rerun on a machine whose Python registration has changed.
+# Keep one authoritative launcher template. It verifies an actual interpreter,
+# not just the optional py/pyw shim.
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_UI.bat") -Destination $batPath -Force
-Write-Ok "Applied runtime-verifying launcher templates"
+Write-Ok "Updated Run_UI.bat from the runtime-verifying template"
 
 $obsoleteDesktopBat = Join-Path $ProjectRootWin "Run_Desktop_UI.bat"
 if (Test-Path -LiteralPath $obsoleteDesktopBat) {

@@ -28,6 +28,10 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("launcher_templates\\Run_UI.bat", setup)
         self.assertNotIn("launcher_templates\\Run_Desktop_UI.bat", setup)
         template = ROOT / "install" / "launcher_templates" / "Run_UI.bat"
+        self.assertEqual(
+            (ROOT / "Run_UI.bat").read_text(encoding="utf-8"),
+            template.read_text(encoding="utf-8"),
+        )
         self.assertIn(
             'py -3 -c "import sys"', template.read_text(encoding="utf-8")
         )
@@ -37,6 +41,9 @@ class WindowsLauncherBatchTests(unittest.TestCase):
                 encoding="utf-8"
             ),
         )
+        self.assertNotIn("@echo off", setup)
+        self.assertFalse((ROOT / "Run_Desktop_UI.bat").exists())
+        self.assertFalse((ROOT / "Run_Headless_UI_Experimental.bat").exists())
 
 
 if __name__ == "__main__":

@@ -118,6 +118,32 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(observation["cameras"], cameras)
             self.assertIsNot(observation["cameras"][0], cameras[0])
 
+    def test_backend_output_publishes_truthful_session_quality(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            supervisor._settings = supervisor.settings.updated(recording_enabled=True)
+            supervisor._runtime_telemetry.begin_session(recording_enabled=True)
+            for line in (
+                "⏱ Loop 400 | camera: workspace 27.5fps, right_wrist 29.6fps | loop fps: 900.0",
+                "🔴 Recording episode...",
+                "✅ Episode 1 saved (300 total frames)",
+                "Camera cadence: workspace 27.1 distinct FPS, right_wrist 29.4 distinct FPS",
+            ):
+                supervisor._apply_event({"type": "backend_output", "line": line})
+            observation = supervisor._build_observation()
+            telemetry = observation["settings"]["desired"]["runtime_telemetry"]
+            self.assertEqual(telemetry["control_target_hz"], 30)
+            self.assertEqual(telemetry["camera_distinct_fps"]["right_wrist"], 29.6)
+            self.assertEqual(telemetry["last_saved_camera_fps"]["right_wrist"], 29.4)
+            self.assertEqual(observation["recording"]["status"], "finalized")
+            self.assertEqual(observation["recording"]["episode_index"], 1)
+            supervisor.run_once()
+            public = supervisor.host.snapshot()
+            self.assertEqual(
+                public["settings"]["desired"]["runtime_telemetry"], telemetry
+            )
+            self.assertEqual(public["recording"]["status"], "finalized")
+
     def test_direct_camera_free_start_uses_host_backend_and_immutable_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             supervisor, launches = self._supervisor(directory)

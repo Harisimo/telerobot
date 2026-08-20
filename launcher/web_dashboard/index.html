@@ -107,6 +107,21 @@
       </div>
       <p id="server-reset-status" class="status-line" role="status" aria-live="polite"></p>
       <p id="server-action-status" class="status-line server-status" role="status" aria-live="polite"></p>
+      <section class="panel quality-panel" aria-labelledby="session-quality-title">
+        <div class="quality-heading">
+          <div><h2 id="session-quality-title">Live Session Quality</h2><p>Direct measurements from the active robot session.</p></div>
+          <span id="quality-session-state" class="quality-session-state">Server stopped</span>
+        </div>
+        <div class="quality-grid">
+          <div class="quality-metric"><span>Teleop control</span><strong id="quality-control-rate">30 Hz fixed target</strong></div>
+          <div class="quality-metric"><span>Workspace camera</span><strong id="quality-workspace-fps">—</strong></div>
+          <div class="quality-metric"><span>Wrist camera</span><strong id="quality-wrist-fps">—</strong></div>
+          <div class="quality-metric"><span>Recording</span><strong id="quality-recording-state">Disabled</strong></div>
+          <div class="quality-metric"><span>Saved episodes</span><strong id="quality-saved-episodes">0</strong></div>
+          <div class="quality-metric quality-metric-wide"><span>Last saved episode</span><strong id="quality-last-cadence">No episode cadence yet</strong></div>
+        </div>
+        <p class="quality-note">Camera values count visually distinct frames, not repeated deliveries. A still scene can naturally report fewer changing frames. The 30 Hz value is the fixed robot-control target, not the much faster processing-loop speed.</p>
+      </section>
       <section class="log-panel">
         <div class="log-heading"><h2>Activity Log</h2><button id="logs-toggle" class="text-button" type="button">Hide Activity Log</button></div>
         <div id="logs-body"><p id="logs-status" class="hint" role="status">Waiting for logs…</p><pre id="log-output" class="logs" aria-live="polite" aria-label="Recent filtered logs"></pre><pre id="live-telemetry" class="live-telemetry" aria-live="off">Live telemetry: waiting for server</pre></div>

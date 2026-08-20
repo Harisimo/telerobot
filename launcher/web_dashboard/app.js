@@ -134,6 +134,46 @@
     const robotText = toggles.dummy_mode ? "Test mode" : (robotReady ? "Connected" : (working ? "Connecting…" : (robot.status === "failed" ? "Needs attention" : "Stopped")));
     setReadiness("robot-readiness", "Robot", robotText, robotReady ? "ready" : (working ? "working" : (robot.status === "failed" ? "attention" : "idle")));
   }
+  function renderRuntimeTelemetry(telemetry, recording, cameras, server) {
+    const target = Number(telemetry.control_target_hz) || 30;
+    const active = Boolean(telemetry.session_active || server.ready || server.status === "running");
+    const session = byId("quality-session-state");
+    session.textContent = active ? "Live session" : "Server stopped";
+    session.dataset.state = active ? "ready" : "idle";
+    byId("quality-control-rate").textContent = `${target} Hz fixed target`;
+
+    const rates = { ...(telemetry.camera_distinct_fps || {}) };
+    for (const camera of cameras || []) {
+      const role = String(camera.role || camera.name || "").toLowerCase().replaceAll(" ", "_");
+      const fps = Number(camera.capture_fps);
+      if (role && Number.isFinite(fps) && rates[role] === undefined) rates[role] = fps;
+    }
+    const showRate = (id, role) => {
+      const node = byId(id);
+      const fps = Number(rates[role]);
+      node.textContent = Number.isFinite(fps) ? `${fps.toFixed(1)} distinct FPS` : "Waiting for motion…";
+      node.dataset.state = Number.isFinite(fps) ? (fps >= 29 ? "ready" : "working") : "idle";
+    };
+    showRate("quality-workspace-fps", "workspace");
+    showRate("quality-wrist-fps", "right_wrist");
+
+    const recordingState = telemetry.recording_status || recording.status || "disabled";
+    const recordingLabels = { disabled: "Disabled", configured: "Ready", recording: "Recording now", finalized: "Episode saved", failed: "Recording failed" };
+    const recordingNode = byId("quality-recording-state");
+    recordingNode.textContent = recordingLabels[recordingState] || String(recordingState);
+    recordingNode.dataset.state = recordingState === "recording" || recordingState === "failed" ? "attention" : (recordingState === "finalized" ? "ready" : "idle");
+    byId("quality-saved-episodes").textContent = String(Number(telemetry.saved_episodes) || 0);
+
+    const savedRates = telemetry.last_saved_camera_fps || {};
+    const savedParts = [];
+    if (Number.isFinite(Number(savedRates.right_wrist))) savedParts.push(`Wrist ${Number(savedRates.right_wrist).toFixed(1)} FPS`);
+    if (Number.isFinite(Number(savedRates.workspace))) savedParts.push(`Workspace ${Number(savedRates.workspace).toFixed(1)} FPS`);
+    const last = byId("quality-last-cadence");
+    last.textContent = savedParts.length ? savedParts.join(" · ") : "No episode cadence yet";
+    const numericRates = Object.values(savedRates).map(Number).filter(Number.isFinite);
+    const minimum = numericRates.length ? Math.min(...numericRates) : null;
+    last.dataset.state = minimum === null ? "idle" : (minimum >= 29 ? "ready" : (minimum >= 24 ? "working" : "attention"));
+  }
   function renderSnapshot(snapshot) {
     const serverTimeMs = Date.parse(snapshot.server_time);
     if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
@@ -168,6 +208,7 @@
     renderCameraRoles(desired.camera_assignment || {}, server.status);
     renderTeleop(desired, desired.teleop_options || {});
     state.recordingTarget = desired.recording_target || {};
+    renderRuntimeTelemetry(desired.runtime_telemetry || {}, recording, snapshot.cameras || [], server);
     renderRecordingConfig(desired.recording_config || {}, server.status);
     renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
     renderTraining(desired.training_config || {}, training, validation);

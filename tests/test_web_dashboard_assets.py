@@ -122,6 +122,22 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("same non-guest Wi-Fi", index)
         self.assertIn(".qr-grid", styles)
 
+    def test_dashboard_distinguishes_control_target_from_distinct_camera_fps(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        for element_id in (
+            "session-quality-title", "quality-control-rate", "quality-workspace-fps",
+            "quality-wrist-fps", "quality-recording-state", "quality-saved-episodes",
+            "quality-last-cadence",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("30 Hz fixed target", index)
+        self.assertIn("visually distinct frames, not repeated deliveries", index)
+        self.assertIn("renderRuntimeTelemetry", script)
+        self.assertIn("runtime_telemetry", script)
+        self.assertIn(".quality-grid", styles)
+
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn('reasonCode === "stale_revision"', script)

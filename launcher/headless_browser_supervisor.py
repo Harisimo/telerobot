@@ -38,6 +38,7 @@ try:
     )
     from .config_writer import recording_dataset_dirname
     from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
+    from .runtime_telemetry import RuntimeTelemetry
 except ImportError:  # pragma: no cover - direct imports from launcher/.
     from browser_camera_coordinator import BrowserCameraCoordinator
     from browser_recording_target import BrowserRecordingTargetService
@@ -65,6 +66,7 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
     )
     from config_writer import recording_dataset_dirname
     from supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
+    from runtime_telemetry import RuntimeTelemetry
 
 
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
@@ -148,6 +150,7 @@ class HeadlessBrowserSupervisor:
         self._supported_reads = _BASE_READS
         self._external_log = log
         self._last_error: str | None = None
+        self._runtime_telemetry = RuntimeTelemetry()
         lifecycle = (
             backend_process.lifecycle
             if backend_process is not None
@@ -645,8 +648,14 @@ class HeadlessBrowserSupervisor:
             self.settings_repository.save(self._settings)
             if prepared.log_message:
                 self._log(prepared.log_message)
+        self._runtime_telemetry.begin_session(
+            recording_enabled=self._settings.recording_enabled
+        )
         payload = {**dict(decision), "camera_assignments": [dict(item) for item in assignments]}
-        return self.backend.execute_command({"type": "server.start", "payload": payload})
+        result = self.backend.execute_command({"type": "server.start", "payload": payload})
+        if result.get("status") != "succeeded":
+            self._runtime_telemetry.end_session()
+        return result
 
     def _launch_after_preflight(
         self, settings: LauncherSettings, cancel_event: object, payload: Mapping[str, Any]
@@ -663,13 +672,16 @@ class HeadlessBrowserSupervisor:
         elif event_type == "camera_probe_finished" and self._camera is not None:
             self._camera.apply_probe_event(event)
         elif event_type == "backend_output":
-            self._log(str(event.get("line", "")))
+            line = str(event.get("line", ""))
+            self._runtime_telemetry.consume(line)
+            self._log(line)
         elif event_type == "backend_ready":
             self.backend.lifecycle.mark_ready(event["identity"])
         elif event_type == "backend_exited":
             process = event["identity"]
             exit_code = getattr(event.get("process"), "returncode", None)
             self.backend.lifecycle.backend_exited(process, exit_code)
+            self._runtime_telemetry.end_session()
         elif event_type == "shutdown_finished":
             self.backend.lifecycle.finish_shutdown(
                 int(event["generation"]),
@@ -785,6 +797,7 @@ class HeadlessBrowserSupervisor:
                 "push_to_hub": self._settings.push_to_hub,
             },
             "recording_target": recording.as_dict(),
+            "runtime_telemetry": self._runtime_telemetry.as_dict(),
         }
         validation = (
             self._validation.snapshot().as_dict()
@@ -822,8 +835,13 @@ class HeadlessBrowserSupervisor:
         return {
             "server": lifecycle,
             "recording": {
-                "status": "configured" if self._settings.recording_enabled else "disabled",
+                "status": (
+                    self._runtime_telemetry.recording_status
+                    if self._settings.recording_enabled
+                    else "disabled"
+                ),
                 "dataset_id": self._settings.repository_id,
+                "episode_index": self._runtime_telemetry.episode_index,
             },
             "dataset": {
                 "status": validation["status"],

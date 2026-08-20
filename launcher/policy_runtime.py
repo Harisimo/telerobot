@@ -8,8 +8,9 @@ def build_dataset_pose_helper_argv(
     script,
     target,
     digest,
+    *,
+    venv_python,
     preview=False,
-    venv_python="/home/pavlo/telerobot-venv-0.6/bin/python",
 ):
     argv = [
         "wsl.exe",

@@ -231,3 +231,8 @@ ssl_cert/server.crt
 
 # Local backup archives
 *.zip
+
+# Generated release staging directories
+/release/
+/dist-windows/
+/TeLeRobot-Windows-*/

@@ -55,7 +55,7 @@ fail closed whenever command authorization or process state is uncertain.
 - Do not delete, move, install, uninstall, reset, or overwrite local data unless
   the user explicitly requests that exact operation.
 - Before deletion, distinguish project datasets under `datasets/` from training
-  outputs under `/home/pavlo/telerobot_outputs/train/`. Inventory and restate
+  outputs under `/home/<wsl-user>/telerobot_outputs/train/`. Inventory and restate
   the exact resolved target before deleting it.
 - For recursive Windows operations, verify the resolved target remains inside
   the intended directory and use native PowerShell with literal paths.
@@ -77,7 +77,7 @@ fail closed whenever command authorization or process state is uncertain.
 
 ## Current Safety Checkpoint
 
-- Branch checkpoint: `oc-wsl-direct-and-audit` at or after `aa1cf19`.
+- Treat the current branch HEAD as the authoritative checkpoint.
 - Unauthorized WebSocket motor actions are blocked.
 - Gripper authorization is signed, expiring, non-replayable, context-bound, and
   acknowledged with after-state drift checks.

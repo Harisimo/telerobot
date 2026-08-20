@@ -33,8 +33,10 @@ except ImportError:  # Support direct imports with launcher/ on sys.path.
 
 try:
     from .log_filters import is_live_telemetry_line
+    from .qr_code import QRCodeUnavailable, render_qr_svg
 except ImportError:  # Support direct imports with launcher/ on sys.path.
     from log_filters import is_live_telemetry_line
+    from qr_code import QRCodeUnavailable, render_qr_svg
 
 
 DEFAULT_LOG_LIMIT = 100
@@ -157,6 +159,7 @@ class SupervisorAPIServer:
         ssl_context=None,
         public_base_url: str | None = None,
         request_activity: Callable[[], None] | None = None,
+        qr_renderer: Callable[[str], bytes] | None = None,
     ):
         if host not in {"127.0.0.1", "0.0.0.0"}:
             raise ValueError("Supervisor API host is not supported")
@@ -181,6 +184,7 @@ class SupervisorAPIServer:
         self._authentication_required = bool(authentication_required)
         self._ssl_context = ssl_context
         self._public_base_url = public_base_url
+        self._qr_renderer = qr_renderer or render_qr_svg
         if request_activity is not None and not callable(request_activity):
             raise TypeError("request_activity must be callable")
         self._request_activity = request_activity
@@ -285,35 +289,37 @@ class SupervisorAPIServer:
                 elif parsed.path == "/api/v1/remote-link":
                     self._require_no_query(parsed.query)
                     self._authenticate()
-                    if not api._public_base_url:
-                        self._json_error(404, "remote_unavailable", "Remote access is unavailable")
-                    elif not api._authentication_required:
-                        self._json(200, {"url": f"{api._public_base_url}/"})
-                    elif not api._command_token:
+                    remote_url = api._connection_url("dashboard")
+                    if remote_url is None:
                         self._json_error(404, "remote_unavailable", "Remote access is unavailable")
                     else:
-                        self._json(200, {"url": f"{api._public_base_url}/#token={api._command_token}"})
+                        self._json(200, {"url": remote_url})
                 elif parsed.path == "/api/v1/webxr-link":
                     self._require_no_query(parsed.query)
                     self._authenticate()
-                    if not api._public_base_url:
+                    webxr_url = api._connection_url("webxr")
+                    if webxr_url is None:
                         self._json_error(404, "webxr_unavailable", "WebXR access is unavailable")
                     else:
-                        public_url = urlsplit(api._public_base_url)
-                        if not public_url.scheme or not public_url.hostname:
-                            self._json_error(404, "webxr_unavailable", "WebXR access is unavailable")
+                        self._json(200, {"url": webxr_url})
+                elif parsed.path in {
+                    "/api/v1/qr/dashboard.svg",
+                    "/api/v1/qr/webxr.svg",
+                }:
+                    self._require_no_query(parsed.query)
+                    self._authenticate()
+                    target = api._connection_url(
+                        "dashboard" if parsed.path.endswith("dashboard.svg") else "webxr"
+                    )
+                    if target is None:
+                        self._json_error(404, "qr_unavailable", "Connection link is unavailable")
+                    else:
+                        try:
+                            body = api._qr_renderer(target)
+                        except QRCodeUnavailable as exc:
+                            self._json_error(503, "qr_unavailable", str(exc))
                         else:
-                            host = public_url.hostname
-                            if ":" in host:
-                                host = f"[{host}]"
-                            webxr_url = urlunsplit((
-                                public_url.scheme,
-                                f"{host}:8765",
-                                "/",
-                                "",
-                                "",
-                            ))
-                            self._json(200, {"url": webxr_url})
+                            self._bytes(200, body, "image/svg+xml; charset=utf-8")
                 elif parsed.path == "/api/v1/calibration/export":
                     self._require_no_query(parsed.query)
                     self._authenticate()
@@ -573,6 +579,25 @@ class SupervisorAPIServer:
                 return
 
         return Handler
+
+    def _connection_url(self, kind: str) -> str | None:
+        if not self._public_base_url:
+            return None
+        if kind == "dashboard":
+            if not self._authentication_required:
+                return f"{self._public_base_url}/"
+            if not self._command_token:
+                return None
+            return f"{self._public_base_url}/#token={self._command_token}"
+        if kind != "webxr":
+            raise ValueError("Unknown connection link kind")
+        public_url = urlsplit(self._public_base_url)
+        if not public_url.scheme or not public_url.hostname:
+            return None
+        host = public_url.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        return urlunsplit((public_url.scheme, f"{host}:8765", "/", "", ""))
 
     def _validate_command_envelope(self, envelope, action: str) -> dict:
         if not isinstance(envelope, dict) or set(envelope) != _COMMAND_FIELDS:

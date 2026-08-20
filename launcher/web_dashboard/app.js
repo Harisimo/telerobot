@@ -3,7 +3,7 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, capabilities: null, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const FRIENDLY_ERRORS = Object.freeze({
@@ -56,6 +56,8 @@
     }
     setCapabilityVisibility("copy-remote-link", supportsRead("remote-link"));
     setCapabilityVisibility("copy-webxr-link", supportsRead("webxr-link"));
+    byId("dashboard-connect-card").hidden = !supportsRead("remote-link");
+    byId("webxr-connect-card").hidden = !supportsRead("webxr-link");
     setCapabilityVisibility("restart-program", supportsCommand("launcher.restart"));
     setCapabilityVisibility("exit-program", supportsCommand("launcher.exit"));
     const deviceHint = document.querySelector(".device-hint");
@@ -108,6 +110,28 @@
   const status = (name, value) => { const node = byId(`${name}-status`); const valueText = text(value || "unknown"); node.textContent = valueText; node.dataset.status = valueText.toLowerCase(); };
   const formatTime = (value) => { if (!value) return "—"; const date = new Date(value); return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString(); };
   const operation = (name, values) => { status(name, values.status); detail(byId(`${name}-details`), values.rows); };
+  function setReadiness(id, label, value, readiness = "idle") {
+    const node = byId(id);
+    node.textContent = `${label}: ${value}`;
+    node.dataset.state = readiness;
+  }
+  function renderConnectionReadiness(snapshot, desired) {
+    const server = snapshot.server || {};
+    const robot = snapshot.robot || {};
+    const cameras = snapshot.cameras || [];
+    const toggles = desired.launcher_toggles || {};
+    const live = server.status === "running" || server.ready;
+    const working = ["starting", "stopping"].includes(server.status);
+    const failed = server.status === "failed";
+    setReadiness("dashboard-readiness", "Dashboard", "Connected", "ready");
+    setReadiness("backend-readiness", "Robot server", server.ready ? "Ready" : (working ? `${server.status}…` : (failed ? "Needs attention" : "Stopped")), server.ready ? "ready" : (working ? "working" : (failed ? "attention" : "idle")));
+    setReadiness("webxr-readiness", "WebXR", server.ready ? "Ready" : (working ? "Starting…" : "Starts with server"), server.ready ? "ready" : (working ? "working" : "idle"));
+    const cameraText = toggles.no_cameras_mode ? "Disabled" : (cameras.length ? `${cameras.length} connected` : (live || working ? "Connecting…" : "Stopped"));
+    setReadiness("camera-readiness", "Cameras", cameraText, cameras.length ? "ready" : (live || working ? "working" : "idle"));
+    const robotReady = Boolean(server.ready && !toggles.dummy_mode);
+    const robotText = toggles.dummy_mode ? "Test mode" : (robotReady ? "Connected" : (working ? "Connecting…" : (robot.status === "failed" ? "Needs attention" : "Stopped")));
+    setReadiness("robot-readiness", "Robot", robotText, robotReady ? "ready" : (working ? "working" : (robot.status === "failed" ? "attention" : "idle")));
+  }
   function renderSnapshot(snapshot) {
     const serverTimeMs = Date.parse(snapshot.server_time);
     if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
@@ -127,6 +151,7 @@
     const desired = snapshot.settings?.desired || {};
     applyCapabilities(desired.capabilities);
     state.cameraAssignment = desired.camera_assignment || {};
+    renderConnectionReadiness(snapshot, desired);
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
     const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server);
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
@@ -1038,6 +1063,33 @@
       setConnectionStatus(`Could not copy the dashboard link: ${error.message}`, "warning");
     }
   }
+  async function loadConnectionGuide() {
+    if (state.connectionLinksLoaded) return;
+    state.connectionLinksLoaded = true;
+    const statusNode = byId("connection-guide-status");
+    const entries = [
+      ["remote-link", "dashboard-url", "dashboard-open", "dashboard-qr", "/api/v1/qr/dashboard.svg"],
+      ["webxr-link", "webxr-url", "webxr-open", "webxr-qr", "/api/v1/qr/webxr.svg"]
+    ];
+    for (const [read, textId, linkId, imageId, qrPath] of entries) {
+      if (!supportsRead(read)) continue;
+      try {
+        const payload = await getJson(`/api/v1/${read}`);
+        byId(textId).textContent = payload.url;
+        byId(linkId).href = payload.url;
+        const image = byId(imageId);
+        image.addEventListener("error", () => {
+          image.hidden = true;
+          statusNode.textContent = "QR codes need the latest installation files. Use Copy Dashboard/Copy WebXR, or run Repair Installation once.";
+        }, { once: true });
+        image.src = qrPath;
+        image.hidden = false;
+      } catch (error) {
+        byId(textId).textContent = "Address unavailable";
+        statusNode.textContent = `Connection address unavailable: ${error.message}`;
+      }
+    }
+  }
   async function copyWebXrLink() {
     try {
       const payload = await getJson("/api/v1/webxr-link");
@@ -1076,6 +1128,7 @@
       const snapshot = await getJson("/api/v1/snapshot");
       if (state.shutdownRequested) return;
       renderSnapshot(snapshot);
+      await loadConnectionGuide();
       renderLogs(await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`));
       renderLogs(await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`), "ai");
       setConnectionStatus("Connected — controls are ready", "connected");

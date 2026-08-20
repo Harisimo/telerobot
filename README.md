@@ -67,26 +67,18 @@ For a more detailed explanation of the calibration process, see [this video from
 
 ## Network Setup
 
-**The laptop and the VR headset must be on the same Wi-Fi network.**
-
-Find your laptop's local IP address:
-
-```bash
-# macOS
-ipconfig getifaddr en0
-```
+**The Windows laptop and VR headset must be on the same non-guest Wi-Fi
+network.** The installer creates the local firewall rules and HTTPS
+certificate used by the dashboard and WebXR page.
 
 ## Connecting the Headset
 
-Open the Meta Quest browser and navigate to:
-
-```
-https://<YOUR_IP>:8765
-```
-
-Replace `<YOUR_IP>` with your laptop's local IP.
-
-> Since the server uses self-signed SSL certificates, the browser will show a security warning on first connection â€” accept it to proceed.
+Start `Run_UI.bat`, expand **Connect a headset or another device**, and scan the
+Dashboard or WebXR QR code. The same panel shows the addresses and whether the
+dashboard, robot server, WebXR page, cameras, and robot are ready. Since the
+server uses a self-signed local certificate, accept the browser warning once on
+each new device. If the address is unreachable, run **Check System** or
+**Repair Installation** from the dashboard.
 ---
 
 ## Updated Launcher Workflow
@@ -217,9 +209,9 @@ The Windows supervisor hosts the browser interface at
 workflows while the supervisor retains process lifecycle, hardware ownership,
 and interlocks. Control and AI activity logs are kept separate.
 
-Use **Copy Dashboard Link** to copy the plain LAN dashboard address for a phone,
-headset, or laptop on the same local network. The dashboard does not require a
-passkey or pairing token. Because TeLeRobot uses a self-signed local
+Use **Copy Dashboard** or the local QR code to open the plain LAN dashboard on
+a headset or another laptop on the same local network. The dashboard does not
+require a passkey or pairing token. Because TeLeRobot uses a self-signed local
 certificate, each new device may require accepting its browser's certificate
 warning once.
 

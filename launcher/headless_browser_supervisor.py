@@ -101,6 +101,7 @@ class HeadlessBrowserSupervisor:
         policy_readiness: Callable[[], PolicyPoseReadiness] | None = None,
         calibration: CalibrationService | None = None,
         health: SystemHealthService | None = None,
+        camera_snapshot: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         camera_profile_restart: Callable[[object], Mapping[str, Any]] | None = None,
         launcher_restart: Callable[[], Mapping[str, Any]] | None = None,
         backend_process: WindowsBackendProcess | None = None,
@@ -134,6 +135,7 @@ class HeadlessBrowserSupervisor:
         self._policy_readiness = policy_readiness
         self._calibration = calibration
         self._health = health
+        self._camera_snapshot = camera_snapshot
         self._camera_profile_restart = camera_profile_restart
         self._launcher_restart = launcher_restart
 
@@ -839,7 +841,11 @@ class HeadlessBrowserSupervisor:
                 "reset_status": policy_snapshot.reset_state if policy_snapshot else "idle",
             },
             "settings": {"desired": desired, "applied": {}, "revisions": {}},
-            "cameras": [],
+            "cameras": (
+                [dict(camera) for camera in self._camera_snapshot()]
+                if self._camera_snapshot is not None
+                else []
+            ),
             "interlocks": ([{"code": self._last_error}] if self._last_error else []),
         }
 

@@ -6,6 +6,20 @@
 .device-hint { margin: 3px 0 0; color: #888; font-size: 11px; }
 .camera-assignment-dialog { width: min(48rem, calc(100% - 2rem)); max-height: min(90vh, 48rem); overflow: auto; }
 .live-telemetry { min-height: 2.4em; margin: 6px 0 0; padding: 7px 9px; border: 1px solid #385d78; border-radius: 4px; background: #18252e; color: #b9dcf4; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px Consolas, monospace; }
+.service-readiness { display: flex; flex-wrap: wrap; gap: 7px; margin: 10px 0; }
+.readiness-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 5px 9px; border: 1px solid #5b626c; border-radius: 999px; color: #cbd3dc; background: #252a30; font-size: 12px; }
+.readiness-chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #8e98a3; }
+.readiness-chip[data-state="ready"]::before { background: #39b866; }
+.readiness-chip[data-state="working"]::before { background: #e0a33a; }
+.readiness-chip[data-state="attention"]::before { background: #c34747; }
+.qr-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.qr-card { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 10px; align-items: center; min-width: 0; padding: 9px; border: 1px solid #505862; border-radius: 7px; background: #272c32; }
+.qr-card h3 { margin: 0 0 5px; color: #f2f2f2; font-size: 14px; }
+.qr-code { width: 112px; height: 112px; padding: 5px; border-radius: 5px; background: white; }
+.qr-code[hidden] + div { grid-column: 1 / -1; }
+.connection-url { margin: 0 0 7px; overflow-wrap: anywhere; color: #b7c0ca; font: 11px Consolas, monospace; }
+.connection-link { color: #73bff3; font-size: 12px; font-weight: 600; }
+.connection-help { margin: 10px 0 0; color: #abb5bf; font-size: 12px; line-height: 1.45; }
 
 /* Product-level presentation shared by laptop, phone, and headset browsers. */
 :root {
@@ -58,6 +72,7 @@ summary { padding: 3px 0; }
   .server-actions { display: grid; grid-template-columns: 1fr; }
   .tabs { position: sticky; top: 0; z-index: 5; background: #202328; padding-top: 4px; }
   .tab { flex: 1; padding-inline: 10px; }
+  .qr-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 430px) {
@@ -65,6 +80,8 @@ summary { padding: 3px 0; }
   button, .text-button, select, input { min-height: 44px; }
   .panel, .log-panel { padding: 11px; }
   .dialog-actions { display: grid; grid-template-columns: 1fr; }
+  .qr-card { grid-template-columns: 88px minmax(0, 1fr); }
+  .qr-code { width: 88px; height: 88px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

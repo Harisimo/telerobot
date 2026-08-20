@@ -106,6 +106,22 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("copyWebXrLink", script)
         self.assertIn("/api/v1/webxr-link", script)
 
+    def test_dashboard_has_local_qr_handoff_and_service_readiness(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        for element_id in (
+            "dashboard-qr", "webxr-qr", "dashboard-readiness",
+            "backend-readiness", "webxr-readiness", "camera-readiness",
+            "robot-readiness",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("/api/v1/qr/dashboard.svg", script)
+        self.assertIn("/api/v1/qr/webxr.svg", script)
+        self.assertIn("renderConnectionReadiness", script)
+        self.assertIn("same non-guest Wi-Fi", index)
+        self.assertIn(".qr-grid", styles)
+
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn('reasonCode === "stale_revision"', script)

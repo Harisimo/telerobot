@@ -105,6 +105,19 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 line,
             )
 
+    def test_observation_reports_platform_camera_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cameras = [{"role": "right_wrist", "status": "ready"}]
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                camera_snapshot=lambda: cameras,
+            )
+            observation = supervisor._build_observation()
+            self.assertEqual(observation["cameras"], cameras)
+            self.assertIsNot(observation["cameras"][0], cameras[0])
+
     def test_direct_camera_free_start_uses_host_backend_and_immutable_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             supervisor, launches = self._supervisor(directory)

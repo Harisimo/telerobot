@@ -164,6 +164,32 @@ class SupervisorAPITests(unittest.TestCase):
         finally:
             open_api.stop()
 
+    def test_connection_qr_codes_are_local_and_use_the_public_urls(self):
+        rendered = []
+        api = SupervisorAPIServer(
+            self.store,
+            command_dispatch=self.api._command_dispatch,
+            authentication_required=False,
+            public_base_url="https://192.168.1.10:8770",
+            qr_renderer=lambda value: rendered.append(value) or b"<?xml version='1.0'?><svg/>",
+        )
+        host, port = api.start()
+        base = f"http://{host}:{port}"
+        try:
+            with urlopen(base + "/api/v1/qr/dashboard.svg", timeout=3) as response:
+                dashboard = response.read()
+                self.assertEqual(response.headers.get_content_type(), "image/svg+xml")
+            with urlopen(base + "/api/v1/qr/webxr.svg", timeout=3) as response:
+                webxr = response.read()
+            self.assertTrue(dashboard.startswith(b"<?xml"))
+            self.assertTrue(webxr.startswith(b"<?xml"))
+            self.assertEqual(rendered, [
+                "https://192.168.1.10:8770/",
+                "https://192.168.1.10:8765/",
+            ])
+        finally:
+            api.stop()
+
     def test_dashboard_assets_require_explicit_strict_session_cookie(self):
         with urlopen(self.base + "/", timeout=3) as response:
             page = response.read().decode("utf-8")

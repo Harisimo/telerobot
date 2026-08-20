@@ -384,6 +384,10 @@ def build_application(
         training=training,
         calibration=calibration,
         health=health,
+        camera_snapshot=lambda: tuple(
+            dict(camera)
+            for camera in getattr(holder.get("platform"), "detected_cameras", ())
+        ),
         backend_process=platform.backend_process,
         request_exit=exit_event,
         log=None,

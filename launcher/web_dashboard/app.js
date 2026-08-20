@@ -117,6 +117,7 @@
   }
   function renderConnectionReadiness(snapshot, desired) {
     const server = snapshot.server || {};
+    const startup = snapshot.startup || {};
     const robot = snapshot.robot || {};
     const cameras = snapshot.cameras || [];
     const toggles = desired.launcher_toggles || {};
@@ -124,7 +125,8 @@
     const working = ["starting", "stopping"].includes(server.status);
     const failed = server.status === "failed";
     setReadiness("dashboard-readiness", "Dashboard", "Connected", "ready");
-    setReadiness("backend-readiness", "Robot server", server.ready ? "Ready" : (working ? `${server.status}…` : (failed ? "Needs attention" : "Stopped")), server.ready ? "ready" : (working ? "working" : (failed ? "attention" : "idle")));
+    const backendText = server.ready ? "Ready" : (working ? (startup.message || `${server.status}…`) : (failed ? "Needs attention" : "Stopped"));
+    setReadiness("backend-readiness", "Robot server", backendText, server.ready ? "ready" : (working ? "working" : (failed ? "attention" : "idle")));
     setReadiness("webxr-readiness", "WebXR", server.ready ? "Ready" : (working ? "Starting…" : "Starts with server"), server.ready ? "ready" : (working ? "working" : "idle"));
     const cameraText = toggles.no_cameras_mode ? "Disabled" : (cameras.length ? `${cameras.length} connected` : (live || working ? "Connecting…" : "Stopped"));
     setReadiness("camera-readiness", "Cameras", cameraText, cameras.length ? "ready" : (live || working ? "working" : "idle"));
@@ -153,7 +155,7 @@
     state.cameraAssignment = desired.camera_assignment || {};
     renderConnectionReadiness(snapshot, desired);
     state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
-    const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server);
+    const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server); renderStartupProgress(snapshot.startup || {}, server);
     const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
     const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
     const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
@@ -573,6 +575,30 @@
     button.disabled = !available || stopping || state.recordingPending;
     button.dataset.action = stoppingOrLive ? "stop" : "start";
     button.textContent = stopping ? "Stopping Server…" : (stoppingOrLive ? "Stop Server" : (available ? "Start Server" : "Server Unavailable"));
+  }
+  function renderStartupProgress(startup, server) {
+    const node = byId("server-action-status");
+    if (state.pendingAction === "stop") return;
+    if (server.status === "starting") {
+      node.textContent = `${startup.message || "Preparing the robot server"}… You can stop safely at any time.`;
+      node.dataset.status = "working";
+      return;
+    }
+    if (startup.status === "cancelled") {
+      node.textContent = "Server start cancelled. Hardware startup has stopped.";
+      node.dataset.status = "cancelled";
+      return;
+    }
+    if (startup.status === "failed" && ["idle", "failed"].includes(server.status)) {
+      const stage = startup.message ? ` during “${startup.message}”` : "";
+      node.textContent = `Server could not start${stage}. Fix the reported connection, then press Start Server to retry.`;
+      node.dataset.status = "failed";
+      return;
+    }
+    if (server.ready) {
+      node.textContent = "Robot server, WebXR, and camera services are ready.";
+      node.dataset.status = "ready";
+    }
   }
   function renderResetAction(server, robot) {
     const button = byId("server-reset-pose");

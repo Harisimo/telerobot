@@ -69,6 +69,18 @@ class HeadlessWindowsPlatform:
             "stop_camera",
         }
     )
+    _STAGE_MESSAGES = {
+        "begin": "Preparing server start",
+        "scan_usb": "Checking connected USB devices",
+        "camera_roles": "Checking camera roles",
+        "wsl_keepalive": "Preparing the robot connection",
+        "robot_arm": "Connecting the robot arm",
+        "physical_cameras": "Starting Windows cameras",
+        "camera_validation": "Checking camera streams",
+        "settings_saved": "Saving launch settings",
+        "calibration": "Checking robot calibration",
+        "backend": "Starting WebXR and teleoperation services",
+    }
 
     def __init__(
         self,
@@ -152,6 +164,9 @@ class HeadlessWindowsPlatform:
         self._usbipd_output = ""
         self._camera_stopped = True
         self._lock = threading.RLock()
+        self._status_lock = threading.RLock()
+        self._launch_stage = "idle"
+        self._launch_status = "idle"
 
         backend_kwargs = dict(backend_owner_kwargs)
         self.backend_process = backend_owner_factory(
@@ -184,7 +199,17 @@ class HeadlessWindowsPlatform:
             start_backend_server=self._start_backend,
             stop_camera_bridge=self.stop_camera_bridges,
             abort_launch=self.abort,
+            stage_changed=self._set_launch_stage,
         )
+
+    def launch_snapshot(self) -> dict[str, str]:
+        """Return live startup progress without waiting for the launch lock."""
+        with self._status_lock:
+            return {
+                "status": self._launch_status,
+                "stage": self._launch_stage,
+                "message": self._STAGE_MESSAGES.get(self._launch_stage, ""),
+            }
 
     def launch_server(
         self,
@@ -208,12 +233,19 @@ class HeadlessWindowsPlatform:
             try:
                 result = self.launch_pipeline.launch(settings)
             except Exception:
+                with self._status_lock:
+                    self._launch_status = "failed"
                 self._cleanup_pre_backend()
                 raise
             finally:
                 self._cancel_event = None
+        with self._status_lock:
+            self._launch_status = result.status.value
+            self._launch_stage = result.stage
         if result.status is not LaunchStatus.STARTED:
             self._cleanup_pre_backend()
+            if result.status is LaunchStatus.CANCELLED:
+                self.log("Server start cancelled. Hardware startup has stopped.\n")
         return result.status is LaunchStatus.STARTED
 
     def stop_server(self, request: ShutdownRequest) -> object:
@@ -239,16 +271,22 @@ class HeadlessWindowsPlatform:
             return False
         self.physical.detected_port = "/dev/ttyACM0"
         self.detected_cameras.clear()
-        self.log("\n>> Starting Server...\n")
+        self.log("\n⏳ Starting server…\n")
         return True
 
     def _cancel_requested(self) -> bool:
         event = self._cancel_event
-        cancelled = bool(event is not None and event.is_set())
-        if cancelled:
-            self._cleanup_pre_backend()
-            self.log(">> Server launch cancelled before backend startup.\n")
-        return cancelled
+        return bool(event is not None and event.is_set())
+
+    def _set_launch_stage(self, stage: str) -> None:
+        with self._status_lock:
+            changed = stage != self._launch_stage or self._launch_status != "starting"
+            self._launch_stage = stage
+            self._launch_status = "starting"
+        if changed:
+            message = self._STAGE_MESSAGES.get(stage)
+            if message:
+                self.log(f"⏳ {message}…\n")
 
     def _scan_usb(self) -> str:
         self._usbipd_output = self.physical.scan_windows_usb_devices()

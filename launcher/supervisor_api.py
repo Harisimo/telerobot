@@ -160,6 +160,7 @@ class SupervisorAPIServer:
         public_base_url: str | None = None,
         request_activity: Callable[[], None] | None = None,
         qr_renderer: Callable[[str], bytes] | None = None,
+        startup_status_provider: Callable[[], Mapping] | None = None,
     ):
         if host not in {"127.0.0.1", "0.0.0.0"}:
             raise ValueError("Supervisor API host is not supported")
@@ -185,6 +186,11 @@ class SupervisorAPIServer:
         self._ssl_context = ssl_context
         self._public_base_url = public_base_url
         self._qr_renderer = qr_renderer or render_qr_svg
+        if startup_status_provider is not None and not callable(
+            startup_status_provider
+        ):
+            raise TypeError("startup_status_provider must be callable")
+        self._startup_status_provider = startup_status_provider
         if request_activity is not None and not callable(request_activity):
             raise TypeError("request_activity must be callable")
         self._request_activity = request_activity
@@ -269,6 +275,13 @@ class SupervisorAPIServer:
                         except Exception:
                             pass
                     snapshot = dict(api.state_store.snapshot())
+                    if api._startup_status_provider is not None:
+                        try:
+                            startup = api._startup_status_provider()
+                            if isinstance(startup, Mapping):
+                                snapshot["startup"] = dict(startup)
+                        except Exception:
+                            pass
                     server_now = api._clock()
                     if server_now.tzinfo is None:
                         raise RuntimeError("Supervisor API clock must be timezone-aware")

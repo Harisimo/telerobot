@@ -74,6 +74,12 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
             )
             self.assertIn("calibration-export", export_app.supervisor.supported_reads)
 
+    def test_startup_status_provider_is_passed_to_the_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            provider = lambda: {"status": "starting"}
+            app = self._app(directory, startup_status_provider=provider)
+            self.assertIs(app.api.kwargs["startup_status_provider"], provider)
+
     def test_malformed_public_url_does_not_advertise_links(self):
         with tempfile.TemporaryDirectory() as directory:
             app = self._app(directory, public_base_url="robot.test:8770")

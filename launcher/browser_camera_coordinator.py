@@ -110,7 +110,7 @@ class BrowserCameraCoordinator:
         )
         return False
 
-    def stop_preview(self) -> None:
+    def stop_preview(self, *, fast: bool = False) -> None:
         process = self.state.preview_process
         self.state.preview_process = None
         if process is None:
@@ -118,7 +118,7 @@ class BrowserCameraCoordinator:
         try:
             if process.poll() is None:
                 process.terminate()
-                process.wait(timeout=2)
+                process.wait(timeout=0.25 if fast else 2)
         except Exception:
             try:
                 process.kill()
@@ -372,7 +372,7 @@ class BrowserCameraCoordinator:
         self.state.workflow = "cancelled"
         self.state.launch_id = None
         if stop_scan:
-            self.stop_preview()
+            self.stop_preview(fast=True)
             self.state.scan_status = "idle"
             self.state.candidates = []
         return True

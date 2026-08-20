@@ -169,7 +169,31 @@ class HeadlessWindowsPlatformTests(unittest.TestCase):
         self.assertFalse(started)
         self.assertEqual(self.platform.backend_process.starts, [])
         self.stop_camera.assert_called_once_with()
-        self.assertIn("cancelled before backend startup", "".join(self.logs))
+        self.assertIn("Server start cancelled", "".join(self.logs))
+
+    def test_cancellation_cleans_pre_backend_resources_exactly_once(self):
+        self.lifecycle.begin()
+        cancelled = threading.Event()
+        cancelled.set()
+        cleanup = Mock(wraps=self.platform._cleanup_pre_backend)
+        self.platform._cleanup_pre_backend = cleanup
+
+        self.platform.launch_server(
+            LauncherSettings(dummy_mode=True), cancelled, {}, []
+        )
+
+        cleanup.assert_called_once_with()
+
+    def test_launch_snapshot_reports_live_user_facing_stage(self):
+        self.platform._set_launch_stage("physical_cameras")
+        self.assertEqual(
+            self.platform.launch_snapshot(),
+            {
+                "status": "starting",
+                "stage": "physical_cameras",
+                "message": "Starting Windows cameras",
+            },
+        )
 
     def test_backend_must_attach_a_process_before_start_can_succeed(self):
         self.lifecycle.begin()

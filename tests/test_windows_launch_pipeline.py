@@ -17,6 +17,7 @@ from windows_launch_pipeline import (  # noqa: E402
 class WindowsLaunchPipelineTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
+        self.stages = []
         self.cancelled_stages = set()
         self.abort = Mock(side_effect=lambda message: self.calls.append(("abort", message)))
         self.start_backend = Mock(
@@ -40,6 +41,7 @@ class WindowsLaunchPipelineTests(unittest.TestCase):
             start_backend_server=self.start_backend,
             stop_camera_bridge=lambda: self._call("stop_cameras"),
             abort_launch=self.abort,
+            stage_changed=self.stages.append,
         )
 
     def _call(self, value):
@@ -56,6 +58,14 @@ class WindowsLaunchPipelineTests(unittest.TestCase):
         result = self.pipeline.launch(LauncherSettings())
 
         self.assertEqual(result.status, LaunchStatus.STARTED)
+        self.assertEqual(
+            self.stages,
+            [
+                "begin", "scan_usb", "camera_roles", "wsl_keepalive",
+                "robot_arm", "physical_cameras", "camera_validation",
+                "settings_saved", "calibration", "backend",
+            ],
+        )
         self.assertEqual(
             self.calls,
             [

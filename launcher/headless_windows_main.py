@@ -518,6 +518,7 @@ def build_application(
         camera_preview_provider=lambda preview_id: _read_camera_preview(preview_id),
         calibration_export_provider=calibration.export,
         request_activity=presence_monitor.mark_seen,
+        startup_status_provider=platform.launch_snapshot,
     )
     holder["application"] = app
     return app

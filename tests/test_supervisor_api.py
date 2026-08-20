@@ -131,6 +131,26 @@ class SupervisorAPITests(unittest.TestCase):
         finally:
             api.stop()
 
+    def test_snapshot_includes_live_startup_progress_without_owner_publish(self):
+        startup = {"status": "starting", "stage": "physical_cameras", "message": "Starting Windows cameras"}
+        api = SupervisorAPIServer(
+            self.store,
+            command_token="test-supervisor-token",
+            command_dispatch=self.api._command_dispatch,
+            startup_status_provider=lambda: startup,
+        )
+        host, port = api.start()
+        try:
+            request = Request(
+                f"http://{host}:{port}/api/v1/snapshot",
+                headers={"X-Telerobot-Supervisor-Token": "test-supervisor-token"},
+            )
+            with urlopen(request, timeout=3) as response:
+                snapshot = json.loads(response.read())
+            self.assertEqual(snapshot["startup"], startup)
+        finally:
+            api.stop()
+
     def test_open_lan_mode_needs_no_token_for_reads_commands_or_link(self):
         open_api = SupervisorAPIServer(
             self.store,

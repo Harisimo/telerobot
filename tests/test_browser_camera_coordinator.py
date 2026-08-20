@@ -28,6 +28,7 @@ class FakeProcess:
         return None
 
     def wait(self, timeout=None):
+        self.wait_timeout = timeout
         return 0
 
     def communicate(self, timeout=None):
@@ -179,6 +180,18 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["reason_code"], "camera_scan_expired")
         self.assertIsNotNone(coordinator.state.pending_start)
         self.assertEqual(coordinator.state.workflow, "awaiting_roles")
+
+    def test_cancel_uses_fast_preview_shutdown(self):
+        with tempfile.TemporaryDirectory() as root:
+            process = FakeProcess()
+            coordinator, _events, _starts = self._coordinator(root)
+            coordinator.state.pending_start = {"launch_id": "launch-one"}
+            coordinator.state.preview_process = process
+
+            self.assertTrue(coordinator.cancel("launch-one", stop_scan=True))
+
+        self.assertTrue(process.killed)
+        self.assertEqual(process.wait_timeout, 0.25)
 
 
 if __name__ == "__main__":

@@ -143,6 +143,9 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('button.textContent = action === "start" ? "Starting Server…"', script)
         self.assertIn("const starting = serverStatus === \"starting\"", script)
         self.assertIn("const stoppingOrLive = running || starting || stopping", script)
+        self.assertIn("function renderStartupProgress", script)
+        self.assertIn("You can stop safely at any time", script)
+        self.assertIn("press Start Server to retry", script)
         self.assertIn('button.dataset.action = stoppingOrLive ? "stop" : "start"', script)
 
     def test_control_center_has_only_launcher_owned_system_toggle_controls(self):

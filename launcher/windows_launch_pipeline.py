@@ -81,6 +81,7 @@ class WindowsLaunchPipeline:
         start_backend_server: Callable[[LauncherSettings], None],
         stop_camera_bridge: Callable[[], None],
         abort_launch: Callable[[str], None],
+        stage_changed: Callable[[str], None] = lambda _stage: None,
     ):
         dependencies = (
             begin_launch,
@@ -98,6 +99,7 @@ class WindowsLaunchPipeline:
             start_backend_server,
             stop_camera_bridge,
             abort_launch,
+            stage_changed,
         )
         if not all(callable(callback) for callback in dependencies):
             raise TypeError("Windows launch pipeline dependencies must be callable")
@@ -116,6 +118,7 @@ class WindowsLaunchPipeline:
         self._start_backend_server = start_backend_server
         self._stop_camera_bridge = stop_camera_bridge
         self._abort_launch = abort_launch
+        self._stage_changed = stage_changed
 
     def launch(
         self, settings: LauncherSettings | Callable[[], LauncherSettings]
@@ -123,23 +126,28 @@ class WindowsLaunchPipeline:
         """Run one launch with the established safe stage ordering."""
         if not isinstance(settings, LauncherSettings) and not callable(settings):
             raise TypeError("settings must be LauncherSettings or a settings provider")
+        self._stage("begin")
         if not self._begin_launch():
             return LaunchResult(LaunchStatus.FAILED, "begin")
         if self._cancelled("begin"):
             return LaunchResult(LaunchStatus.CANCELLED, "begin")
 
+        self._stage("scan_usb")
         usbipd_out = self._scan_windows_usb_devices()
         if self._cancelled("scan_usb"):
             return LaunchResult(LaunchStatus.CANCELLED, "scan_usb")
+        self._stage("camera_roles")
         if not self._prepare_camera_role_selection(usbipd_out):
             self._abort_launch(self._CAMERA_ROLE_ABORT)
             return LaunchResult(LaunchStatus.FAILED, "camera_roles")
         if self._cancelled("camera_roles"):
             return LaunchResult(LaunchStatus.CANCELLED, "camera_roles")
 
+        self._stage("wsl_keepalive")
         self._keep_wsl_alive_for_usbipd()
         if self._cancelled("wsl_keepalive"):
             return LaunchResult(LaunchStatus.CANCELLED, "wsl_keepalive")
+        self._stage("robot_arm")
         if not self._setup_robot_arm(usbipd_out):
             if self._cancelled("robot_arm"):
                 return LaunchResult(LaunchStatus.CANCELLED, "robot_arm")
@@ -148,6 +156,7 @@ class WindowsLaunchPipeline:
         if self._cancelled("robot_arm"):
             return LaunchResult(LaunchStatus.CANCELLED, "robot_arm")
 
+        self._stage("physical_cameras")
         if not self._setup_physical_cameras(usbipd_out):
             if self._cancelled("physical_cameras"):
                 return LaunchResult(LaunchStatus.CANCELLED, "physical_cameras")
@@ -155,6 +164,7 @@ class WindowsLaunchPipeline:
         if self._cancelled("physical_cameras"):
             return LaunchResult(LaunchStatus.CANCELLED, "physical_cameras")
 
+        self._stage("camera_validation")
         if not self._validate_cameras_before_launch():
             if self._cancelled("camera_validation"):
                 return LaunchResult(LaunchStatus.CANCELLED, "camera_validation")
@@ -167,16 +177,19 @@ class WindowsLaunchPipeline:
             self._abort_launch(self._NO_CAMERA_ABORT)
             return LaunchResult(LaunchStatus.FAILED, "camera_presence")
 
+        self._stage("settings_saved")
         self._write_runtime_settings()
         self._save_config()
         if self._cancelled("settings_saved"):
             return LaunchResult(LaunchStatus.CANCELLED, "settings_saved")
+        self._stage("calibration")
         if self._handle_first_time_calibration():
             return LaunchResult(LaunchStatus.CALIBRATION_REQUIRED, "calibration")
         if self._cancelled("calibration"):
             return LaunchResult(LaunchStatus.CANCELLED, "calibration")
 
         try:
+            self._stage("backend")
             self._start_backend_server(resolved_settings)
         except Exception as exc:
             try:
@@ -190,6 +203,9 @@ class WindowsLaunchPipeline:
     def _cancelled(self, _stage: str) -> bool:
         """Check an owned stop latch at one intentional hardware boundary."""
         return bool(self._cancel_requested())
+
+    def _stage(self, stage: str) -> None:
+        self._stage_changed(stage)
 
     @staticmethod
     def _resolve_settings(

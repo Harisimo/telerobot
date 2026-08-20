@@ -216,7 +216,12 @@ class WindowsCameraBridgePipeline:
                 log(f"  Camera ready for '{role}' on port {port}.\n")
             else:
                 log(
-                    f"  FAILED bridge for '{role}' (index {camera_index}, port {port}): "
+                    f"Camera '{role}' could not start. Check its USB connection, "
+                    "close other camera apps, and try Start Server again.\n"
+                )
+                log(
+                    f"[camera-bridge] FAILED bridge for '{role}' "
+                    f"(index {camera_index}, port {port}): "
                     f"{redact(last_status)}\n"
                 )
         return successful

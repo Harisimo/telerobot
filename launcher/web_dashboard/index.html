@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Telerobot VR Control Center</title>
+  <title>TeLeRobot Control Center</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="site-header">
-    <div class="header-row"><h1>Telerobot VR Control Center</h1><div class="button-row"><button id="copy-remote-link" class="text-button" type="button">Copy Dashboard Link</button><button id="copy-webxr-link" class="text-button" type="button">Copy WebXR Server</button><button id="restart-program" class="text-button" type="button">Restart Program</button><button id="exit-program" class="text-button danger-button" type="button">Exit TeLeRobot</button></div></div>
-    <p id="connection-status" class="connection-status" role="status" aria-live="polite">Connecting…</p>
+    <div class="header-row"><div><h1>TeLeRobot Control Center</h1><p class="site-subtitle">Windows robot supervisor</p></div><div class="button-row header-actions"><button id="copy-remote-link" class="text-button" type="button">Copy Dashboard</button><button id="copy-webxr-link" class="text-button" type="button">Copy WebXR</button><button id="restart-program" class="text-button" type="button">Restart TeLeRobot</button><button id="exit-program" class="text-button danger-button" type="button">Exit TeLeRobot</button></div></div>
+    <p id="connection-status" class="connection-status" data-state="connecting" role="status" aria-live="polite">Connecting to TeLeRobot…</p>
     <p class="device-hint">Closing this tab disconnects only this device. Use Exit TeLeRobot to shut down the program for every connected device.</p>
   </header>
   <main>
@@ -21,13 +21,13 @@
 
     <section id="control-panel" class="tab-panel" role="tabpanel" aria-labelledby="control-tab">
       <section class="panel">
-        <h2>System Toggles</h2>
-        <label class="check"><input id="dummy-mode" type="checkbox" disabled> Dummy Mode (Test without physical Robot Arm)</label>
-        <label class="check"><input id="no-cameras-mode" type="checkbox" disabled> No Cameras Mode (Disable physical cameras)</label>
-        <label class="check"><input id="debug-logs" type="checkbox" disabled> Debug Logs</label>
+        <h2>Startup Options</h2>
+        <label class="check"><input id="dummy-mode" type="checkbox" disabled> Test without the robot arm</label>
+        <label class="check"><input id="no-cameras-mode" type="checkbox" disabled> Start without cameras</label>
+        <label class="check"><input id="debug-logs" type="checkbox" disabled> Show technical logs</label>
         <p id="launcher-toggles-status" class="status-line" role="status" aria-live="polite"></p>
         <div class="form-row camera-profile-row">
-          <label>Windows Native Cameras:
+          <label>Camera Resolution
             <select id="camera-resolution" disabled></select>
           </label>
           <label>FPS
@@ -40,7 +40,7 @@
       </section>
 
       <details class="panel">
-        <summary>⚙ Show Control Precision Settings</summary>
+        <summary>Teleoperation Controls</summary>
         <div class="settings-stack">
           <label>Workspace Scale: <select id="teleop-workspace-scale" disabled></select></label>
           <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
@@ -51,7 +51,7 @@
       </details>
 
       <details class="panel">
-        <summary>Manage Camera Roles</summary>
+        <summary>Camera Roles</summary>
         <p class="hint">Identify each connected camera and select its persistent role. TeLeRobot keeps normal automatic exposure enabled to preserve image quality. Distinct FPS may fall in low light, so use even room lighting when recording.</p>
         <button id="camera-scan" class="compact-button" type="button" disabled>Scan Cameras</button>
         <div id="camera-role-list" class="assignment-grid"></div>
@@ -60,7 +60,7 @@
       </details>
 
       <details class="panel">
-        <summary>Show Calibration Settings</summary>
+        <summary>Calibration</summary>
         <p class="hint">Import or export the small LeRobot calibration JSON file. Stop the server before importing or deleting calibration.</p>
         <input id="calibration-file" type="file" accept=".json,application/json" hidden>
         <div class="button-row">
@@ -72,21 +72,21 @@
       </details>
 
       <details class="panel">
-        <summary>Show System Health / Repair</summary>
+        <summary>System Health and Repair</summary>
         <p class="hint">Use this when setup, certificates, calibration, WSL, firewall, or USB seems broken.</p>
         <dl id="health-list" class="health-list"><div><dt>Status</dt><dd>Not checked</dd></div></dl>
-        <div class="button-row"><button id="health-refresh" type="button">Refresh Status</button><button id="health-repair" type="button">Repair Current Folder Install</button><button id="health-certificates" type="button">Generate SSL Certificates</button></div>
+        <div class="button-row"><button id="health-refresh" type="button">Check System</button><button id="health-repair" type="button">Repair Installation</button><button id="health-certificates" type="button">Rebuild Local Certificates</button></div>
         <p id="health-command-status" class="status-line" role="status" aria-live="polite"></p>
       </details>
 
       <div class="server-actions">
-        <button id="server-action" type="button" disabled>LAUNCH SERVER</button>
-        <button id="server-reset-pose" class="secondary-button" type="button" disabled>RETURN TO SERVER START POSE</button>
+        <button id="server-action" type="button" disabled>Start Server</button>
+        <button id="server-reset-pose" class="secondary-button" type="button" disabled>Return to Start Pose</button>
       </div>
       <p id="server-reset-status" class="status-line" role="status" aria-live="polite"></p>
       <p id="server-action-status" class="status-line server-status" role="status" aria-live="polite"></p>
       <section class="log-panel">
-        <div class="log-heading"><h2>System Log</h2><button id="logs-toggle" class="text-button" type="button">Hide System Log</button></div>
+        <div class="log-heading"><h2>Activity Log</h2><button id="logs-toggle" class="text-button" type="button">Hide Activity Log</button></div>
         <div id="logs-body"><p id="logs-status" class="hint" role="status">Waiting for logs…</p><pre id="log-output" class="logs" aria-live="polite" aria-label="Recent filtered logs"></pre><pre id="live-telemetry" class="live-telemetry" aria-live="off">Live telemetry: waiting for server</pre></div>
       </section>
     </section>
@@ -136,7 +136,7 @@
         </div>
       </div>
       <section class="log-panel">
-        <div class="log-heading"><h2>System Log</h2><button id="ai-logs-toggle" class="text-button" type="button">Hide System Log</button></div>
+        <div class="log-heading"><h2>Training and Policy Log</h2><button id="ai-logs-toggle" class="text-button" type="button">Hide Activity Log</button></div>
         <div id="ai-logs-body"><pre id="ai-log-output" class="logs" aria-label="Recent filtered logs"></pre></div>
       </section>
     </section>

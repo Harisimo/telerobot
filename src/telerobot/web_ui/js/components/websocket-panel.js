@@ -254,7 +254,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.windowControls.setAttribute('opacity', '0.95');
 
     const title = document.createElement('a-text');
-    title.setAttribute('value', 'Windows');
+    title.setAttribute('value', 'Display');
     title.setAttribute('align', 'center');
     title.setAttribute('position', '0 0.28 0.015');
     title.setAttribute('width', '0.65');

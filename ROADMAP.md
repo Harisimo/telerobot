@@ -224,36 +224,26 @@ lifecycle, hardware ownership, and interlocks rather than duplicating them.
 The former desktop interface was retired after replacement workflows passed
 their regression and hardware gates.
 
-## Phase 5 — Phone Teleoperation
+## Phase 5 — Windows Release Polish
 
-Phone teleoperation is a dedicated product phase, not a minor WebXR option.
+Status: active. Windows is the reference implementation and must reach a
+professional release-candidate standard before another platform is introduced.
 
-- Define phone control modes and supported device orientations.
-- Design touch, motion-sensor, and optional gamepad input paths.
-- Add explicit enable, connect, disconnect, and emergency-stop states.
-- Apply the same backend ownership and recording compatibility as VR teleoperation.
-- Provide camera layouts designed for a phone screen.
-- Support dataset recording through the phone interface.
-- Test network interruption, backgrounding, screen rotation, and reconnection.
-- Ensure phone and VR clients cannot control the robot simultaneously.
+1. Standardize dashboard and WebXR presentation, terminology, feedback, and
+   responsive behavior.
+2. Add a guided connection experience for the dashboard, WebXR, certificates,
+   firewall state, and QR-based device handoff.
+3. Polish server and camera startup, cancellation, reconnection, and recovery.
+4. Make teleoperation cadence, camera freshness, recording state, and dataset
+   quality clear without changing proven robot timing.
+5. Harden Windows setup, repair, uninstall, diagnostics, and failure reporting.
+6. Audit every distributed file for personal information, machine-specific
+   paths, secrets, caches, generated data, and development-only artifacts.
 
-## Phase 6 — TeLeRobot Lite
+The phase closes with a complete hardware acceptance test and a clean end-user
+folder containing only required program files and essential documentation.
 
-TeLeRobot Lite will be a simplified edition built specifically around the phone
-experience.
-
-- Provide a guided setup path for users who do not need VR or the full desktop
-  control surface.
-- Focus on phone teleoperation, camera viewing, recording, basic dataset
-  management, and policy execution.
-- Hide advanced training, calibration, and diagnostic tools by default.
-- Reuse the same backend and safety-critical logic as full TeLeRobot rather than
-  creating a separate incompatible implementation.
-- Offer a lightweight installation and update process.
-- Design the interface for small screens and non-technical users.
-- Clearly document hardware requirements and supported deployment layouts.
-
-## Phase 7 — Native Linux Version
+## Phase 6 — Native Linux Version
 
 The Linux-native edition is a separate platform phase.
 
@@ -265,10 +255,9 @@ The Linux-native edition is a separate platform phase.
 - Package the backend and web UI for straightforward Linux installation.
 - Test supported Linux distributions and GPU configurations.
 - Preserve dataset and checkpoint compatibility between Windows and Linux.
-- Confirm that TeLeRobot Lite and the full web interface can connect to the same
-  Linux-native backend.
+- Confirm that the full web interface can connect to the Linux-native backend.
 
-## Phase 8 — Product Completion and Distribution
+## Phase 7 — Product Completion and Distribution
 
 - Add a first-run setup wizard.
 - Improve installation, updates, recovery, and diagnostics.
@@ -277,7 +266,14 @@ The Linux-native edition is a separate platform phase.
 - Establish release/versioning conventions.
 - Produce clean release archives without datasets, checkpoints, caches, secrets,
   or runtime files.
-- Run complete Windows, phone, VR, and Linux regression matrices.
+- Run complete Windows, VR, and Linux regression matrices.
+
+## Deferred — Phone Teleoperation and TeLeRobot Lite
+
+Phone control is intentionally deferred. It introduces a separate motion-input
+and safety model and will not block Windows polish or the native Linux port. If
+resumed later, it must reuse the same backend ownership and explicitly prevent
+simultaneous phone and VR control.
 
 ## Checkpoint Workflow
 

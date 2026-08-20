@@ -6,6 +6,31 @@
   const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, capabilities: null, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
+  const FRIENDLY_ERRORS = Object.freeze({
+    camera_assignment_active: "Finish or cancel camera role setup first.",
+    dataset_not_found: "The selected dataset folder could not be found.",
+    invalid_dataset_name: "Use a simple dataset name without folders or special path characters.",
+    recording_active: "Stop and save or discard the current recording first.",
+    server_must_be_running: "Start the server before using this action.",
+    server_must_be_stopped: "Stop the server before using this action.",
+    server_transition_active: "Wait for the current server operation to finish.",
+    stale_revision: "The dashboard state changed. Please try the action again.",
+    validation_active: "Wait for the current dataset validation to finish."
+  });
+  function setConnectionStatus(message, status = "connected") {
+    const node = byId("connection-status");
+    node.textContent = message;
+    node.dataset.state = status;
+  }
+  function responseError(result, statusCode) {
+    const reason = result?.error?.code || result?.reason_code;
+    if (reason && FRIENDLY_ERRORS[reason]) return FRIENDLY_ERRORS[reason];
+    if (result?.error?.message) return result.error.message;
+    if (result?.message) return result.message;
+    return statusCode >= 500
+      ? "TeLeRobot could not complete the request. Check the Activity Log and try again."
+      : "The request could not be completed. Refresh the dashboard and try again.";
+  }
   const supportsCommand = (name) => state.capabilities === null || state.capabilities.commands.has(name);
   const supportsRead = (name) => state.capabilities === null || state.capabilities.reads.has(name);
   const supportsFeature = (name) => state.capabilities === null || state.capabilities.features[name] === true;
@@ -489,7 +514,7 @@
         if (!stillApplicable(snapshot)) throw new Error("State changed; command was not sent.");
         continue;
       }
-      if (!response.ok) throw new Error(result.error?.message || result.message || reasonCode || `Request failed (${response.status})`);
+      if (!response.ok) throw new Error(responseError(result, response.status));
       return result;
     }
     throw new Error("Command could not be applied.");
@@ -511,7 +536,7 @@
       byId("server-action-status").textContent = "Camera setup is waiting for your role selections.";
     } else if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError)) {
       state.pendingAction = null;
-      byId("server-action-status").textContent = "Server failed to start. Check System Log and try again.";
+      byId("server-action-status").textContent = "Server failed to start. Check the Activity Log and try again.";
     } else if (state.pendingAction === "start" && serverStatus === "running") {
       state.pendingAction = null;
     } else if (state.pendingAction === "stop" && serverStatus === "idle") {
@@ -522,12 +547,12 @@
     const available = stoppingOrLive || (["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked);
     button.disabled = !available || stopping || state.recordingPending;
     button.dataset.action = stoppingOrLive ? "stop" : "start";
-    button.textContent = stopping ? "STOPPING SERVER..." : (stoppingOrLive ? "STOP SERVER" : (available ? "LAUNCH SERVER" : "SERVER UNAVAILABLE"));
+    button.textContent = stopping ? "Stopping Server…" : (stoppingOrLive ? "Stop Server" : (available ? "Start Server" : "Server Unavailable"));
   }
   function renderResetAction(server, robot) {
     const button = byId("server-reset-pose");
     button.disabled = !server.ready || Boolean(robot.active_operation) || state.policyPending;
-    button.textContent = robot.active_operation === "reset" ? "RETURNING TO START POSE..." : "RETURN TO SERVER START POSE";
+    button.textContent = robot.active_operation === "reset" ? "Returning to Start Pose…" : "Return to Start Pose";
   }
   async function sendServerCommand(payload = {}) {
     const button = byId("server-action");
@@ -538,7 +563,7 @@
       state.pendingStartErrorCode = state.serverLastErrorCode;
     }
     button.disabled = true;
-    button.textContent = action === "start" ? "STARTING SERVER..." : "STOPPING SERVER...";
+    button.textContent = action === "start" ? "Starting Server…" : "Stopping Server…";
     byId("server-action-status").textContent = `${action === "start" ? "Starting" : "Stopping"} server...`;
     try {
       await postCommand(`/api/v1/server/${action}`, payload, (snapshot) => {
@@ -564,7 +589,7 @@
     byId("server-reset-status").textContent = "Preparing and verifying the server-start pose reset...";
     try {
       await postCommand("/api/v1/server/reset-pose", { pose_notice_acknowledged: true }, (snapshot) => Boolean(snapshot.server?.ready));
-      byId("server-reset-status").textContent = "Reset accepted. Progress is shown in System Log.";
+      byId("server-reset-status").textContent = "Reset accepted. Progress is shown in the Activity Log.";
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
     } catch (error) { byId("server-reset-status").textContent = `Reset rejected: ${error.message}`; }
   }
@@ -1008,18 +1033,18 @@
     try {
       const payload = await getJson("/api/v1/remote-link");
       await navigator.clipboard.writeText(payload.url);
-      byId("connection-status").textContent = "Dashboard link copied. Open it on another device on this network.";
+      setConnectionStatus("Dashboard link copied. Open it on another device on this network.");
     } catch (error) {
-      byId("connection-status").textContent = `Could not copy remote link: ${error.message}`;
+      setConnectionStatus(`Could not copy the dashboard link: ${error.message}`, "warning");
     }
   }
   async function copyWebXrLink() {
     try {
       const payload = await getJson("/api/v1/webxr-link");
       await navigator.clipboard.writeText(payload.url);
-      byId("connection-status").textContent = "WebXR server link copied. Open it on the headset on this network.";
+      setConnectionStatus("WebXR link copied. Open it on the headset on this network.");
     } catch (error) {
-      byId("connection-status").textContent = `Could not copy WebXR link: ${error.message}`;
+      setConnectionStatus(`Could not copy the WebXR link: ${error.message}`, "warning");
     }
   }
   async function runLauncherAction(action) {
@@ -1033,15 +1058,15 @@
       window.clearTimeout(state.timer);
       for (const control of document.querySelectorAll("button, input, select")) control.disabled = true;
       byId("exit-program").textContent = "Shutting Down...";
-      byId("connection-status").textContent = "Shutting down TeLeRobot for every connected device...";
+      setConnectionStatus("Shutting down TeLeRobot for every connected device…", "stopping");
     }
     try {
       await postCommand(`/api/v1/launcher/${action}`, {}, () => true);
-      byId("connection-status").textContent = restarting ? "Restarting TeLeRobot..." : "TeLeRobot is shutting down. You may close this tab.";
+      setConnectionStatus(restarting ? "Restarting TeLeRobot…" : "TeLeRobot is shutting down. You may close this tab.", "stopping");
       if (!restarting) document.title = "TeLeRobot — Shutting Down";
     } catch (error) {
       state.shutdownRequested = false;
-      byId("connection-status").textContent = `Launcher command rejected: ${error.message}`;
+      setConnectionStatus(`TeLeRobot could not complete the command: ${error.message}`, "warning");
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
     }
   }
@@ -1053,13 +1078,13 @@
       renderSnapshot(snapshot);
       renderLogs(await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`));
       renderLogs(await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`), "ai");
-      byId("connection-status").textContent = "Connected — monitoring and controls available";
+      setConnectionStatus("Connected — controls are ready", "connected");
       state.retryMs = POLL_MS;
     } catch (error) {
       if (state.shutdownRequested) return;
-      byId("connection-status").textContent = `Supervisor unavailable; retrying. ${error.message}`;
+      setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
       status("supervisor", "unavailable");
-      const button = byId("server-action"); button.disabled = true; button.textContent = "Supervisor unavailable";
+      const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
       for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
       state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
     } finally {
@@ -1127,7 +1152,7 @@
     byId(buttonId).addEventListener("click", () => {
       const body = byId(bodyId);
       body.hidden = !body.hidden;
-      byId(buttonId).textContent = body.hidden ? "Show System Log" : "Hide System Log";
+      byId(buttonId).textContent = body.hidden ? "Show Activity Log" : "Hide Activity Log";
     });
   }
   refresh();

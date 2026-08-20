@@ -263,7 +263,7 @@ class WindowsPhysicalRuntime:
             "echo Press ENTER in this window when LeRobot asks.",
             "echo.",
             "echo When calibration/server exits, WSL will be shut down automatically.",
-            "echo Then close this window and click LAUNCH SERVER again.",
+            "echo Then close this window and click Start Server again.",
             "echo.",
             f'wsl -- bash -lc "cd \'{root_wsl}\' && source {self.wsl_venv_path}/bin/activate && PY_SITE=$(python3 -c \'import site; print(site.getsitepackages()[0])\') && export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && telerobot --config config.yaml --calibrate-only"',
             "echo.",
@@ -272,7 +272,7 @@ class WindowsPhysicalRuntime:
             "wsl --shutdown",
             "echo.",
             "echo WSL shutdown complete.",
-            "echo You may close this window and click LAUNCH SERVER again.",
+            "echo You may close this window and click Start Server again.",
         ]
         path.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", errors="replace")
         self._process_factory(
@@ -299,7 +299,7 @@ class WindowsPhysicalRuntime:
             "   A calibration terminal window will open.\n"
             "   Follow the instructions there.\n"
             "   After it finishes, WSL will shut down automatically.\n"
-            "   Then click LAUNCH SERVER again.\n"
+            "   Then click Start Server again.\n"
         )
         opener()
         abort_launch(

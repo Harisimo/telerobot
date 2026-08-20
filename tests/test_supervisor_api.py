@@ -167,7 +167,7 @@ class SupervisorAPITests(unittest.TestCase):
     def test_dashboard_assets_require_explicit_strict_session_cookie(self):
         with urlopen(self.base + "/", timeout=3) as response:
             page = response.read().decode("utf-8")
-            self.assertIn("Telerobot VR Control Center", page)
+            self.assertIn("TeLeRobot Control Center", page)
             self.assertIsNone(response.headers["Set-Cookie"])
             self.assertIn(
                 "default-src 'self'", response.headers["Content-Security-Policy"]

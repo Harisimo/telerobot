@@ -14,6 +14,18 @@ class WebDashboardAssetTests(unittest.TestCase):
         for name in ("styles.css", "app.js"):
             self.assertTrue((DASHBOARD / name).is_file())
 
+    def test_dashboard_has_consistent_product_copy_and_responsive_accessibility(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("TeLeRobot Control Center", index)
+        self.assertIn("Activity Log", index)
+        self.assertIn("FRIENDLY_ERRORS", script)
+        self.assertIn("setConnectionStatus", script)
+        self.assertIn(":focus-visible", styles)
+        self.assertIn("prefers-reduced-motion", styles)
+        self.assertIn("max-width: 430px", styles)
+
     def test_dashboard_uses_plain_lan_access_without_browser_storage(self):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://"):
@@ -43,7 +55,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         self.assertIn(">Control Center<", index)
         self.assertIn(">Training &amp; AI<", index)
-        self.assertIn(">System Toggles<", index)
+        self.assertIn(">Startup Options<", index)
         self.assertIn(">Dataset Recording<", index)
         self.assertIn(">Dataset Selection &amp; Validation<", index)
         self.assertNotIn('aria-label="Snapshot details"', index)
@@ -111,8 +123,8 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('state.pendingAction === "start" && serverStatus === "running"', script)
         self.assertIn('state.pendingAction === "stop" && serverStatus === "idle"', script)
         self.assertNotIn('state.pendingAction === "start" && !["starting", "running"].includes(serverStatus)', script)
-        self.assertIn('"LAUNCH SERVER"', script)
-        self.assertIn('button.textContent = action === "start" ? "STARTING SERVER..."', script)
+        self.assertIn('"Start Server"', script)
+        self.assertIn('button.textContent = action === "start" ? "Starting Server…"', script)
         self.assertIn("const starting = serverStatus === \"starting\"", script)
         self.assertIn("const stoppingOrLive = running || starting || stopping", script)
         self.assertIn('button.dataset.action = stoppingOrLive ? "stop" : "start"', script)
@@ -129,7 +141,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("progressText(training.progress)", script)
         self.assertNotIn("[object Object]", script)
         self.assertIn('status("supervisor", "unavailable")', script)
-        self.assertIn("monitoring and controls available", script)
+        self.assertIn("Connected — controls are ready", script)
         for lifecycle_field in (
             "server.started_at",
             "server.stopped_at",

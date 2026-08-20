@@ -90,6 +90,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "Remote dashboard queued: server.start",
                 "  Camera ready for 'workspace' on port 8766.",
                 "  Connecting camera 'workspace'...",
+                "[camera-bridge] Camera 0: 640x480@60 OK",
             ]
             for line in hidden:
                 supervisor.host.log_buffer.append(line)

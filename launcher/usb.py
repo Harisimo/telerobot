@@ -78,7 +78,7 @@ def ensure_usbipd_buses_shared(app, buses, label):
     commands = [
         "$ErrorActionPreference = 'Continue'",
         "Write-Host ''",
-        f"Write-Host 'Telerobot {label} sharing setup' -ForegroundColor Cyan",
+        f"Write-Host 'TeLeRobot {label} sharing setup' -ForegroundColor Cyan",
         "Write-Host 'This window is running as Administrator.' -ForegroundColor Yellow",
         "Write-Host ''",
     ]

@@ -1055,7 +1055,7 @@ def main():
     logger = get_logger()
 
     parser = argparse.ArgumentParser(
-        description="Telerobot — VR teleoperation for SO-ARM101"
+        description="TeLeRobot — VR teleoperation for SO-ARM101"
     )
     parser.add_argument(
         "-c",

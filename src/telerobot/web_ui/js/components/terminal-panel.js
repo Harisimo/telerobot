@@ -1,4 +1,4 @@
-/** Read-only mirror of the filtered TeLeRobot System Log. */
+/** Read-only mirror of the filtered TeLeRobot activity log. */
 AFRAME.registerComponent('terminal-panel', {
   schema: {
     width: { type: 'number', default: 0.82 },
@@ -34,7 +34,7 @@ AFRAME.registerComponent('terminal-panel', {
     );
 
     const title = document.createElement('a-text');
-    title.setAttribute('value', 'TeLeRobot System Log');
+    title.setAttribute('value', 'TeLeRobot Activity');
     title.setAttribute('align', 'center');
     title.setAttribute('position', `0 ${height * 0.43} 0.015`);
     title.setAttribute('width', width * 1.25);
@@ -42,7 +42,7 @@ AFRAME.registerComponent('terminal-panel', {
     this.panel.appendChild(title);
 
     this.text = document.createElement('a-text');
-    this.text.setAttribute('value', 'Waiting for TeLeRobot logs...');
+    this.text.setAttribute('value', 'Waiting for TeLeRobot activity...');
     this.text.setAttribute('align', 'left');
     this.text.setAttribute('anchor', 'center');
     this.text.setAttribute('baseline', 'top');
@@ -67,7 +67,7 @@ AFRAME.registerComponent('terminal-panel', {
       const fitted = this.fitLines(data.lines, 48, 14);
       this.text.setAttribute(
         'value',
-        fitted || 'Waiting for TeLeRobot logs...'
+        fitted || 'Waiting for TeLeRobot activity...'
       );
     } catch (_error) {
       // The next poll will recover when the server is available again.

@@ -28,7 +28,7 @@ mkdir -p ssl_cert && openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.
 
 ## Configuration
 
-Telerobot requires a machine-local `config.yaml` at the project root. The
+TeLeRobot requires a machine-local `config.yaml` at the project root. The
 Windows launcher generates this ignored file from the selected robot, camera,
 and dataset settings before starting the backend.
 
@@ -113,7 +113,7 @@ Run_UI.bat
 the browser interface automatically. For validation, confirm in order: camera
 role scan, server Start, both camera streams, teleoperation at
 30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
-workflow fails, enable Debug Logs and retain the System Log output.
+workflow fails, enable technical logs and retain the Activity Log output.
 The complete physical acceptance procedure is in
 [`docs/FINAL_HARDWARE_VALIDATION.md`](docs/FINAL_HARDWARE_VALIDATION.md).
 
@@ -215,7 +215,7 @@ The running backend polls this file and applies changes without reconnecting the
 The Windows supervisor hosts the browser interface at
 `https://127.0.0.1:8770`. It provides the Control Center and Training & AI
 workflows while the supervisor retains process lifecycle, hardware ownership,
-and interlocks. Control and AI System Logs are kept separate.
+and interlocks. Control and AI activity logs are kept separate.
 
 Use **Copy Dashboard Link** to copy the plain LAN dashboard address for a phone,
 headset, or laptop on the same local network. The dashboard does not require a

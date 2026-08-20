@@ -45,6 +45,7 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "Remote dashboard queued:",
     "Headless supervisor event failed:",
     "Map:",
+    "[camera-bridge]",
 
     # Detailed USB/camera startup noise.
     "✨ Arm BUSID",
@@ -72,6 +73,9 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "USB controller bandwidth",
     "URL cameras will be opened by TeLeRobot",
     "Camera configured: OpenCV-validated MJPG",
+    "Windows MediaCapture",
+    "CAP_MSMF",
+    "CAP_DSHOW",
 
     # Runtime settings updates.
     "⚙️ Runtime controls updated:",

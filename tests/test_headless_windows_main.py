@@ -27,11 +27,10 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         now[0] += 0.1
         self.assertTrue(monitor.expired())
 
-    def test_default_and_experimental_batches_target_headless_entrypoint_only(self):
-        for name in ("Run_UI.bat", "Run_Headless_UI_Experimental.bat"):
-            batch = (PROJECT_ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("headless_windows_main.py", batch)
-            self.assertNotIn("launcher.py\" --browser-only", batch)
+    def test_default_batch_targets_headless_entrypoint_only(self):
+        batch = (PROJECT_ROOT / "Run_UI.bat").read_text(encoding="utf-8")
+        self.assertIn("headless_windows_main.py", batch)
+        self.assertNotIn("launcher.py\" --browser-only", batch)
 
     def test_entrypoint_composes_camera_coordinator_and_preview_provider(self):
         source = (

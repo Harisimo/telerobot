@@ -110,16 +110,8 @@ Run_UI.bat
 ```
 
 `Run_UI.bat` starts the Tk-free Windows supervisor in the background and opens
-the browser interface automatically.
-
-The former experimental launcher remains as a compatibility alias:
-
-```text
-Run_Headless_UI_Experimental.bat
-```
-
-Both batch files now use the same Tk-free supervisor. For validation, confirm in
-order: camera role scan, server Start, both camera streams, teleoperation at
+the browser interface automatically. For validation, confirm in order: camera
+role scan, server Start, both camera streams, teleoperation at
 30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
 workflow fails, enable Debug Logs and retain the System Log output.
 The complete physical acceptance procedure is in
@@ -244,10 +236,9 @@ checkpoints, camera roles/settings, health checks, repair, dataset-derived pose
 movement, and autonomous policy start/stop are also available in the browser.
 The browser also accepts a host-local folder path for importing an external
 dataset and for manually selecting a checkpoint, and it exposes the
-same confirmed return-to-server-start-pose reset used by the desktop UI.
+same confirmed return-to-server-start-pose reset used by the robot backend.
 Robot-motion actions show an explicit workspace-clearance confirmation and
-then reuse the same launcher-owned backend, interlocks, and stop paths as the
-desktop UI.
+then reuse the same supervisor-owned backend, interlocks, and stop paths.
 
 To remove the installed environment, run `Uninstall_TeLeRobot.bat`. Existing
 datasets and WSL training-output folders are not deleted by the uninstaller.

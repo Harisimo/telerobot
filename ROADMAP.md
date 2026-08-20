@@ -10,7 +10,8 @@ The guiding approach is:
 - Preserve working teleoperation, recording, training, and inference behavior.
 - Run non-hardware tests after every checkpoint.
 - Require focused hardware regression testing at major stability gates.
-- Keep the existing desktop launcher operational until its replacement is proven.
+- Retire transitional compatibility paths only after their replacement passes
+  regression and hardware validation.
 
 ## Current Baseline
 
@@ -32,20 +33,20 @@ The current program includes:
 
 ## Phase 1 — Finish Code Cleanup and Modularization
 
-Status: structural checkpoint complete; stateful launcher ownership is retained deliberately.
+Status: complete. Stateful workflows now have focused service owners and the
+Tk-free Windows supervisor is the normal application entrypoint.
 
-Phase 1 extracted deterministic helpers into focused modules for dataset
-validation, training configuration/runtime/run links, policy preparation,
-process primitives, and camera/USB identity. Tkinter workflow ownership,
-hardware authorization, process lifecycle, shutdown ordering, and Windows
-camera/USB orchestration remain in the launcher because their safety boundaries
-are shared and stateful.
+Phase 1 extracted deterministic helpers and stateful controllers for dataset
+validation, training, policy preparation, process lifecycle, shutdown ordering,
+and Windows camera/USB orchestration. The web dashboard is presentation only;
+the supervisor and its services retain hardware authorization and lifecycle
+ownership.
 
 ### 1. Dataset validation module
 
 - Extract pure metadata parsing, validation, audit-summary, and formatting logic.
-- Keep Tkinter updates, background-thread ownership, and cancellation in the
-  launcher until their boundaries are clear.
+- Keep presentation updates outside validation ownership; the validation
+  controller owns background work and cancellation.
 - Retain only checks that produce reliable, actionable information.
 - Preserve automatic lightweight validation and optional deep validation.
 
@@ -98,14 +99,14 @@ are shared and stateful.
 
 ## Phase 2 — Stability Gate
 
-Before replacing the desktop UI:
+Status: complete. The replacement was accepted through the following gate:
 
 1. Run the complete non-hardware test suite.
 2. Compile-check all Python files.
 3. Syntax-check all WebXR JavaScript.
 4. Confirm that no runtime data, camera tokens, caches, datasets, checkpoints, or
    generated configuration files are tracked accidentally.
-5. Manually inspect the desktop Control Center and Training & AI tabs.
+5. Manually inspect the browser Control Center and Training & AI views.
 6. Perform a focused hardware regression:
    - VR teleoperation and reset.
    - Windows-native camera startup.
@@ -122,14 +123,12 @@ Before replacing the desktop UI:
 
 ## Phase 3 — Web UI Foundation
 
-Status: functional foundation complete. During the transition, the Windows
-launcher process hosts the supervisor runtime while the state, command queue,
-API, and dashboard remain Tk-independent modules. Splitting the desktop window
-into a separate supervisor client is deferred until migrated workflows no
-longer depend on Tk-owned dialogs.
+Status: complete. The Windows supervisor owns state, commands, the API, and
+hardware lifecycle without Tk. The browser is its replaceable presentation
+client.
 
-Goal: establish a browser interface without changing robot behavior or removing
-the proven desktop launcher.
+Goal achieved: establish a browser interface without changing robot behavior,
+then retire the transitional UI after validation.
 
 ### Checkpoint 3.1 — State and command inventory
 
@@ -137,7 +136,7 @@ the proven desktop launcher.
   recording, datasets, validation, training, checkpoints, policies, settings,
   processes, and logs.
 - Inventory every user command and its existing authorization/interlock owner.
-- Mark Windows-only orchestration that must remain launcher-owned initially.
+- Mark Windows-only orchestration that must remain supervisor-owned.
 - Define the Windows supervisor as the always-running control plane and the WSL
   robot backend as a supervised child; the web UI must remain available when
   the robot backend is stopped.
@@ -186,10 +185,10 @@ the proven desktop launcher.
 
 ### Phase 3 exit gate
 
-- Desktop and web clients show the same backend state and filtered logs.
+- Browser clients show authoritative backend state and filtered logs.
 - Start/Stop Server works from the web UI with the same cleanup behavior.
-- Existing desktop, WebXR, recording, training, and inference tests still pass.
-- The desktop launcher remains the supported fallback.
+- Existing WebXR, recording, training, and inference tests still pass.
+- The Tk-free supervisor is the supported Windows entrypoint.
 - A hardware smoke test and backup checkpoint pass before Phase 4 begins.
 
 ## Phase 4 — Web UI Workflow Migration
@@ -210,20 +209,20 @@ organized as four independently reversible workflow checkpoints:
 3. Training and policies. **Complete.** Browser controls cover training
    configuration, progress, resume, outputs, trained-run discovery, checkpoint
    selection, dataset-derived pose movement, and autonomous policy start/stop.
-   Browser motion commands reuse the launcher-owned backend and existing
+   Browser motion commands reuse the supervisor-owned backend and existing
    confirmations/interlocks rather than introducing another motor owner.
 4. System completion. **Complete.** Health, repair, certificates,
    settings, diagnostics, separate logs, authenticated LAN pairing, and
    browser-first startup are complete. Calibration file import/export/deletion
-   remains in the desktop fallback because it depends on Windows-local file
-   selection; this is the documented maintenance-only exception to browser
-   parity. The portable installer and regression gate close the phase.
+   is available from the browser while its service validates Windows-local
+   files and server-state interlocks. The portable installer and regression
+   gate close the phase.
 
-The dashboard continues to reuse launcher-owned configuration, process
+The dashboard continues to reuse supervisor-owned configuration, process
 lifecycle, hardware ownership, and interlocks rather than duplicating them.
 
-The desktop interface remains available until every replacement workflow passes
-its regression tests.
+The former desktop interface was retired after replacement workflows passed
+their regression and hardware gates.
 
 ## Phase 5 — Phone Teleoperation
 

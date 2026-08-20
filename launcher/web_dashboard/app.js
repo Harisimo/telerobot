@@ -55,8 +55,8 @@
         features: manifest.features && typeof manifest.features === "object" ? manifest.features : {}
       };
     }
-    setCapabilityVisibility("copy-remote-link", supportsRead("remote-link"));
-    setCapabilityVisibility("copy-webxr-link", supportsRead("webxr-link"));
+    setCapabilityVisibility("dashboard-copy-address", supportsRead("remote-link"));
+    setCapabilityVisibility("webxr-copy-address", supportsRead("webxr-link"));
     byId("dashboard-connect-card").hidden = !supportsRead("remote-link");
     byId("webxr-connect-card").hidden = !supportsRead("webxr-link");
     setCapabilityVisibility("restart-program", supportsCommand("launcher.restart"));
@@ -338,19 +338,27 @@
       if (!state.teleopDirty && !state.teleopPending) select.value = settings[key] || "";
       select.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
     }
+    const frequency = byId("teleop-frequency");
+    if (!state.teleopDirty && !state.teleopPending) frequency.value = String(Number(settings.teleop_frequency) || 30);
+    frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
     if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
   }
   function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
   function renderRecordingConfig(config, serverStatus) {
     const stopped = serverIsStopped(serverStatus);
-    const fields = ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"];
+    const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"];
     if (!state.recordingDirty && !state.recordingPending) {
       byId("recording-enabled").checked = Boolean(config.enabled);
       byId("recording-dataset-name").value = config.dataset_name || "";
-      byId("recording-repository-id").value = config.repository_id || "";
       byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
+      const repository = String(config.repository_id || "");
+      const separator = repository.indexOf("/");
+      byId("recording-hf-owner").value = separator >= 0 ? repository.slice(0, separator) : "";
+      byId("recording-hf-repository").value = separator >= 0 ? repository.slice(separator + 1) : repository;
     }
-    for (const id of fields) byId(id).disabled = !stopped || state.recordingPending;
+    const push = byId("recording-push-to-hub").checked;
+    byId("recording-hub-fields").hidden = !push;
+    for (const id of fields) byId(id).disabled = !stopped || state.recordingPending || ((id === "recording-hf-owner" || id === "recording-hf-repository") && !push);
     if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next server launch." : "Stop the server before changing recording setup.";
   }
   function renderDatasetLibrary(library, dataset, validation, serverStatus) {
@@ -808,10 +816,11 @@
       workspace_scale: byId("teleop-workspace-scale").value,
       gripper_trigger_mode: byId("teleop-gripper-trigger").value,
       motion_smoothing: byId("teleop-motion-smoothing").value,
-      gripper_speed_mode: byId("teleop-gripper-speed").value
+      gripper_speed_mode: byId("teleop-gripper-speed").value,
+      teleop_frequency: Number(byId("teleop-frequency").value)
     };
     state.teleopPending = true;
-    for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).disabled = true;
+    for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).disabled = true;
     byId("teleop-status").textContent = state.serverStatus === "running" ? "Applying live teleoperation settings..." : "Saving teleoperation settings...";
     try {
       await postCommand("/api/v1/teleop/settings", payload, () => true);
@@ -827,6 +836,11 @@
   }
   function recordingChanged() {
     if (state.recordingPending) return;
+    const pushToHub = byId("recording-push-to-hub").checked;
+    byId("recording-hub-fields").hidden = !pushToHub;
+    for (const id of ["recording-hf-owner", "recording-hf-repository"]) {
+      byId(id).disabled = !pushToHub || !serverIsStopped(state.serverStatus);
+    }
     state.recordingDirty = true;
     byId("server-action").disabled = true;
     byId("recording-config-status").textContent = "Unsaved recording setup.";
@@ -834,14 +848,27 @@
   }
   async function saveRecordingConfig() {
     if (!state.recordingDirty || state.recordingPending) return;
+    const pushToHub = byId("recording-push-to-hub").checked;
+    const hubOwner = byId("recording-hf-owner").value.trim();
+    const hubRepository = byId("recording-hf-repository").value.trim();
+    if (pushToHub && (!hubOwner || !hubRepository)) {
+      byId("recording-config-status").textContent = "Enter both the Hugging Face ID and repository name.";
+      byId("server-action").disabled = false;
+      return;
+    }
+    if (pushToHub && (!/^[A-Za-z0-9._-]+$/.test(hubOwner) || !/^[A-Za-z0-9._-]+$/.test(hubRepository))) {
+      byId("recording-config-status").textContent = "Hugging Face and repository IDs may contain letters, numbers, dots, underscores, and hyphens only.";
+      byId("server-action").disabled = false;
+      return;
+    }
     const payload = {
       enabled: byId("recording-enabled").checked,
       dataset_name: byId("recording-dataset-name").value.trim(),
-      repository_id: byId("recording-repository-id").value.trim(),
-      push_to_hub: byId("recording-push-to-hub").checked
+      repository_id: hubOwner && hubRepository ? `${hubOwner}/${hubRepository}` : (hubOwner || hubRepository),
+      push_to_hub: pushToHub
     };
     state.recordingPending = true;
-    for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).disabled = true;
+    for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"]) byId(id).disabled = true;
     byId("recording-config-status").textContent = "Saving recording setup...";
     try {
       await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
@@ -1070,15 +1097,16 @@
     state.connectionLinksLoaded = true;
     const statusNode = byId("connection-guide-status");
     const entries = [
-      ["remote-link", "dashboard-url", "dashboard-open", "dashboard-qr", "/api/v1/qr/dashboard.svg"],
-      ["webxr-link", "webxr-url", "webxr-open", "webxr-qr", "/api/v1/qr/webxr.svg"]
+      ["remote-link", "dashboard-url", "dashboard-copy-address", "dashboard-qr", "/api/v1/qr/dashboard.svg"],
+      ["webxr-link", "webxr-url", "webxr-copy-address", "webxr-qr", "/api/v1/qr/webxr.svg"]
     ];
-    for (const [read, textId, linkId, imageId, qrPath] of entries) {
+    for (const [read, textId, buttonId, imageId, qrPath] of entries) {
       if (!supportsRead(read)) continue;
       try {
         const payload = await getJson(`/api/v1/${read}`);
         byId(textId).textContent = payload.url;
-        byId(linkId).href = payload.url;
+        byId(buttonId).dataset.url = payload.url;
+        byId(buttonId).disabled = false;
         const image = byId(imageId);
         image.addEventListener("error", () => {
           image.hidden = true;
@@ -1140,7 +1168,7 @@
       setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
       status("supervisor", "unavailable");
       const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-      for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+      for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
       state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
     } finally {
       window.clearTimeout(state.timer);
@@ -1165,8 +1193,8 @@
   byId("camera-assignment-continue").addEventListener("click", () => saveCameraRoles({ fromDialog: true }));
   byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
   byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
-  for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed"]) byId(id).addEventListener("change", teleopChanged);
-  for (const id of ["recording-enabled", "recording-dataset-name", "recording-repository-id", "recording-push-to-hub"]) byId(id).addEventListener("change", recordingChanged);
+  for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);
+  for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
   byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
   byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
   byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
@@ -1189,8 +1217,8 @@
   byId("calibration-file").addEventListener("change", () => importCalibration(byId("calibration-file").files[0]));
   byId("calibration-export").addEventListener("click", exportCalibration);
   byId("calibration-delete").addEventListener("click", deleteCalibration);
-  byId("copy-remote-link").addEventListener("click", copyRemoteLink);
-  byId("copy-webxr-link").addEventListener("click", copyWebXrLink);
+  byId("dashboard-copy-address").addEventListener("click", copyRemoteLink);
+  byId("webxr-copy-address").addEventListener("click", copyWebXrLink);
   byId("restart-program").addEventListener("click", () => runLauncherAction("restart"));
   byId("exit-program").addEventListener("click", () => runLauncherAction("exit"));
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {

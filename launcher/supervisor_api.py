@@ -15,7 +15,12 @@ import secrets
 import threading
 import uuid
 
-from launcher_options import CAMERA_ROLE_PRESETS, TELEOP_SETTING_OPTIONS
+from launcher_options import (
+    CAMERA_ROLE_PRESETS,
+    TELEOP_FREQUENCY_MAX,
+    TELEOP_FREQUENCY_MIN,
+    TELEOP_SETTING_OPTIONS,
+)
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -735,7 +740,10 @@ class SupervisorAPIServer:
         elif action == "teleop.settings":
             if (
                 not isinstance(payload, dict)
-                or set(payload) != set(TELEOP_SETTING_OPTIONS)
+                or set(payload) != {*TELEOP_SETTING_OPTIONS, "teleop_frequency"}
+                or not isinstance(payload.get("teleop_frequency"), int)
+                or isinstance(payload.get("teleop_frequency"), bool)
+                or not TELEOP_FREQUENCY_MIN <= payload["teleop_frequency"] <= TELEOP_FREQUENCY_MAX
                 or any(
                     payload[key] not in values
                     for key, values in TELEOP_SETTING_OPTIONS.items()

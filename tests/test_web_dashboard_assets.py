@@ -102,7 +102,12 @@ class WebDashboardAssetTests(unittest.TestCase):
     def test_dashboard_can_copy_the_public_webxr_link(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        self.assertIn('id="copy-webxr-link"', index)
+        self.assertIn('id="webxr-copy-address"', index)
+        self.assertIn('id="dashboard-copy-address"', index)
+        self.assertNotIn('id="copy-webxr-link"', index)
+        self.assertNotIn('id="copy-remote-link"', index)
+        self.assertNotIn("Open WebXR", index)
+        self.assertNotIn("Open dashboard", index)
         self.assertIn("copyWebXrLink", script)
         self.assertIn("/api/v1/webxr-link", script)
 
@@ -231,8 +236,10 @@ class WebDashboardAssetTests(unittest.TestCase):
             "teleop-gripper-trigger",
             "teleop-motion-smoothing",
             "teleop-gripper-speed",
+            "teleop-frequency",
         ):
             self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("Other frequencies can make arm motion or recording cadence unstable", index)
         self.assertIn("renderCameraRoles", script)
         self.assertIn("renderTeleop", script)
         self.assertIn("window.confirm", script)
@@ -311,14 +318,17 @@ class WebDashboardAssetTests(unittest.TestCase):
         for element_id in (
             "recording-enabled",
             "recording-dataset-name",
-            "recording-repository-id",
             "recording-push-to-hub",
+            "recording-hub-fields",
+            "recording-hf-owner",
+            "recording-hf-repository",
             "dataset-library",
             "dataset-select",
             "deep-validation-action",
         ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("renderRecordingConfig", script)
+        self.assertIn("Push to Hugging Face when recording stops (Optional)", index)
         self.assertIn("renderDatasetLibrary", script)
         self.assertIn('id="dataset-path"', index)
         self.assertIn('id="dataset-choose-open"', index)

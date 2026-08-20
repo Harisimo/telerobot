@@ -24,6 +24,7 @@ class LauncherSettingsRepositoryTests(unittest.TestCase):
         settings = LauncherSettings().updated(
             workspace_scale="2:1 (Delicate)",
             motion_smoothing="Smooth",
+            teleop_frequency=24,
             camera_resolution="960x720",
             camera_fps="20",
             recording_enabled=False,
@@ -48,6 +49,7 @@ class LauncherSettingsRepositoryTests(unittest.TestCase):
 
         self.assertEqual(loaded.workspace_scale, settings.workspace_scale)
         self.assertEqual(loaded.motion_smoothing, settings.motion_smoothing)
+        self.assertEqual(loaded.teleop_frequency, 24)
         self.assertEqual(loaded.camera_resolution, "960x720")
         self.assertEqual(loaded.camera_fps, "20")
         self.assertFalse(loaded.recording_enabled)

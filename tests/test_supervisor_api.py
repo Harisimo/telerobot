@@ -504,6 +504,7 @@ class SupervisorAPITests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Smooth",
             "gripper_speed_mode": "Slow",
+            "teleop_frequency": 30,
         }
         cases = (
             ("/api/v1/cameras/scan", {}, "camera.scan"),
@@ -550,6 +551,10 @@ class SupervisorAPITests(unittest.TestCase):
             (
                 "/api/v1/teleop/settings",
                 {**teleop_payload, "motion_smoothing": "Unsafe"},
+            ),
+            (
+                "/api/v1/teleop/settings",
+                {**teleop_payload, "teleop_frequency": 61},
             ),
             (
                 "/api/v1/cameras/profile/restart",

@@ -19,6 +19,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(settings.camera_resolution, "640x480")
         self.assertEqual(settings.camera_fps, "30")
         self.assertTrue(settings.recording_enabled)
+        self.assertEqual(settings.teleop_frequency, 30)
         self.assertEqual(settings.dataset_name, "telerobot_data")
         for field, options in TELEOP_SETTING_OPTIONS.items():
             with self.subTest(field=field):

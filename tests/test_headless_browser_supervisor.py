@@ -321,6 +321,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                     "gripper_trigger_mode": "Press Trigger to Close",
                     "motion_smoothing": "Smooth",
                     "gripper_speed_mode": "Slow",
+                    "teleop_frequency": 24,
                 },
                 "teleop-1",
             )
@@ -349,6 +350,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(supervisor.settings.camera_resolution, "960x720")
             self.assertEqual(supervisor.settings.camera_fps, "30")
             self.assertEqual(supervisor.settings.dataset_name, "pick_plush_v1")
+            self.assertEqual(supervisor.settings.teleop_frequency, 24)
 
     def test_settings_validation_and_idle_interlock_use_dashboard_reason_codes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -369,6 +371,21 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                     "teleop.settings",
                     {"workspace_scale": "unsafe"},
                     "bad-teleop",
+                )["reason_code"],
+                "unsupported_teleop_setting",
+            )
+            self.assertEqual(
+                self._apply(
+                    supervisor,
+                    "teleop.settings",
+                    {
+                        "workspace_scale": "1:1 (Normal)",
+                        "gripper_trigger_mode": "Press Trigger to Open",
+                        "motion_smoothing": "Balanced",
+                        "gripper_speed_mode": "Normal",
+                        "teleop_frequency": 61,
+                    },
+                    "bad-frequency",
                 )["reason_code"],
                 "unsupported_teleop_setting",
             )

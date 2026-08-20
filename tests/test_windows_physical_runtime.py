@@ -101,6 +101,7 @@ class WindowsPhysicalRuntimeTests(unittest.TestCase):
         snapshot, path = writer.call_args.args
         self.assertEqual(snapshot.detected_port, "/dev/ttyACM0")
         self.assertEqual(snapshot.detected_cameras[0]["name"], "workspace")
+        self.assertEqual(snapshot.teleop_frequency, 30)
         self.assertEqual(path, self.runtime.config_path)
 
     def test_calibration_check_is_fail_closed_with_exact_timeout(self):

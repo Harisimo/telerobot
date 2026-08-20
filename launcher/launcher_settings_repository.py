@@ -11,6 +11,8 @@ from launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
     TELEOP_SETTING_OPTIONS,
+    TELEOP_FREQUENCY_MAX,
+    TELEOP_FREQUENCY_MIN,
 )
 from launcher_settings import LauncherSettings
 
@@ -40,6 +42,8 @@ class LauncherSettingsRepository:
         right_arm = right_arm if isinstance(right_arm, dict) else {}
         dataset = document.get("dataset")
         dataset = dataset if isinstance(dataset, dict) else None
+        robot = document.get("robot")
+        robot = robot if isinstance(robot, dict) else {}
 
         changes = {}
         for field in (
@@ -51,6 +55,13 @@ class LauncherSettingsRepository:
             value = teleop.get(field)
             if value in TELEOP_SETTING_OPTIONS[field]:
                 changes[field] = value
+        frequency = robot.get("fps")
+        if (
+            isinstance(frequency, int)
+            and not isinstance(frequency, bool)
+            and TELEOP_FREQUENCY_MIN <= frequency <= TELEOP_FREQUENCY_MAX
+        ):
+            changes["teleop_frequency"] = frequency
 
         changes["dummy_mode"] = right_arm.get("port") == "dummy"
         changes["no_cameras_mode"] = cameras == {}

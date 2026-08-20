@@ -34,6 +34,8 @@ try:
         CAMERA_FPS_PRESETS,
         CAMERA_RESOLUTION_PRESETS,
         CAMERA_ROLE_PRESETS,
+        TELEOP_FREQUENCY_MAX,
+        TELEOP_FREQUENCY_MIN,
         TELEOP_SETTING_OPTIONS,
     )
     from .config_writer import recording_dataset_dirname
@@ -62,6 +64,8 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
         CAMERA_FPS_PRESETS,
         CAMERA_RESOLUTION_PRESETS,
         CAMERA_ROLE_PRESETS,
+        TELEOP_FREQUENCY_MAX,
+        TELEOP_FREQUENCY_MIN,
         TELEOP_SETTING_OPTIONS,
     )
     from config_writer import recording_dataset_dirname
@@ -150,7 +154,9 @@ class HeadlessBrowserSupervisor:
         self._supported_reads = _BASE_READS
         self._external_log = log
         self._last_error: str | None = None
-        self._runtime_telemetry = RuntimeTelemetry()
+        self._runtime_telemetry = RuntimeTelemetry(
+            control_target_hz=self._settings.teleop_frequency
+        )
         lifecycle = (
             backend_process.lifecycle
             if backend_process is not None
@@ -540,16 +546,25 @@ class HeadlessBrowserSupervisor:
         return {"status": "succeeded"}
 
     def _set_teleop_settings(self, payload: object) -> Mapping[str, Any]:
-        if not isinstance(payload, Mapping) or any(
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != {*TELEOP_SETTING_OPTIONS, "teleop_frequency"}
+            or not isinstance(payload.get("teleop_frequency"), int)
+            or isinstance(payload.get("teleop_frequency"), bool)
+            or not TELEOP_FREQUENCY_MIN <= payload["teleop_frequency"] <= TELEOP_FREQUENCY_MAX
+            or any(
             payload.get(key) not in values
             for key, values in TELEOP_SETTING_OPTIONS.items()
+            )
         ):
             return {"status": "rejected", "reason_code": "unsupported_teleop_setting"}
         # The legacy dashboard validates the exact key set at its HTTP edge.
         # Preserve its owner-side option validation here, then persist only the
         # four immutable settings it actually consumes.
         changes = {key: payload[key] for key in TELEOP_SETTING_OPTIONS}
+        changes["teleop_frequency"] = payload["teleop_frequency"]
         self._persist_settings(**changes)
+        self._runtime_telemetry.control_target_hz = payload["teleop_frequency"]
         return {"status": "succeeded"}
 
     def _set_recording_config(self, payload: object) -> Mapping[str, Any]:

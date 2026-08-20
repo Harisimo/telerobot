@@ -12,7 +12,7 @@
 .qr-code { width: 112px; height: 112px; padding: 5px; border-radius: 5px; background: white; }
 .qr-code[hidden] + div { grid-column: 1 / -1; }
 .connection-url { margin: 0 0 7px; overflow-wrap: anywhere; color: #b7c0ca; font: 11px Consolas, monospace; }
-.connection-link { color: #73bff3; font-size: 12px; font-weight: 600; }
+.warning-hint { color: #e7bd68; }
 .connection-help { margin: 10px 0 0; color: #abb5bf; font-size: 12px; line-height: 1.45; }
 
 /* Product-level presentation shared by laptop, phone, and headset browsers. */

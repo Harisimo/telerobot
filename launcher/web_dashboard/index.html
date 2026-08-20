@@ -9,7 +9,7 @@
 </head>
 <body>
   <header class="site-header">
-    <div class="header-row"><div><h1>TeLeRobot Control Center</h1><p class="site-subtitle">Windows robot supervisor</p></div><div class="button-row header-actions"><button id="copy-remote-link" class="text-button" type="button">Copy Dashboard</button><button id="copy-webxr-link" class="text-button" type="button">Copy WebXR</button><button id="restart-program" class="text-button" type="button">Restart TeLeRobot</button><button id="exit-program" class="text-button danger-button" type="button">Exit TeLeRobot</button></div></div>
+    <div class="header-row"><div><h1>TeLeRobot Control Center</h1><p class="site-subtitle">Windows robot supervisor</p></div><div class="button-row header-actions"><button id="restart-program" class="text-button" type="button">Restart TeLeRobot</button><button id="exit-program" class="text-button danger-button" type="button">Exit TeLeRobot</button></div></div>
     <p id="connection-status" class="connection-status" data-state="connecting" role="status" aria-live="polite">Connecting to TeLeRobot…</p>
     <p class="device-hint">Closing this tab disconnects only this device. Use Exit TeLeRobot to shut down the program for every connected device.</p>
   </header>
@@ -19,11 +19,11 @@
       <div class="qr-grid">
         <article id="dashboard-connect-card" class="qr-card">
           <img id="dashboard-qr" class="qr-code" alt="QR code for the TeLeRobot dashboard" hidden>
-          <div><h3>Dashboard</h3><p id="dashboard-url" class="connection-url">Loading address…</p><a id="dashboard-open" class="connection-link" target="_blank" rel="noopener">Open dashboard</a></div>
+          <div><h3>Dashboard</h3><p id="dashboard-url" class="connection-url">Loading address…</p><button id="dashboard-copy-address" class="text-button" type="button" disabled>Copy Address</button></div>
         </article>
         <article id="webxr-connect-card" class="qr-card">
           <img id="webxr-qr" class="qr-code" alt="QR code for the TeLeRobot WebXR page" hidden>
-          <div><h3>WebXR headset page</h3><p id="webxr-url" class="connection-url">Available after the robot server starts.</p><a id="webxr-open" class="connection-link" target="_blank" rel="noopener">Open WebXR</a></div>
+          <div><h3>WebXR headset page</h3><p id="webxr-url" class="connection-url">Available after the robot server starts.</p><button id="webxr-copy-address" class="text-button" type="button" disabled>Copy Address</button></div>
         </article>
       </div>
       <p class="connection-help">Keep the laptop and headset on the same non-guest Wi-Fi. On a new device, accept the local certificate warning once. If the address cannot be reached, use <strong>System Health and Repair</strong> below to check the firewall and rebuild certificates.</p>
@@ -61,7 +61,9 @@
           <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
           <label>Motion Smoothing: <select id="teleop-motion-smoothing" disabled></select></label>
           <label>Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
+          <label>Teleop Frequency (Hz): <input id="teleop-frequency" type="number" min="10" max="60" step="1" value="30" disabled></label>
         </div>
+        <p class="hint warning-hint">Keep this at 30 Hz unless you are diagnosing a specific problem. Other frequencies can make arm motion or recording cadence unstable.</p>
         <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>
       </details>
 
@@ -113,9 +115,11 @@
             <h2>Dataset Recording</h2>
             <label class="check"><input id="recording-enabled" type="checkbox" disabled> Enable Dataset Recording</label>
             <label>Dataset Name:<input id="recording-dataset-name" maxlength="120" disabled></label>
-            <h3>Hugging Face (Optional)</h3>
-            <label>Repository ID:<input id="recording-repository-id" maxlength="255" disabled></label>
-            <label class="check"><input id="recording-push-to-hub" type="checkbox" disabled> Push to Hub when recording stops</label>
+            <label class="check"><input id="recording-push-to-hub" type="checkbox" disabled> Push to Hugging Face when recording stops (Optional)</label>
+            <div id="recording-hub-fields" hidden>
+              <label>Hugging Face ID (username or organization):<input id="recording-hf-owner" maxlength="120" pattern="[A-Za-z0-9._-]+" autocomplete="off" disabled></label>
+              <label>Repository ID:<input id="recording-hf-repository" maxlength="120" pattern="[A-Za-z0-9._-]+" autocomplete="off" disabled></label>
+            </div>
             <p id="recording-config-status" class="status-line" role="status" aria-live="polite"></p>
           </section>
           <section class="panel">

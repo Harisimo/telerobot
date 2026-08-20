@@ -33,3 +33,6 @@ TELEOP_SETTING_DEFAULTS = {
     "motion_smoothing": "Balanced",
     "gripper_speed_mode": "Normal",
 }
+TELEOP_FREQUENCY_DEFAULT = 30
+TELEOP_FREQUENCY_MIN = 10
+TELEOP_FREQUENCY_MAX = 60

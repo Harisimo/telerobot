@@ -115,12 +115,9 @@ class WindowsLaunchPipelineTests(unittest.TestCase):
         self.assertNotIn("has_cameras", self.calls)
         self.start_backend.assert_not_called()
 
-    def test_rejects_non_settings_value_and_has_no_tk_dependency(self):
+    def test_rejects_non_settings_value(self):
         with self.assertRaises(TypeError):
             self.pipeline.launch(object())
-        source = (PROJECT_ROOT / "launcher" / "windows_launch_pipeline.py").read_text(encoding="utf-8")
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
 
 
 if __name__ == "__main__":

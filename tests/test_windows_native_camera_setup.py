@@ -152,13 +152,5 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
             "❌ Windows-native cameras did not sustain 30 FPS. Server launch aborted."
         )
 
-    def test_module_has_no_tk_dependency(self):
-        source = (PROJECT_ROOT / "launcher" / "windows_native_camera_setup.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
-
-
 if __name__ == "__main__":
     unittest.main()

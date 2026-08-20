@@ -136,13 +136,5 @@ class WindowsPhysicalRuntimeTests(unittest.TestCase):
         )
         aborted.assert_called_once()
 
-    def test_module_has_no_tk_dependency(self):
-        source = (PROJECT_ROOT / "launcher" / "windows_physical_runtime.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
-
-
 if __name__ == "__main__":
     unittest.main()

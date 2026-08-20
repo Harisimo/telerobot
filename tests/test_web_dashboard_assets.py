@@ -282,7 +282,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("validation.summary", script)
         self.assertIn("Enable Dataset Recording", index)
 
-    def test_dashboard_exposes_remaining_desktop_parity_controls(self):
+    def test_dashboard_exposes_advanced_control_paths(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         for element_id in (

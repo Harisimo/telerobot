@@ -1,9 +1,5 @@
-import importlib
-import importlib.abc
-import subprocess
 import sys
 import tempfile
-import textwrap
 import threading
 import unittest
 from pathlib import Path
@@ -13,13 +9,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
-
-
-class _BlockTk(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname in {"tkinter", "customtkinter"}:
-            raise ImportError("Tk intentionally blocked")
-        return None
 
 
 class _Camera:
@@ -93,22 +82,6 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "payload": payload,
             }
         )["result"]
-
-    def test_imports_when_tk_modules_are_blocked(self):
-        script = textwrap.dedent(
-            """
-            import importlib.abc, sys
-            class Block(importlib.abc.MetaPathFinder):
-                def find_spec(self, name, path=None, target=None):
-                    if name in {'tkinter', 'customtkinter'}:
-                        raise ImportError('blocked')
-            sys.meta_path.insert(0, Block())
-            sys.path.insert(0, r'%s')
-            import headless_browser_supervisor
-            """ % (PROJECT_ROOT / "launcher")
-        )
-        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_normal_logs_hide_technical_lines_but_debug_logs_keep_them(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -383,14 +356,6 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 )["reason_code"],
                 "camera_assignment_active",
             )
-
-    def test_source_does_not_import_launcher_or_tk(self):
-        source = (PROJECT_ROOT / "launcher" / "headless_browser_supervisor.py").read_text(encoding="utf-8")
-        self.assertNotIn("from launcher import", source)
-        self.assertNotIn("import launcher", source)
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
-
 
 if __name__ == "__main__":
     unittest.main()

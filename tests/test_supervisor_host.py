@@ -34,14 +34,6 @@ class SupervisorHostTests(unittest.TestCase):
             **kwargs,
         )
 
-    def test_host_module_has_no_tk_dependencies(self):
-        source = (PROJECT_ROOT / "launcher" / "supervisor_host.py").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
-
     def test_host_can_share_one_existing_runtime_owner(self):
         state = SupervisorStateStore()
         logs = FilteredLogBuffer()

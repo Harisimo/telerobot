@@ -60,7 +60,7 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         self.assertIn("if not args.restart_successor:", source)
         self.assertIn('"--restart-successor",', source)
 
-    def test_entrypoint_imports_without_tk_or_desktop_launcher(self):
+    def test_headless_runtime_imports_without_tk_or_retired_launcher(self):
         script = textwrap.dedent(
             f"""
             import importlib.abc, sys
@@ -70,7 +70,19 @@ class HeadlessWindowsMainTests(unittest.TestCase):
                         raise ImportError('blocked: ' + name)
             sys.meta_path.insert(0, Block())
             sys.path.insert(0, r'{PROJECT_ROOT / 'launcher'}')
-            import headless_windows_main
+            for name in (
+                'browser_recording_target',
+                'headless_browser_supervisor',
+                'headless_windows_platform',
+                'supervisor_host',
+                'windows_backend_process',
+                'windows_launch_pipeline',
+                'windows_native_camera_setup',
+                'windows_physical_runtime',
+                'windows_supervisor_backend',
+                'headless_windows_main',
+            ):
+                __import__(name)
             """
         )
         result = subprocess.run(

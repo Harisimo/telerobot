@@ -224,12 +224,7 @@ class HeadlessWindowsPlatformTests(unittest.TestCase):
         self.assertEqual(self.platform.detected_cameras, [])
         self.stop_camera.assert_called_once_with()
 
-    def test_module_is_tk_free_and_rejects_backend_lifecycle_override(self):
-        source = (PROJECT_ROOT / "launcher" / "headless_windows_platform.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
+    def test_rejects_backend_lifecycle_override(self):
         with self.assertRaises(ValueError):
             HeadlessWindowsPlatform(
                 root_dir=self.platform.root_dir,

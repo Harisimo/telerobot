@@ -161,14 +161,5 @@ class WindowsSupervisorBackendTests(unittest.TestCase):
             backend.lifecycle.snapshot()["last_error_code"], "shutdown_incomplete"
         )
 
-    def test_backend_module_has_no_tk_dependencies(self):
-        source = (
-            PROJECT_ROOT / "launcher" / "windows_supervisor_backend.py"
-        ).read_text(encoding="utf-8")
-
-        self.assertNotIn("tkinter", source)
-        self.assertNotIn("customtkinter", source)
-
-
 if __name__ == "__main__":
     unittest.main()

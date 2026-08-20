@@ -6,7 +6,7 @@ from path_utils import to_wsl_path
 
 @dataclass(frozen=True)
 class LauncherConfigSnapshot:
-    """Plain configuration state shared by desktop and headless launchers."""
+    """Plain configuration state persisted by the Windows supervisor."""
 
     precision: str
     gripper_trigger_mode: str

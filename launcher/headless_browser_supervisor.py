@@ -77,9 +77,9 @@ class HeadlessBrowserSupervisor:
 
     ``launch_server`` is deliberately an injected physical-platform adapter.
     It receives the immutable settings, cancellation event, command payload,
-    and resolved camera assignments.  The legacy launcher remains that
-    adapter until its USB/camera setup can be moved without changing robot
-    behavior.  ``backend_process`` is optional, but when supplied must share
+    and resolved camera assignments. The Windows platform adapter owns the
+    USB/camera setup without changing robot behavior. ``backend_process`` is
+    optional, but when supplied must share
     this composition's lifecycle; its stdout events can then be sent to
     :meth:`queue_event` directly.
     """

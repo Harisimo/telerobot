@@ -275,7 +275,7 @@ class SupervisorOwnerCycle:
     """Run one bounded supervisor-owner cycle without a UI dependency.
 
     The owner supplies the bounded drain/publish callbacks.  Keeping their
-    ordering here means desktop and headless hosts can share the same safety
+    ordering here keeps every supervisor host on the same safety
     boundary: worker events first, a conservative state publication second,
     then accepted commands.  A failure stops the rest of that cycle and is
     offered to the recovery callback without allowing recovery itself to leak.
@@ -454,7 +454,7 @@ class SupervisorCommandQueue:
 
 
 class LauncherStateBridge:
-    """Map launcher-owned plain observations to conservative public state."""
+    """Map supervisor-owned plain observations to conservative public state."""
 
     _SECTIONS = (
         "server",

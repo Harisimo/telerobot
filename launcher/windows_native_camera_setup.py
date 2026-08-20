@@ -32,7 +32,7 @@ class WindowsNativeCameraSetup:
         assignments: Sequence[Mapping[str, object]],
         camera_buses: Sequence[str],
         roles_prompted: bool,
-        browser_only: bool,
+        explicit_role_indexes: bool,
         require_index: Callable[[Mapping[str, object]], int],
         release_cameras: Callable[[Sequence[str]], object],
         start_bridges: Callable[[Sequence[tuple[str, int]]], Mapping[str, str]],
@@ -56,7 +56,7 @@ class WindowsNativeCameraSetup:
         role_indices = self._role_indices(
             assignments,
             roles_prompted=roles_prompted,
-            browser_only=browser_only,
+            explicit_role_indexes=explicit_role_indexes,
             require_index=require_index,
             abort=abort,
         )
@@ -129,7 +129,7 @@ class WindowsNativeCameraSetup:
         assignments: Sequence[Mapping[str, object]],
         *,
         roles_prompted: bool,
-        browser_only: bool,
+        explicit_role_indexes: bool,
         require_index: Callable[[Mapping[str, object]], int],
         abort: Callable[[str], object],
     ) -> list[tuple[str, int]] | None:
@@ -143,7 +143,7 @@ class WindowsNativeCameraSetup:
                 "capture. Server launch aborted."
             )
             return None
-        if browser_only:
+        if explicit_role_indexes:
             try:
                 return [
                     (str(item.get("role", "workspace")), require_index(item))

@@ -270,7 +270,7 @@ class HeadlessWindowsPlatform:
             assignments=self._assignments,
             camera_buses=buses,
             roles_prompted=bool(self._assignments),
-            browser_only=True,
+            explicit_role_indexes=True,
             require_index=self._require_camera_index,
             release_cameras=self._release_cameras,
             start_bridges=self._start_bridges,

@@ -2,7 +2,7 @@
 
 The concrete USB, camera, calibration, and backend operations remain injected
 because they are platform/hardware specific.  This module owns the *order* of
-those operations and the cancellation boundaries shared by desktop and browser
+those operations and the cancellation boundaries used by the browser
 starts.  Keeping that order in one small service is a prerequisite for a
 browser supervisor which does not need to construct a hidden Tk application.
 """
@@ -120,7 +120,7 @@ class WindowsLaunchPipeline:
     def launch(
         self, settings: LauncherSettings | Callable[[], LauncherSettings]
     ) -> LaunchResult:
-        """Run one launch with the same stage ordering as the desktop launcher."""
+        """Run one launch with the established safe stage ordering."""
         if not isinstance(settings, LauncherSettings) and not callable(settings):
             raise TypeError("settings must be LauncherSettings or a settings provider")
         if not self._begin_launch():

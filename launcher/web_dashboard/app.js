@@ -323,7 +323,7 @@
       byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
     }
     for (const id of fields) byId(id).disabled = !stopped || state.recordingPending;
-    if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? (state.capabilities === null ? "Recording setup is saved for the next desktop launch." : "Recording setup is saved for the next server launch.") : "Stop the server before changing recording setup.";
+    if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next server launch." : "Stop the server before changing recording setup.";
   }
   function renderDatasetLibrary(library, dataset, validation, serverStatus) {
     const select = byId("dataset-library");
@@ -794,7 +794,7 @@
     try {
       await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
       state.recordingDirty = false;
-      byId("recording-config-status").textContent = "Recording setup saved for the next desktop launch.";
+      byId("recording-config-status").textContent = "Recording setup saved for the next server launch.";
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
     } catch (error) {
       byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;

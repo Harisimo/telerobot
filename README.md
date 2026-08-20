@@ -214,9 +214,8 @@ The running backend polls this file and applies changes without reconnecting the
 
 The Windows supervisor hosts the browser interface at
 `https://127.0.0.1:8770`. It provides the Control Center and Training & AI
-workflows while continuing to route process lifecycle, hardware ownership, and
-interlocks through the existing launcher. Their System Logs are kept separate,
-matching the desktop interface.
+workflows while the supervisor retains process lifecycle, hardware ownership,
+and interlocks. Control and AI System Logs are kept separate.
 
 Use **Copy Dashboard Link** to copy the plain LAN dashboard address for a phone,
 headset, or laptop on the same local network. The dashboard does not require a

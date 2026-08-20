@@ -36,7 +36,7 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
             assignments=assignments,
             camera_buses=buses,
             roles_prompted=prompted,
-            browser_only=browser,
+            explicit_role_indexes=browser,
             require_index=self._require_index,
             release_cameras=self.release,
             start_bridges=start,
@@ -67,7 +67,7 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
         self.assertEqual([camera["name"] for camera in result.detected_cameras], ["overhead", "right_wrist"])
         self.assertEqual(result.detected_cameras[0]["width"], 960)
 
-    def test_desktop_assignments_preserve_positions_and_partial_role_success(self):
+    def test_positional_assignments_preserve_partial_role_success(self):
         assignments = [
             {"role": "overhead"},
             {"role": "disabled"},
@@ -105,7 +105,7 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
             assignments=[{"role": "workspace", "windows_index": 0}],
             camera_buses=["1-2"],
             roles_prompted=True,
-            browser_only=True,
+            explicit_role_indexes=True,
             require_index=self._require_index,
             release_cameras=self.release,
             start_bridges=start,

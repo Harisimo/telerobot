@@ -2,7 +2,7 @@
 
 This intentionally does not discover cameras or start bridge workers yet.
 It owns only credentials/process bookkeeping and the bounded cleanup/handoff
-steps shared by the desktop fallback and browser-supervisor launch paths.
+steps used by the browser-supervisor launch path.
 """
 
 from __future__ import annotations

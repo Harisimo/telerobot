@@ -229,14 +229,14 @@ their regression and hardware gates.
 Status: active. Windows is the reference implementation and must reach a
 professional release-candidate standard before another platform is introduced.
 
-1. Standardize dashboard and WebXR presentation, terminology, feedback, and
+1. **Complete.** Standardize dashboard and WebXR presentation, terminology, feedback, and
    responsive behavior.
-2. Add a guided connection experience for the dashboard, WebXR, certificates,
+2. **Complete.** Add a guided connection experience for the dashboard, WebXR, certificates,
    firewall state, and QR-based device handoff.
-3. Polish server and camera startup, cancellation, reconnection, and recovery.
-4. Make teleoperation cadence, camera freshness, recording state, and dataset
+3. **Complete.** Polish server and camera startup, cancellation, reconnection, and recovery.
+4. **Complete.** Make teleoperation cadence, camera freshness, recording state, and dataset
    quality clear without changing proven robot timing.
-5. Harden Windows setup, repair, uninstall, diagnostics, and failure reporting.
+5. **Complete.** Harden Windows setup, repair, uninstall, diagnostics, and failure reporting.
 6. Audit every distributed file for personal information, machine-specific
    paths, secrets, caches, generated data, and development-only artifacts.
 

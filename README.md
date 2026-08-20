@@ -78,7 +78,10 @@ Dashboard or WebXR QR code. The same panel shows the addresses and whether the
 dashboard, robot server, WebXR page, cameras, and robot are ready. Since the
 server uses a self-signed local certificate, accept the browser warning once on
 each new device. If the address is unreachable, run **Check System** or
-**Repair Installation** from the dashboard.
+**Rebuild Local Certificates** from the dashboard. **Repair Project Link**
+repairs only the connection between this folder and the existing WSL
+environment; rerun `Setup_TeLeRobot.bat` for missing Windows packages or
+firewall rules.
 ---
 
 ## Updated Launcher Workflow
@@ -102,7 +105,10 @@ Run_UI.bat
 ```
 
 `Run_UI.bat` starts the Tk-free Windows supervisor in the background and opens
-the browser interface automatically. For validation, confirm in order: camera
+the browser interface automatically. Before the hidden process starts, it
+checks the dashboard files, PyYAML, and the local certificate/key pair; a
+failed check remains visible with a direct repair instruction instead of
+silently disappearing. For validation, confirm in order: camera
 role scan, server Start, both camera streams, teleoperation at
 30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
 workflow fails, enable technical logs and retain the Activity Log output.
@@ -233,3 +239,6 @@ then reuse the same supervisor-owned backend, interlocks, and stop paths.
 
 To remove the installed environment, run `Uninstall_TeLeRobot.bat`. Existing
 datasets and WSL training-output folders are not deleted by the uninstaller.
+It stops this folder's supervisor and camera services first. Shared Windows
+Python packages, firewall rules, Windows Python, usbipd, WSL packages, and the
+Ubuntu distribution are kept unless you explicitly confirm their removal.

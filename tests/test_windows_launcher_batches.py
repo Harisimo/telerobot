@@ -13,6 +13,8 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertNotIn("where pyw", text)
         self.assertNotIn("where pythonw", text)
         self.assertIn("Setup_TeLeRobot.bat", text)
+        self.assertIn("windows_preflight.py", text)
+        self.assertIn("if errorlevel 1", text)
         self.assertIn(
             "headless_windows_main.py",
             (ROOT / "Run_UI.bat").read_text(encoding="utf-8"),
@@ -42,8 +44,23 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             ),
         )
         self.assertNotIn("@echo off", setup)
+        self.assertIn("setup_last_error.log", setup)
+        self.assertIn("setup is safe to rerun", setup)
         self.assertFalse((ROOT / "Run_Desktop_UI.bat").exists())
         self.assertFalse((ROOT / "Run_Headless_UI_Experimental.bat").exists())
+
+    def test_uninstaller_stops_this_runtime_and_preserves_shared_python_by_default(self):
+        uninstall = (ROOT / "install" / "uninstall_windows.ps1").read_text(
+            encoding="utf-8-sig"
+        )
+        self.assertIn("Stop-TeLeRobotWindowsSupervisor", uninstall)
+        self.assertIn("headless_windows_main\\.py", uninstall)
+        self.assertIn("pkill -f '[t]elerobot\\.cli'", uninstall)
+        self.assertIn("The safe default is to keep them", uninstall)
+        self.assertIn("pip uninstall -r", uninstall)
+        self.assertNotIn("pip uninstall customtkinter pyyaml -y", uninstall)
+        sharing_cleanup = uninstall.split("function Clean-ProjectFolderForSharing", 1)[1].split("function Remove-FileIfExists", 1)[0]
+        self.assertNotIn('"config.yaml"', sharing_cleanup)
 
 
 if __name__ == "__main__":

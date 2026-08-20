@@ -1,0 +1,75 @@
+"""Fast, stdlib-only startup checks for the Windows dashboard launcher."""
+
+from __future__ import annotations
+
+import importlib.util
+import ssl
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    failures: tuple[str, ...]
+
+    @property
+    def ready(self) -> bool:
+        return not self.failures
+
+
+def check_windows_runtime(
+    root: str | Path,
+    *,
+    module_available: Callable[[str], bool] | None = None,
+) -> PreflightResult:
+    """Check only resources required to open the management dashboard."""
+    root = Path(root).resolve()
+    finder = module_available or (lambda name: importlib.util.find_spec(name) is not None)
+    failures: list[str] = []
+    if sys.version_info < (3, 10):
+        failures.append("Windows Python 3.10 or newer is required")
+    for module, package in (("yaml", "PyYAML"),):
+        try:
+            available = finder(module)
+        except (ImportError, ModuleNotFoundError, ValueError):
+            available = False
+        if not available:
+            failures.append(f"Windows package {package} is missing")
+    for relative in (
+        "launcher/headless_windows_main.py",
+        "launcher/web_dashboard/index.html",
+        "launcher/web_dashboard/app.js",
+        "launcher/web_dashboard/styles.css",
+    ):
+        if not (root / relative).is_file():
+            failures.append(f"Program file is missing: {relative}")
+    certificate = root / "ssl_cert" / "server.crt"
+    private_key = root / "ssl_cert" / "server.key"
+    if not certificate.is_file() or not private_key.is_file():
+        failures.append("Local HTTPS certificates are missing")
+    else:
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate, private_key)
+        except (OSError, ssl.SSLError, ValueError):
+            failures.append("Local HTTPS certificate and private key do not match")
+    return PreflightResult(tuple(failures))
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    result = check_windows_runtime(root)
+    if result.ready:
+        print("[OK] TeLeRobot Windows runtime is ready.")
+        return 0
+    print("TeLeRobot cannot start because its local installation needs repair:")
+    for failure in result.failures:
+        print(f"  - {failure}")
+    print("Run Setup_TeLeRobot.bat, then try Run_UI.bat again.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

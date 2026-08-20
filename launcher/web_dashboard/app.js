@@ -1064,11 +1064,11 @@
   }
   async function runHealthAction(action) {
     const statusNode = byId("health-command-status");
-    statusNode.textContent = action === "refresh" ? "Checking system health..." : "Running maintenance action...";
+    statusNode.textContent = action === "refresh" ? "Checking system health..." : (action === "repair" ? "Repairing the current project link..." : "Checking and rebuilding local certificates...");
     for (const id of ["health-refresh", "health-repair", "health-certificates"]) byId(id).disabled = true;
     try {
       await postCommand(`/api/v1/health/${action}`, {}, () => true);
-      statusNode.textContent = "Command accepted; status will refresh shortly.";
+      statusNode.textContent = action === "refresh" ? "System check complete." : "Maintenance finished. See Last maintenance in the status list for the result.";
       window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 250);
     } catch (error) { statusNode.textContent = `Health command rejected: ${error.message}`; }
   }

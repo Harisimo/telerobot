@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import importlib.util
 import shlex
+import ssl
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +30,7 @@ class SystemHealthService:
         firewall_rule_exists: Callable[[str], bool],
         local_lan_ip: Callable[[], str],
         run_command: Callable[..., Any] = subprocess.run,
+        module_available: Callable[[str], bool] | None = None,
     ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self._wsl_venv_path = wsl_venv_path
@@ -35,6 +38,9 @@ class SystemHealthService:
         self._firewall_rule_exists = firewall_rule_exists
         self._local_lan_ip = local_lan_ip
         self._run = run_command
+        self._module_available = module_available or (
+            lambda name: importlib.util.find_spec(name) is not None
+        )
         self.status: dict[str, str] = {}
 
     def _call(self, argv: list[str], timeout: float):
@@ -51,9 +57,54 @@ class SystemHealthService:
     def _project_wsl(self) -> str:
         return self._to_wsl_path(str(self.root_dir))
 
+    def _lan_ip(self) -> str:
+        try:
+            return str(ipaddress.ip_address(self._local_lan_ip()))
+        except ValueError:
+            return "127.0.0.1"
+
+    def _certificate_status(self, project_wsl: str) -> str:
+        certificate = self.root_dir / "ssl_cert" / "server.crt"
+        private_key = self.root_dir / "ssl_cert" / "server.key"
+        if not certificate.is_file() or not private_key.is_file():
+            return "Missing"
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate, private_key)
+        except (OSError, ssl.SSLError, ValueError):
+            return "Invalid certificate/key pair"
+        command = (
+            f"cd {shlex.quote(project_wsl)} && "
+            "openssl x509 -in ssl_cert/server.crt -noout -checkend 86400 >/dev/null 2>&1 && "
+            f"openssl x509 -in ssl_cert/server.crt -noout -checkip {shlex.quote(self._lan_ip())} >/dev/null 2>&1"
+        )
+        try:
+            check = self._call(["wsl.exe", "--", "bash", "-lc", command], 10)
+        except Exception:
+            return "Needs rebuild"
+        return "Ready" if self._ok(check) else "Needs rebuild"
+
+    def _record_operation(self, result: HealthOperationResult) -> HealthOperationResult:
+        self.status["Last maintenance"] = result.message
+        return result
+
     def refresh(self) -> dict[str, str]:
         """Run bounded checks and return a replacement status projection."""
         result: dict[str, str] = {"Project Folder": str(self.root_dir)}
+        required_setup = (
+            self.root_dir / "Setup_TeLeRobot.bat",
+            self.root_dir / "install" / "setup_windows.ps1",
+            self.root_dir / "install" / "requirements-windows.txt",
+            self.root_dir / "install" / "requirements-wsl-lock.txt",
+        )
+        result["Setup files"] = "Ready" if all(path.is_file() for path in required_setup) else "Missing files"
+        try:
+            dashboard_modules = all(self._module_available(name) for name in ("yaml", "qrcode"))
+            camera_modules = all(self._module_available(name) for name in ("cv2", "numpy"))
+        except (ImportError, ModuleNotFoundError, ValueError):
+            dashboard_modules = camera_modules = False
+        result["Windows dashboard packages"] = "Ready" if dashboard_modules else "Repair needed"
+        result["Windows camera packages"] = "Ready" if camera_modules else "Repair needed"
         try:
             wsl = self._call(["wsl.exe", "--status"], 8)
         except Exception as exc:
@@ -84,10 +135,7 @@ class SystemHealthService:
                 else f"Different folder: {package_path}"
             )
 
-        result["SSL certificates"] = (
-            "Found" if (self.root_dir / "ssl_cert" / "server.crt").is_file()
-            and (self.root_dir / "ssl_cert" / "server.key").is_file() else "Missing"
-        )
+        result["SSL certificates"] = self._certificate_status(project_wsl)
         try:
             calibration = self._call([
                 "wsl.exe", "--", "bash", "-lc",
@@ -129,17 +177,14 @@ class SystemHealthService:
         try:
             completed = self._call(["wsl.exe", "--", "bash", "-lc", command], 60)
         except Exception as exc:
-            return HealthOperationResult(False, f"Repair failed: {type(exc).__name__}: {exc}")
+            return self._record_operation(HealthOperationResult(False, f"Project-link repair failed: {type(exc).__name__}: {exc}"))
         if self._ok(completed):
             self.refresh()
-            return HealthOperationResult(True, "Current folder install repaired successfully.")
-        return HealthOperationResult(False, f"Repair failed: {self._output(completed)}")
+            return self._record_operation(HealthOperationResult(True, "Current project link repaired. Run Setup_TeLeRobot.bat for missing Windows packages or firewall rules."))
+        return self._record_operation(HealthOperationResult(False, f"Project-link repair failed: {self._output(completed)}"))
 
     def ensure_certificates(self) -> HealthOperationResult:
-        try:
-            lan_ip = str(ipaddress.ip_address(self._local_lan_ip()))
-        except ValueError:
-            lan_ip = "127.0.0.1"
+        lan_ip = self._lan_ip()
         project = self._project_wsl()
         sans = f"DNS:localhost,IP:127.0.0.1,IP:{lan_ip}"
         command = (
@@ -154,10 +199,10 @@ class SystemHealthService:
         try:
             completed = self._call(["wsl.exe", "--", "bash", "-lc", command], 60)
         except Exception as exc:
-            return HealthOperationResult(False, f"SSL generation failed: {type(exc).__name__}: {exc}")
+            return self._record_operation(HealthOperationResult(False, f"Certificate rebuild failed: {type(exc).__name__}: {exc}"))
         if not self._ok(completed):
-            return HealthOperationResult(False, f"SSL generation failed: {self._output(completed)}")
+            return self._record_operation(HealthOperationResult(False, f"Certificate rebuild failed: {self._output(completed)}"))
         self.refresh()
         if "SSL_GENERATED" in self._output(completed):
-            return HealthOperationResult(True, "Generated new local certificates.")
-        return HealthOperationResult(True, "Certificates already exist.")
+            return self._record_operation(HealthOperationResult(True, "Generated a valid local certificate for the current network."))
+        return self._record_operation(HealthOperationResult(True, "Local certificate is already valid for the current network."))

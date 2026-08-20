@@ -3,6 +3,20 @@
 #   powershell -ExecutionPolicy Bypass -File install\setup_windows.ps1
 
 $ErrorActionPreference = "Stop"
+$script:SetupErrorLog = Join-Path (Join-Path $PSScriptRoot "..\_runtime") "setup_last_error.log"
+
+trap {
+    $errorDir = Split-Path -Parent $script:SetupErrorLog
+    New-Item -ItemType Directory -Path $errorDir -Force -ErrorAction SilentlyContinue | Out-Null
+    $summary = "{0}: {1}" -f $_.Exception.GetType().Name, $_.Exception.Message
+    Set-Content -LiteralPath $script:SetupErrorLog -Value $summary -Encoding UTF8 -ErrorAction SilentlyContinue
+    Write-Host ""
+    Write-Host "TeLeRobot setup could not finish." -ForegroundColor Red
+    Write-Host $_.Exception.Message -ForegroundColor Yellow
+    Write-Host "A short diagnostic was saved to _runtime\setup_last_error.log." -ForegroundColor Yellow
+    Write-Host "Fix the item above, then rerun Setup_TeLeRobot.bat; setup is safe to rerun." -ForegroundColor Yellow
+    exit 1
+}
 
 function Write-Step($Message) {
     Write-Host ""
@@ -554,6 +568,10 @@ python3 -c 'import telerobot; import cv2; import yaml; import aiortc; import aio
 '@
 
 Write-Step "Setup complete"
+
+if (Test-Path -LiteralPath $script:SetupErrorLog) {
+    Remove-Item -LiteralPath $script:SetupErrorLog -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Green

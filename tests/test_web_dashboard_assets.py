@@ -122,6 +122,13 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("same non-guest Wi-Fi", index)
         self.assertIn(".qr-grid", styles)
 
+    def test_health_repair_wording_matches_its_bounded_operation(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("Repair Project Link", index)
+        self.assertIn("run Setup_TeLeRobot.bat for missing Windows packages", index)
+        self.assertIn("See Last maintenance in the status list", script)
+
     def test_dashboard_distinguishes_control_target_from_distinct_camera_fps(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")

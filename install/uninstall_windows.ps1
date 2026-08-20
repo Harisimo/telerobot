@@ -103,7 +103,6 @@ function Clean-ProjectFolderForSharing {
     Write-Step "Cleaning project folder for sharing"
 
     $itemsToRemove = @(
-        "config.yaml",
         "_arm_only_config.yaml",
         "_check_runtime_imports.sh",
         "_dev_backups",
@@ -170,6 +169,31 @@ function Remove-FileIfExists($Path, $Description) {
     }
 }
 
+function Stop-TeLeRobotWindowsSupervisor {
+    Write-Step "Stopping the TeLeRobot Windows supervisor"
+    try {
+        $projectPattern = [regex]::Escape($ProjectRootWin)
+        $processes = @(
+            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -and
+                $_.CommandLine -match "headless_windows_main\.py" -and
+                $_.CommandLine -match $projectPattern
+            }
+        )
+        if ($processes.Count -eq 0) {
+            Write-Skip "No TeLeRobot supervisor process found for this folder"
+            return
+        }
+        foreach ($proc in $processes) {
+            Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop
+            Write-Ok "Stopped TeLeRobot supervisor PID $($proc.ProcessId)"
+        }
+    } catch {
+        Write-Warn "Could not stop the TeLeRobot supervisor automatically: $_"
+    }
+}
+
 function Stop-WindowsCameraBridge {
     Write-Step "Stopping Windows Camera Bridge processes"
 
@@ -177,7 +201,9 @@ function Stop-WindowsCameraBridge {
         $bridgeProcesses = @(
             Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
             Where-Object {
-                $_.CommandLine -and $_.CommandLine -match "camera_bridge_windows.py"
+                $_.CommandLine -and
+                $_.CommandLine -match "camera_bridge_windows.py" -and
+                $_.CommandLine -match ([regex]::Escape($ProjectRootWin))
             }
         )
 
@@ -208,6 +234,7 @@ $ProjectRootWsl = Convert-ToWslPath $ProjectRootWin
 Write-Host "Project root: $ProjectRootWin"
 Write-Host "WSL path:     $ProjectRootWsl"
 
+Stop-TeLeRobotWindowsSupervisor
 Stop-WindowsCameraBridge
 
 Write-Step "Detecting Ubuntu WSL distro"
@@ -216,6 +243,9 @@ $script:WslDistro = Get-TelerobotWslDistro
 
 if ($script:WslDistro) {
     Write-Ok "Using WSL distro: $script:WslDistro"
+    Write-Step "Stopping TeLeRobot processes inside WSL"
+    wsl -d $script:WslDistro -- bash -lc "pkill -f '[t]elerobot\.cli' 2>/dev/null || true"
+    Write-Ok "Stopped remaining TeLeRobot backend processes"
 } else {
     Write-Skip "No Ubuntu WSL distro found"
 }
@@ -276,7 +306,7 @@ if (Test-Path -LiteralPath $runtimeDir) {
 
 
 
-Write-Step "Removing Windows Python launcher packages"
+Write-Step "Optional Windows Python package cleanup"
 
 $PythonCmd = $null
 
@@ -287,32 +317,21 @@ if (Get-Command py -ErrorAction SilentlyContinue) {
 }
 
 if ($PythonCmd) {
-    # Also remove the legacy desktop-UI dependency from older installations.
-    cmd /c "$PythonCmd -m pip uninstall customtkinter pyyaml -y"
+    Write-Warn "Windows Python packages are shared with other Python programs. The safe default is to keep them."
+    if (Ask-YesNo "Uninstall all packages listed in install\requirements-windows.txt? Only do this if this Python installation is dedicated to TeLeRobot.") {
+        $requirements = Join-Path $ProjectRootWin "install\requirements-windows.txt"
+        cmd /c "$PythonCmd -m pip uninstall -r `"$requirements`" customtkinter -y"
 
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn "Windows Python package uninstall returned a non-zero exit code. Packages may already be absent."
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn "Windows Python package cleanup returned a non-zero exit code. Some packages may already be absent."
+        } else {
+            Write-Ok "Uninstalled the TeLeRobot Windows Python package set"
+        }
     } else {
-        Write-Ok "Uninstalled Windows Python packages: legacy customtkinter, pyyaml"
+        Write-Skip "Kept shared Windows Python packages"
     }
 } else {
     Write-Skip "Windows Python not found"
-}
-
-if ($PythonCmd) {
-    Write-Step "Optional Windows Camera Bridge dependency cleanup"
-
-    if (Ask-YesNo "Uninstall Windows Camera Bridge dependency opencv-python? Only do this if you installed it only for TeLeRobot.") {
-        cmd /c "$PythonCmd -m pip uninstall opencv-python -y"
-
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "opencv-python uninstall returned a non-zero exit code. It may already be absent."
-        } else {
-            Write-Ok "Uninstalled opencv-python"
-        }
-    } else {
-        Write-Skip "Kept opencv-python"
-    }
 }
 
 Write-Step "Removing Python cache files from project folder"

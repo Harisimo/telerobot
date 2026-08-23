@@ -36,6 +36,13 @@ def is_live_telemetry_line(clean_text):
 
 
 NORMAL_MODE_HIDDEN_KEYWORDS = [
+    # The dashboard already renders startup progress. Keep the activity log
+    # to durable milestones and actionable failures.
+    "⏳ ",
+    "Checking saved Windows camera roles before preview capture.",
+    "Saved camera roles match the available Windows camera indexes.",
+    ">> Scanning Windows for USB Devices",
+    ">> Setting up Robot Arm",
     # Routine handoff/recording implementation details.
     "Released Camera BUSID",
     "Releasing selected cameras from WSL",

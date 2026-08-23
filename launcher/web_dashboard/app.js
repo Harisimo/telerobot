@@ -3,7 +3,7 @@
   const POLL_MS = 2500;
   const MAX_BACKOFF_MS = 30000;
   const MAX_VISIBLE_LOGS = 250;
-  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
+  const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, launcherTogglesPending: false, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", cameraAssignment: {}, cameraAssignmentDialogActive: false, cameraAssignmentOpenLaunchId: null, cameraAssignmentClosedLaunchId: null, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, checkpointPending: false, policyPending: false, calibrationPending: false, shutdownRequested: false };
   const byId = (id) => document.getElementById(id);
   const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
   const FRIENDLY_ERRORS = Object.freeze({
@@ -57,6 +57,8 @@
     }
     setCapabilityVisibility("dashboard-copy-address", supportsRead("remote-link"));
     setCapabilityVisibility("webxr-copy-address", supportsRead("webxr-link"));
+    setCapabilityVisibility("dashboard-go-page", supportsRead("remote-link"));
+    setCapabilityVisibility("webxr-go-page", supportsRead("webxr-link"));
     byId("dashboard-connect-card").hidden = !supportsRead("remote-link");
     byId("webxr-connect-card").hidden = !supportsRead("webxr-link");
     setCapabilityVisibility("restart-program", supportsCommand("launcher.restart"));
@@ -541,7 +543,9 @@
     // A start is only pending while the launcher reports a transitional or live
     // server.  In particular, do not strand the primary button in "Starting"
     // after a robot/camera connection failure returns the launcher to idle.
-    const hasNewStartError = server.last_error_code && server.last_error_code !== state.pendingStartErrorCode;
+    const hasNewStartError = state.revision > state.pendingStartRevision
+      && server.last_error_code
+      && server.last_error_code !== state.pendingStartErrorCode;
     if (state.pendingAction === "start" && cameraAssignmentWaitingForRoles) {
       state.pendingAction = null;
       byId("server-action-status").textContent = "Camera setup is waiting for your role selections.";
@@ -596,6 +600,7 @@
     state.pendingAction = action;
     if (action === "start") {
       state.pendingStartErrorCode = state.serverLastErrorCode;
+      state.pendingStartRevision = state.revision;
     }
     button.disabled = true;
     button.textContent = action === "start" ? "Starting Server…" : "Stopping Server…";
@@ -1097,16 +1102,18 @@
     state.connectionLinksLoaded = true;
     const statusNode = byId("connection-guide-status");
     const entries = [
-      ["remote-link", "dashboard-url", "dashboard-copy-address", "dashboard-qr", "/api/v1/qr/dashboard.svg"],
-      ["webxr-link", "webxr-url", "webxr-copy-address", "webxr-qr", "/api/v1/qr/webxr.svg"]
+      ["remote-link", "dashboard-url", "dashboard-copy-address", "dashboard-go-page", "dashboard-qr", "/api/v1/qr/dashboard.svg"],
+      ["webxr-link", "webxr-url", "webxr-copy-address", "webxr-go-page", "webxr-qr", "/api/v1/qr/webxr.svg"]
     ];
-    for (const [read, textId, buttonId, imageId, qrPath] of entries) {
+    for (const [read, textId, buttonId, goId, imageId, qrPath] of entries) {
       if (!supportsRead(read)) continue;
       try {
         const payload = await getJson(`/api/v1/${read}`);
         byId(textId).textContent = payload.url;
         byId(buttonId).dataset.url = payload.url;
         byId(buttonId).disabled = false;
+        byId(goId).dataset.url = payload.url;
+        byId(goId).disabled = false;
         const image = byId(imageId);
         image.addEventListener("error", () => {
           image.hidden = true;
@@ -1128,6 +1135,10 @@
     } catch (error) {
       setConnectionStatus(`Could not copy the WebXR link: ${error.message}`, "warning");
     }
+  }
+  function goToConnectionPage(buttonId) {
+    const url = byId(buttonId).dataset.url;
+    if (url) window.open(url, "_blank", "noopener,noreferrer");
   }
   async function runLauncherAction(action) {
     const restarting = action === "restart";
@@ -1219,6 +1230,8 @@
   byId("calibration-delete").addEventListener("click", deleteCalibration);
   byId("dashboard-copy-address").addEventListener("click", copyRemoteLink);
   byId("webxr-copy-address").addEventListener("click", copyWebXrLink);
+  byId("dashboard-go-page").addEventListener("click", () => goToConnectionPage("dashboard-go-page"));
+  byId("webxr-go-page").addEventListener("click", () => goToConnectionPage("webxr-go-page"));
   byId("restart-program").addEventListener("click", () => runLauncherAction("restart"));
   byId("exit-program").addEventListener("click", () => runLauncherAction("exit"));
   for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {

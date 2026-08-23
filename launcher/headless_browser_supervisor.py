@@ -341,7 +341,16 @@ class HeadlessBrowserSupervisor:
         if command_type not in self.supported_commands:
             return {"status": "rejected", "reason_code": "unsupported_headless_command"}
         if command_type == "server.start":
-            return self._start(command)
+            try:
+                result = self._start(command)
+            except Exception:
+                self.backend.reject_admitted_start("start_preflight_failed")
+                raise
+            if result.get("status") != "succeeded":
+                self.backend.reject_admitted_start(
+                    str(result.get("reason_code") or "start_preflight_rejected")
+                )
+            return result
         if command_type == "server.stop":
             return self._stop_command(command)
         if command_type == "launcher.exit":
@@ -657,6 +666,9 @@ class HeadlessBrowserSupervisor:
                 profile_requires_new_dataset=self._profile_requires_new_dataset,
             )
             if not prepared.accepted:
+                self.backend.reject_admitted_start(
+                    str(prepared.reason_code or "recording_target_rejected")
+                )
                 return {"status": "rejected", "reason_code": prepared.reason_code}
             self._settings = prepared.settings
             self._profile_requires_new_dataset = prepared.profile_requires_new_dataset

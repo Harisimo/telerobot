@@ -314,7 +314,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (button) { button.setDisabled(true); button.setText('Refreshing...'); }
     try {
       const panel = document.querySelector('#panel-container')?.components['video-panel'];
-      if (panel) await panel.refresh();
+      if (panel) await panel.refresh(true);
     } finally {
       if (button) { button.setDisabled(false); button.setText('Refresh Cameras'); }
     }

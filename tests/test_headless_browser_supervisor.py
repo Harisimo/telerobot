@@ -91,6 +91,9 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "  Camera ready for 'workspace' on port 8766.",
                 "  Connecting camera 'workspace'...",
                 "[camera-bridge] Camera 0: 640x480@60 OK",
+                "⏳ Connecting the robot arm…",
+                ">> Scanning Windows for USB Devices...",
+                ">> Setting up Robot Arm...",
             ]
             for line in hidden:
                 supervisor.host.log_buffer.append(line)
@@ -166,6 +169,28 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "starting")
             self.assertIs(camera.start_callback.__self__, supervisor)
             self.assertIs(camera.event_sink.__self__, supervisor)
+
+    def test_rejected_recording_preflight_restores_idle_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, launches = self._supervisor(directory)
+            supervisor._settings = supervisor.settings.updated(
+                recording_enabled=True,
+                dataset_name="existing_data",
+            )
+
+            response = supervisor.dispatch_command(
+                "start", self._command("start", "start-rejected")
+            )
+            self.assertEqual(response["status"], "accepted")
+            supervisor.run_once()
+
+            self.assertEqual(launches, [])
+            lifecycle = supervisor.backend.lifecycle.snapshot()
+            self.assertEqual(lifecycle["status"], "idle")
+            self.assertEqual(
+                lifecycle["last_error_code"],
+                "recording_target_confirmation_required",
+            )
 
     def test_unsupported_commands_are_explicitly_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

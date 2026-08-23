@@ -31,12 +31,14 @@ AFRAME.registerComponent('dataset-panel', {
     this.onFinalizeAction = this.onFinalizeAction.bind(this);
     this.onConnectionChange = this.onConnectionChange.bind(this);
     this.onDatasetState = this.onDatasetState.bind(this);
+    this.onExternalStopRequested = this.onExternalStopRequested.bind(this);
 
     this.createPanel();
     if (window.webSocketManager) {
       window.webSocketManager.addConnectionChangeListener(this.onConnectionChange);
       window.webSocketManager.addDatasetStateListener(this.onDatasetState);
     }
+    window.addEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     this.refreshUi();
   },
 
@@ -275,6 +277,12 @@ AFRAME.registerComponent('dataset-panel', {
       .catch(error => this.failPending(error));
   },
 
+  onExternalStopRequested: function() {
+    if (!this.backendState.recording || this.pendingExpected) return;
+    this.pendingAudioCue = 'stop';
+    this.beginPending('saving & resetting...', state => !state.recording);
+  },
+
   onDiscardAction: function() {
     if (!this.backendState.recording) return;
     if (!this.discardConfirmation) {
@@ -311,6 +319,7 @@ AFRAME.registerComponent('dataset-panel', {
       window.webSocketManager.removeConnectionChangeListener(this.onConnectionChange);
       window.webSocketManager.removeDatasetStateListener(this.onDatasetState);
     }
+    window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     this.recordButton.removeEventListener('button-action', this.onRecordAction);
     this.discardButton.removeEventListener('button-action', this.onDiscardAction);
     this.finalizeButton.removeEventListener('button-action', this.onFinalizeAction);

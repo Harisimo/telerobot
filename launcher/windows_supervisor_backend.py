@@ -115,6 +115,24 @@ class WindowsSupervisorBackend:
             self._start_admitted = True
             return None
 
+    def reject_admitted_start(self, error_code: str = "launch_rejected") -> bool:
+        """Release a process-less Start admission rejected by outer preflight.
+
+        Start admission deliberately happens at the HTTP boundary so an
+        immediate Stop can cancel startup.  Validation owned by the outer
+        supervisor may still reject that accepted command before this adapter
+        gets to execute it; that path must not leave the lifecycle stranded in
+        ``starting``.
+        """
+        with self._lock:
+            self._start_admitted = False
+            self._cancelled_start_stop_pending = False
+            self.startup_cancel_event.clear()
+            snapshot = self.lifecycle.snapshot()
+            if snapshot["status"] != "starting" or snapshot["process_attached"]:
+                return False
+            return self.lifecycle.abort(error_code=error_code)
+
     def execute_command(self, command: Mapping[str, Any]) -> dict[str, Any]:
         """Execute a server.start/server.stop command on the owner thread."""
         if not isinstance(command, Mapping):

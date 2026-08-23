@@ -23,6 +23,7 @@ AFRAME.registerComponent('video-panel', {
     this.streamDimensions = {};  // Store video dimensions as they load
     this.streamsReady = 0;
     this.refreshing = false;
+    this.lastRefreshAt = 0;
     this.refresh = this.refresh.bind(this);
     this.checkCameraHealth = this.checkCameraHealth.bind(this);
     
@@ -447,11 +448,17 @@ AFRAME.registerComponent('video-panel', {
   /**
    * Refresh panels (re-fetch cameras and recreate)
    */
-  refresh: async function() {
+  refresh: async function(force = false) {
     if (this.refreshing) return;
+    const now = performance.now();
+    if (!force && now - this.lastRefreshAt < 8000) return;
     this.refreshing = true;
+    this.lastRefreshAt = now;
     try {
       this.clearPanels();
+      // Give the WebRTC server a moment to observe closed peers before new
+      // offers arrive. This prevents refresh storms on slower headsets.
+      await new Promise(resolve => setTimeout(resolve, 250));
       await this.createUnifiedPanel();
     } finally {
       this.refreshing = false;
@@ -467,7 +474,7 @@ AFRAME.registerComponent('video-panel', {
     const expected = this.sortCameras(cameras.slice()).join('|');
     const current = this.videoStreams.map(stream => stream.cameraName).join('|');
     const stale = Object.values(WebRTCManager.connections).some(pc =>
-      ['failed', 'disconnected', 'closed'].includes(pc.iceConnectionState)
+      ['failed', 'closed'].includes(pc.iceConnectionState)
     );
     const stalled = this.videoStreams.some(stream => {
       const videoTime = Number(stream.videoEl?.currentTime || 0);
@@ -477,7 +484,7 @@ AFRAME.registerComponent('video-panel', {
         return false;
       }
       stream.stalledChecks += 1;
-      return stream.ready && stream.stalledChecks >= 2;
+      return stream.ready && stream.stalledChecks >= 5;
     });
     if (expected !== current || stale || stalled) await this.refresh();
   },

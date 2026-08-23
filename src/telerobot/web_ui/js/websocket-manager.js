@@ -20,6 +20,7 @@ class WebSocketManager {
     this.actionLocked = false; // Prevents multiple actions within 500ms
     this._connectionObservers = []; // Observers for connection state changes
     this._datasetStateObservers = [];
+    this.datasetState = { configured: false, recording: false, finalized: false };
     this._datasetStateTimer = null;
     
     // Store controller data
@@ -59,8 +60,13 @@ class WebSocketManager {
   }
 
   _notifyDatasetState(state) {
+    this.datasetState = {
+      configured: state.configured === true,
+      recording: state.recording === true,
+      finalized: state.finalized === true
+    };
     for (const cb of this._datasetStateObservers) {
-      try { cb(state); } catch (e) { console.error('Dataset state observer error:', e); }
+      try { cb(this.datasetState); } catch (e) { console.error('Dataset state observer error:', e); }
     }
   }
 
@@ -283,11 +289,15 @@ class WebSocketManager {
 
       this.actionLocked = true;
       this.currentAction = action;
+      if (action === 'reset' && this.datasetState.recording) {
+        window.dispatchEvent(new CustomEvent('telerobot-recording-stop-requested'));
+      }
       console.log(`🎬 Action triggered: ${action}`);
       
       setTimeout(() => {
         this.currentAction = 'none';
         this.actionLocked = false;
+        this.requestDatasetState();
         console.log(`🎬 Action complete: ${action}`);
         resolve();
       }, durationMs);

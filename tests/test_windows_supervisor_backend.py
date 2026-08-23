@@ -98,6 +98,26 @@ class WindowsSupervisorBackendTests(unittest.TestCase):
         self.assertEqual(observed[0][0], "fresh")
         self.assertIs(observed[0][1], shared_cancel_event)
 
+    def test_outer_preflight_rejection_releases_start_admission(self):
+        backend = WindowsSupervisorBackend(
+            launch_server=lambda *_args: True,
+            stop_server=lambda _request: None,
+        )
+
+        self.assertIsNone(backend.accept_start_request())
+        self.assertTrue(backend.reject_admitted_start("invalid_recording_choice"))
+        snapshot = backend.lifecycle.snapshot()
+        self.assertEqual(snapshot["status"], "idle")
+        self.assertEqual(snapshot["last_error_code"], "invalid_recording_choice")
+
+        # A corrected request must be admitted normally rather than inheriting
+        # the abandoned request's private preaccepted flag.
+        self.assertIsNone(backend.accept_start_request())
+        self.assertEqual(
+            backend.execute_command(self._command("server.start")),
+            {"status": "succeeded"},
+        )
+
     def test_stop_handles_starting_process_before_ready(self):
         stop_requests = []
         backend = WindowsSupervisorBackend(

@@ -14,9 +14,25 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 webxr_server = import_module("telerobot.server.webxr_server")
 WebXRServer = webxr_server.WebXRServer
+CameraStreamTrack = webxr_server.CameraStreamTrack
 
 
 class WebXRStartupHandshakeTests(unittest.TestCase):
+    def test_each_peer_gets_a_fresh_track_over_the_shared_frame_source(self):
+        server = WebXRServer(host="127.0.0.1", port=0)
+        server.add_camera("right_wrist")
+        source = server.camera_tracks["right_wrist"]
+
+        first = CameraStreamTrack(source)
+        second = CameraStreamTrack(source)
+        first.stop()
+
+        self.assertIsNot(first, second)
+        self.assertIs(first.source, source)
+        self.assertIs(second.source, source)
+        self.assertEqual(first.readyState, "ended")
+        self.assertEqual(second.readyState, "live")
+
     def test_configured_windows_lan_ip_wins_over_wsl_route_probe(self):
         with patch.dict(os.environ, {"TELEROBOT_LAN_IP": "192.168.8.112"}):
             self.assertEqual(webxr_server.get_local_ip(), "192.168.8.112")

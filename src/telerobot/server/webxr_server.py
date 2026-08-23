@@ -43,9 +43,10 @@ def get_local_ip():
     except Exception:
         return "0.0.0.0"
 
-class CameraStreamTrack(VideoStreamTrack):
+class CameraFrameSource:
+    """Thread-safe latest frame shared by disposable WebRTC tracks."""
+
     def __init__(self, camera_name: str):
-        super().__init__()
         self.camera_name = camera_name
         self.current_frame: Optional[np.ndarray] = None
         self.frame_lock = threading.Lock()
@@ -82,15 +83,26 @@ class CameraStreamTrack(VideoStreamTrack):
 
         with self.frame_lock:
             self.current_frame = normalized
+
+    def latest(self) -> Optional[np.ndarray]:
+        with self.frame_lock:
+            return self.current_frame
+
+
+class CameraStreamTrack(VideoStreamTrack):
+    """One peer-owned track reading from a persistent camera frame source."""
+
+    def __init__(self, source: CameraFrameSource):
+        super().__init__()
+        self.source = source
+        self.camera_name = source.camera_name
     
     async def recv(self):
         pts, time_base = await self.next_timestamp()
         
-        with self.frame_lock:
-            if self.current_frame is not None:
-                rgb_frame = self.current_frame
-            else:
-                rgb_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        rgb_frame = self.source.latest()
+        if rgb_frame is None:
+            rgb_frame = np.zeros((480, 640, 3), dtype=np.uint8)
                 
         frame = av.VideoFrame.from_ndarray(rgb_frame, format="rgb24")
         frame.pts = pts
@@ -113,7 +125,7 @@ class WebXRServer:
         self.inference_only = bool(inference_only)
         self.app = web.Application()
         self.pcs: set = set()
-        self.camera_tracks: Dict[str, CameraStreamTrack] = {}
+        self.camera_tracks: Dict[str, CameraFrameSource] = {}
         self.terminal_lines = deque(maxlen=500)
         self.terminal_revision = 0
         self.terminal_last_progress = False
@@ -156,7 +168,7 @@ class WebXRServer:
         self.logger = logging.getLogger(__name__)
         
     def add_camera(self, camera_name: str):
-        self.camera_tracks[camera_name] = CameraStreamTrack(camera_name)
+        self.camera_tracks[camera_name] = CameraFrameSource(camera_name)
         self.logger.info(f"Added camera: {camera_name}")
     
     def update_camera_frame(self, camera_name: str, frame: np.ndarray):
@@ -275,11 +287,15 @@ class WebXRServer:
                 self.logger.info(f"Connection state for {camera_name}: {pc.connectionState}")
             if pc.connectionState == "failed":
                 await pc.close()
-                if pc in self.pcs:
-                    self.pcs.discard(pc)
+            if pc.connectionState in {"failed", "closed"}:
+                self.pcs.discard(pc)
         
         if camera_name in self.camera_tracks:
-            pc.addTrack(self.camera_tracks[camera_name])
+            # A MediaStreamTrack is single-peer lifecycle state. Reusing one
+            # here meant closing a refreshed browser peer ended the camera for
+            # every future peer. Each offer gets a disposable track while the
+            # frame source remains shared and alive.
+            pc.addTrack(CameraStreamTrack(self.camera_tracks[camera_name]))
         
         await pc.setRemoteDescription(offer)
         answer = await pc.createAnswer()

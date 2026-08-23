@@ -104,11 +104,14 @@ class WebDashboardAssetTests(unittest.TestCase):
         script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn('id="webxr-copy-address"', index)
         self.assertIn('id="dashboard-copy-address"', index)
+        self.assertIn('id="webxr-go-page"', index)
+        self.assertIn('id="dashboard-go-page"', index)
         self.assertNotIn('id="copy-webxr-link"', index)
         self.assertNotIn('id="copy-remote-link"', index)
         self.assertNotIn("Open WebXR", index)
         self.assertNotIn("Open dashboard", index)
         self.assertIn("copyWebXrLink", script)
+        self.assertIn("goToConnectionPage", script)
         self.assertIn("/api/v1/webxr-link", script)
 
     def test_dashboard_has_local_qr_handoff_and_service_readiness(self):
@@ -155,6 +158,8 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertNotIn("START_TRANSITION_TIMEOUT_MS", script)
         self.assertNotIn("startTimedOut", script)
         self.assertIn("state.pendingStartErrorCode = state.serverLastErrorCode", script)
+        self.assertIn("state.pendingStartRevision = state.revision", script)
+        self.assertIn("state.revision > state.pendingStartRevision", script)
         self.assertIn('serverStatus === "failed" || hasNewStartError', script)
         self.assertIn('state.pendingAction === "start" && serverStatus === "running"', script)
         self.assertIn('state.pendingAction === "stop" && serverStatus === "idle"', script)

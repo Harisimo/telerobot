@@ -267,8 +267,6 @@ class WindowsBackendProcess:
         self._safe_stage(
             cleanup_errors, "action secret cleanup", self.clear_action_secret
         )
-        if process is not None:
-            self._safe_stage(cleanup_errors, "immediate backend kill", process.kill)
         self._safe_stage(
             cleanup_errors, "WSL keepalive stop", self._stop_keepalive
         )
@@ -363,7 +361,27 @@ class WindowsBackendProcess:
     def shutdown_worker(
         self, process: object | None, errors: list[str], generation: int
     ) -> None:
-        if process is not None and getattr(process, "pid", None):
+        exited_cleanly = process is None
+        if process is not None:
+            signal_result = self._safe_stage(
+                errors,
+                "graceful backend stop",
+                lambda: self._command_runner(
+                    [
+                        "wsl", "--", "bash", "-lc",
+                        "pkill -INT -f '[t]elerobot.cli' || true",
+                    ],
+                    5,
+                ),
+            )
+            if signal_result is not None:
+                try:
+                    process.wait(timeout=15)
+                    exited_cleanly = True
+                except (subprocess.TimeoutExpired, TimeoutError):
+                    exited_cleanly = False
+
+        if not exited_cleanly and process is not None and getattr(process, "pid", None):
             self._safe_stage(
                 errors,
                 "Windows backend process tree",
@@ -371,14 +389,15 @@ class WindowsBackendProcess:
                     ["taskkill", "/F", "/T", "/PID", str(process.pid)], 5
                 ),
             )
-        self._safe_stage(
-            errors,
-            "WSL backend kill",
-            lambda: self._command_runner(
-                ["wsl", "--", "bash", "-lc", "pkill -9 -f '[t]elerobot' || true"],
-                8,
-            ),
-        )
+        if not exited_cleanly:
+            self._safe_stage(
+                errors,
+                "WSL backend kill",
+                lambda: self._command_runner(
+                    ["wsl", "--", "bash", "-lc", "pkill -9 -f '[t]elerobot' || true"],
+                    8,
+                ),
+            )
         self._safe_stage(errors, "AI helper process stop", self._stop_helpers)
         result = self._safe_stage(
             errors,

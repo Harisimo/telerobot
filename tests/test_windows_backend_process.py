@@ -231,7 +231,8 @@ class WindowsBackendProcessTests(unittest.TestCase):
                     settings=LauncherSettings(), detected_port="/dev/ttyACM0"
                 )
 
-        self.assertTrue(process.killed)
+        self.assertFalse(process.killed)
+        self.assertIn(15, process.wait_calls)
         self.assertEqual(lifecycle.snapshot()["status"], "stopping")
         self.assertEqual(events[-1]["type"], "shutdown_finished")
         self.assertIsNone(runtime.action_secret)
@@ -299,17 +300,16 @@ class WindowsBackendProcessTests(unittest.TestCase):
             calls,
             [
                 "secret",
-                "kill",
                 "keepalive",
                 "camera",
-                ("taskkill", 5),
-                ("wsl --", 8),
+                ("wsl --", 5),
                 "helpers",
                 ("wsl --shutdown", 20),
                 "event",
             ],
         )
-        self.assertTrue(process.killed)
+        self.assertFalse(process.killed)
+        self.assertIn(15, process.wait_calls)
         self.assertEqual(
             events[-1],
             {
@@ -324,7 +324,7 @@ class WindowsBackendProcessTests(unittest.TestCase):
     def test_shutdown_failures_do_not_skip_later_cleanup(self):
         events = []
         calls = []
-        results = [RuntimeError("taskkill"), RuntimeError("pkill"), 3]
+        results = [RuntimeError("graceful"), RuntimeError("taskkill"), RuntimeError("pkill"), 3]
 
         def run_command(args, _timeout):
             calls.append(tuple(args))
@@ -349,10 +349,11 @@ class WindowsBackendProcessTests(unittest.TestCase):
             request = lifecycle.request_shutdown()
             runtime.begin_shutdown(request)
 
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertEqual(
             events[-1]["errors"],
             (
+                "graceful backend stop: RuntimeError: graceful",
                 "Windows backend process tree: RuntimeError: taskkill",
                 "WSL backend kill: RuntimeError: pkill",
                 "WSL shutdown: exit 3",

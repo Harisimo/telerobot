@@ -33,6 +33,9 @@ Implementation progress:
 - Native offline training/checkpoint composition: complete and no-hardware
   tested with direct argv, stable native paths, and bounded captured-process-
   group shutdown. A real training run on a clean native host remains required.
+- Native calibration document import/export/deletion: complete and temporary-
+  filesystem tested. Operations are confined to the SO-follower calibration
+  directory, and the service never connects to or moves the robot.
 
 ## Scope and safety boundary
 

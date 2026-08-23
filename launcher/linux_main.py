@@ -37,6 +37,7 @@ from headless_browser_app import HeadlessBrowserApplication
 from headless_browser_supervisor import HeadlessBrowserSupervisor
 from launcher_options import CAMERA_ROLE_PRESETS
 from linux_camera_coordinator import LinuxCameraCoordinator
+from linux_calibration_service import LinuxCalibrationService
 from linux_device_roles import LinuxDeviceRoleStore
 from linux_host_probe import (
     collect_linux_device_inventory,
@@ -142,6 +143,7 @@ def build_application(
     config_path: str | Path = CONFIG_PATH,
     settings_path: str | Path = SETTINGS_PATH,
     dataset_root: str | Path | None = None,
+    calibration_root: str | Path | None = None,
     python_executable: str | Path = sys.executable,
     host: str = "0.0.0.0",
     port: int = 8770,
@@ -156,6 +158,16 @@ def build_application(
     public_host = public_host or local_lan_ip()
     repository = LinuxLauncherSettingsRepository(config_path, settings_path)
     dataset_workspace = DatasetWorkspaceService(dataset_root or root / "datasets")
+    calibration = LinuxCalibrationService(
+        calibration_root
+        or Path.home()
+        / ".cache"
+        / "huggingface"
+        / "lerobot"
+        / "calibration"
+        / "robots"
+        / "so_follower"
+    )
     lifecycle = BackendLifecycle()
     holder: dict[str, object] = {}
     log_mirror = WebXRLogMirror(lambda: holder["supervisor"].host.log_buffer)
@@ -263,6 +275,7 @@ def build_application(
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
         training=training,
+        calibration=calibration,
         backend_process=platform.backend_process,
         settings_repository=repository,
         request_exit=exit_event,
@@ -276,6 +289,7 @@ def build_application(
         ssl_context=_tls_context(root),
         public_base_url=f"https://{public_host}:{port}" if port else None,
         asset_dir=root / "launcher" / "web_dashboard",
+        calibration_export_provider=calibration.export,
         authentication_required=False,
         secure_cookie=False,
         request_activity=presence_monitor.mark_seen,
@@ -341,6 +355,7 @@ def run_smoke_test(timeout: float = 60.0) -> int:
             config_path=root / "config.yaml",
             settings_path=root / "desired.yaml",
             dataset_root=root / "datasets",
+            calibration_root=root / "calibration",
             host="127.0.0.1",
             port=0,
             public_host="127.0.0.1",

@@ -166,6 +166,11 @@ checkpoint inspection now use direct native processes with bounded process-
 group shutdown. Their command/state paths are tested, but an actual clean-host
 training run is still required. Robot policy launch remains gated.
 
+Calibration JSON import, export, and deletion are available through the Linux
+dashboard and are confined to LeRobot's native SO-follower calibration folder.
+This is file maintenance only; no calibration motion is started by the
+dashboard service.
+
 The launcher now handles:
 
 - scanning Windows USB devices with `usbipd`,

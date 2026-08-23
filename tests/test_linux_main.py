@@ -38,6 +38,7 @@ class LinuxMainTests(unittest.TestCase):
                 config_path=root / "config.yaml",
                 settings_path=root / "desired.yaml",
                 dataset_root=root / "datasets",
+                calibration_root=root / "calibration",
                 host="127.0.0.1",
                 port=0,
                 public_host="127.0.0.1",
@@ -66,6 +67,8 @@ class LinuxMainTests(unittest.TestCase):
                 self.assertIn("dataset.select", app.supervisor.supported_commands)
                 self.assertEqual(snapshot["training"]["status"], "idle")
                 self.assertIn("training.start", app.supervisor.supported_commands)
+                self.assertIn("calibration.import", app.supervisor.supported_commands)
+                self.assertIn("calibration-export", app.supervisor.supported_reads)
             finally:
                 app.stop()
 
@@ -95,6 +98,7 @@ class LinuxMainTests(unittest.TestCase):
                 config_path=root / "config.yaml",
                 settings_path=root / "desired.yaml",
                 dataset_root=root / "datasets",
+                calibration_root=root / "calibration",
                 host="127.0.0.1",
                 port=0,
                 public_host="127.0.0.1",

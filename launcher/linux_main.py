@@ -1,0 +1,372 @@
+"""Native Linux browser-dashboard entrypoint for TeLeRobot.
+
+The current supported execution gate is Dummy Mode with No Cameras. Native
+device discovery is read-only and real hardware launch remains disabled until
+its supervised validation phase.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import ssl
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+import webbrowser
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SOURCE_DIR = ROOT_DIR / "src"
+if str(SOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(SOURCE_DIR))
+
+from dashboard_presence import DashboardPresenceMonitor
+from headless_browser_app import HeadlessBrowserApplication
+from headless_browser_supervisor import HeadlessBrowserSupervisor
+from linux_host_probe import collect_linux_preflight_facts
+from linux_instance_guard import acquire_linux_instance
+from linux_platform import HeadlessLinuxPlatform
+from linux_preflight import (
+    LinuxPreflightRequirements,
+    evaluate_linux_preflight,
+)
+from linux_settings_repository import LinuxLauncherSettingsRepository
+from network_utils import local_lan_ip
+from supervisor_runtime import BackendLifecycle
+from webxr_log_mirror import WebXRLogMirror
+
+
+RUNTIME_DIR = ROOT_DIR / ".runtime" / "linux"
+CONFIG_PATH = ROOT_DIR / "config.linux.yaml"
+SETTINGS_PATH = RUNTIME_DIR / "desired_settings.yaml"
+def _native_library_dirs(python_executable: str | Path) -> tuple[Path, ...]:
+    executable = Path(python_executable).resolve()
+    environment_root = executable.parent.parent
+    candidates = sorted(
+        environment_root.glob("lib/python*/site-packages/cmeel.prefix/lib")
+    )
+    return tuple(path for path in candidates if path.is_dir())
+
+
+def _tls_context(root_dir: Path) -> ssl.SSLContext:
+    cert_path = root_dir / "ssl_cert" / "server.crt"
+    key_path = root_dir / "ssl_cert" / "server.key"
+    if not cert_path.is_file() or not key_path.is_file():
+        raise FileNotFoundError(
+            "Dashboard certificate is missing; generate the local TeLeRobot certificate first."
+        )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_path), str(key_path))
+    return context
+
+
+def build_application(
+    *,
+    exit_event: threading.Event | None = None,
+    presence_monitor: DashboardPresenceMonitor | None = None,
+    root_dir: str | Path = ROOT_DIR,
+    runtime_dir: str | Path = RUNTIME_DIR,
+    config_path: str | Path = CONFIG_PATH,
+    settings_path: str | Path = SETTINGS_PATH,
+    python_executable: str | Path = sys.executable,
+    host: str = "0.0.0.0",
+    port: int = 8770,
+    public_host: str | None = None,
+) -> HeadlessBrowserApplication:
+    """Compose the shared dashboard with Linux-only process/config owners."""
+    root = Path(root_dir).resolve()
+    runtime = Path(runtime_dir).resolve()
+    runtime.mkdir(parents=True, exist_ok=True)
+    exit_event = exit_event or threading.Event()
+    presence_monitor = presence_monitor or DashboardPresenceMonitor()
+    public_host = public_host or local_lan_ip()
+    repository = LinuxLauncherSettingsRepository(config_path, settings_path)
+    lifecycle = BackendLifecycle()
+    holder: dict[str, object] = {}
+    log_mirror = WebXRLogMirror(lambda: holder["supervisor"].host.log_buffer)
+
+    def log(line: str) -> None:
+        supervisor = holder.get("supervisor")
+        if supervisor is not None:
+            supervisor.host.log_buffer.append(str(line))
+        if sys.stdout is not None:
+            try:
+                sys.stdout.write(str(line))
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+    def preflight(settings):
+        requirements = LinuxPreflightRequirements(
+            dummy_mode=settings.dummy_mode,
+            no_cameras_mode=settings.no_cameras_mode,
+            dashboard_running=True,
+        )
+        facts = collect_linux_preflight_facts(
+            requirements,
+            cert_path=root / "ssl_cert" / "server.crt",
+            key_path=root / "ssl_cert" / "server.key",
+        )
+        return evaluate_linux_preflight(facts, requirements)
+
+    platform = HeadlessLinuxPlatform(
+        root_dir=root,
+        runtime_dir=runtime,
+        config_path=config_path,
+        python_executable=python_executable,
+        lifecycle=lifecycle,
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        log=log,
+        settings_repository=repository,
+        public_host=public_host,
+        library_dirs=_native_library_dirs(python_executable),
+        backend_owner_kwargs={
+            "start_log_mirror": log_mirror.start,
+            "stop_log_mirror": log_mirror.stop,
+        },
+        preflight=preflight,
+    )
+    supervisor = HeadlessBrowserSupervisor(
+        config_path=config_path,
+        launch_server=platform.launch_server,
+        stop_server=platform.stop_server,
+        backend_process=platform.backend_process,
+        settings_repository=repository,
+        request_exit=exit_event,
+        log=log,
+    )
+    holder["supervisor"] = supervisor
+    application = HeadlessBrowserApplication(
+        supervisor,
+        host=host,
+        port=port,
+        ssl_context=_tls_context(root),
+        public_base_url=f"https://{public_host}:{port}" if port else None,
+        asset_dir=root / "launcher" / "web_dashboard",
+        authentication_required=False,
+        secure_cookie=False,
+        request_activity=presence_monitor.mark_seen,
+        startup_status_provider=platform.launch_snapshot,
+    )
+    return application
+
+
+def _request_json(
+    url: str,
+    *,
+    context: ssl.SSLContext,
+    data: dict | None = None,
+) -> dict:
+    body = None if data is None else json.dumps(data, separators=(",", ":")).encode()
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="GET" if body is None else "POST",
+        headers={} if body is None else {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=5, context=context) as response:
+        return json.loads(response.read())
+
+
+def _command_envelope(revision: int) -> dict:
+    now = datetime.now(timezone.utc)
+    return {
+        "command_id": str(uuid.uuid4()),
+        "expected_revision": revision,
+        "issued_at": now.isoformat().replace("+00:00", "Z"),
+        "expires_at": (now + timedelta(seconds=20))
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "payload": {},
+    }
+
+
+def _wait_for_server_status(
+    base_url: str,
+    expected: str,
+    *,
+    context: ssl.SSLContext,
+    timeout: float,
+) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        snapshot = _request_json(base_url + "/api/v1/snapshot", context=context)
+        if snapshot.get("server", {}).get("status") == expected:
+            return snapshot
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for server status {expected}")
+        time.sleep(0.1)
+
+
+def run_smoke_test(timeout: float = 60.0) -> int:
+    """Exercise real HTTPS management and backend lifecycle without hardware."""
+    with tempfile.TemporaryDirectory(prefix="telerobot-linux-smoke-") as directory:
+        root = Path(directory)
+        app = build_application(
+            root_dir=ROOT_DIR,
+            runtime_dir=root / "runtime",
+            config_path=root / "config.yaml",
+            settings_path=root / "desired.yaml",
+            host="127.0.0.1",
+            port=0,
+            public_host="127.0.0.1",
+        )
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        try:
+            host, port = app.start()
+            base = f"https://{host}:{port}"
+            health = _request_json(base + "/healthz", context=context)
+            if health.get("status") != "ok":
+                raise RuntimeError("Linux dashboard health check failed")
+            with urllib.request.urlopen(base + "/", timeout=5, context=context) as response:
+                if response.status != 200 or b"TeLeRobot" not in response.read():
+                    raise RuntimeError("Linux dashboard asset did not respond")
+            for cycle in (1, 2):
+                snapshot = _request_json(
+                    base + "/api/v1/snapshot", context=context
+                )
+                start = _request_json(
+                    base + "/api/v1/server/start",
+                    context=context,
+                    data=_command_envelope(int(snapshot["revision"])),
+                )
+                if start.get("status") != "accepted":
+                    raise RuntimeError(f"Linux smoke Start rejected: {start}")
+                _wait_for_server_status(
+                    base, "running", context=context, timeout=timeout
+                )
+                with urllib.request.urlopen(
+                    "https://127.0.0.1:8765/", timeout=5, context=context
+                ) as response:
+                    if response.status != 200:
+                        raise RuntimeError("WebXR endpoint did not respond")
+                current = _request_json(
+                    base + "/api/v1/snapshot", context=context
+                )
+                stop = _request_json(
+                    base + "/api/v1/server/stop",
+                    context=context,
+                    data=_command_envelope(int(current["revision"])),
+                )
+                if stop.get("status") != "accepted":
+                    raise RuntimeError(f"Linux smoke Stop rejected: {stop}")
+                _wait_for_server_status(
+                    base, "idle", context=context, timeout=timeout
+                )
+                print(f"Native Linux lifecycle cycle {cycle} passed.")
+            app.stop()
+            print("Native Linux dashboard/backend smoke passed.")
+            return 0
+        finally:
+            if app.started:
+                app.shutdown(timeout=timeout)
+
+
+def run_preflight() -> int:
+    """Print concise native-host readiness without changing the machine."""
+    if ROOT_DIR.as_posix().startswith("/mnt/"):
+        print(
+            "ERROR: The project is on a WSL-mounted Windows drive. "
+            "Use a native Linux checkout for the Linux edition."
+        )
+        return 1
+    repository = LinuxLauncherSettingsRepository(CONFIG_PATH, SETTINGS_PATH)
+    settings = repository.load()
+    requirements = LinuxPreflightRequirements(
+        dummy_mode=settings.dummy_mode,
+        no_cameras_mode=settings.no_cameras_mode,
+    )
+    facts = collect_linux_preflight_facts(
+        requirements,
+        cert_path=ROOT_DIR / "ssl_cert" / "server.crt",
+        key_path=ROOT_DIR / "ssl_cert" / "server.key",
+    )
+    report = evaluate_linux_preflight(facts, requirements)
+    for issue in report.issues:
+        print(f"{issue.severity.upper()}: {issue.message} {issue.remedy}")
+    if report.ready:
+        print("Native Linux readiness check passed.")
+        return 0
+    print(f"Native Linux readiness check found {len(report.errors)} blocking issue(s).")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument("--presence-timeout", type=float, default=60.0)
+    args = parser.parse_args(argv)
+    if args.smoke_test:
+        return run_smoke_test()
+    if args.preflight:
+        return run_preflight()
+    if ROOT_DIR.as_posix().startswith("/mnt/"):
+        print(
+            "Native Linux mode requires a checkout on the Linux filesystem; "
+            "the WSL-mounted Windows project remains the Windows edition.",
+            file=sys.stderr,
+        )
+        return 1
+
+    guard = acquire_linux_instance(RUNTIME_DIR / "launcher.lock")
+    if guard is None:
+        if not args.no_browser:
+            webbrowser.open("https://127.0.0.1:8770/", new=2)
+        return 0
+    exit_event = threading.Event()
+    presence = DashboardPresenceMonitor(timeout=args.presence_timeout)
+    app = None
+    try:
+        for signal_name in ("SIGINT", "SIGTERM"):
+            if hasattr(signal, signal_name):
+                signal.signal(
+                    getattr(signal, signal_name), lambda *_args: exit_event.set()
+                )
+        public_host = local_lan_ip()
+        app = build_application(
+            exit_event=exit_event,
+            presence_monitor=presence,
+            host=args.host,
+            port=args.port,
+            public_host=public_host,
+        )
+        app.start()
+        app.supervisor.host.log_buffer.append(
+            f"Remote dashboard: https://{public_host}:{args.port}\n"
+        )
+        if not args.no_browser:
+            threading.Thread(
+                target=webbrowser.open,
+                args=(f"https://127.0.0.1:{args.port}/",),
+                kwargs={"new": 2},
+                daemon=True,
+            ).start()
+        while not exit_event.wait(1.0):
+            if presence.expired():
+                app.supervisor.host.log_buffer.append(
+                    "No dashboard is connected; shutting down TeLeRobot.\n"
+                )
+                exit_event.set()
+        app.shutdown()
+        return 0
+    finally:
+        if app is not None and app.started:
+            app.shutdown()
+        guard.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

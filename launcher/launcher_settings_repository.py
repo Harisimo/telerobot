@@ -24,74 +24,11 @@ class LauncherSettingsRepository:
         self.config_path = Path(config_path)
 
     def load(self) -> LauncherSettings:
-        defaults = LauncherSettings()
         try:
             document = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, yaml.YAMLError):
-            return defaults
-        if not isinstance(document, dict):
-            return defaults
-
-        teleop = document.get("teleop")
-        teleop = teleop if isinstance(teleop, dict) else {}
-        cameras = document.get("cameras")
-        cameras = cameras if isinstance(cameras, dict) else None
-        arms = document.get("arms")
-        arms = arms if isinstance(arms, dict) else {}
-        right_arm = arms.get("right")
-        right_arm = right_arm if isinstance(right_arm, dict) else {}
-        dataset = document.get("dataset")
-        dataset = dataset if isinstance(dataset, dict) else None
-        robot = document.get("robot")
-        robot = robot if isinstance(robot, dict) else {}
-
-        changes = {}
-        for field in (
-            "workspace_scale",
-            "gripper_trigger_mode",
-            "motion_smoothing",
-            "gripper_speed_mode",
-        ):
-            value = teleop.get(field)
-            if value in TELEOP_SETTING_OPTIONS[field]:
-                changes[field] = value
-        frequency = robot.get("fps")
-        if (
-            isinstance(frequency, int)
-            and not isinstance(frequency, bool)
-            and TELEOP_FREQUENCY_MIN <= frequency <= TELEOP_FREQUENCY_MAX
-        ):
-            changes["teleop_frequency"] = frequency
-
-        changes["dummy_mode"] = right_arm.get("port") == "dummy"
-        changes["no_cameras_mode"] = cameras == {}
-
-        if cameras:
-            first = next(
-                (camera for camera in cameras.values() if isinstance(camera, dict)),
-                None,
-            )
-            if first is not None:
-                resolution = f"{first.get('width')}x{first.get('height')}"
-                fps = str(first.get("fps"))
-                if resolution in CAMERA_RESOLUTION_PRESETS:
-                    changes["camera_resolution"] = resolution
-                if fps in CAMERA_FPS_PRESETS:
-                    changes["camera_fps"] = fps
-
-        changes["recording_enabled"] = dataset is not None
-        if dataset is not None:
-            repo_id = dataset.get("repo_id")
-            task = dataset.get("single_task")
-            push_to_hub = dataset.get("push_to_hub")
-            if isinstance(repo_id, str) and repo_id.strip():
-                changes["repository_id"] = repo_id.strip()
-                changes["dataset_name"] = repo_id.rsplit("/", 1)[-1]
-            if isinstance(task, str):
-                changes["task"] = task
-            if isinstance(push_to_hub, bool):
-                changes["push_to_hub"] = push_to_hub
-        return defaults.updated(**changes)
+            document = None
+        return launcher_settings_from_document(document)
 
     def save(
         self,
@@ -113,3 +50,71 @@ class LauncherSettingsRepository:
             except OSError:
                 pass
             raise
+
+
+def launcher_settings_from_document(document: object) -> LauncherSettings:
+    """Parse desired launcher settings from the shared backend YAML schema."""
+    defaults = LauncherSettings()
+    if not isinstance(document, dict):
+        return defaults
+
+    teleop = document.get("teleop")
+    teleop = teleop if isinstance(teleop, dict) else {}
+    cameras = document.get("cameras")
+    cameras = cameras if isinstance(cameras, dict) else None
+    arms = document.get("arms")
+    arms = arms if isinstance(arms, dict) else {}
+    right_arm = arms.get("right")
+    right_arm = right_arm if isinstance(right_arm, dict) else {}
+    dataset = document.get("dataset")
+    dataset = dataset if isinstance(dataset, dict) else None
+    robot = document.get("robot")
+    robot = robot if isinstance(robot, dict) else {}
+
+    changes = {}
+    for field in (
+        "workspace_scale",
+        "gripper_trigger_mode",
+        "motion_smoothing",
+        "gripper_speed_mode",
+    ):
+        value = teleop.get(field)
+        if value in TELEOP_SETTING_OPTIONS[field]:
+            changes[field] = value
+    frequency = robot.get("fps")
+    if (
+        isinstance(frequency, int)
+        and not isinstance(frequency, bool)
+        and TELEOP_FREQUENCY_MIN <= frequency <= TELEOP_FREQUENCY_MAX
+    ):
+        changes["teleop_frequency"] = frequency
+
+    changes["dummy_mode"] = right_arm.get("port") == "dummy"
+    changes["no_cameras_mode"] = cameras == {}
+
+    if cameras:
+        first = next(
+            (camera for camera in cameras.values() if isinstance(camera, dict)),
+            None,
+        )
+        if first is not None:
+            resolution = f"{first.get('width')}x{first.get('height')}"
+            fps = str(first.get("fps"))
+            if resolution in CAMERA_RESOLUTION_PRESETS:
+                changes["camera_resolution"] = resolution
+            if fps in CAMERA_FPS_PRESETS:
+                changes["camera_fps"] = fps
+
+    changes["recording_enabled"] = dataset is not None
+    if dataset is not None:
+        repo_id = dataset.get("repo_id")
+        task = dataset.get("single_task")
+        push_to_hub = dataset.get("push_to_hub")
+        if isinstance(repo_id, str) and repo_id.strip():
+            changes["repository_id"] = repo_id.strip()
+            changes["dataset_name"] = repo_id.rsplit("/", 1)[-1]
+        if isinstance(task, str):
+            changes["task"] = task
+        if isinstance(push_to_hub, bool):
+            changes["push_to_hub"] = push_to_hub
+    return defaults.updated(**changes)

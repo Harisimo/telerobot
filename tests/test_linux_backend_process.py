@@ -98,6 +98,7 @@ class LinuxBackendProcessTests(unittest.TestCase):
                 on_attached=lambda _handle: order.append("attached"),
                 start_log_mirror=lambda secret: order.append(("mirror", secret)),
                 public_host="192.168.1.20",
+                library_dirs=(Path(temporary) / "native-libs",),
             )
             lifecycle.begin()
             handle = runtime.start(
@@ -117,6 +118,14 @@ class LinuxBackendProcessTests(unittest.TestCase):
             self.assertEqual(kwargs["env"]["TELEROBOT_MOCK_CAMERAS"], "1")
             self.assertEqual(kwargs["env"]["TELEROBOT_INFERENCE_ONLY"], "1")
             self.assertEqual(kwargs["env"]["TELEROBOT_LAN_IP"], "192.168.1.20")
+            self.assertEqual(
+                kwargs["env"]["PYTHONPATH"],
+                str(Path(temporary) / "project" / "src"),
+            )
+            self.assertEqual(
+                kwargs["env"]["LD_LIBRARY_PATH"],
+                str(Path(temporary) / "native-libs"),
+            )
             self.assertNotIn("S" * 43, repr(command) + repr(kwargs["env"]))
             self.assertEqual(stat.S_IMODE(runtime.action_secret_path.stat().st_mode), 0o600)
             self.assertEqual(order, ["attached", ("mirror", "S" * 43)])

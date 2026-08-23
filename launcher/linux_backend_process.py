@@ -9,7 +9,7 @@ import signal
 import subprocess
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,7 @@ class LinuxBackendProcess:
         signal_process_group: Callable[[object, int], None] | None = None,
         base_environment: Mapping[str, str] | None = None,
         public_host: str | None = None,
+        library_dirs: Sequence[str | Path] = (),
     ) -> None:
         callbacks = (emit_event, process_factory, thread_factory)
         if not all(callable(callback) for callback in callbacks):
@@ -89,6 +90,9 @@ class LinuxBackendProcess:
         self._signal_process_group = signal_process_group or self._signal_group
         self._base_environment = dict(base_environment or os.environ)
         self._public_host = public_host
+        self._library_dirs = tuple(Path(path).resolve() for path in library_dirs)
+        if any(not path.is_absolute() for path in self._library_dirs):
+            raise ValueError("library_dirs must contain absolute paths")
         self._secret_lock = threading.RLock()
         self._action_secret: str | None = None
         self._action_secret_path: Path | None = None
@@ -195,6 +199,16 @@ class LinuxBackendProcess:
             "TELEROBOT_PORT": detected_port,
             "TELEROBOT_ACTION_SECRET_FILE": str(secret_path),
         })
+        source_dir = str(self.root_dir / "src")
+        existing_python_path = environment.get("PYTHONPATH", "").strip()
+        environment["PYTHONPATH"] = os.pathsep.join(
+            item for item in (source_dir, existing_python_path) if item
+        )
+        if self._library_dirs:
+            existing_library_path = environment.get("LD_LIBRARY_PATH", "").strip()
+            environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+                [*(str(path) for path in self._library_dirs), existing_library_path]
+            ).rstrip(os.pathsep)
         if self._public_host is not None:
             environment["TELEROBOT_LAN_IP"] = self._public_host
         return environment

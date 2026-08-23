@@ -103,6 +103,24 @@ class LinuxPreflightTests(unittest.TestCase):
             {f"port_{port}_unavailable" for port in LINUX_REQUIRED_PORTS},
         )
 
+    def test_running_dashboard_excludes_only_its_own_port(self):
+        facts = ready_facts(
+            ports_available={8765: False, 8770: False, 8080: True}
+        )
+        report = evaluate_linux_preflight(
+            facts,
+            LinuxPreflightRequirements(
+                dummy_mode=True,
+                no_cameras_mode=True,
+                dashboard_running=True,
+            ),
+        )
+
+        self.assertEqual(report.checked_ports, (8765, 8080))
+        self.assertEqual(
+            [issue.code for issue in report.errors], ["port_8765_unavailable"]
+        )
+
     def test_invalid_certificate_pair_blocks_startup(self):
         report = evaluate_linux_preflight(ready_facts(certificates_valid=False))
 

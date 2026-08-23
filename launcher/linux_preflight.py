@@ -33,6 +33,7 @@ class LinuxPreflightRequirements:
 
     dummy_mode: bool = False
     no_cameras_mode: bool = False
+    dashboard_running: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,7 +156,12 @@ def evaluate_linux_preflight(
                 "Repair the pinned TeLeRobot Linux virtual environment.",
             ))
 
-    for port in LINUX_REQUIRED_PORTS:
+    required_ports = tuple(
+        port
+        for port in LINUX_REQUIRED_PORTS
+        if not (requirements.dashboard_running and port == 8770)
+    )
+    for port in required_ports:
         if ports.get(port) is not True:
             issues.append(_issue(
                 "error",
@@ -214,7 +220,7 @@ def evaluate_linux_preflight(
 
     return LinuxPreflightReport(
         issues=tuple(issues),
-        checked_ports=tuple(LINUX_REQUIRED_PORTS),
+        checked_ports=required_ports,
         checked_commands=tuple(required_commands),
         checked_modules=tuple(LINUX_REQUIRED_MODULES),
     )

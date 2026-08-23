@@ -1,6 +1,6 @@
 # Native Linux Portability Audit
 
-Status: additive Linux foundation; no native supervisor or hardware support yet  
+Status: native dashboard and dummy/no-camera lifecycle verified; hardware gated
 Baseline: `e36ef2f` (`checkpoint: lifecycle and camera fixes pending hardware test`)  
 Initial target: Ubuntu 24.04 LTS, x86-64, Python 3.12
 
@@ -10,8 +10,13 @@ Implementation progress:
 - Additive stable serial/V4L2 identity primitives and tests: complete.
 - Pure read-only Linux preflight evaluator and tests: complete.
 - Native config generation and supervised backend process owner: complete.
-- Native dummy/no-camera CLI smoke: passed through teleop-loop readiness and
-  graceful interruption; dashboard composition is not yet implemented.
+- Shared platform-neutral supervisor seam: complete with the Windows
+  compatibility import retained and full regression coverage passing.
+- Native dashboard composition: complete for dummy/no-camera mode.
+- Native dummy/no-camera HTTPS/API smoke: two consecutive Start/Stop cycles
+  passed through WebXR readiness and graceful process-group shutdown.
+- Native robot, cameras, recording, training, and policy execution: not yet
+  enabled or claimed.
 
 ## Scope and safety boundary
 
@@ -320,6 +325,10 @@ Allow one small shared seam checkpoint:
    events before and after the seam;
 4. commit this mechanical change separately from Linux behavior.
 
+Implementation note: the narrow adapter/settings seam is now complete and its
+Windows compatibility was verified by the complete no-hardware suite. No
+Windows hardware, camera, or motor behavior changed.
+
 ### Stage C — native Linux composition
 
 1. Add native config writing and backend process ownership.
@@ -327,6 +336,11 @@ Allow one small shared seam checkpoint:
 3. Exercise start, stop, restart, absence shutdown, and WebXR reachability.
 4. Add native camera discovery and role selection.
 5. Perform supervised robot and camera tests only after the simulated gate.
+
+Implementation progress: items 1-3 are complete in dummy/no-camera mode,
+including a real HTTPS dashboard/API lifecycle smoke. Item 4 has pure stable
+identity and read-only inventory foundations but no live role workflow yet.
+Item 5 remains blocked on supervised hardware availability.
 
 ### Stage D — packaging and hardware matrix
 
@@ -356,8 +370,8 @@ No stage may claim completion without its gate:
 
 ## Recommended next checkpoint
 
-After the Windows hardware checkpoint is accepted, add the **small shared
-supervisor seam** described in Stage B. Keep that checkpoint mechanical and
-prove the Windows lifecycle and command contracts are unchanged before wiring
-the existing dashboard to the Linux config, preflight, device, and process
-owners. Linux camera or robot access must remain a later supervised gate.
+The next safe no-hardware checkpoint is a fixture-driven Linux camera-role and
+serial-selection workflow that consumes the existing stable identities but
+never opens a device. After that, create a CPU-safe dependency lock and test the
+installer on a clean Ubuntu 24.04 machine. Live camera delivery and robot access
+must remain separate supervised gates.

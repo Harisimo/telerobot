@@ -26,8 +26,7 @@ try:
     from .launcher_settings_repository import LauncherSettingsRepository
     from .supervisor_host import SupervisorHost
     from .supervisor_runtime import BackendLifecycle, ShutdownRequest
-    from .windows_backend_process import WindowsBackendProcess
-    from .windows_supervisor_backend import WindowsSupervisorBackend
+    from .supervisor_backend import SupervisorBackend
     from .supervisor_api import FilteredLogBuffer
     from .log_filters import should_hide_log_line
     from .launcher_options import (
@@ -56,8 +55,7 @@ except ImportError:  # pragma: no cover - direct imports from launcher/.
     from launcher_settings_repository import LauncherSettingsRepository
     from supervisor_host import SupervisorHost
     from supervisor_runtime import BackendLifecycle, ShutdownRequest
-    from windows_backend_process import WindowsBackendProcess
-    from windows_supervisor_backend import WindowsSupervisorBackend
+    from supervisor_backend import SupervisorBackend
     from supervisor_api import FilteredLogBuffer
     from log_filters import should_hide_log_line
     from launcher_options import (
@@ -110,7 +108,8 @@ class HeadlessBrowserSupervisor:
         camera_snapshot: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         camera_profile_restart: Callable[[object], Mapping[str, Any]] | None = None,
         launcher_restart: Callable[[], Mapping[str, Any]] | None = None,
-        backend_process: WindowsBackendProcess | None = None,
+        backend_process: object | None = None,
+        settings_repository: object | None = None,
         request_exit: object | None = None,
         profile_requires_new_dataset: bool = False,
         log: Callable[[str], None] | None = None,
@@ -125,7 +124,16 @@ class HeadlessBrowserSupervisor:
         if request_exit is not None and not callable(exit_callback):
             raise TypeError("request_exit must be callable or an event")
 
-        self.settings_repository = LauncherSettingsRepository(Path(config_path))
+        self.settings_repository = (
+            settings_repository
+            if settings_repository is not None
+            else LauncherSettingsRepository(Path(config_path))
+        )
+        if not all(
+            callable(getattr(self.settings_repository, method, None))
+            for method in ("load", "save")
+        ):
+            raise TypeError("settings_repository must provide load and save")
         self.recording_target = BrowserRecordingTargetService(Path(config_path))
         self._settings = self.settings_repository.load()
         self._profile_requires_new_dataset = bool(profile_requires_new_dataset)
@@ -163,7 +171,7 @@ class HeadlessBrowserSupervisor:
             else BackendLifecycle()
         )
         self.backend_process = backend_process
-        self.backend = WindowsSupervisorBackend(
+        self.backend = SupervisorBackend(
             launch_server=self._launch_after_preflight,
             stop_server=self._stop_server,
             settings_provider=lambda: self._settings,

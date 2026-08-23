@@ -11,7 +11,6 @@ import json
 import os
 import secrets
 import signal
-import socket
 import ssl
 import subprocess
 import sys
@@ -26,6 +25,7 @@ from types import SimpleNamespace
 
 from browser_camera_coordinator import BrowserCameraCoordinator
 from camera_candidates import build_windows_camera_candidates, camera_role_key
+from dashboard_presence import DashboardPresenceMonitor
 from headless_browser_app import HeadlessBrowserApplication
 from headless_browser_supervisor import HeadlessBrowserSupervisor
 from headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
@@ -40,6 +40,7 @@ from instance_guard import acquire_launcher_instance
 from launcher_settings import LauncherSettings
 from launcher_settings_repository import LauncherSettingsRepository
 from launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
+from network_utils import local_lan_ip
 from policy_runtime import evaluate_offline_compatibility
 from path_utils import to_wsl_path
 from supervisor_runtime import BackendLifecycle
@@ -74,37 +75,8 @@ ASSET_DIR = ROOT_DIR / "launcher" / "web_dashboard"
 UI_ABSENCE_TIMEOUT_SECONDS = 60.0
 
 
-class DashboardPresenceMonitor:
-    """Track dashboard polling without treating startup as an absent client."""
-
-    def __init__(self, timeout: float = UI_ABSENCE_TIMEOUT_SECONDS, *, clock=time.monotonic):
-        if float(timeout) <= 0:
-            raise ValueError("timeout must be positive")
-        self.timeout = float(timeout)
-        self.clock = clock
-        self._lock = threading.RLock()
-        self._last_seen: float | None = None
-
-    def mark_seen(self) -> None:
-        with self._lock:
-            self._last_seen = float(self.clock())
-
-    def expired(self) -> bool:
-        with self._lock:
-            return self._last_seen is not None and (
-                float(self.clock()) - self._last_seen >= self.timeout
-            )
-
-
 def _local_lan_ip() -> str:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        probe.connect(("8.8.8.8", 80))
-        return str(probe.getsockname()[0])
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        probe.close()
+    return local_lan_ip()
 
 
 def _camera_profile(settings: LauncherSettings) -> tuple[int, int, int, int]:

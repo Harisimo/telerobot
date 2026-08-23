@@ -121,6 +121,31 @@ or directly:
 python launcher\headless_windows_main.py
 ```
 
+### Native Linux foundation status
+
+The native Linux dashboard and process lifecycle are now implemented and
+verified in **Dummy Mode + No Cameras**. This includes HTTPS dashboard startup,
+read-only preflight, safe first-run settings, native configuration paths,
+backend/WebXR startup, two consecutive Start/Stop cycles, graceful process
+group shutdown, and idle dashboard exit. Run the read-only readiness report:
+
+```bash
+./Run_UI_Linux.sh --preflight
+```
+
+Or start the current Linux dashboard foundation:
+
+```bash
+./Run_UI_Linux.sh
+```
+
+The Linux checkout must live on a native Linux filesystem, use Python 3.12,
+and already have the project dependencies and local certificate installed.
+The Linux installer and clean-machine dependency lock are not finalized yet.
+Linux robot, camera, recording, and 30 Hz hardware operation remain deliberately
+blocked until their supervised validation phase; the Windows edition remains
+the supported hardware reference.
+
 The launcher now handles:
 
 - scanning Windows USB devices with `usbipd`,

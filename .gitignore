@@ -209,6 +209,7 @@ __marimo__/
 
 # Local robot configuration (machine-specific, not committed to repo)
 config.yaml
+/config.linux.yaml
 
 # TeLeRobot generated/runtime files
 _runtime/

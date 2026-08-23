@@ -15,8 +15,9 @@ Implementation progress:
 - Native dashboard composition: complete for dummy/no-camera mode.
 - Native dummy/no-camera HTTPS/API smoke: two consecutive Start/Stop cycles
   passed through WebXR readiness and graceful process-group shutdown.
-- Native robot, cameras, recording, training, and policy execution: not yet
-  enabled or claimed. Offline dataset selection and validation are enabled.
+- Native robot, cameras, recording, and policy execution: not yet enabled or
+  claimed. Offline dataset selection/validation and training/checkpoint command
+  ownership are enabled; an actual native training run is not yet claimed.
 - Stable Linux serial/camera role documents, exact inventory validation, and
   native config resolution: complete and fixture-tested without device access.
 - Linux dashboard camera scan/assignment adapter: complete for read-only
@@ -27,7 +28,11 @@ Implementation progress:
   24.04 validation remains required.
 - Native dataset library, import, quick motion audit, and deep validation
   command composition: complete and no-hardware tested through the Linux
-  dashboard owner. Training and policy process ownership remains gated.
+  dashboard owner. The direct commands also passed a real read-only motion
+  audit and all 1,772 frames of a completed five-episode dataset.
+- Native offline training/checkpoint composition: complete and no-hardware
+  tested with direct argv, stable native paths, and bounded captured-process-
+  group shutdown. A real training run on a clean native host remains required.
 
 ## Scope and safety boundary
 

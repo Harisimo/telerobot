@@ -33,7 +33,10 @@ class _Process:
 
 
 class TrainingCheckpointControllerTests(unittest.TestCase):
-    def make_controller(self, root, *, process=None, exists=None, read_json=None, resolver=None):
+    def make_controller(
+        self, root, *, process=None, exists=None, read_json=None, resolver=None,
+        command_builder=None,
+    ):
         self.events = []
         return TrainingCheckpointController(
             event_sink=self.events.append, project_wsl="/project", venv_path="/venv",
@@ -42,6 +45,7 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             process_factory=lambda *_args, **_kwargs: process or _Process(),
             checkpoint_file_exists=exists or (lambda _path: False),
             read_json=read_json, checkpoint_resolver=resolver,
+            **({"training_command_builder": command_builder} if command_builder else {}),
         )
 
     @staticmethod
@@ -102,6 +106,26 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             self.assertTrue(controller.stop().accepted)
             self.assertTrue(process.killed)
             self.assertTrue(controller.snapshot().stop_requested)
+
+    def test_injected_training_command_preserves_state_machine(self):
+        captured = []
+
+        def command_builder(project, train_bin, arguments, log_dir, log_path):
+            captured.append((project, train_bin, arguments, log_dir, log_path))
+            return ["native-train", *arguments]
+
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root, command_builder=command_builder)
+            self.assertTrue(controller.configure(self.config()).accepted)
+            self.assertTrue(
+                controller.start(dataset_path="/datasets/demo", dataset_valid=True).accepted
+            )
+            for _ in range(100):
+                if captured:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(captured)
+            self.assertEqual(captured[0][0:2], ("/project", "/venv/bin/lerobot-train"))
 
 
 if __name__ == "__main__":

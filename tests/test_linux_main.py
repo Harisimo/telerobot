@@ -1,5 +1,7 @@
 import json
+import signal
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -7,6 +9,7 @@ import unittest
 import urllib.request
 import uuid
 from pathlib import Path
+from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +17,12 @@ sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
 from dashboard_presence import DashboardPresenceMonitor  # noqa: E402
 from linux_instance_guard import acquire_linux_instance  # noqa: E402
-from linux_main import build_application, run_preflight  # noqa: E402
+from linux_main import (  # noqa: E402
+    _open_linux_directory,
+    _terminate_linux_training_process,
+    build_application,
+    run_preflight,
+)
 
 
 class LinuxMainTests(unittest.TestCase):
@@ -56,6 +64,8 @@ class LinuxMainTests(unittest.TestCase):
                 self.assertEqual(snapshot["settings"]["desired"]["dataset_library"], [])
                 self.assertEqual(snapshot["validation"]["status"], "idle")
                 self.assertIn("dataset.select", app.supervisor.supported_commands)
+                self.assertEqual(snapshot["training"]["status"], "idle")
+                self.assertIn("training.start", app.supervisor.supported_commands)
             finally:
                 app.stop()
 
@@ -117,6 +127,32 @@ class LinuxMainTests(unittest.TestCase):
         monitor.mark_seen()
         now[0] = 106.0
         self.assertTrue(monitor.expired())
+
+    def test_training_shutdown_targets_only_the_captured_process_group(self):
+        process = mock.Mock(pid=123)
+        process.poll.return_value = None
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired("training", 5),
+            0,
+        ]
+        with mock.patch("linux_main.os.getpgid", return_value=456), mock.patch(
+            "linux_main.os.killpg"
+        ) as kill_group:
+            _terminate_linux_training_process(process)
+
+        self.assertEqual(
+            kill_group.call_args_list,
+            [mock.call(456, signal.SIGINT), mock.call(456, signal.SIGTERM)],
+        )
+
+    def test_training_output_opener_is_bounded_to_an_existing_directory(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "linux_main.shutil.which", return_value="/usr/bin/xdg-open"
+        ), mock.patch("linux_main.subprocess.Popen") as popen:
+            self.assertTrue(_open_linux_directory(directory))
+            self.assertEqual(popen.call_args.args[0], ["/usr/bin/xdg-open", directory])
+            self.assertFalse(_open_linux_directory(Path(directory) / "missing"))
+            self.assertEqual(popen.call_count, 1)
 
     def test_native_preflight_rejects_a_wsl_mounted_checkout(self):
         self.assertTrue(PROJECT_ROOT.as_posix().startswith("/mnt/"))

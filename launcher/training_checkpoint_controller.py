@@ -111,6 +111,9 @@ class TrainingCheckpointController:
         output_root: str,
         to_wsl_path: Callable[[str], str],
         registry_path: str | Path,
+        training_command_builder: Callable[
+            [str, str, list[str], str, str], list[str]
+        ] = build_training_wsl_command,
         process_factory: Callable[..., Any] = subprocess.Popen,
         thread_factory: Callable[..., Any] = threading.Thread,
         checkpoint_file_exists: Callable[[str], bool] | None = None,
@@ -128,6 +131,9 @@ class TrainingCheckpointController:
         self._output_root = output_root.rstrip("/")
         self._to_wsl_path = to_wsl_path
         self._registry_path = Path(registry_path)
+        if not callable(training_command_builder):
+            raise TypeError("training_command_builder must be callable")
+        self._training_command_builder = training_command_builder
         self._process_factory = process_factory
         self._thread_factory = thread_factory
         self._checkpoint_file_exists = checkpoint_file_exists or (lambda _path: False)
@@ -369,7 +375,7 @@ class TrainingCheckpointController:
     def _build_command(self, policy, dataset, output_dir, batch_size, steps, resume_config, output_name):
         args = build_lerobot_training_arguments(policy, dataset, output_dir, batch_size, steps, resume_config_path=resume_config)
         log_dir = f"{self._output_root}/train/logs"
-        return build_training_wsl_command(
+        return self._training_command_builder(
             self._project_wsl, f"{self._venv_path}/bin/lerobot-train", args,
             log_dir, f"{log_dir}/{output_name}.log",
         )

@@ -161,8 +161,10 @@ does not open those cameras or enable a real robot launch yet.
 
 The shared dataset library is also enabled on Linux. Selecting or importing a
 local dataset runs the existing quick motion audit natively, and the deeper
-validation command no longer depends on `wsl.exe`. Training and policy launch
-remain gated until their native process owners are validated.
+validation command no longer depends on `wsl.exe`. Offline training and
+checkpoint inspection now use direct native processes with bounded process-
+group shutdown. Their command/state paths are tested, but an actual clean-host
+training run is still required. Robot policy launch remains gated.
 
 The launcher now handles:
 

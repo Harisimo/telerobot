@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import signal
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -47,8 +50,16 @@ from linux_preflight import (
     evaluate_linux_preflight,
 )
 from linux_settings_repository import LinuxLauncherSettingsRepository
+from linux_training_runtime import (
+    build_linux_resume_inspector_command,
+    build_linux_training_command,
+    native_linux_path,
+)
 from network_utils import local_lan_ip
 from supervisor_runtime import BackendLifecycle
+from training_checkpoint_controller import TrainingCheckpointController
+from training_runs import completed_checkpoint_candidate
+from training_runtime import parse_resume_inspector_result
 from webxr_log_mirror import WebXRLogMirror
 
 
@@ -74,6 +85,52 @@ def _tls_context(root_dir: Path) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(cert_path), str(key_path))
     return context
+
+
+def _start_linux_training_process(argv: list[str], **kwargs):
+    kwargs.pop("creationflags", None)
+    return subprocess.Popen(argv, start_new_session=True, **kwargs)
+
+
+def _terminate_linux_training_process(process: object) -> None:
+    if getattr(process, "poll")() is not None:
+        return
+    try:
+        process_group = os.getpgid(int(getattr(process, "pid")))
+    except (AttributeError, OSError, TypeError, ValueError):
+        getattr(process, "kill")()
+        return
+    for stop_signal, timeout in ((signal.SIGINT, 5.0), (signal.SIGTERM, 3.0)):
+        try:
+            os.killpg(process_group, stop_signal)
+            getattr(process, "wait")(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+        except ProcessLookupError:
+            return
+    try:
+        os.killpg(process_group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _open_linux_directory(path: str | Path) -> bool:
+    directory = Path(path).resolve()
+    opener = shutil.which("xdg-open")
+    if not directory.is_dir() or opener is None:
+        return False
+    try:
+        subprocess.Popen(
+            [opener, str(directory)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return False
+    return True
 
 
 def build_application(
@@ -158,6 +215,46 @@ def build_application(
             root, python_executable, mode, path
         ),
     )
+    environment_root = Path(python_executable).resolve().parent.parent
+
+    def read_json(path: str) -> object:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def inspect_resume(checkpoint: str, prepare: bool) -> object:
+        completed = subprocess.run(
+            build_linux_resume_inspector_command(
+                root, python_executable, checkpoint, prepare
+            ),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return parse_resume_inspector_result(
+            completed.returncode, completed.stdout, completed.stderr
+        )
+
+    def resolve_checkpoint(output: str, step: int) -> str | None:
+        candidate = completed_checkpoint_candidate(output, step)
+        model = Path(candidate) / "pretrained_model" / "model.safetensors"
+        return candidate if model.is_file() else None
+
+    training = TrainingCheckpointController(
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        project_wsl=str(root),
+        venv_path=str(environment_root),
+        output_root=str(root / "checkpoints"),
+        to_wsl_path=native_linux_path,
+        registry_path=runtime / "training_run_links.json",
+        training_command_builder=build_linux_training_command,
+        process_factory=_start_linux_training_process,
+        checkpoint_file_exists=lambda path: Path(path).is_file(),
+        read_json=read_json,
+        resume_inspector=inspect_resume,
+        output_exists=lambda path: Path(path).is_dir(),
+        checkpoint_resolver=resolve_checkpoint,
+        terminate_process=_terminate_linux_training_process,
+        output_opener=_open_linux_directory,
+    )
     supervisor = HeadlessBrowserSupervisor(
         config_path=config_path,
         launch_server=platform.launch_server,
@@ -165,6 +262,7 @@ def build_application(
         camera_coordinator=camera_coordinator,
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
+        training=training,
         backend_process=platform.backend_process,
         settings_repository=repository,
         request_exit=exit_event,

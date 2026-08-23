@@ -107,6 +107,31 @@ class DatasetValidationControllerTests(unittest.TestCase):
             self.assertFalse(controller.apply_event(stale))
             self.assertEqual(controller.snapshot().status, "idle")
 
+    def test_native_command_builder_replaces_only_process_argv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = []
+            commands = []
+            process = _Process(
+                {"finite_failures": 0},
+                ("__MOTION_AUDIT_JSON_START__", "__MOTION_AUDIT_JSON_END__"),
+            )
+
+            def process_factory(argv, **_kwargs):
+                commands.append(argv)
+                return process
+
+            controller = DatasetValidationController(
+                event_sink=events.append,
+                project_root=PROJECT_ROOT,
+                command_builder=lambda mode, path: ["native-python", mode, str(path)],
+                process_factory=process_factory,
+                thread_factory=_ImmediateThread,
+            )
+            dataset = self._dataset(directory)
+            self.assertTrue(controller.start_quick(dataset))
+            self.assertEqual(commands, [["native-python", "quick", str(dataset.resolve())]])
+            self.assertEqual(events[0]["status"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

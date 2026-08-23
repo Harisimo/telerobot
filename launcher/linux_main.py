@@ -28,6 +28,8 @@ if str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
 from dashboard_presence import DashboardPresenceMonitor
+from dataset_validation_controller import DatasetValidationController
+from dataset_workspace import DatasetWorkspaceService
 from headless_browser_app import HeadlessBrowserApplication
 from headless_browser_supervisor import HeadlessBrowserSupervisor
 from launcher_options import CAMERA_ROLE_PRESETS
@@ -38,6 +40,7 @@ from linux_host_probe import (
     collect_linux_preflight_facts,
 )
 from linux_instance_guard import acquire_linux_instance
+from linux_dataset_commands import build_linux_dataset_validation_command
 from linux_platform import HeadlessLinuxPlatform
 from linux_preflight import (
     LinuxPreflightRequirements,
@@ -81,6 +84,7 @@ def build_application(
     runtime_dir: str | Path = RUNTIME_DIR,
     config_path: str | Path = CONFIG_PATH,
     settings_path: str | Path = SETTINGS_PATH,
+    dataset_root: str | Path | None = None,
     python_executable: str | Path = sys.executable,
     host: str = "0.0.0.0",
     port: int = 8770,
@@ -94,6 +98,7 @@ def build_application(
     presence_monitor = presence_monitor or DashboardPresenceMonitor()
     public_host = public_host or local_lan_ip()
     repository = LinuxLauncherSettingsRepository(config_path, settings_path)
+    dataset_workspace = DatasetWorkspaceService(dataset_root or root / "datasets")
     lifecycle = BackendLifecycle()
     holder: dict[str, object] = {}
     log_mirror = WebXRLogMirror(lambda: holder["supervisor"].host.log_buffer)
@@ -146,11 +151,20 @@ def build_application(
         start_callback=lambda _decision, _assignments: False,
         log=log,
     )
+    dataset_validation = DatasetValidationController(
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+        project_root=root,
+        command_builder=lambda mode, path: build_linux_dataset_validation_command(
+            root, python_executable, mode, path
+        ),
+    )
     supervisor = HeadlessBrowserSupervisor(
         config_path=config_path,
         launch_server=platform.launch_server,
         stop_server=platform.stop_server,
         camera_coordinator=camera_coordinator,
+        dataset_workspace=dataset_workspace,
+        dataset_validation=dataset_validation,
         backend_process=platform.backend_process,
         settings_repository=repository,
         request_exit=exit_event,
@@ -228,6 +242,7 @@ def run_smoke_test(timeout: float = 60.0) -> int:
             runtime_dir=root / "runtime",
             config_path=root / "config.yaml",
             settings_path=root / "desired.yaml",
+            dataset_root=root / "datasets",
             host="127.0.0.1",
             port=0,
             public_host="127.0.0.1",

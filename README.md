@@ -159,6 +159,11 @@ The Linux dashboard can already enumerate V4L2 identities read-only and save
 camera roles backed by stable `/dev/v4l/by-id` or `/dev/v4l/by-path` links. It
 does not open those cameras or enable a real robot launch yet.
 
+The shared dataset library is also enabled on Linux. Selecting or importing a
+local dataset runs the existing quick motion audit natively, and the deeper
+validation command no longer depends on `wsl.exe`. Training and policy launch
+remain gated until their native process owners are validated.
+
 The launcher now handles:
 
 - scanning Windows USB devices with `usbipd`,

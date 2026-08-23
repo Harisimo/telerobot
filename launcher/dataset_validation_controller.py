@@ -65,16 +65,29 @@ class DatasetValidationController:
         *,
         event_sink: Callable[[Mapping[str, Any]], None],
         project_root: str | Path,
-        wsl_venv_path: str,
-        to_wsl_path: Callable[[str], str],
+        wsl_venv_path: str | None = None,
+        to_wsl_path: Callable[[str], str] | None = None,
+        command_builder: Callable[[str, Path], list[str]] | None = None,
         process_factory: Callable[..., Any] = subprocess.Popen,
         thread_factory: Callable[..., Any] = threading.Thread,
         terminate_process: Callable[[Any], None] | None = None,
     ) -> None:
         self._event_sink = event_sink
         self._project_root = Path(project_root)
-        self._wsl_venv_path = wsl_venv_path
-        self._to_wsl_path = to_wsl_path
+        if command_builder is None:
+            if not wsl_venv_path or not callable(to_wsl_path):
+                raise ValueError(
+                    "wsl_venv_path and to_wsl_path are required without a command builder"
+                )
+            self._wsl_venv_path = wsl_venv_path
+            self._to_wsl_path = to_wsl_path
+            self._command_builder = self._build_wsl_command
+        elif not callable(command_builder):
+            raise TypeError("command_builder must be callable")
+        else:
+            self._wsl_venv_path = None
+            self._to_wsl_path = None
+            self._command_builder = command_builder
         self._process_factory = process_factory
         self._thread_factory = thread_factory
         self._terminate_process = terminate_process or self._kill
@@ -170,13 +183,7 @@ class DatasetValidationController:
             # A dataset is not declared valid until the motion audit completes.
             audit = self._run_json_process(
                 generation,
-                [
-                    "wsl.exe",
-                    f"{self._wsl_venv_path}/bin/python",
-                    self._to_wsl_path(str(self._project_root / "scripts" / "audit_dataset_motion.py")),
-                    self._to_wsl_path(str(path)),
-                    "--json",
-                ],
+                self._command_builder("quick", path),
                 "__MOTION_AUDIT_JSON_START__",
                 "__MOTION_AUDIT_JSON_END__",
                 300,
@@ -197,13 +204,7 @@ class DatasetValidationController:
         try:
             report = self._run_json_process(
                 generation,
-                [
-                    "wsl.exe",
-                    f"{self._wsl_venv_path}/bin/python",
-                    self._to_wsl_path(str(self._project_root / "scripts" / "validate_dataset.py")),
-                    self._to_wsl_path(str(path)),
-                    "--json",
-                ],
+                self._command_builder("deep", path),
                 "__VALIDATION_JSON_START__",
                 "__VALIDATION_JSON_END__",
                 1800,
@@ -300,6 +301,19 @@ class DatasetValidationController:
         }
         summary["display"] = format_quick_dataset_summary(summary)
         return summary
+
+    def _build_wsl_command(self, mode: str, path: Path) -> list[str]:
+        script_name = (
+            "audit_dataset_motion.py" if mode == "quick" else "validate_dataset.py"
+        )
+        assert self._wsl_venv_path is not None and self._to_wsl_path is not None
+        return [
+            "wsl.exe",
+            f"{self._wsl_venv_path}/bin/python",
+            self._to_wsl_path(str(self._project_root / "scripts" / script_name)),
+            self._to_wsl_path(str(path)),
+            "--json",
+        ]
 
     @staticmethod
     def _kill(process: Any) -> None:

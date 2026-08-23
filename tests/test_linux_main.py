@@ -1,8 +1,11 @@
+import json
 import ssl
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
+import uuid
 from pathlib import Path
 
 
@@ -26,6 +29,7 @@ class LinuxMainTests(unittest.TestCase):
                 runtime_dir=root / "runtime",
                 config_path=root / "config.yaml",
                 settings_path=root / "desired.yaml",
+                dataset_root=root / "datasets",
                 host="127.0.0.1",
                 port=0,
                 public_host="127.0.0.1",
@@ -49,6 +53,9 @@ class LinuxMainTests(unittest.TestCase):
                 self.assertFalse(
                     snapshot["settings"]["desired"]["recording_config"]["enabled"]
                 )
+                self.assertEqual(snapshot["settings"]["desired"]["dataset_library"], [])
+                self.assertEqual(snapshot["validation"]["status"], "idle")
+                self.assertIn("dataset.select", app.supervisor.supported_commands)
             finally:
                 app.stop()
 
@@ -62,6 +69,45 @@ class LinuxMainTests(unittest.TestCase):
             second = acquire_linux_instance(path)
             self.assertIsNotNone(second)
             second.close()
+
+    def test_native_dashboard_selects_and_rejects_an_invalid_local_dataset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset = root / "datasets" / "recorded" / "invalid"
+            (dataset / "meta").mkdir(parents=True)
+            (dataset / "meta" / "info.json").write_text(
+                json.dumps({"total_episodes": 1, "total_frames": 1, "fps": 30}),
+                encoding="utf-8",
+            )
+            app = build_application(
+                root_dir=PROJECT_ROOT,
+                runtime_dir=root / "runtime",
+                config_path=root / "config.yaml",
+                settings_path=root / "desired.yaml",
+                dataset_root=root / "datasets",
+                host="127.0.0.1",
+                port=0,
+                public_host="127.0.0.1",
+            )
+            app.start()
+            try:
+                response = app.dispatch_command(
+                    "dataset.select",
+                    {
+                        "command_id": str(uuid.uuid4()),
+                        "payload": {"path": str(dataset)},
+                    },
+                )
+                self.assertEqual(response["status"], "accepted")
+                deadline = time.monotonic() + 3
+                while app.snapshot()["validation"]["status"] == "idle":
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                snapshot = app.snapshot()
+                self.assertEqual(snapshot["validation"]["status"], "failed")
+                self.assertEqual(snapshot["dataset"]["path"], str(dataset.resolve()))
+            finally:
+                app.stop()
 
     def test_presence_never_expires_before_first_client(self):
         now = [10.0]

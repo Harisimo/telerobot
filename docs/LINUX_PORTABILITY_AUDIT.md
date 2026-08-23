@@ -17,6 +17,8 @@ Implementation progress:
   passed through WebXR readiness and graceful process-group shutdown.
 - Native robot, cameras, recording, training, and policy execution: not yet
   enabled or claimed.
+- Stable Linux serial/camera role documents, exact inventory validation, and
+  native config resolution: complete and fixture-tested without device access.
 
 ## Scope and safety boundary
 
@@ -370,8 +372,8 @@ No stage may claim completion without its gate:
 
 ## Recommended next checkpoint
 
-The next safe no-hardware checkpoint is a fixture-driven Linux camera-role and
-serial-selection workflow that consumes the existing stable identities but
-never opens a device. After that, create a CPU-safe dependency lock and test the
-installer on a clean Ubuntu 24.04 machine. Live camera delivery and robot access
-must remain separate supervised gates.
+The next safe no-hardware checkpoint is wiring the stable Linux role model into
+a Linux-specific dashboard scan/assignment adapter without changing the
+Windows preview coordinator. After that, create a CPU-safe dependency lock and
+test the installer on a clean Ubuntu 24.04 machine. Live camera delivery and
+robot access must remain separate supervised gates.

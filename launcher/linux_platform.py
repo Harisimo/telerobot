@@ -110,8 +110,8 @@ class HeadlessLinuxPlatform:
     ) -> bool:
         if not isinstance(settings, LauncherSettings):
             raise TypeError("settings must be a LauncherSettings value")
-        if not isinstance(payload, Mapping) or assignments:
-            raise ValueError("Linux dummy/no-camera launch accepts no camera assignments")
+        if not isinstance(payload, Mapping):
+            raise TypeError("payload must be a mapping")
         if not callable(getattr(cancel_event, "is_set", None)):
             raise TypeError("cancel_event must provide is_set")
         with self._lock:
@@ -122,6 +122,10 @@ class HeadlessLinuxPlatform:
                     "with No Cameras for this foundation checkpoint.\n"
                 )
                 return False
+            if assignments:
+                raise ValueError(
+                    "Linux dummy/no-camera launch accepts no camera assignments"
+                )
             if cancel_event.is_set():
                 self._set_status("cancelled", "idle")
                 return False

@@ -19,6 +19,9 @@ Implementation progress:
   enabled or claimed.
 - Stable Linux serial/camera role documents, exact inventory validation, and
   native config resolution: complete and fixture-tested without device access.
+- Linux dashboard camera scan/assignment adapter: complete for read-only
+  identity enumeration, stable role persistence, cancellation, expiry, and
+  paused-start resumption; camera opening and live previews remain gated.
 
 ## Scope and safety boundary
 
@@ -340,9 +343,10 @@ Windows hardware, camera, or motor behavior changed.
 5. Perform supervised robot and camera tests only after the simulated gate.
 
 Implementation progress: items 1-3 are complete in dummy/no-camera mode,
-including a real HTTPS dashboard/API lifecycle smoke. Item 4 has pure stable
-identity and read-only inventory foundations but no live role workflow yet.
-Item 5 remains blocked on supervised hardware availability.
+including a real HTTPS dashboard/API lifecycle smoke. Item 4 now has stable
+identity, read-only dashboard scan/assignment, and role persistence; live
+stream validation remains gated. Item 5 remains blocked on supervised hardware
+availability.
 
 ### Stage D — packaging and hardware matrix
 
@@ -372,8 +376,8 @@ No stage may claim completion without its gate:
 
 ## Recommended next checkpoint
 
-The next safe no-hardware checkpoint is wiring the stable Linux role model into
-a Linux-specific dashboard scan/assignment adapter without changing the
-Windows preview coordinator. After that, create a CPU-safe dependency lock and
-test the installer on a clean Ubuntu 24.04 machine. Live camera delivery and
-robot access must remain separate supervised gates.
+The remaining no-hardware milestone is a CPU-safe dependency lock and bounded
+installer, followed by a clean Ubuntu 24.04 installation test. That validation
+needs a separate native Linux environment; it should not be inferred from the
+existing WSL environment. Live camera delivery and robot access remain separate
+supervised gates.

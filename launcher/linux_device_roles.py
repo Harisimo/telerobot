@@ -73,6 +73,8 @@ def build_linux_role_selection(
     if set(requested) != set(candidates):
         raise ValueError("camera assignments do not match the current inventory")
     enabled = [(role, key) for key, role in requested.items() if role != "disabled"]
+    if not enabled:
+        raise ValueError("at least one camera role must be enabled")
     roles = [role for role, _key in enabled]
     if len(roles) != len(set(roles)):
         raise ValueError("enabled camera roles must be unique")

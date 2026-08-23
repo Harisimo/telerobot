@@ -72,6 +72,14 @@ class LinuxDeviceRoleTests(unittest.TestCase):
                 ],
                 available_cameras=cameras,
             )
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            build_linux_role_selection(
+                serial_key=None,
+                assignments=[
+                    {"key": camera.key, "role": "disabled"} for camera in cameras
+                ],
+                available_cameras=cameras,
+            )
 
     def test_stable_selection_survives_transient_device_number_changes(self):
         before = stable_inventory("/dev/ttyACM0", "/dev/video2")

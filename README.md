@@ -146,6 +146,10 @@ Linux robot, camera, recording, and 30 Hz hardware operation remain deliberately
 blocked until their supervised validation phase; the Windows edition remains
 the supported hardware reference.
 
+The Linux dashboard can already enumerate V4L2 identities read-only and save
+camera roles backed by stable `/dev/v4l/by-id` or `/dev/v4l/by-path` links. It
+does not open those cameras or enable a real robot launch yet.
+
 The launcher now handles:
 
 - scanning Windows USB devices with `usbipd`,

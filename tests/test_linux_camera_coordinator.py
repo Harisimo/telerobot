@@ -1,0 +1,143 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
+
+from launcher_options import CAMERA_ROLE_PRESETS  # noqa: E402
+from linux_camera_coordinator import LinuxCameraCoordinator  # noqa: E402
+from linux_device_roles import (  # noqa: E402
+    LinuxDeviceRoleSelection,
+    LinuxDeviceRoleStore,
+)
+from linux_devices import build_camera_candidates  # noqa: E402
+from linux_host_probe import LinuxDeviceInventory  # noqa: E402
+
+
+def inventory(*, stable=True):
+    links = (
+        {"/dev/v4l/by-id/usb-wrist-video-index0": "../../video2"}
+        if stable
+        else {}
+    )
+    return LinuxDeviceInventory(
+        serial=(),
+        cameras=build_camera_candidates(links, {}, ["/dev/video2"]),
+    )
+
+
+class LinuxCameraCoordinatorTests(unittest.TestCase):
+    def _coordinator(self, directory, current, starts=None, logs=None, clock=None):
+        starts = starts if starts is not None else []
+        logs = logs if logs is not None else []
+        coordinator = LinuxCameraCoordinator(
+            inventory_provider=lambda: current,
+            role_store=LinuxDeviceRoleStore(Path(directory) / "roles.yaml"),
+            role_presets=CAMERA_ROLE_PRESETS,
+            start_callback=lambda decision, assignments: starts.append(
+                (dict(decision), [dict(item) for item in assignments])
+            ) or True,
+            log=logs.append,
+            launch_id_factory=lambda: "launch-1",
+            clock=clock or (lambda: 10.0),
+        )
+        return coordinator, starts, logs
+
+    def test_read_only_scan_projects_stable_candidate_without_preview(self):
+        current = inventory()
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, _starts, _logs = self._coordinator(directory, current)
+            self.assertTrue(coordinator.start_scan())
+
+        candidate = coordinator.state.candidates[0]
+        self.assertEqual(candidate["key"], current.cameras[0].key)
+        self.assertEqual(candidate["preview_status"], "unavailable")
+        self.assertTrue(candidate["persistent"])
+
+    def test_new_roles_pause_then_persist_and_resume_exactly_once(self):
+        current = inventory()
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, starts, _logs = self._coordinator(directory, current)
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+            self.assertEqual(coordinator.state.workflow, "awaiting_roles")
+            result = coordinator.apply_roles(
+                "launch-1",
+                [{"key": current.cameras[0].key, "role": "right_wrist"}],
+            )
+
+            self.assertEqual(result, {"status": "succeeded"})
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(starts[0][1][0]["role"], "right_wrist")
+            self.assertEqual(
+                coordinator.role_store.load().camera_roles,
+                (("right_wrist", current.cameras[0].key),),
+            )
+
+    def test_saved_stable_role_skips_confirmation_and_resumes(self):
+        current = inventory()
+        selection = LinuxDeviceRoleSelection(
+            None, (("right_wrist", current.cameras[0].key),)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, starts, logs = self._coordinator(directory, current)
+            coordinator.role_store.save(selection, current)
+
+            self.assertTrue(coordinator.queue_start({}))
+
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(coordinator.state.workflow, "idle")
+        self.assertIn("match", logs[-1])
+
+    def test_stale_launch_and_expired_scan_are_rejected(self):
+        now = [10.0]
+        current = inventory()
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, starts, _logs = self._coordinator(
+                directory, current, clock=lambda: now[0]
+            )
+            coordinator.assignment_ttl = 2.0
+            coordinator.queue_start({})
+            assignments = [
+                {"key": current.cameras[0].key, "role": "right_wrist"}
+            ]
+            self.assertEqual(
+                coordinator.apply_roles("wrong", assignments)["reason_code"],
+                "stale_camera_assignment",
+            )
+            now[0] = 13.0
+            self.assertEqual(
+                coordinator.apply_roles("launch-1", assignments)["reason_code"],
+                "camera_scan_expired",
+            )
+            self.assertEqual(starts, [])
+
+    def test_transient_camera_can_run_once_but_is_not_persisted(self):
+        current = inventory(stable=False)
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, starts, logs = self._coordinator(directory, current)
+            coordinator.queue_start({})
+            result = coordinator.apply_roles(
+                "launch-1",
+                [{"key": current.cameras[0].key, "role": "right_wrist"}],
+            )
+
+            self.assertEqual(result, {"status": "succeeded"})
+            self.assertEqual(len(starts), 1)
+            self.assertIsNone(coordinator.role_store.load())
+            self.assertIn("cannot be remembered", logs[-2])
+
+    def test_empty_inventory_fails_without_starting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, starts, _logs = self._coordinator(
+                directory, LinuxDeviceInventory(serial=(), cameras=())
+            )
+            self.assertFalse(coordinator.queue_start({}))
+            self.assertEqual(coordinator.state.scan_status, "failed")
+            self.assertEqual(starts, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

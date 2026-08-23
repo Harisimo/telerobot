@@ -30,7 +30,13 @@ if str(SOURCE_DIR) not in sys.path:
 from dashboard_presence import DashboardPresenceMonitor
 from headless_browser_app import HeadlessBrowserApplication
 from headless_browser_supervisor import HeadlessBrowserSupervisor
-from linux_host_probe import collect_linux_preflight_facts
+from launcher_options import CAMERA_ROLE_PRESETS
+from linux_camera_coordinator import LinuxCameraCoordinator
+from linux_device_roles import LinuxDeviceRoleStore
+from linux_host_probe import (
+    collect_linux_device_inventory,
+    collect_linux_preflight_facts,
+)
 from linux_instance_guard import acquire_linux_instance
 from linux_platform import HeadlessLinuxPlatform
 from linux_preflight import (
@@ -133,10 +139,18 @@ def build_application(
         },
         preflight=preflight,
     )
+    camera_coordinator = LinuxCameraCoordinator(
+        inventory_provider=collect_linux_device_inventory,
+        role_store=LinuxDeviceRoleStore(runtime / "device_roles.yaml"),
+        role_presets=CAMERA_ROLE_PRESETS,
+        start_callback=lambda _decision, _assignments: False,
+        log=log,
+    )
     supervisor = HeadlessBrowserSupervisor(
         config_path=config_path,
         launch_server=platform.launch_server,
         stop_server=platform.stop_server,
+        camera_coordinator=camera_coordinator,
         backend_process=platform.backend_process,
         settings_repository=repository,
         request_exit=exit_event,

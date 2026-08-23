@@ -139,9 +139,18 @@ Or start the current Linux dashboard foundation:
 ./Run_UI_Linux.sh
 ```
 
-The Linux checkout must live on a native Linux filesystem, use Python 3.12,
-and already have the project dependencies and local certificate installed.
-The Linux installer and clean-machine dependency lock are not finalized yet.
+The Linux checkout must live on a native Linux filesystem and use Python 3.12.
+Inspect the bounded CPU-only setup without changing the machine:
+
+```bash
+./install/setup_linux.sh --dry-run
+```
+
+The setup script defaults to a read-only `--check`; installation only happens
+with an explicit `--install`. It installs a pinned CPU-only PyTorch profile and
+does not change camera, serial, robot, firewall, group, or udev settings. A
+clean Ubuntu 24.04 installation test is still required before calling this a
+supported Linux release.
 Linux robot, camera, recording, and 30 Hz hardware operation remain deliberately
 blocked until their supervised validation phase; the Windows edition remains
 the supported hardware reference.

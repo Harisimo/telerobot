@@ -22,6 +22,9 @@ Implementation progress:
 - Linux dashboard camera scan/assignment adapter: complete for read-only
   identity enumeration, stable role persistence, cancellation, expiry, and
   paused-start resumption; camera opening and live previews remain gated.
+- CPU-only dependency derivation and bounded Linux setup entrypoint: complete
+  and tested in check/dry-run mode. No installation was executed; clean Ubuntu
+  24.04 validation remains required.
 
 ## Scope and safety boundary
 
@@ -269,9 +272,11 @@ confirmation and clear logout/reboot guidance.
 
 ## Packaging findings
 
-- `install/requirements-wsl-lock.txt` is a useful reproducibility baseline,
-  but it is not yet a Linux release lock. It contains CUDA/NVIDIA packages and
-  should not be installed blindly on CPU-only or non-NVIDIA machines.
+- `install/requirements-wsl-lock.txt` remains the exact proven application
+  baseline, but must not be installed directly on CPU-only Linux because it
+  includes 20 CUDA/framework packages. `install/linux_cpu_profile.py` now
+  validates that baseline, removes the CUDA stack, and keeps the PyTorch CPU
+  wheel pins separate so they can only come from the official CPU index.
 - `pyproject.toml` does not describe the complete runtime environment; the
   installer currently depends on the explicit lock.
 - The current WSL setup already installs the relevant Ubuntu system packages:
@@ -298,10 +303,12 @@ Do not mirror all sixteen Windows modules. Begin with six focused Linux files:
    and device checks.
 6. `linux_main.py` — browser supervisor composition and application lifetime.
 
-Installation belongs in `install/setup_linux.sh` only after the dry-run
-composition works. Systemd service management is not required for the first
-version; an explicit foreground/background launcher is easier to debug and
-keeps lifetime behavior aligned with Windows.
+Installation is bounded in `install/setup_linux.sh`: read-only check is the
+default, dry-run prints the exact scope, and mutation requires `--install`.
+The script refuses a WSL-mounted checkout for installation and never changes
+device groups, udev, the firewall, or hardware. Systemd service management is
+not required for the first version; an explicit launcher keeps lifetime
+behavior aligned with Windows.
 
 ## Staged implementation plan
 
@@ -350,7 +357,8 @@ availability.
 
 ### Stage D — packaging and hardware matrix
 
-1. Create a CPU-safe Linux dependency lock and installer.
+1. Create a CPU-safe Linux dependency profile and installer. **Complete;**
+   check/dry-run paths verified, installation deliberately not executed here.
 2. Validate Ubuntu 24.04 installation on a clean machine.
 3. Validate serial persistence and one camera, then two cameras.
 4. Validate 30 Hz teleoperation, distinct camera cadence, recording
@@ -376,8 +384,7 @@ No stage may claim completion without its gate:
 
 ## Recommended next checkpoint
 
-The remaining no-hardware milestone is a CPU-safe dependency lock and bounded
-installer, followed by a clean Ubuntu 24.04 installation test. That validation
-needs a separate native Linux environment; it should not be inferred from the
-existing WSL environment. Live camera delivery and robot access remain separate
-supervised gates.
+Run the bounded installer on a clean native Ubuntu 24.04 environment, then run
+the existing preflight and dummy/no-camera lifecycle smoke there. That clean
+machine result must not be inferred from the existing WSL environment. Live
+camera delivery and robot access remain separate supervised gates.

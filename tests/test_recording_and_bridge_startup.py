@@ -7,11 +7,10 @@ from unittest.mock import Mock, patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-import config_writer
-import usb
-from launcher_settings import LauncherSettings
+from launcher import config_writer
+from launcher import usb
+from launcher.launcher_settings import LauncherSettings
 
 
 def recording_config(repo_id, dataset_name="telerobot_data"):

@@ -8,22 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .supervisor_runtime import BackendLifecycle, ShutdownRequest
-    from .windows_camera_bridge_pipeline import WindowsCameraBridgePipeline
-    from .windows_camera_runtime import WindowsCameraRuntime
-    from .windows_launch_pipeline import LaunchStatus, WindowsLaunchPipeline
-    from .windows_native_camera_setup import WindowsNativeCameraSetup
-    from .windows_physical_runtime import WindowsPhysicalRuntime
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from launcher_settings import LauncherSettings
-    from supervisor_runtime import BackendLifecycle, ShutdownRequest
-    from windows_camera_bridge_pipeline import WindowsCameraBridgePipeline
-    from windows_camera_runtime import WindowsCameraRuntime
-    from windows_launch_pipeline import LaunchStatus, WindowsLaunchPipeline
-    from windows_native_camera_setup import WindowsNativeCameraSetup
-    from windows_physical_runtime import WindowsPhysicalRuntime
+from .launcher_settings import LauncherSettings
+from .supervisor_runtime import BackendLifecycle, ShutdownRequest
+from .windows_camera_bridge_pipeline import WindowsCameraBridgePipeline
+from .windows_camera_runtime import WindowsCameraRuntime
+from .windows_launch_pipeline import LaunchStatus, WindowsLaunchPipeline
+from .windows_native_camera_setup import WindowsNativeCameraSetup
+from .windows_physical_runtime import WindowsPhysicalRuntime
 
 
 @dataclass(frozen=True)

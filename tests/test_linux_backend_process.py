@@ -9,11 +9,10 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from linux_backend_process import LinuxBackendProcess  # noqa: E402
-from supervisor_runtime import BackendLifecycle, BackendProcessIdentity  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.linux_backend_process import LinuxBackendProcess  # noqa: E402
+from launcher.supervisor_runtime import BackendLifecycle, BackendProcessIdentity  # noqa: E402
 
 
 class CapturedThread:

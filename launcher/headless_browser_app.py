@@ -10,12 +10,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-try:
-    from .headless_browser_supervisor import HeadlessBrowserSupervisor
-    from .supervisor_api import SupervisorAPIServer
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from headless_browser_supervisor import HeadlessBrowserSupervisor
-    from supervisor_api import SupervisorAPIServer
+from .headless_browser_supervisor import HeadlessBrowserSupervisor
+from .supervisor_api import SupervisorAPIServer
 
 
 class HeadlessBrowserApplication:

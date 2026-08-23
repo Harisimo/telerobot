@@ -11,12 +11,8 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .supervisor_runtime import BackendLifecycle, ShutdownRequest
-except ImportError:  # pragma: no cover - direct launcher imports
-    from launcher_settings import LauncherSettings
-    from supervisor_runtime import BackendLifecycle, ShutdownRequest
+from .launcher_settings import LauncherSettings
+from .supervisor_runtime import BackendLifecycle, ShutdownRequest
 
 
 class SupervisorBackend:

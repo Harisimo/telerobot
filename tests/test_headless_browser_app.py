@@ -7,10 +7,9 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from headless_browser_app import HeadlessBrowserApplication  # noqa: E402
-from headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
+from launcher.headless_browser_app import HeadlessBrowserApplication  # noqa: E402
+from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
 
 
 class FakeAPI:
@@ -93,12 +92,11 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
             import importlib.abc, sys
             class Block(importlib.abc.MetaPathFinder):
                 def find_spec(self, name, path=None, target=None):
-                    if name in {'tkinter', 'customtkinter', 'launcher'}:
+                    if name in {'tkinter', 'customtkinter'}:
                         raise ImportError('blocked')
             sys.meta_path.insert(0, Block())
-            sys.path.insert(0, r'%s')
-            import headless_browser_app
-            """ % (PROJECT_ROOT / "launcher")
+            from launcher import headless_browser_app
+            """
         )
         result = subprocess.run(
             [sys.executable, "-c", script], capture_output=True, text=True

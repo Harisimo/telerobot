@@ -30,43 +30,52 @@ SOURCE_DIR = ROOT_DIR / "src"
 if str(SOURCE_DIR) not in sys.path:
     sys.path.insert(0, str(SOURCE_DIR))
 
-from dashboard_presence import DashboardPresenceMonitor
-from dataset_validation_controller import DatasetValidationController
-from dataset_workspace import DatasetWorkspaceService
-from headless_browser_app import HeadlessBrowserApplication
-from headless_browser_supervisor import HeadlessBrowserSupervisor
-from launcher_options import CAMERA_ROLE_PRESETS
-from linux_camera_coordinator import LinuxCameraCoordinator
-from linux_calibration_service import LinuxCalibrationService
-from linux_device_roles import LinuxDeviceRoleStore
-from linux_host_probe import (
+from .dashboard_presence import DashboardPresenceMonitor
+from .dataset_validation_controller import DatasetValidationController
+from .dataset_workspace import DatasetWorkspaceService
+from .headless_browser_app import HeadlessBrowserApplication
+from .headless_browser_supervisor import HeadlessBrowserSupervisor
+from .launcher_options import CAMERA_ROLE_PRESETS
+from .linux_camera_coordinator import LinuxCameraCoordinator
+from .linux_calibration_service import LinuxCalibrationService
+from .linux_device_roles import LinuxDeviceRoleStore
+from .linux_host_probe import (
     collect_linux_device_inventory,
     collect_linux_preflight_facts,
 )
-from linux_instance_guard import acquire_linux_instance
-from linux_dataset_commands import build_linux_dataset_validation_command
-from linux_platform import HeadlessLinuxPlatform
-from linux_preflight import (
+from .linux_instance_guard import acquire_linux_instance
+from .linux_dataset_commands import build_linux_dataset_validation_command
+from .linux_platform import HeadlessLinuxPlatform
+from .linux_preflight import (
     LinuxPreflightRequirements,
     evaluate_linux_preflight,
 )
-from linux_settings_repository import LinuxLauncherSettingsRepository
-from linux_training_runtime import (
+from .linux_settings_repository import LinuxLauncherSettingsRepository
+from .linux_training_runtime import (
     build_linux_resume_inspector_command,
     build_linux_training_command,
     native_linux_path,
 )
-from network_utils import local_lan_ip
-from supervisor_runtime import BackendLifecycle
-from training_checkpoint_controller import TrainingCheckpointController
-from training_runs import completed_checkpoint_candidate
-from training_runtime import parse_resume_inspector_result
-from webxr_log_mirror import WebXRLogMirror
+from .network_utils import local_lan_ip
+from .supervisor_runtime import BackendLifecycle
+from .training_checkpoint_controller import TrainingCheckpointController
+from .training_runs import completed_checkpoint_candidate
+from .training_runtime import parse_resume_inspector_result
+from .webxr_log_mirror import WebXRLogMirror
 
 
 RUNTIME_DIR = ROOT_DIR / ".runtime" / "linux"
 CONFIG_PATH = ROOT_DIR / "config.linux.yaml"
 SETTINGS_PATH = RUNTIME_DIR / "desired_settings.yaml"
+
+
+def _selected_role_keys(saved_roles) -> tuple[str | None, tuple[str, ...] | None]:
+    """Project one saved role assignment into preflight device keys."""
+    if saved_roles is None:
+        return None, None
+    return saved_roles.serial_key, tuple(key for _role, key in saved_roles.camera_roles)
+
+
 def _native_library_dirs(python_executable: str | Path) -> tuple[Path, ...]:
     executable = Path(python_executable).resolve()
     environment_root = executable.parent.parent
@@ -172,10 +181,7 @@ def build_application(
     holder: dict[str, object] = {}
     log_mirror = WebXRLogMirror(lambda: holder["supervisor"].host.log_buffer)
 
-    def log(line: str) -> None:
-        supervisor = holder.get("supervisor")
-        if supervisor is not None:
-            supervisor.host.log_buffer.append(str(line))
+    def console_log(line: str) -> None:
         if sys.stdout is not None:
             try:
                 sys.stdout.write(str(line))
@@ -183,16 +189,29 @@ def build_application(
             except OSError:
                 pass
 
+    def log(line: str) -> None:
+        supervisor = holder.get("supervisor")
+        if supervisor is not None:
+            supervisor.host.log_buffer.append(str(line))
+        console_log(line)
+
+    role_store = LinuxDeviceRoleStore(runtime / "device_roles.yaml")
+
     def preflight(settings):
         requirements = LinuxPreflightRequirements(
             dummy_mode=settings.dummy_mode,
             no_cameras_mode=settings.no_cameras_mode,
             dashboard_running=True,
         )
+        selected_serial_key, selected_camera_keys = _selected_role_keys(
+            role_store.load()
+        )
         facts = collect_linux_preflight_facts(
             requirements,
             cert_path=root / "ssl_cert" / "server.crt",
             key_path=root / "ssl_cert" / "server.key",
+            selected_serial_key=selected_serial_key,
+            selected_camera_keys=selected_camera_keys,
         )
         return evaluate_linux_preflight(facts, requirements)
 
@@ -215,7 +234,7 @@ def build_application(
     )
     camera_coordinator = LinuxCameraCoordinator(
         inventory_provider=collect_linux_device_inventory,
-        role_store=LinuxDeviceRoleStore(runtime / "device_roles.yaml"),
+        role_store=role_store,
         role_presets=CAMERA_ROLE_PRESETS,
         start_callback=lambda _decision, _assignments: False,
         log=log,
@@ -279,7 +298,7 @@ def build_application(
         backend_process=platform.backend_process,
         settings_repository=repository,
         request_exit=exit_event,
-        log=log,
+        log=console_log,
     )
     holder["supervisor"] = supervisor
     application = HeadlessBrowserApplication(
@@ -427,10 +446,15 @@ def run_preflight() -> int:
         dummy_mode=settings.dummy_mode,
         no_cameras_mode=settings.no_cameras_mode,
     )
+    selected_serial_key, selected_camera_keys = _selected_role_keys(
+        LinuxDeviceRoleStore(RUNTIME_DIR / "device_roles.yaml").load()
+    )
     facts = collect_linux_preflight_facts(
         requirements,
         cert_path=ROOT_DIR / "ssl_cert" / "server.crt",
         key_path=ROOT_DIR / "ssl_cert" / "server.key",
+        selected_serial_key=selected_serial_key,
+        selected_camera_keys=selected_camera_keys,
     )
     report = evaluate_linux_preflight(facts, requirements)
     for issue in report.issues:
@@ -442,14 +466,34 @@ def run_preflight() -> int:
     return 1
 
 
+def _dashboard_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("dashboard port must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("dashboard port must be between 1 and 65535")
+    return port
+
+
+def _positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be a number") from exc
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be positive")
+    return seconds
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8770)
-    parser.add_argument("--presence-timeout", type=float, default=60.0)
+    parser.add_argument("--port", type=_dashboard_port, default=8770)
+    parser.add_argument("--presence-timeout", type=_positive_seconds, default=60.0)
     args = parser.parse_args(argv)
     if args.smoke_test:
         return run_smoke_test()
@@ -466,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
     guard = acquire_linux_instance(RUNTIME_DIR / "launcher.lock")
     if guard is None:
         if not args.no_browser:
-            webbrowser.open("https://127.0.0.1:8770/", new=2)
+            webbrowser.open(f"https://127.0.0.1:{args.port}/", new=2)
         return 0
     exit_event = threading.Event()
     presence = DashboardPresenceMonitor(timeout=args.presence_timeout)
@@ -485,14 +529,14 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             public_host=public_host,
         )
-        app.start()
+        _bound_host, bound_port = app.start()
         app.supervisor.host.log_buffer.append(
-            f"Remote dashboard: https://{public_host}:{args.port}\n"
+            f"Remote dashboard: https://{public_host}:{bound_port}\n"
         )
         if not args.no_browser:
             threading.Thread(
                 target=webbrowser.open,
-                args=(f"https://127.0.0.1:{args.port}/",),
+                args=(f"https://127.0.0.1:{bound_port}/",),
                 kwargs={"new": 2},
                 daemon=True,
             ).start()
@@ -504,6 +548,17 @@ def main(argv: list[str] | None = None) -> int:
                 exit_event.set()
         app.shutdown()
         return 0
+    except Exception as exc:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        message = f"{type(exc).__name__}: {exc}"
+        try:
+            (RUNTIME_DIR / "launcher_error.log").write_text(
+                message + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
+        print(f"TeLeRobot Linux launcher failed: {message}", file=sys.stderr)
+        return 1
     finally:
         if app is not None and app.started:
             app.shutdown()

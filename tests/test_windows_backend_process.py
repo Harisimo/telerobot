@@ -1,4 +1,5 @@
 import io
+import shutil
 import stat
 import subprocess
 import sys
@@ -9,11 +10,10 @@ from types import SimpleNamespace
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from supervisor_runtime import BackendLifecycle, BackendProcessIdentity  # noqa: E402
-from windows_backend_process import WindowsBackendProcess  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.supervisor_runtime import BackendLifecycle, BackendProcessIdentity  # noqa: E402
+from launcher.windows_backend_process import WindowsBackendProcess  # noqa: E402
 
 
 class CapturedThread:
@@ -127,19 +127,22 @@ class WindowsBackendProcessTests(unittest.TestCase):
             self.assertEqual(secret_path.read_text(encoding="utf-8"), "S" * 43)
             self.assertEqual(stat.S_IMODE(secret_path.stat().st_mode), 0o600)
             command, kwargs = popen_calls[0]
-            self.assertIn("cd '/mnt/c/project'", command)
-            self.assertIn("export TELEROBOT_DEBUG=1", command)
-            self.assertIn("export TELEROBOT_MOCK_CAMERAS=1", command)
-            self.assertIn("export TELEROBOT_INFERENCE_ONLY=1", command)
-            self.assertIn("export TELEROBOT_LAN_IP='192.168.1.25'", command)
-            self.assertIn("export TELEROBOT_PORT=/dev/ttyACM0", command)
+            self.assertEqual(command[:4], ["wsl.exe", "--", "bash", "-lc"])
+            script = command[4]
+            self.assertIn("cd /mnt/c/project", script)
+            self.assertIn("export TELEROBOT_DEBUG=1", script)
+            self.assertIn("export TELEROBOT_MOCK_CAMERAS=1", script)
+            self.assertIn("export TELEROBOT_INFERENCE_ONLY=1", script)
+            self.assertIn("export TELEROBOT_LAN_IP=192.168.1.25", script)
+            self.assertIn("export TELEROBOT_PORT=/dev/ttyACM0", script)
             self.assertIn(
-                f"TELEROBOT_ACTION_SECRET_FILE='/mnt/c/runtime/{secret_path.name}'",
-                command,
+                f"TELEROBOT_ACTION_SECRET_FILE=/mnt/c/runtime/{secret_path.name}",
+                script,
             )
-            self.assertIn("-m telerobot.cli --dummy", command)
-            self.assertNotIn("S" * 43, command)
-            self.assertTrue(kwargs["shell"])
+            self.assertIn("exec /home/test/telerobot-venv-0.6/bin/python", script)
+            self.assertIn("-m telerobot.cli --dummy", script)
+            self.assertNotIn("S" * 43, script)
+            self.assertNotIn("shell", kwargs)
             self.assertIs(kwargs["stdout"], subprocess.PIPE)
             self.assertIs(kwargs["stderr"], subprocess.STDOUT)
             self.assertEqual(
@@ -156,6 +159,37 @@ class WindowsBackendProcessTests(unittest.TestCase):
             self.assertEqual(lifecycle.snapshot()["session_id"], "a" * 32)
             self.assertTrue(CapturedThread.instances[0].started)
             self.assertTrue(CapturedThread.instances[0].kwargs["daemon"])
+
+    def test_backend_command_quotes_paths_without_using_the_windows_shell(self):
+        captured = []
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, lifecycle = self._runtime(
+                temporary,
+                process_factory=lambda command, **kwargs: (
+                    captured.append((command, kwargs)) or FakeProcess()
+                ),
+                path_to_wsl=lambda value: (
+                    "/mnt/c/O'Brien's Robot"
+                    if Path(value).name == "project"
+                    else "/mnt/c/runtime/action secret.txt"
+                ),
+            )
+            lifecycle.begin()
+            runtime.start(
+                settings=LauncherSettings(dummy_mode=True),
+                detected_port="/dev/serial/by-id/robot arm",
+            )
+
+        command, kwargs = captured[0]
+        self.assertEqual(command[:4], ["wsl.exe", "--", "bash", "-lc"])
+        self.assertIn("O'\"'\"'Brien", command[4])
+        self.assertIn("'/mnt/c/runtime/action secret.txt'", command[4])
+        self.assertNotIn("shell", kwargs)
+        if shutil.which("bash"):
+            checked = subprocess.run(
+                ["bash", "-n", "-c", command[4]], capture_output=True, text=True
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_spawn_failure_cleans_secret_and_aborts_lifecycle(self):
         def fail_spawn(*_args, **_kwargs):

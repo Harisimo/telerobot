@@ -1,3 +1,5 @@
+import argparse
+import io
 import json
 import signal
 import ssl
@@ -13,12 +15,13 @@ from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from dashboard_presence import DashboardPresenceMonitor  # noqa: E402
-from linux_instance_guard import acquire_linux_instance  # noqa: E402
-from linux_main import (  # noqa: E402
+from launcher.dashboard_presence import DashboardPresenceMonitor  # noqa: E402
+from launcher.linux_instance_guard import acquire_linux_instance  # noqa: E402
+from launcher.linux_main import (  # noqa: E402
+    _dashboard_port,
     _open_linux_directory,
+    _positive_seconds,
     _terminate_linux_training_process,
     build_application,
     run_preflight,
@@ -123,14 +126,51 @@ class LinuxMainTests(unittest.TestCase):
             finally:
                 app.stop()
 
-    def test_presence_never_expires_before_first_client(self):
+    def test_presence_has_a_long_first_client_grace_period(self):
         now = [10.0]
         monitor = DashboardPresenceMonitor(timeout=5, clock=lambda: now[0])
         now[0] = 100.0
         self.assertFalse(monitor.expired())
-        monitor.mark_seen()
-        now[0] = 106.0
+        now[0] = 310.0
         self.assertTrue(monitor.expired())
+        monitor.mark_seen()
+        now[0] = 316.0
+        self.assertTrue(monitor.expired())
+
+    def test_linux_dashboard_log_sink_appends_backend_output_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = build_application(
+                root_dir=PROJECT_ROOT,
+                runtime_dir=root / "runtime",
+                config_path=root / "config.yaml",
+                settings_path=root / "desired.yaml",
+                dataset_root=root / "datasets",
+                calibration_root=root / "calibration",
+                host="127.0.0.1",
+                port=0,
+                public_host="127.0.0.1",
+            )
+            with mock.patch("launcher.linux_main.sys.stdout", io.StringIO()):
+                app.supervisor._apply_event(
+                    {"type": "backend_output", "line": "ONE_LOG_ENTRY"}
+                )
+            entries = app.logs(after=0, limit=20)["entries"]
+
+        self.assertEqual(
+            [entry["line"] for entry in entries if entry["line"] == "ONE_LOG_ENTRY"],
+            ["ONE_LOG_ENTRY"],
+        )
+
+    def test_linux_cli_bounds_ports_and_timeouts(self):
+        self.assertEqual(_dashboard_port("8770"), 8770)
+        self.assertEqual(_positive_seconds("2.5"), 2.5)
+        for value in ("0", "65536", "invalid"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                _dashboard_port(value)
+        for value in ("0", "-1", "invalid"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                _positive_seconds(value)
 
     def test_training_shutdown_targets_only_the_captured_process_group(self):
         process = mock.Mock(pid=123)
@@ -139,8 +179,8 @@ class LinuxMainTests(unittest.TestCase):
             subprocess.TimeoutExpired("training", 5),
             0,
         ]
-        with mock.patch("linux_main.os.getpgid", return_value=456), mock.patch(
-            "linux_main.os.killpg"
+        with mock.patch("launcher.linux_main.os.getpgid", return_value=456), mock.patch(
+            "launcher.linux_main.os.killpg"
         ) as kill_group:
             _terminate_linux_training_process(process)
 
@@ -151,8 +191,8 @@ class LinuxMainTests(unittest.TestCase):
 
     def test_training_output_opener_is_bounded_to_an_existing_directory(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
-            "linux_main.shutil.which", return_value="/usr/bin/xdg-open"
-        ), mock.patch("linux_main.subprocess.Popen") as popen:
+            "launcher.linux_main.shutil.which", return_value="/usr/bin/xdg-open"
+        ), mock.patch("launcher.linux_main.subprocess.Popen") as popen:
             self.assertTrue(_open_linux_directory(directory))
             self.assertEqual(popen.call_args.args[0], ["/usr/bin/xdg-open", directory])
             self.assertFalse(_open_linux_directory(Path(directory) / "missing"))

@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from path_utils import to_wsl_path
+from .path_utils import to_wsl_path
 
 
 @dataclass(frozen=True)

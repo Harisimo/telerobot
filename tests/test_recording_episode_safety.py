@@ -4,19 +4,21 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from telerobot.cli import (
+from telerobot.camera_runtime import (
     LatestUrlCameraReader,
     _NativeMjpegReader,
-    _close_episode_before_reset,
-    _finalize_request_allowed,
     _initialize_reader_frame_state,
-    _move_controller_to_dataset_pose,
     _read_mjpeg_chunk,
-    _reset_request_allowed,
     configure_v4l2_stream,
     format_recording_camera_cadence,
     read_recording_camera_batch,
     update_recording_camera_cadence,
+)
+from telerobot.cli import (
+    _close_episode_before_reset,
+    _finalize_request_allowed,
+    _move_controller_to_dataset_pose,
+    _reset_request_allowed,
 )
 from telerobot.controller.controller import SingleController
 from telerobot.dataset import discard_active_episode, end_active_episode
@@ -79,7 +81,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         response.read1.assert_called_once_with(8192)
         response.read.assert_not_called()
 
-    @patch("telerobot.cli.subprocess.run")
+    @patch("telerobot.camera_runtime.subprocess.run")
     def test_wsl_camera_profile_is_selected_before_opencv(self, run):
         run.return_value.returncode = 0
 
@@ -189,14 +191,14 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         reader._fps_window_start = 10.0
         frame = np.zeros((2, 2, 3), dtype=np.uint8)
 
-        with patch("telerobot.cli.time.perf_counter", return_value=11.0):
+        with patch("telerobot.camera_runtime.time.perf_counter", return_value=11.0):
             reader._record_frame(frame)
 
         self.assertEqual(reader.frame_id, 1)
         self.assertEqual(reader.reader_fps, 1.0)
         self.assertEqual(reader._last_frame_time, 11.0)
 
-        with patch("telerobot.cli.time.perf_counter", return_value=12.0):
+        with patch("telerobot.camera_runtime.time.perf_counter", return_value=12.0):
             reader._record_frame(frame.copy())
 
         self.assertEqual(reader.frame_id, 1)

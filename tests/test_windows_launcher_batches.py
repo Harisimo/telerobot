@@ -16,7 +16,7 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("windows_preflight.py", text)
         self.assertIn("if errorlevel 1", text)
         self.assertIn(
-            "headless_windows_main.py",
+            "-m launcher.headless_windows_main",
             (ROOT / "Run_UI.bat").read_text(encoding="utf-8"),
         )
         self.assertNotIn(
@@ -38,7 +38,7 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             'py -3 -c "import sys"', template.read_text(encoding="utf-8")
         )
         self.assertIn(
-            "headless_windows_main.py",
+            "-m launcher.headless_windows_main",
             (ROOT / "install" / "launcher_templates" / "Run_UI.bat").read_text(
                 encoding="utf-8"
             ),
@@ -54,7 +54,7 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             encoding="utf-8-sig"
         )
         self.assertIn("Stop-TeLeRobotWindowsSupervisor", uninstall)
-        self.assertIn("headless_windows_main\\.py", uninstall)
+        self.assertIn("launcher\\.headless_windows_main", uninstall)
         self.assertIn("pkill -f '[t]elerobot\\.cli'", uninstall)
         self.assertIn("The safe default is to keep them", uninstall)
         self.assertIn("pip uninstall -r", uninstall)

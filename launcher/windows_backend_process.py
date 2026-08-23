@@ -8,7 +8,9 @@ lifecycle identity, stdout events, and ordered shutdown cleanup.
 from __future__ import annotations
 
 import ipaddress
+import re
 import secrets
+import shlex
 import subprocess
 import threading
 import uuid
@@ -17,22 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .path_utils import to_wsl_path
-    from .supervisor_runtime import (
-        BackendLifecycle,
-        BackendProcessIdentity,
-        ShutdownRequest,
-    )
-except ImportError:  # pragma: no cover - direct launcher imports
-    from launcher_settings import LauncherSettings
-    from path_utils import to_wsl_path
-    from supervisor_runtime import (
-        BackendLifecycle,
-        BackendProcessIdentity,
-        ShutdownRequest,
-    )
+from .launcher_settings import LauncherSettings
+from .path_utils import to_wsl_path
+from .supervisor_runtime import (
+    BackendLifecycle,
+    BackendProcessIdentity,
+    ShutdownRequest,
+)
 
 
 @dataclass(frozen=True)
@@ -153,7 +146,6 @@ class WindowsBackendProcess:
         try:
             process = self._process_factory(
                 command,
-                shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 encoding="utf-8",
@@ -313,31 +305,33 @@ class WindowsBackendProcess:
         detected_port: str,
         inference_only: bool,
         secret_path: Path,
-    ) -> str:
+    ) -> list[str]:
         wsl_path = self._path_to_wsl(str(self.root_dir))
         wsl_secret_path = self._path_to_wsl(str(secret_path))
-        dummy_flag = "--dummy" if settings.dummy_mode else ""
+        python_path = f"{self.wsl_venv_path}/bin/python"
+        dummy_flag = " --dummy" if settings.dummy_mode else ""
         debug_flag = "1" if settings.debug_logs else "0"
         mock_camera_flag = "1" if settings.no_cameras_mode else "0"
         inference_only_flag = "1" if inference_only else "0"
         public_host_export = (
-            f"export TELEROBOT_LAN_IP='{self._public_host}' && "
+            f"export TELEROBOT_LAN_IP={shlex.quote(self._public_host)} && "
             if self._public_host is not None
             else ""
         )
-        return (
-            f"wsl -- bash -c \"cd '{wsl_path}' && export PYTHONUNBUFFERED=1 && "
+        script = (
+            f"cd {shlex.quote(wsl_path)} && export PYTHONUNBUFFERED=1 && "
             f"export TELEROBOT_DEBUG={debug_flag} && "
             f"export TELEROBOT_MOCK_CAMERAS={mock_camera_flag} && "
             f"export TELEROBOT_INFERENCE_ONLY={inference_only_flag} && "
             f"{public_host_export}"
-            f"source {self.wsl_venv_path}/bin/activate && "
-            "PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && "
-            "export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH && "
-            f"export TELEROBOT_PORT={detected_port} && "
-            f"export TELEROBOT_ACTION_SECRET_FILE='{wsl_secret_path}' && "
-            f'{self.wsl_venv_path}/bin/python -u -m telerobot.cli {dummy_flag}\"'
+            f"PY_SITE=$({shlex.quote(python_path)} -c "
+            f"{shlex.quote('import site; print(site.getsitepackages()[0])')}) && "
+            'export LD_LIBRARY_PATH="$PY_SITE/cmeel.prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" && '
+            f"export TELEROBOT_PORT={shlex.quote(detected_port)} && "
+            f"export TELEROBOT_ACTION_SECRET_FILE={shlex.quote(wsl_secret_path)} && "
+            f"exec {shlex.quote(python_path)} -u -m telerobot.cli{dummy_flag}"
         )
+        return ["wsl.exe", "--", "bash", "-lc", script]
 
     @staticmethod
     def _safe_stage(
@@ -361,6 +355,10 @@ class WindowsBackendProcess:
     def shutdown_worker(
         self, process: object | None, errors: list[str], generation: int
     ) -> None:
+        backend_pattern = shlex.quote(
+            re.escape(f"{self.wsl_venv_path}/bin/python -u -m ")
+            + r"[t]elerobot\.cli"
+        )
         exited_cleanly = process is None
         if process is not None:
             signal_result = self._safe_stage(
@@ -369,7 +367,7 @@ class WindowsBackendProcess:
                 lambda: self._command_runner(
                     [
                         "wsl", "--", "bash", "-lc",
-                        "pkill -INT -f '[t]elerobot.cli' || true",
+                        f"pkill -INT -f -- {backend_pattern} || true",
                     ],
                     5,
                 ),
@@ -394,7 +392,10 @@ class WindowsBackendProcess:
                 errors,
                 "WSL backend kill",
                 lambda: self._command_runner(
-                    ["wsl", "--", "bash", "-lc", "pkill -9 -f '[t]elerobot' || true"],
+                    [
+                        "wsl", "--", "bash", "-lc",
+                        f"pkill -9 -f -- {backend_pattern} || true",
+                    ],
                     8,
                 ),
             )

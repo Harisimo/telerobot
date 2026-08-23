@@ -1,4 +1,4 @@
-﻿# TeLeRobot
+# TeLeRobot
 
 VR teleoperation for SO-ARM101 arms using a Meta Quest headset.
 
@@ -118,7 +118,7 @@ The complete physical acceptance procedure is in
 or directly:
 
 ```powershell
-python launcher\headless_windows_main.py
+python -m launcher.headless_windows_main
 ```
 
 ### Native Linux foundation status

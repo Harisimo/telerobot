@@ -4,9 +4,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from instance_guard import (  # noqa: E402
+from launcher.instance_guard import (  # noqa: E402
     ERROR_ALREADY_EXISTS,
     MUTEX_NAME,
     acquire_launcher_instance,

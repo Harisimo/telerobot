@@ -6,9 +6,8 @@ from unittest.mock import Mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime  # noqa: E402
+from launcher.windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime  # noqa: E402
 
 
 class MemoryConfig:

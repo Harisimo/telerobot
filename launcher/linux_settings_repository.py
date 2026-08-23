@@ -8,22 +8,13 @@ from pathlib import Path
 
 import yaml
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .launcher_settings_repository import launcher_settings_from_document
-    from .linux_config_writer import (
-        LinuxConfiguredCamera,
-        build_linux_config_document,
-        save_linux_config,
-    )
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from launcher_settings import LauncherSettings
-    from launcher_settings_repository import launcher_settings_from_document
-    from linux_config_writer import (
-        LinuxConfiguredCamera,
-        build_linux_config_document,
-        save_linux_config,
-    )
+from .launcher_settings import LauncherSettings
+from .launcher_settings_repository import launcher_settings_from_document
+from .linux_config_writer import (
+    LinuxConfiguredCamera,
+    build_linux_config_document,
+    save_linux_config,
+)
 
 
 _STATE_VERSION = 1

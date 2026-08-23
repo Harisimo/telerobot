@@ -24,4 +24,5 @@ if ! "$python_bin" -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 
     exit 1
 fi
 
-exec "$python_bin" -u "$project_dir/launcher/linux_main.py" "$@"
+cd "$project_dir"
+exec "$python_bin" -u -m launcher.linux_main "$@"

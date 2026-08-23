@@ -1,6 +1,6 @@
 from dataclasses import dataclass, replace
 
-from launcher_options import TELEOP_FREQUENCY_DEFAULT, TELEOP_SETTING_DEFAULTS
+from .launcher_options import TELEOP_FREQUENCY_DEFAULT, TELEOP_SETTING_DEFAULTS
 
 
 @dataclass(frozen=True)

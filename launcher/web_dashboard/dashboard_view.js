@@ -1,0 +1,462 @@
+import {
+  MAX_VISIBLE_LOGS, state, byId, text, supportsCommand, supportsFeature,
+  applyCapabilities, progressText, detail, status, operation, formatTime
+} from "./dashboard_core.js";
+
+function renderSnapshot(snapshot) {
+  const serverTimeMs = Date.parse(snapshot.server_time);
+  if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
+  const isNewInstance = state.instanceId && state.instanceId !== snapshot.supervisor_instance_id;
+  if (isNewInstance) {
+    window.location.reload();
+    return;
+  }
+  // Polls and command completion requests can finish out of order. A stale
+  // scanning snapshot must never reopen a dialog already closed by a newer
+  // terminal assignment snapshot.
+  if (state.instanceId === snapshot.supervisor_instance_id && snapshot.revision < state.revision) return;
+  state.instanceId = snapshot.supervisor_instance_id; state.revision = snapshot.revision;
+  byId("instance-id").textContent = text(snapshot.supervisor_instance_id); byId("revision").textContent = text(snapshot.revision); byId("generated-at").textContent = formatTime(snapshot.generated_at);
+  operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
+  const interlocks = snapshot.interlocks || [];
+  const desired = snapshot.settings?.desired || {};
+  applyCapabilities(desired.capabilities);
+  state.cameraAssignment = desired.camera_assignment || {};
+  state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
+  const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server); renderStartupProgress(snapshot.startup || {}, server);
+  const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
+  const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
+  const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
+  const validation = snapshot.validation || {}; state.validationStatus = validation.status || "unknown"; state.validationMode = validation.mode || ""; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
+  const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", progressText(training.progress)]] });
+  const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
+  const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
+  renderLauncherToggles(desired.launcher_toggles || {}, server.status);
+  renderCameraProfile(desired.camera_profile || {}, server.status);
+  renderCameraRoles(desired.camera_assignment || {}, server.status);
+  renderTeleop(desired, desired.teleop_options || {});
+  state.recordingTarget = desired.recording_target || {};
+  renderRecordingConfig(desired.recording_config || {}, server.status);
+  renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
+  renderTraining(desired.training_config || {}, training, validation);
+  renderPolicy(desired.trained_runs || {}, checkpoint, policy, server, dataset);
+  renderHealth(desired.system_health || {}, server.status);
+  renderCalibration(desired.calibration || {}, server.status);
+  renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
+}
+function renderLauncherToggles(toggles, serverStatus) {
+  const stopped = serverIsStopped(serverStatus);
+  const fields = [["dummy-mode", "dummy_mode"], ["no-cameras-mode", "no_cameras_mode"], ["debug-logs", "debug_logs"]];
+  for (const [id, key] of fields) {
+    const input = byId(id);
+    if (!state.launcherTogglesPending) input.checked = Boolean(toggles[key]);
+    input.disabled = !stopped || state.launcherTogglesPending;
+  }
+  if (!state.launcherTogglesPending) byId("launcher-toggles-status").textContent = stopped ? "" : "Stop the server before changing system toggles.";
+}
+function setOptions(select, values) {
+  const normalized = (values || []).map(String);
+  if (Array.from(select.options).map((option) => option.value).join("\0") === normalized.join("\0")) return;
+  select.replaceChildren();
+  for (const value of normalized) { const option = document.createElement("option"); option.value = value; option.textContent = value; select.append(option); }
+}
+function renderCameraProfile(profile, serverStatus) {
+  const resolution = byId("camera-resolution");
+  const fps = byId("camera-fps");
+  const apply = byId("camera-profile-apply");
+  setOptions(resolution, profile.resolution_options);
+  setOptions(fps, profile.fps_options);
+  if (!state.cameraProfileDirty && !state.cameraProfilePending) {
+    resolution.value = profile.resolution || "";
+    fps.value = profile.fps === undefined ? "" : String(profile.fps);
+  }
+  const serverStopped = ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus);
+  const serverRunning = serverStatus === "running";
+  const restartSupported = supportsCommand("camera.profile.restart");
+  const stable = serverStopped || (serverRunning && restartSupported);
+  resolution.disabled = !stable || state.cameraProfilePending;
+  fps.disabled = !stable || state.cameraProfilePending;
+  apply.disabled = !stable || !state.cameraProfileDirty || state.cameraProfilePending;
+  apply.textContent = serverRunning && restartSupported ? "Apply & Restart Server" : "Apply Camera Profile";
+  byId("camera-profile-summary").textContent = profile.resolution && profile.fps ? `Selected: ${profile.resolution} @ ${profile.fps} FPS` : "Camera profile unavailable";
+  if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? (restartSupported ? "Select a new profile to perform a controlled restart." : "Stop the server before changing the camera profile.") : "Changes apply on the next server launch.";
+}
+function renderCameraRoles(assignment, serverStatus) {
+  // Camera-role probing happens before any robot/WSL/backend work.  The
+  // server lifecycle correctly says "starting", but role selection remains
+  // safe and must stay interactive while that start is paused.
+  const stopped = ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) || cameraAssignmentWaiting(assignment);
+  const scanning = assignment.scan_status === "running";
+  const scan = byId("camera-scan");
+  const save = byId("camera-roles-apply");
+  scan.disabled = !stopped || state.cameraRolesPending || scanning;
+  scan.textContent = scanning ? "Capturing previews..." : "Scan Cameras";
+  const candidates = assignment.candidates || [];
+  const candidateKey = candidates.map((item) => item.key).join("\0");
+  if (state.cameraRoleSelectionKey !== candidateKey) {
+    state.cameraRoleSelectionKey = candidateKey;
+    state.cameraRoleSelections = Object.fromEntries(candidates.map((camera) => [camera.key, camera.role || "disabled"]));
+    state.cameraRolesDirty = false;
+  } else if (!state.cameraRolesDirty && !state.cameraRolesPending && !state.cameraAssignmentSubmitting) {
+    for (const camera of candidates) state.cameraRoleSelections[camera.key] = camera.role || "disabled";
+  }
+  renderCameraRoleCards(byId("camera-role-list"), assignment, stopped, scanning);
+  save.hidden = candidates.length === 0;
+  save.disabled = !stopped || !state.cameraRolesDirty || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning || !cameraRoleAssignmentsValid();
+  if (!stopped) byId("camera-roles-status").textContent = "Stop the server before scanning or changing camera roles.";
+  else if (assignment.scan_status === "required") byId("camera-roles-status").textContent = "Assign and save camera roles before launching the server. Scan Cameras to capture identification previews.";
+  else if (assignment.scan_status === "failed") byId("camera-roles-status").textContent = "No Windows cameras were found.";
+  else if (!state.cameraRolesDirty && !state.cameraRolesPending) byId("camera-roles-status").textContent = candidates.length ? "Camera roles are ready." : "Scan to identify connected cameras.";
+  renderCameraAssignmentDialog(assignment, stopped, scanning);
+}
+function cameraRoleAssignments() {
+  return (state.cameraAssignment.candidates || []).map((camera) => ({ key: camera.key, role: state.cameraRoleSelections[camera.key] || "disabled" }));
+}
+function cameraRoleAssignmentsValid() {
+  const enabled = cameraRoleAssignments().filter((item) => item.role !== "disabled");
+  return enabled.length > 0 && new Set(enabled.map((item) => item.role)).size === enabled.length;
+}
+function createCameraRoleCard(camera) {
+  const card = document.createElement("label");
+  card.className = "assignment-card";
+  card.dataset.cameraKey = camera.key;
+  const name = document.createElement("strong"); name.className = "camera-role-name";
+  const identity = document.createElement("span"); identity.className = "camera-role-identity";
+  const preview = document.createElement("div"); preview.className = "camera-preview preview-placeholder"; preview.dataset.cameraPreview = "true";
+  const select = document.createElement("select"); select.className = "camera-role-select"; select.dataset.key = camera.key;
+  select.addEventListener("change", () => {
+    state.cameraRoleSelections[camera.key] = select.value;
+    state.cameraRolesDirty = true;
+    // This updates the buttons and the matching card in the other view,
+    // without replacing this select while its native menu is in use.
+    renderCameraRoles(state.cameraAssignment, state.serverStatus);
+  });
+  card.append(name, identity, preview, select);
+  return card;
+}
+function updateCameraRoleCard(card, camera, roleOptions, stopped, scanning) {
+  card.dataset.cameraKey = camera.key;
+  card.querySelector(".camera-role-name").textContent = camera.name || camera.busid || "Camera";
+  card.querySelector(".camera-role-identity").textContent = camera.busid || "Windows camera";
+  let preview = card.querySelector("[data-camera-preview]");
+  const previewIsImage = preview.tagName === "IMG";
+  if (Boolean(camera.preview_url) !== previewIsImage) {
+    const replacement = document.createElement(camera.preview_url ? "img" : "div");
+    replacement.dataset.cameraPreview = "true";
+    preview.replaceWith(replacement);
+    preview = replacement;
+  }
+  preview.className = camera.preview_url ? "camera-preview" : "camera-preview preview-placeholder";
+  if (camera.preview_url) {
+    if (preview.src !== new URL(camera.preview_url, location.href).href) preview.src = camera.preview_url;
+    preview.alt = `Preview from ${camera.name || camera.busid || "camera"}`;
+  } else {
+    preview.removeAttribute("src");
+    preview.textContent = camera.preview_status === "pending" ? "Capturing preview..." : "Preview unavailable";
+  }
+  const select = card.querySelector(".camera-role-select");
+  setOptions(select, roleOptions);
+  const selected = state.cameraRoleSelections[camera.key] || "disabled";
+  // Polling must never overwrite an open/focused native dropdown. Its
+  // change handler has already kept the shared selection state current.
+  if (select.value !== selected && document.activeElement !== select) select.value = selected;
+  const disabled = !stopped || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning;
+  if (select.disabled !== disabled) select.disabled = disabled;
+}
+function renderCameraRoleCards(list, assignment, stopped, scanning) {
+  const existing = new Map(Array.from(list.children).map((card) => [card.dataset.cameraKey, card]));
+  const retained = new Set();
+  let previous = null;
+  for (const camera of assignment.candidates || []) {
+    let card = existing.get(camera.key);
+    if (!card) card = createCameraRoleCard(camera);
+    updateCameraRoleCard(card, camera, assignment.role_options, stopped, scanning);
+    const expectedBefore = previous ? previous.nextSibling : list.firstChild;
+    if (card !== expectedBefore) list.insertBefore(card, expectedBefore);
+    previous = card;
+    retained.add(card);
+  }
+  for (const card of existing.values()) if (!retained.has(card)) card.remove();
+}
+function cameraAssignmentWaiting(assignment = state.cameraAssignment) {
+  return Boolean(assignment.resume_pending) || ["scanning", "awaiting_roles"].includes(assignment.workflow_state);
+}
+function renderCameraAssignmentDialog(assignment, stopped, scanning) {
+  const dialog = byId("camera-assignment-dialog");
+  const waiting = cameraAssignmentWaiting(assignment);
+  const launchId = assignment.launch_id || null;
+  // A launch ID is an authoritative, one-time assignment workflow. Once
+  // its terminal state is observed, ignore late poll responses that still
+  // describe that same scan or assignment.
+  if (waiting && launchId && launchId !== state.cameraAssignmentClosedLaunchId) {
+    state.cameraAssignmentDialogActive = true;
+    state.cameraAssignmentOpenLaunchId = launchId;
+  }
+  if (state.cameraAssignmentDialogActive && !waiting) {
+    state.cameraAssignmentDialogActive = false;
+    state.cameraAssignmentSubmitting = false;
+    state.cameraAssignmentClosedLaunchId = state.cameraAssignmentOpenLaunchId;
+    state.cameraAssignmentOpenLaunchId = null;
+    if (dialog.open) dialog.close();
+    return;
+  }
+  if (!state.cameraAssignmentDialogActive) return;
+  const workflow = assignment.workflow_state || assignment.scan_status;
+  const candidates = assignment.candidates || [];
+  const message = byId("camera-assignment-message");
+  if (workflow === "scanning" || scanning) message.textContent = "Scanning Windows cameras and capturing identification previews…";
+  else if (workflow === "failed" || assignment.scan_status === "failed") message.textContent = "No camera preview was found. Check the camera connections, then scan again.";
+  else if (candidates.length) message.textContent = "Choose a role for each connected camera, then continue the server launch.";
+  else message.textContent = "Waiting for camera previews…";
+  renderCameraRoleCards(byId("camera-assignment-role-list"), assignment, stopped, scanning);
+  const canContinue = stopped && !scanning && !state.cameraRolesPending && !state.cameraAssignmentSubmitting && candidates.length > 0 && cameraRoleAssignmentsValid();
+  byId("camera-assignment-continue").disabled = !canContinue;
+  byId("camera-assignment-rescan").disabled = !stopped || scanning || state.cameraRolesPending || state.cameraAssignmentSubmitting;
+  byId("camera-assignment-cancel").disabled = state.cameraAssignmentCancelPending || state.cameraAssignmentSubmitting;
+  if (state.cameraAssignmentSubmitting) byId("camera-assignment-status").textContent = "Camera roles saved. Waiting for the server launch to continue...";
+  else if (!state.cameraRolesPending && !state.cameraAssignmentCancelPending) byId("camera-assignment-status").textContent = canContinue ? "Roles are ready. Continue to launch the server." : (candidates.length ? "Enable at least one camera and use each active role only once." : "");
+  if (!dialog.open && typeof dialog.showModal === "function") dialog.showModal();
+}
+function renderTeleop(settings, options) {
+  const fields = [
+    ["teleop-workspace-scale", "workspace_scale"],
+    ["teleop-gripper-trigger", "gripper_trigger_mode"],
+    ["teleop-motion-smoothing", "motion_smoothing"],
+    ["teleop-gripper-speed", "gripper_speed_mode"]
+  ];
+  for (const [id, key] of fields) {
+    const select = byId(id);
+    setOptions(select, options[key]);
+    if (!state.teleopDirty && !state.teleopPending) select.value = settings[key] || "";
+    select.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
+  }
+  const frequency = byId("teleop-frequency");
+  if (!state.teleopDirty && !state.teleopPending) frequency.value = String(Number(settings.teleop_frequency) || 30);
+  frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
+  if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
+}
+function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
+function renderRecordingConfig(config, serverStatus) {
+  const stopped = serverIsStopped(serverStatus);
+  const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"];
+  if (!state.recordingDirty && !state.recordingPending) {
+    byId("recording-enabled").checked = Boolean(config.enabled);
+    byId("recording-dataset-name").value = config.dataset_name || "";
+    byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
+    const repository = String(config.repository_id || "");
+    const separator = repository.indexOf("/");
+    byId("recording-hf-owner").value = separator >= 0 ? repository.slice(0, separator) : "";
+    byId("recording-hf-repository").value = separator >= 0 ? repository.slice(separator + 1) : repository;
+  }
+  const push = byId("recording-push-to-hub").checked;
+  byId("recording-hub-fields").hidden = !push;
+  for (const id of fields) byId(id).disabled = !stopped || state.recordingPending || ((id === "recording-hf-owner" || id === "recording-hf-repository") && !push);
+  if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next server launch." : "Stop the server before changing recording setup.";
+}
+function renderDatasetLibrary(library, dataset, validation, serverStatus) {
+  const select = byId("dataset-library");
+  const path = byId("dataset-path");
+  const libraryKey = library.map((item) => `${item.path}\u0000${item.category}\u0000${item.name}`).join("\u0001");
+  if (select.dataset.libraryKey !== libraryKey) {
+    const previous = select.value;
+    select.replaceChildren(); select.dataset.libraryKey = libraryKey;
+    const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = library.length ? "Choose a project dataset" : "No project datasets found"; select.append(placeholder);
+    for (const item of library) { const option = document.createElement("option"); option.value = item.path; option.textContent = `${item.category}: ${item.name}`; select.append(option); }
+    if (library.some((item) => item.path === previous)) select.value = previous;
+  }
+  if (!state.datasetPending && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
+  path.value = dataset.path || "";
+  const validationActive = validation.status === "running" || state.validationPending;
+  select.disabled = !library.length || validationActive || state.datasetPending;
+  byId("dataset-choose-open").disabled = !library.length || validationActive || state.datasetPending;
+  byId("dataset-select").disabled = !select.value || validationActive || state.datasetPending;
+  byId("dataset-manual-path").disabled = validationActive || state.datasetPending;
+  byId("dataset-import-path").disabled = validationActive || state.datasetPending;
+  const deep = byId("deep-validation-action");
+  const deepActive = validation.status === "running" && validation.mode === "deep";
+  deep.disabled = state.validationPending || (!deepActive && (!dataset.path || validation.status === "running"));
+  deep.textContent = deepActive ? "Cancel Deep Validation" : "Run Deep Validation";
+  if (validationActive) byId("dataset-library-status").textContent = deepActive ? "Deep validation is running." : "Quick validation is running.";
+  else if (dataset.path) byId("dataset-library-status").textContent = "Dataset selection is validated automatically.";
+  else byId("dataset-library-status").textContent = "Choose a project dataset to validate it.";
+  const presentation = validation.summary || {};
+  const lines = Array.isArray(presentation.lines) ? presentation.lines : [];
+  byId("dataset-summary").textContent = lines.length ? lines.join("\n") : "None selected";
+  byId("dataset-status").textContent = presentation.status_text || "Dataset Status: Not selected";
+}
+function renderTraining(config, training, validation) {
+  const running = ["running", "starting", "stopping"].includes(training.status);
+  const fields = [["training-policy", config.policy_options], ["training-batch", config.batch_size_options], ["training-preset", config.preset_options]];
+  for (const [id, values] of fields) setOptions(byId(id), values);
+  if (!state.trainingDirty && !state.trainingPending) {
+    byId("training-policy").value = config.policy || "";
+    byId("training-batch").value = String(config.batch_size || "");
+    byId("training-preset").value = config.preset || "";
+    byId("training-resume").checked = Boolean(config.resume);
+    byId("training-output-name").value = config.output_name || "";
+  }
+  for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).disabled = running || state.trainingPending;
+  const action = byId("training-action");
+  action.dataset.action = running ? "stop" : "start";
+  action.textContent = training.status === "stopping" ? "Stopping Training..." : (running ? "Stop Training" : "Train Policy");
+  action.disabled = state.trainingPending || (!running && (validation.status !== "succeeded" || state.trainingDirty));
+  byId("training-output-open").disabled = running || !config.output_available;
+  byId("training-progress").textContent = running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "";
+}
+function renderPolicy(runs, checkpoint, policy, server, dataset) {
+  const select = byId("trained-run");
+  const choices = runs.choices || [];
+  const active = ["starting", "running", "stopping"].includes(policy.status);
+  setOptions(select, choices.map((item) => item.label));
+  if (!state.checkpointPending && choices.some((item) => item.label === runs.selected)) select.value = runs.selected;
+  select.disabled = !choices.length || state.checkpointPending || active;
+  byId("checkpoint-search-open").disabled = state.checkpointPending || active;
+  byId("checkpoint-presentation").textContent = runs.checkpoint_details || "Checkpoint Status: Not selected";
+  const action = byId("policy-action");
+  action.dataset.action = active ? "stop" : "start";
+  action.textContent = policy.status === "starting" ? "Stop Policy Startup" : (policy.status === "stopping" ? "Stopping Policy..." : (active ? "Stop Autonomous Policy" : "Start Autonomous Policy"));
+  action.disabled = state.policyPending || (active ? policy.status === "stopping" || !policy.stop_available : checkpoint.status !== "succeeded" || dataset.status !== "succeeded");
+  byId("policy-pose").disabled = state.policyPending || active || !server.ready || dataset.status !== "succeeded";
+  byId("policy-browser-status").textContent = policy.phase
+    ? `Policy: ${text(policy.phase)}`
+    : (runs.start_pose_status || "Select a valid dataset and checkpoint to run a policy.");
+}
+function renderHealth(health, serverStatus) {
+  const list = byId("health-list");
+  list.replaceChildren();
+  const entries = Object.entries(health);
+  for (const [label, value] of entries.length ? entries : [["Status", "Not checked"]]) {
+    const row = document.createElement("div"); const term = document.createElement("dt"); const detail = document.createElement("dd");
+    term.textContent = label; detail.textContent = text(value); row.append(term, detail); list.append(row);
+  }
+  const stopped = serverIsStopped(serverStatus);
+  byId("health-repair").disabled = !stopped;
+  byId("health-certificates").disabled = !stopped;
+}
+function renderCalibration(calibration, serverStatus) {
+  const stopped = serverIsStopped(serverStatus);
+  byId("calibration-import").disabled = !stopped || state.calibrationPending;
+  byId("calibration-delete").disabled = !stopped || state.calibrationPending;
+  byId("calibration-export").disabled = state.calibrationPending;
+  if (!state.calibrationPending) byId("calibration-status").textContent = calibration.message || "Calibration maintenance is ready.";
+}
+function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
+function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
+function isLiveTelemetry(line) { return /^(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*/i.test(line); }
+function visibleLogText(lines) { return lines.slice(-MAX_VISIBLE_LOGS).join("\n"); }
+function logSelectionOffsets(node) {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount !== 1 || !node.contains(selection.anchorNode) || !node.contains(selection.focusNode)) return null;
+  const range = selection.getRangeAt(0);
+  const beforeStart = document.createRange(); beforeStart.selectNodeContents(node); beforeStart.setEnd(range.startContainer, range.startOffset);
+  const beforeEnd = document.createRange(); beforeEnd.selectNodeContents(node); beforeEnd.setEnd(range.endContainer, range.endOffset);
+  return [beforeStart.toString().length, beforeEnd.toString().length];
+}
+function replaceLogText(node, nextText) {
+  const currentText = node.textContent || "";
+  if (currentText === nextText) return false;
+  const wasAtBottom = node.scrollHeight - node.scrollTop - node.clientHeight <= 2;
+  const scrollTop = node.scrollTop;
+  const textNode = node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE ? node.firstChild : null;
+  // Appending to the existing text node preserves a user selection in the
+  // log. Replacing is reserved for bounded-history trimming and telemetry.
+  if (textNode && nextText.startsWith(currentText)) textNode.appendData(nextText.slice(currentText.length));
+  else {
+    const selection = logSelectionOffsets(node);
+    const replacement = document.createTextNode(nextText);
+    node.replaceChildren(replacement);
+    if (selection) {
+      const [start, end] = selection.map((offset) => Math.min(offset, nextText.length));
+      const activeSelection = window.getSelection();
+      if (typeof activeSelection.setBaseAndExtent === "function") activeSelection.setBaseAndExtent(replacement, start, replacement, end);
+    }
+  }
+  node.scrollTop = wasAtBottom ? node.scrollHeight : scrollTop;
+  return true;
+}
+function setTextIfChanged(node, value) { if (node.textContent !== value) node.textContent = value; }
+function renderLogs(payload, channel = "control") {
+  const ai = channel === "ai"; const linesKey = ai ? "aiLogs" : "logs"; const cursorKey = ai ? "aiCursor" : "cursor"; const telemetryKey = ai ? "aiLogTelemetry" : "logTelemetry";
+  if (payload.resync_required || payload.truncated) { state[linesKey] = []; state[telemetryKey] = ""; state[cursorKey] = 0; }
+  for (const entry of payload.entries || []) {
+    const line = text(entry.line);
+    if (isLiveTelemetry(line)) state[telemetryKey] = line;
+    else state[linesKey].push(line);
+    state[cursorKey] = Math.max(state[cursorKey], Number(entry.cursor) || 0);
+  }
+  state[linesKey] = state[linesKey].slice(-MAX_VISIBLE_LOGS);
+  replaceLogText(byId(ai ? "ai-log-output" : "log-output"), visibleLogText(state[linesKey]));
+  if (!ai) {
+    setTextIfChanged(byId("live-telemetry"), state.logTelemetry || "Live telemetry: waiting for server");
+    setTextIfChanged(byId("logs-status"), payload.resync_required ? "Log history was truncated; resynchronized." : `${state.logs.length} visible lines`);
+  }
+}
+
+function renderServerAction(server) {
+  const button = byId("server-action");
+  const serverStatus = server.status || "unknown";
+  const running = serverStatus === "running";
+  const cameraAssignmentWaitingForRoles = cameraAssignmentWaiting();
+  // A Start includes role probing/scanning and native camera warmup before a
+  // backend PID exists.  It must remain cancellable throughout that period.
+  const starting = serverStatus === "starting" || state.pendingAction === "start" || cameraAssignmentWaitingForRoles;
+  // A start is only pending while the launcher reports a transitional or live
+  // server.  In particular, do not strand the primary button in "Starting"
+  // after a robot/camera connection failure returns the launcher to idle.
+  const hasNewStartError = state.revision > state.pendingStartRevision
+    && server.last_error_code
+    && server.last_error_code !== state.pendingStartErrorCode;
+  if (state.pendingAction === "start" && cameraAssignmentWaitingForRoles) {
+    state.pendingAction = null;
+    byId("server-action-status").textContent = "Camera setup is waiting for your role selections.";
+  } else if (state.pendingAction === "start" && (serverStatus === "failed" || hasNewStartError)) {
+    state.pendingAction = null;
+    byId("server-action-status").textContent = "Server failed to start. Check the Activity Log and try again.";
+  } else if (state.pendingAction === "start" && serverStatus === "running") {
+    state.pendingAction = null;
+  } else if (state.pendingAction === "stop" && serverStatus === "idle") {
+    state.pendingAction = null;
+  }
+  const stopping = state.pendingAction === "stop" || serverStatus === "stopping";
+  const stoppingOrLive = running || starting || stopping;
+  const available = stoppingOrLive || (["idle", "failed", "succeeded", "cancelled"].includes(serverStatus) && !state.serverStartBlocked);
+  button.disabled = !available || stopping || state.recordingPending;
+  button.dataset.action = stoppingOrLive ? "stop" : "start";
+  button.textContent = stopping ? "Stopping Server…" : (stoppingOrLive ? "Stop Server" : (available ? "Start Server" : "Server Unavailable"));
+}
+function renderStartupProgress(startup, server) {
+  const node = byId("server-action-status");
+  if (state.pendingAction === "stop") return;
+  if (server.status === "starting") {
+    node.textContent = `${startup.message || "Preparing the robot server"}… You can stop safely at any time.`;
+    node.dataset.status = "working";
+    return;
+  }
+  if (startup.status === "cancelled") {
+    node.textContent = "Server start cancelled. Hardware startup has stopped.";
+    node.dataset.status = "cancelled";
+    return;
+  }
+  if (startup.status === "failed" && ["idle", "failed"].includes(server.status)) {
+    const stage = startup.message ? ` during “${startup.message}”` : "";
+    node.textContent = `Server could not start${stage}. Fix the reported connection, then press Start Server to retry.`;
+    node.dataset.status = "failed";
+    return;
+  }
+  if (server.ready) {
+    node.textContent = "Robot server, WebXR, and camera services are ready.";
+    node.dataset.status = "ready";
+  }
+}
+function renderResetAction(server, robot) {
+  const button = byId("server-reset-pose");
+  button.disabled = !server.ready || Boolean(robot.active_operation) || state.policyPending;
+  button.textContent = robot.active_operation === "reset" ? "Returning to Start Pose…" : "Return to Start Pose";
+}
+
+export {
+  renderSnapshot, renderLogs, renderServerAction, renderLauncherToggles,
+  serverIsStopped, renderCameraProfile, cameraRoleAssignments,
+  cameraRoleAssignmentsValid, cameraAssignmentWaiting, renderCameraRoles,
+  renderCalibration
+};

@@ -8,10 +8,9 @@ from types import SimpleNamespace
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from policy_pose_controller import PolicyPoseReadiness  # noqa: E402
-from policy_pose_transport import (  # noqa: E402
+from launcher.policy_pose_controller import PolicyPoseReadiness  # noqa: E402
+from launcher.policy_pose_transport import (  # noqa: E402
     PolicyPoseTransport,
     dataset_pose_digest,
     signed_action_request,

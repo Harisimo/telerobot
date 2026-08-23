@@ -9,20 +9,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-try:
-    from .dataset_validation import (
-        extract_marked_text,
-        format_deep_dataset_summary,
-        format_quick_dataset_summary,
-        summarize_dataset_validation,
-    )
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from dataset_validation import (
-        extract_marked_text,
-        format_deep_dataset_summary,
-        format_quick_dataset_summary,
-        summarize_dataset_validation,
-    )
+from .dataset_validation import (
+    extract_marked_text,
+    format_deep_dataset_summary,
+    format_quick_dataset_summary,
+    summarize_dataset_validation,
+)
 
 
 @dataclass(frozen=True)

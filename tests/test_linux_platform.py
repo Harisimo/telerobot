@@ -7,12 +7,11 @@ from types import SimpleNamespace
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from linux_platform import HeadlessLinuxPlatform  # noqa: E402
-from linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
-from supervisor_runtime import BackendLifecycle  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.linux_platform import HeadlessLinuxPlatform  # noqa: E402
+from launcher.linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
+from launcher.supervisor_runtime import BackendLifecycle  # noqa: E402
 
 
 class FakeProcess:

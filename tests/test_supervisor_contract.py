@@ -4,9 +4,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "launcher"))
 
-from supervisor_contract import (  # noqa: E402
+from launcher.supervisor_contract import (  # noqa: E402
     ACTION_ENDPOINTS, ALL_COMMANDS, HEADLESS_CORE_COMMANDS,
     PART_2_COMMANDS, PART_3_COMMANDS, PART_4_COMMANDS, normalized_command,
 )

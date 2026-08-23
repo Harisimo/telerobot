@@ -5,12 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .windows_camera_runtime import WindowsCameraRuntime
-except ImportError:  # pragma: no cover - direct launcher imports
-    from launcher_settings import LauncherSettings
-    from windows_camera_runtime import WindowsCameraRuntime
+from .launcher_settings import LauncherSettings
+from .windows_camera_runtime import WindowsCameraRuntime
 
 
 @dataclass(frozen=True)

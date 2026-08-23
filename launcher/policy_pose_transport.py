@@ -27,24 +27,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    from .path_utils import to_wsl_path as _to_wsl_path
-    from .policy_pose_controller import PolicyPoseReadiness
-    from .policy_runtime import (
-        build_dataset_pose_helper_argv,
-        is_policy_rollout_progress_line,
-        parse_dataset_pose_output,
-    )
-    from .process_runtime import taskkill_argv, wsl_termination_argv
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from path_utils import to_wsl_path as _to_wsl_path
-    from policy_pose_controller import PolicyPoseReadiness
-    from policy_runtime import (
-        build_dataset_pose_helper_argv,
-        is_policy_rollout_progress_line,
-        parse_dataset_pose_output,
-    )
-    from process_runtime import taskkill_argv, wsl_termination_argv
+from .path_utils import to_wsl_path as _to_wsl_path
+from .policy_pose_controller import PolicyPoseReadiness
+from .policy_runtime import (
+    build_dataset_pose_helper_argv,
+    is_policy_rollout_progress_line,
+    parse_dataset_pose_output,
+)
+from .process_runtime import taskkill_argv, wsl_termination_argv
 
 
 JOINT_COUNT = 6

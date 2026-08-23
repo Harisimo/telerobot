@@ -7,15 +7,14 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from supervisor_runtime import (  # noqa: E402
+from launcher.supervisor_runtime import (  # noqa: E402
     BackendLifecycle,
     LauncherStateBridge,
     SupervisorCommandQueue,
     SupervisorOwnerCycle,
 )
-from supervisor_state import SupervisorStateStore  # noqa: E402
+from launcher.supervisor_state import SupervisorStateStore  # noqa: E402
 
 
 class SupervisorRuntimeTests(unittest.TestCase):

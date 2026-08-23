@@ -10,16 +10,15 @@ from urllib.request import Request, urlopen
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from supervisor_api import (  # noqa: E402
+from launcher.supervisor_api import (  # noqa: E402
     MAX_COMMAND_BODY_BYTES,
     MAX_LOG_LIMIT,
     FilteredLogBuffer,
     SupervisorAPIServer,
 )
-from supervisor_api import _LoopbackHTTPServer  # noqa: E402
-from supervisor_state import SupervisorStateStore  # noqa: E402
+from launcher.supervisor_api import _LoopbackHTTPServer  # noqa: E402
+from launcher.supervisor_state import SupervisorStateStore  # noqa: E402
 
 
 class SupervisorAPITests(unittest.TestCase):

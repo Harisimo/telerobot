@@ -8,20 +8,12 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-try:
-    from .linux_device_roles import (
-        LinuxDeviceRoleSelection,
-        LinuxDeviceRoleStore,
-        build_linux_role_selection,
-    )
-    from .linux_host_probe import LinuxDeviceInventory
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from linux_device_roles import (
-        LinuxDeviceRoleSelection,
-        LinuxDeviceRoleStore,
-        build_linux_role_selection,
-    )
-    from linux_host_probe import LinuxDeviceInventory
+from .linux_device_roles import (
+    LinuxDeviceRoleSelection,
+    LinuxDeviceRoleStore,
+    build_linux_role_selection,
+)
+from .linux_host_probe import LinuxDeviceInventory
 
 
 @dataclass

@@ -6,15 +6,14 @@ from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from linux_devices import build_camera_candidates, build_serial_candidates  # noqa: E402
-from linux_host_probe import (  # noqa: E402
+from launcher.linux_devices import build_camera_candidates, build_serial_candidates  # noqa: E402
+from launcher.linux_host_probe import (  # noqa: E402
     LinuxDeviceInventory,
     _distribution,
     collect_linux_preflight_facts,
 )
-from linux_preflight import LinuxPreflightRequirements  # noqa: E402
+from launcher.linux_preflight import LinuxPreflightRequirements  # noqa: E402
 
 
 class LinuxHostProbeTests(unittest.TestCase):
@@ -48,13 +47,13 @@ class LinuxHostProbeTests(unittest.TestCase):
             return True
 
         with (
-            patch("linux_host_probe.platform.system", return_value="Linux"),
-            patch("linux_host_probe._distribution", return_value=("ubuntu", "24.04")),
-            patch("linux_host_probe.shutil.which", return_value="/usr/bin/tool"),
-            patch("linux_host_probe.importlib.util.find_spec", return_value=object()),
-            patch("linux_host_probe._port_available", return_value=True),
-            patch("linux_host_probe._certificates_valid", return_value=True),
-            patch("linux_host_probe.os.access", side_effect=access),
+            patch("launcher.linux_host_probe.platform.system", return_value="Linux"),
+            patch("launcher.linux_host_probe._distribution", return_value=("ubuntu", "24.04")),
+            patch("launcher.linux_host_probe.shutil.which", return_value="/usr/bin/tool"),
+            patch("launcher.linux_host_probe.importlib.util.find_spec", return_value=object()),
+            patch("launcher.linux_host_probe._port_available", return_value=True),
+            patch("launcher.linux_host_probe._certificates_valid", return_value=True),
+            patch("launcher.linux_host_probe.os.access", side_effect=access),
         ):
             facts = collect_linux_preflight_facts(
                 LinuxPreflightRequirements(),
@@ -75,6 +74,41 @@ class LinuxHostProbeTests(unittest.TestCase):
                 ("/dev/video2", os.R_OK | os.W_OK),
             ],
         )
+
+    def test_camera_access_checks_only_saved_enabled_cameras(self):
+        cameras = build_camera_candidates(
+            {
+                "/dev/v4l/by-id/usb-selected-video-index0": "../../video2",
+                "/dev/v4l/by-id/usb-unused-video-index0": "../../video4",
+            },
+            {},
+            ["/dev/video2", "/dev/video4"],
+        )
+        selected = next(camera for camera in cameras if camera.resolved_path == "/dev/video2")
+        inventory = LinuxDeviceInventory(serial=(), cameras=cameras)
+
+        with (
+            patch("launcher.linux_host_probe.platform.system", return_value="Linux"),
+            patch("launcher.linux_host_probe._distribution", return_value=("ubuntu", "24.04")),
+            patch("launcher.linux_host_probe.shutil.which", return_value="/usr/bin/tool"),
+            patch("launcher.linux_host_probe.importlib.util.find_spec", return_value=object()),
+            patch("launcher.linux_host_probe._port_available", return_value=True),
+            patch("launcher.linux_host_probe._certificates_valid", return_value=True),
+            patch(
+                "launcher.linux_host_probe.os.access",
+                side_effect=lambda path, _mode: path == "/dev/video2",
+            ) as access,
+        ):
+            facts = collect_linux_preflight_facts(
+                LinuxPreflightRequirements(dummy_mode=True),
+                cert_path="/project/server.crt",
+                key_path="/project/server.key",
+                selected_camera_keys=(selected.key,),
+                inventory=inventory,
+            )
+
+        self.assertTrue(facts.camera_access)
+        access.assert_called_once_with("/dev/video2", os.R_OK | os.W_OK)
 
 
 if __name__ == "__main__":

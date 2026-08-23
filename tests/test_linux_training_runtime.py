@@ -5,9 +5,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from linux_training_runtime import (  # noqa: E402
+from launcher.linux_training_runtime import (  # noqa: E402
     build_linux_resume_inspector_command,
     build_linux_training_command,
     native_linux_path,

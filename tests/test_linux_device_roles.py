@@ -5,20 +5,19 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from linux_device_roles import (  # noqa: E402
+from launcher.linux_device_roles import (  # noqa: E402
     LinuxDeviceRoleSelection,
     LinuxDeviceRoleStore,
     build_linux_role_selection,
     resolve_linux_role_selection,
 )
-from linux_devices import (  # noqa: E402
+from launcher.linux_devices import (  # noqa: E402
     MissingLinuxDeviceError,
     build_camera_candidates,
     build_serial_candidates,
 )
-from linux_host_probe import LinuxDeviceInventory  # noqa: E402
+from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
 
 
 def stable_inventory(serial_node="/dev/ttyACM0", camera_node="/dev/video2"):

@@ -6,12 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
 
-from config_writer import (
+from .config_writer import (
     next_available_recording_name,
     recording_dataset_dirname,
     recording_dataset_root,
 )
-from launcher_settings import LauncherSettings
+from .launcher_settings import LauncherSettings
 
 
 @dataclass(frozen=True)

@@ -20,38 +20,38 @@ import time
 import urllib.request
 import uuid
 import webbrowser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
-from browser_camera_coordinator import BrowserCameraCoordinator
-from camera_candidates import build_windows_camera_candidates, camera_role_key
-from dashboard_presence import DashboardPresenceMonitor
-from headless_browser_app import HeadlessBrowserApplication
-from headless_browser_supervisor import HeadlessBrowserSupervisor
-from headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
-from dataset_validation_controller import DatasetValidationController
-from dataset_workspace import DatasetWorkspaceService
-from training_checkpoint_controller import TrainingCheckpointController
-from training_runtime import build_resume_inspector_command, parse_resume_inspector_result
-from training_runs import completed_checkpoint_candidate
-from calibration_service import CalibrationService
-from health_service import SystemHealthService
-from instance_guard import acquire_launcher_instance
-from launcher_settings import LauncherSettings
-from launcher_settings_repository import LauncherSettingsRepository
-from launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
-from network_utils import local_lan_ip
-from policy_runtime import evaluate_offline_compatibility
-from path_utils import to_wsl_path
-from supervisor_runtime import BackendLifecycle
-from usb import is_usbipd_busid, release_usbipd_devices_to_windows
-from windows_backend_process import WindowsBackendProcess
-from windows_camera_bridge_pipeline import (
+from .browser_camera_coordinator import BrowserCameraCoordinator
+from .camera_candidates import build_windows_camera_candidates, camera_role_key
+from .dashboard_presence import DashboardPresenceMonitor
+from .headless_browser_app import HeadlessBrowserApplication
+from .headless_browser_supervisor import HeadlessBrowserSupervisor
+from .headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
+from .dataset_validation_controller import DatasetValidationController
+from .dataset_workspace import DatasetWorkspaceService
+from .training_checkpoint_controller import TrainingCheckpointController
+from .training_runtime import build_resume_inspector_command, parse_resume_inspector_result
+from .training_runs import completed_checkpoint_candidate
+from .calibration_service import CalibrationService
+from .health_service import SystemHealthService
+from .instance_guard import acquire_launcher_instance
+from .launcher_settings import LauncherSettings
+from .launcher_settings_repository import LauncherSettingsRepository
+from .launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
+from .network_utils import local_lan_ip
+from .policy_runtime import evaluate_offline_compatibility
+from .path_utils import to_wsl_path
+from .supervisor_runtime import BackendLifecycle
+from .usb import is_usbipd_busid, release_usbipd_devices_to_windows
+from .windows_backend_process import WindowsBackendProcess
+from .windows_camera_bridge_pipeline import (
     format_windows_camera_health,
     windows_camera_source_ready,
 )
-from windows_camera_runtime import WindowsCameraRuntime
-from windows_camera_indices import (
+from .windows_camera_runtime import WindowsCameraRuntime
+from .windows_camera_indices import (
     MAX_WINDOWS_CAMERA_INDICES,
     parse_available_windows_indices,
     require_windows_index,
@@ -59,12 +59,12 @@ from windows_camera_indices import (
     windows_camera_preview_id,
     windows_index_candidates,
 )
-from windows_physical_runtime import WindowsPhysicalRuntime
-from process_runtime import taskkill_argv, wsl_termination_argv
-from policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
-from policy_pose_transport import PolicyPoseTransport, dataset_pose_digest
-from restart_coordinator import RestartCoordinator
-from webxr_log_mirror import WebXRLogMirror
+from .windows_physical_runtime import WindowsPhysicalRuntime
+from .process_runtime import taskkill_argv, wsl_termination_argv
+from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
+from .policy_pose_transport import PolicyPoseTransport, dataset_pose_digest
+from .restart_coordinator import RestartCoordinator
+from .webxr_log_mirror import WebXRLogMirror
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -88,6 +88,20 @@ def _wsl_venv_path() -> str:
     configured = os.environ.get("TELEROBOT_WSL_VENV", "").strip()
     if configured:
         return configured
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["wsl.exe", "--", "sh", "-lc", 'printf "%s" "$HOME"'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            wsl_home = (result.stdout or "").strip().rstrip("/")
+            if result.returncode == 0 and wsl_home.startswith("/"):
+                return f"{wsl_home}/telerobot-venv-0.6"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     username = os.environ.get("USERNAME", "user").strip().lower() or "user"
     return f"/home/{username}/telerobot-venv-0.6"
 
@@ -97,6 +111,7 @@ def build_application(
     exit_event: threading.Event | None = None,
     restart_event: threading.Event | None = None,
     presence_monitor: DashboardPresenceMonitor | None = None,
+    public_host: str | None = None,
 ) -> HeadlessBrowserApplication:
     """Compose the real no-camera Windows application without importing Tk."""
     RUNTIME_DIR.mkdir(exist_ok=True)
@@ -104,6 +119,8 @@ def build_application(
     exit_event = exit_event or threading.Event()
     restart_event = restart_event or threading.Event()
     presence_monitor = presence_monitor or DashboardPresenceMonitor()
+    public_host = public_host or _local_lan_ip()
+    wsl_venv_path = _wsl_venv_path()
     holder: dict[str, object] = {}
     log_mirror = WebXRLogMirror(lambda: holder["supervisor"].host.log_buffer)
 
@@ -123,7 +140,7 @@ def build_application(
         runtime_dir=RUNTIME_DIR,
         config_path=CONFIG_PATH,
         runtime_settings_path=RUNTIME_SETTINGS_PATH,
-        wsl_venv_path=_wsl_venv_path(),
+        wsl_venv_path=wsl_venv_path,
         log=log,
     )
     camera_runtime = WindowsCameraRuntime(
@@ -211,7 +228,7 @@ def build_application(
     platform = HeadlessWindowsPlatform(
         root_dir=ROOT_DIR,
         runtime_dir=RUNTIME_DIR,
-        wsl_venv_path=_wsl_venv_path(),
+        wsl_venv_path=wsl_venv_path,
         lifecycle=lifecycle,
         event_sink=lambda event: holder["supervisor"].queue_event(event),
         log=log,
@@ -223,7 +240,7 @@ def build_application(
         backend_owner_kwargs={
             "start_log_mirror": log_mirror.start,
             "stop_log_mirror": log_mirror.stop,
-            "public_host": _local_lan_ip(),
+            "public_host": public_host,
         },
         camera_buses=lambda usb, roles: camera_runtime.enabled_camera_buses(
             usb,
@@ -246,11 +263,11 @@ def build_application(
     dataset_validation = DatasetValidationController(
         event_sink=lambda event: holder["supervisor"].queue_event(event),
         project_root=ROOT_DIR,
-        wsl_venv_path=_wsl_venv_path(),
+        wsl_venv_path=wsl_venv_path,
         to_wsl_path=to_wsl_path,
     )
 
-    wsl_home = str(Path(_wsl_venv_path()).parent)
+    wsl_home = str(PurePosixPath(wsl_venv_path).parent)
 
     def wsl_file_exists(path: str) -> bool:
         result = subprocess.run(
@@ -271,7 +288,7 @@ def build_application(
     def inspect_resume(checkpoint: str, prepare: bool) -> object:
         result = subprocess.run(
             build_resume_inspector_command(
-                to_wsl_path(str(ROOT_DIR)), _wsl_venv_path(), checkpoint, prepare
+                to_wsl_path(str(ROOT_DIR)), wsl_venv_path, checkpoint, prepare
             ), capture_output=True, text=True, timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -311,7 +328,7 @@ def build_application(
 
     training = TrainingCheckpointController(
         event_sink=lambda event: holder["supervisor"].queue_event(event),
-        project_wsl=to_wsl_path(str(ROOT_DIR)), venv_path=_wsl_venv_path(),
+        project_wsl=to_wsl_path(str(ROOT_DIR)), venv_path=wsl_venv_path,
         output_root=f"{wsl_home}/telerobot_outputs", to_wsl_path=to_wsl_path,
         registry_path=RUNTIME_DIR / "training_run_links.json",
         checkpoint_file_exists=wsl_file_exists, read_json=read_wsl_json,
@@ -342,7 +359,7 @@ def build_application(
         return result.returncode == 0 and "No rules match" not in (result.stdout or "")
 
     health = SystemHealthService(
-        root_dir=ROOT_DIR, wsl_venv_path=_wsl_venv_path(), to_wsl_path=to_wsl_path,
+        root_dir=ROOT_DIR, wsl_venv_path=wsl_venv_path, to_wsl_path=to_wsl_path,
         firewall_rule_exists=firewall_exists, local_lan_ip=_local_lan_ip,
     )
 
@@ -375,7 +392,7 @@ def build_application(
         return [float(value) for value in target]
 
     transport = PolicyPoseTransport(
-        project_root=ROOT_DIR, wsl_venv_path=_wsl_venv_path(),
+        project_root=ROOT_DIR, wsl_venv_path=wsl_venv_path,
         backend_process=platform.backend_process,
         event_sink=supervisor.queue_event,
         checkpoint_path=lambda: training.snapshot().checkpoint_path,
@@ -477,7 +494,7 @@ def build_application(
         )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(str(cert_path), str(key_path))
-    public_url = f"https://{_local_lan_ip()}:8770"
+    public_url = f"https://{public_host}:8770"
     app = HeadlessBrowserApplication(
         supervisor,
         host="0.0.0.0",
@@ -583,9 +600,10 @@ def main(argv: list[str] | None = None) -> int:
         for signal_name in ("SIGINT", "SIGTERM"):
             if hasattr(signal, signal_name):
                 signal.signal(getattr(signal, signal_name), lambda *_args: exit_event.set())
+        public_host = _local_lan_ip()
         app = build_application(
             exit_event=exit_event, restart_event=restart_event,
-            presence_monitor=presence_monitor
+            presence_monitor=presence_monitor, public_host=public_host,
         )
         if restart_event.is_set():
             raise RuntimeError("restart event was set before application startup")
@@ -598,14 +616,13 @@ def main(argv: list[str] | None = None) -> int:
                 daemon=True,
             ).start()
         app.supervisor.host.log_buffer.append(
-            f"Remote dashboard: https://{_local_lan_ip()}:8770\n"
+            f"Remote dashboard: https://{public_host}:8770\n"
         )
         def watch_presence() -> None:
             while not exit_event.wait(1.0):
                 if presence_monitor.expired():
                     app.supervisor.host.log_buffer.append(
-                        "No dashboard has been connected for 60 seconds; "
-                        "shutting down TeLeRobot.\n"
+                        "No dashboard is connected; shutting down TeLeRobot.\n"
                     )
                     exit_event.set()
                     return
@@ -623,7 +640,8 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.Popen(
                     [
                         sys.executable,
-                        str(Path(__file__).resolve()),
+                        "-m",
+                        "launcher.headless_windows_main",
                         "--restart-successor",
                     ],
                     cwd=str(ROOT_DIR),

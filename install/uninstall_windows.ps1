@@ -1,4 +1,4 @@
-﻿# TeLeRobot Windows + WSL uninstall / cleanup script
+# TeLeRobot Windows + WSL uninstall / cleanup script
 # Run from the project root with:
 #   powershell -ExecutionPolicy Bypass -File install\uninstall_windows.ps1
 #
@@ -177,7 +177,7 @@ function Stop-TeLeRobotWindowsSupervisor {
             Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
             Where-Object {
                 $_.CommandLine -and
-                $_.CommandLine -match "headless_windows_main\.py" -and
+                $_.CommandLine -match "(?:launcher\.headless_windows_main|headless_windows_main\.py)" -and
                 $_.CommandLine -match $projectPattern
             }
         )

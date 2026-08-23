@@ -4,9 +4,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from runtime_telemetry import RuntimeTelemetry  # noqa: E402
+from launcher.runtime_telemetry import RuntimeTelemetry  # noqa: E402
 
 
 class RuntimeTelemetryTests(unittest.TestCase):

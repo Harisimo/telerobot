@@ -5,10 +5,9 @@ from unittest.mock import Mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from windows_launch_pipeline import (  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.windows_launch_pipeline import (  # noqa: E402
     LaunchStatus,
     WindowsLaunchPipeline,
 )

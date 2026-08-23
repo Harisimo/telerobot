@@ -6,17 +6,16 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from supervisor_host import SupervisorHost  # noqa: E402
-from supervisor_api import FilteredLogBuffer  # noqa: E402
-from supervisor_runtime import (  # noqa: E402
+from launcher.supervisor_host import SupervisorHost  # noqa: E402
+from launcher.supervisor_api import FilteredLogBuffer  # noqa: E402
+from launcher.supervisor_runtime import (  # noqa: E402
     BackendLifecycle,
     LauncherStateBridge,
     SupervisorCommandQueue,
 )
-from supervisor_state import SupervisorStateStore  # noqa: E402
-from windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
+from launcher.supervisor_state import SupervisorStateStore  # noqa: E402
+from launcher.windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
 
 
 class SupervisorHostTests(unittest.TestCase):

@@ -7,13 +7,12 @@ from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from browser_recording_target import (  # noqa: E402
+from launcher.browser_recording_target import (  # noqa: E402
     BrowserRecordingTargetService,
     RecordingTargetDescription,
 )
-from launcher_settings import LauncherSettings  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
 
 
 class BrowserRecordingTargetServiceTests(unittest.TestCase):

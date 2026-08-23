@@ -5,10 +5,9 @@ import unittest
 from pathlib import Path
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "launcher"))
 
-from supervisor_api import FilteredLogBuffer
-from webxr_log_mirror import WebXRLogMirror
+from launcher.supervisor_api import FilteredLogBuffer
+from launcher.webxr_log_mirror import WebXRLogMirror
 
 
 class _Response:

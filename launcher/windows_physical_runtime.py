@@ -8,26 +8,15 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-try:
-    from .config_writer import config_snapshot_from_settings, save_launcher_config
-    from .launcher_settings import LauncherSettings
-    from .path_utils import to_wsl_path
-    from .usb import (
-        attach_usbipd_device_to_wsl,
-        ensure_usbipd_buses_shared,
-        find_wsl_serial_port,
-        is_usbipd_busid,
-    )
-except ImportError:  # pragma: no cover - direct launcher imports
-    from config_writer import config_snapshot_from_settings, save_launcher_config
-    from launcher_settings import LauncherSettings
-    from path_utils import to_wsl_path
-    from usb import (
-        attach_usbipd_device_to_wsl,
-        ensure_usbipd_buses_shared,
-        find_wsl_serial_port,
-        is_usbipd_busid,
-    )
+from .config_writer import config_snapshot_from_settings, save_launcher_config
+from .launcher_settings import LauncherSettings
+from .path_utils import to_wsl_path
+from .usb import (
+    attach_usbipd_device_to_wsl,
+    ensure_usbipd_buses_shared,
+    find_wsl_serial_port,
+    is_usbipd_busid,
+)
 
 
 class WindowsPhysicalRuntime:
@@ -117,6 +106,7 @@ class WindowsPhysicalRuntime:
                 ["usbipd", "list"],
                 capture_output=True,
                 text=True,
+                timeout=10,
                 creationflags=self._create_no_window,
             )
             return result.stdout

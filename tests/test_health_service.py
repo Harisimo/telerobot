@@ -5,9 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from health_service import SystemHealthService  # noqa: E402
+from launcher.health_service import SystemHealthService  # noqa: E402
 
 
 class _Result:
@@ -65,7 +64,7 @@ class HealthServiceTests(unittest.TestCase):
             cert_dir.mkdir()
             (cert_dir / "server.crt").write_text("certificate", encoding="utf-8")
             (cert_dir / "server.key").write_text("key", encoding="utf-8")
-            with patch("health_service.ssl.SSLContext.load_cert_chain"):
+            with patch("launcher.health_service.ssl.SSLContext.load_cert_chain"):
                 health = self._service(directory, runner).refresh()
         self.assertEqual(health["SSL certificates"], "Needs rebuild")
 

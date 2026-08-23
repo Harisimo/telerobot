@@ -14,12 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .supervisor_runtime import BackendLifecycle, BackendProcessIdentity, ShutdownRequest
-except ImportError:  # pragma: no cover - direct launcher imports
-    from launcher_settings import LauncherSettings
-    from supervisor_runtime import BackendLifecycle, BackendProcessIdentity, ShutdownRequest
+from .launcher_settings import LauncherSettings
+from .supervisor_runtime import BackendLifecycle, BackendProcessIdentity, ShutdownRequest
 
 
 @dataclass(frozen=True)

@@ -5,9 +5,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from linux_dataset_commands import (  # noqa: E402
+from launcher.linux_dataset_commands import (  # noqa: E402
     build_linux_dataset_validation_command,
 )
 

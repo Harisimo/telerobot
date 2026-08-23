@@ -5,10 +5,9 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
-from launcher_settings import LauncherSettings  # noqa: E402
+from launcher.windows_supervisor_backend import WindowsSupervisorBackend  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
 
 
 class WindowsSupervisorBackendTests(unittest.TestCase):

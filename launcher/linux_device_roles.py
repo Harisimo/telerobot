@@ -8,28 +8,16 @@ from pathlib import Path
 
 import yaml
 
-try:
-    from .launcher_options import CAMERA_ROLE_PRESETS
-    from .linux_config_writer import LinuxConfiguredCamera
-    from .linux_devices import (
-        LinuxCameraCandidate,
-        LinuxSerialCandidate,
-        MissingLinuxDeviceError,
-        select_camera_candidate,
-        select_serial_candidate,
-    )
-    from .linux_host_probe import LinuxDeviceInventory
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from launcher_options import CAMERA_ROLE_PRESETS
-    from linux_config_writer import LinuxConfiguredCamera
-    from linux_devices import (
-        LinuxCameraCandidate,
-        LinuxSerialCandidate,
-        MissingLinuxDeviceError,
-        select_camera_candidate,
-        select_serial_candidate,
-    )
-    from linux_host_probe import LinuxDeviceInventory
+from .launcher_options import CAMERA_ROLE_PRESETS
+from .linux_config_writer import LinuxConfiguredCamera
+from .linux_devices import (
+    LinuxCameraCandidate,
+    LinuxSerialCandidate,
+    MissingLinuxDeviceError,
+    select_camera_candidate,
+    select_serial_candidate,
+)
+from .linux_host_probe import LinuxDeviceInventory
 
 
 _ROLE_VERSION = 1

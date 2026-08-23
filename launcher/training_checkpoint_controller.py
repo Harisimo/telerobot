@@ -18,34 +18,19 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-try:
-    from .training_configuration import (
-        TRAINING_BATCH_SIZES,
-        TRAINING_POLICIES,
-        TRAINING_PRESETS,
-        build_lerobot_training_arguments,
-        resolve_training_configuration,
-    )
-    from .training_runtime import build_training_wsl_command, parse_training_progress_line
-    from .training_runs import (
-        load_training_run_links,
-        normalize_checkpoint_path,
-        training_runs_for_dataset,
-    )
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from training_configuration import (
-        TRAINING_BATCH_SIZES,
-        TRAINING_POLICIES,
-        TRAINING_PRESETS,
-        build_lerobot_training_arguments,
-        resolve_training_configuration,
-    )
-    from training_runtime import build_training_wsl_command, parse_training_progress_line
-    from training_runs import (
-        load_training_run_links,
-        normalize_checkpoint_path,
-        training_runs_for_dataset,
-    )
+from .training_configuration import (
+    TRAINING_BATCH_SIZES,
+    TRAINING_POLICIES,
+    TRAINING_PRESETS,
+    build_lerobot_training_arguments,
+    resolve_training_configuration,
+)
+from .training_runtime import build_training_wsl_command, parse_training_progress_line
+from .training_runs import (
+    load_training_run_links,
+    normalize_checkpoint_path,
+    training_runs_for_dataset,
+)
 
 
 @dataclass(frozen=True)

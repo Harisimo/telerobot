@@ -8,10 +8,7 @@ import re
 import uuid
 from pathlib import Path
 
-try:
-    from .calibration_service import CalibrationResult, validate_calibration_document
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from calibration_service import CalibrationResult, validate_calibration_document
+from .calibration_service import CalibrationResult, validate_calibration_document
 
 
 _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.json\Z")

@@ -15,10 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-try:
-    from .supervisor_state import SupervisorStateStore
-except ImportError:  # pragma: no cover - direct launcher imports
-    from supervisor_state import SupervisorStateStore
+from .supervisor_state import SupervisorStateStore
 
 
 @dataclass(frozen=True)

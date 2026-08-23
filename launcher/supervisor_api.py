@@ -15,7 +15,7 @@ import secrets
 import threading
 import uuid
 
-from launcher_options import (
+from .launcher_options import (
     CAMERA_ROLE_PRESETS,
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
@@ -29,19 +29,11 @@ from pathlib import Path
 from typing import Callable, Mapping
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
-try:
-    from .supervisor_state import SupervisorStateStore
-    from .supervisor_contract import ACTION_ENDPOINTS
-except ImportError:  # Support direct imports with launcher/ on sys.path.
-    from supervisor_state import SupervisorStateStore
-    from supervisor_contract import ACTION_ENDPOINTS
+from .supervisor_state import SupervisorStateStore
+from .supervisor_contract import ACTION_ENDPOINTS
 
-try:
-    from .log_filters import is_live_telemetry_line
-    from .qr_code import QRCodeUnavailable, render_qr_svg
-except ImportError:  # Support direct imports with launcher/ on sys.path.
-    from log_filters import is_live_telemetry_line
-    from qr_code import QRCodeUnavailable, render_qr_svg
+from .log_filters import is_live_telemetry_line
+from .qr_code import QRCodeUnavailable, render_qr_svg
 
 
 DEFAULT_LOG_LIMIT = 100
@@ -372,7 +364,14 @@ class SupervisorAPIServer:
                         )
                     else:
                         self._bytes(200, body, "image/jpeg")
-                elif parsed.path in {"/", "/index.html", "/app.js", "/styles.css"}:
+                elif parsed.path in {
+                    "/",
+                    "/index.html",
+                    "/app.js",
+                    "/dashboard_core.js",
+                    "/dashboard_view.js",
+                    "/styles.css",
+                }:
                     self._require_no_query(parsed.query)
                     self._asset(parsed.path)
                 else:
@@ -542,6 +541,8 @@ class SupervisorAPIServer:
                     "/": "index.html",
                     "/index.html": "index.html",
                     "/app.js": "app.js",
+                    "/dashboard_core.js": "dashboard_core.js",
+                    "/dashboard_view.js": "dashboard_view.js",
                     "/styles.css": "styles.css",
                 }
                 path = api._asset_dir / names[request_path]

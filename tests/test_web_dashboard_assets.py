@@ -4,19 +4,26 @@ import unittest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD = PROJECT_ROOT / "launcher" / "web_dashboard"
+SCRIPT_FILES = ("dashboard_core.js", "dashboard_view.js", "app.js")
+
+
+def _dashboard_script() -> str:
+    return "\n".join(
+        (DASHBOARD / name).read_text(encoding="utf-8") for name in SCRIPT_FILES
+    )
 
 
 class WebDashboardAssetTests(unittest.TestCase):
     def test_dashboard_assets_are_present_and_locally_linked(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         self.assertIn('href="styles.css"', index)
-        self.assertIn('src="app.js"', index)
-        for name in ("styles.css", "app.js"):
+        self.assertIn('type="module" src="app.js"', index)
+        for name in ("styles.css", *SCRIPT_FILES):
             self.assertTrue((DASHBOARD / name).is_file())
 
     def test_dashboard_has_consistent_product_copy_and_responsive_accessibility(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         self.assertIn("TeLeRobot Control Center", index)
         self.assertIn("Activity Log", index)
@@ -27,7 +34,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("max-width: 430px", styles)
 
     def test_dashboard_uses_plain_lan_access_without_browser_storage(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://"):
             self.assertNotIn(forbidden, script)
         self.assertNotIn("X-Telerobot-Supervisor-Token", script)
@@ -64,13 +71,13 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('role="status"', index)
 
     def test_dashboard_has_bounded_logs_and_stale_instance_handling(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("MAX_VISIBLE_LOGS", script)
         self.assertIn("supervisor_instance_id", script)
         self.assertIn("snapshot.revision < state.revision", script)
 
     def test_dashboard_log_rendering_avoids_rewrites_and_coalesces_live_telemetry(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         # Polling an unchanged API response must leave the <pre> alone, so a
         # user can select and copy older output without the poll clearing it.
         self.assertIn("function replaceLogText", script)
@@ -91,7 +98,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_exit_is_explicit_and_tab_close_is_non_destructive(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn(">Exit TeLeRobot<", index)
         self.assertIn("Closing this tab disconnects only this device", index)
         self.assertIn("shutdownRequested", script)
@@ -101,7 +108,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_can_copy_the_public_webxr_link(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn('id="webxr-copy-address"', index)
         self.assertIn('id="dashboard-copy-address"', index)
         self.assertIn('id="webxr-go-page"', index)
@@ -116,7 +123,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_has_local_qr_handoff_and_service_readiness(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         for element_id in ("dashboard-qr", "webxr-qr"):
             self.assertIn(f'id="{element_id}"', index)
@@ -129,14 +136,14 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_health_repair_wording_matches_its_bounded_operation(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("Repair Project Link", index)
         self.assertIn("run Setup_TeLeRobot.bat for missing Windows packages", index)
         self.assertIn("See Last maintenance in the status list", script)
 
     def test_dashboard_keeps_runtime_quality_in_logs_instead_of_duplicate_panels(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         self.assertNotIn("Live Session Quality", index)
         self.assertNotIn("Dashboard: Connected", index)
@@ -146,14 +153,14 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('setConnectionStatus("", "connected")', script)
 
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn('reasonCode === "stale_revision"', script)
         self.assertIn("attempt < 2", script)
         self.assertIn('getJson("/api/v1/snapshot")', script)
         self.assertIn("stillApplicable", script)
 
     def test_start_button_ignores_an_intervening_idle_snapshot_but_recovers_from_failure(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("const hasNewStartError", script)
         self.assertNotIn("START_TRANSITION_TIMEOUT_MS", script)
         self.assertNotIn("startTimedOut", script)
@@ -175,13 +182,13 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_control_center_has_only_launcher_owned_system_toggle_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for control in ("dummy-mode", "no-cameras-mode", "debug-logs"):
             self.assertIn(f'id="{control}"', index)
         self.assertIn("/api/v1/launcher/toggles", script)
 
     def test_dashboard_formats_structured_progress_and_connection_loss(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("progressText(training.progress)", script)
         self.assertNotIn("[object Object]", script)
         self.assertIn('status("supervisor", "unavailable")', script)
@@ -197,7 +204,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_exposes_stopped_server_camera_profile_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for element_id in (
             "camera-resolution",
             "camera-fps",
@@ -209,7 +216,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("state.cameraProfileDirty", script)
 
     def test_dashboard_feature_gates_headless_unsupported_controls(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("function applyCapabilities", script)
         self.assertIn("desired.capabilities", script)
         self.assertIn('supportsCommand("launcher.exit")', script)
@@ -224,7 +231,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("Stop TeLeRobot from the laptop", script)
 
     def test_headless_profile_and_teleop_controls_do_not_claim_live_support(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn('supportsCommand("camera.profile.restart")', script)
         self.assertIn('supportsFeature("teleop_live")', script)
         self.assertIn("Stop the server before changing the camera profile", script)
@@ -232,7 +239,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_exposes_camera_roles_and_live_teleop_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for element_id in (
             "camera-scan",
             "camera-role-list",
@@ -251,7 +258,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_guides_an_automatic_camera_assignment_before_launch(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for element_id in (
             "camera-assignment-dialog",
             "camera-assignment-role-list",
@@ -267,7 +274,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/cameras/assignment/cancel", script)
 
     def test_camera_assignment_polling_preserves_active_role_controls(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         # Camera-role cards are reconciled by identity instead of being
         # recreated on every dashboard snapshot, which keeps native selects
         # open while the user is choosing a role.
@@ -278,7 +285,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("document.activeElement !== select", script)
 
     def test_camera_assignment_continue_closes_after_command_acceptance(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("cameraAssignmentSubmitting", script)
         self.assertIn("if (fromDialog) state.cameraAssignmentSubmitting = true", script)
         self.assertIn("Waiting for the server launch to continue", script)
@@ -289,20 +296,20 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('const dialog = byId("camera-assignment-dialog")', script)
 
     def test_camera_assignment_ignores_late_scanning_snapshots_after_resume(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("cameraAssignmentOpenLaunchId", script)
         self.assertIn("cameraAssignmentClosedLaunchId", script)
         self.assertIn("snapshot.revision < state.revision) return", script)
         self.assertIn("launchId !== state.cameraAssignmentClosedLaunchId", script)
 
     def test_dashboard_refreshes_the_existing_tab_after_program_restart(self):
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         self.assertIn("if (isNewInstance)", script)
         self.assertIn("window.location.reload()", script)
 
     def test_dashboard_exposes_browser_calibration_maintenance(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for element_id in (
             "calibration-file",
             "calibration-import",
@@ -319,7 +326,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_exposes_recording_setup_and_dataset_validation_controls(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for element_id in (
             "recording-enabled",
             "recording-dataset-name",
@@ -346,7 +353,7 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_dashboard_exposes_advanced_control_paths(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        script = _dashboard_script()
         for element_id in (
             "server-reset-pose",
             "dataset-manual-path",

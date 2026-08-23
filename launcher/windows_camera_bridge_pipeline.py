@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Sequence
 
-from windows_camera_runtime import WindowsCameraRuntime
+from .windows_camera_runtime import WindowsCameraRuntime
 
 
 def windows_camera_source_ready(info, required_fps=30):

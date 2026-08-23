@@ -8,10 +8,9 @@ from unittest.mock import Mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from windows_physical_runtime import WindowsPhysicalRuntime  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.windows_physical_runtime import WindowsPhysicalRuntime  # noqa: E402
 
 
 class WindowsPhysicalRuntimeTests(unittest.TestCase):
@@ -48,6 +47,7 @@ class WindowsPhysicalRuntimeTests(unittest.TestCase):
             ["usbipd", "list"],
             capture_output=True,
             text=True,
+            timeout=10,
             creationflags=0x08000000,
         )
         process = Mock()

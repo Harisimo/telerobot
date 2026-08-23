@@ -12,24 +12,14 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
-try:
-    from .supervisor_api import FilteredLogBuffer
-    from .supervisor_runtime import (
-        BackendLifecycle,
-        LauncherStateBridge,
-        SupervisorCommandQueue,
-        SupervisorOwnerCycle,
-    )
-    from .supervisor_state import SupervisorStateStore
-except ImportError:  # pragma: no cover - direct launcher imports
-    from supervisor_api import FilteredLogBuffer
-    from supervisor_runtime import (
-        BackendLifecycle,
-        LauncherStateBridge,
-        SupervisorCommandQueue,
-        SupervisorOwnerCycle,
-    )
-    from supervisor_state import SupervisorStateStore
+from .supervisor_api import FilteredLogBuffer
+from .supervisor_runtime import (
+    BackendLifecycle,
+    LauncherStateBridge,
+    SupervisorCommandQueue,
+    SupervisorOwnerCycle,
+)
+from .supervisor_state import SupervisorStateStore
 
 
 class SupervisorHost:

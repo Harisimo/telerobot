@@ -1,26 +1,48 @@
+import os
 import subprocess
 import sys
 import textwrap
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from headless_windows_main import (  # noqa: E402
+from launcher.headless_windows_main import (  # noqa: E402
     DashboardPresenceMonitor,
+    _wsl_venv_path,
     build_application,
 )
-from supervisor_contract import ALL_COMMANDS  # noqa: E402
+from launcher.supervisor_contract import ALL_COMMANDS  # noqa: E402
 
 
 class HeadlessWindowsMainTests(unittest.TestCase):
-    def test_presence_monitor_waits_for_first_ui_then_expires(self):
+    def test_wsl_environment_path_uses_the_real_linux_home(self):
+        completed = SimpleNamespace(
+            stdout="/home/robot-operator", stderr="", returncode=0
+        )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("launcher.headless_windows_main.os.name", "nt"),
+            mock.patch(
+                "launcher.headless_windows_main.subprocess.run", return_value=completed
+            ) as run,
+        ):
+            self.assertEqual(
+                _wsl_venv_path(),
+                "/home/robot-operator/telerobot-venv-0.6",
+            )
+        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+
+    def test_presence_monitor_bounds_first_ui_and_post_disconnect_waits(self):
         now = [10.0]
         monitor = DashboardPresenceMonitor(60, clock=lambda: now[0])
-        now[0] = 1000.0
+        now[0] = 309.9
         self.assertFalse(monitor.expired())
+        now[0] = 310.0
+        self.assertTrue(monitor.expired())
         monitor.mark_seen()
         now[0] += 59.9
         self.assertFalse(monitor.expired())
@@ -29,7 +51,7 @@ class HeadlessWindowsMainTests(unittest.TestCase):
 
     def test_default_batch_targets_headless_entrypoint_only(self):
         batch = (PROJECT_ROOT / "Run_UI.bat").read_text(encoding="utf-8")
-        self.assertIn("headless_windows_main.py", batch)
+        self.assertIn("-m launcher.headless_windows_main", batch)
         self.assertNotIn("launcher.py\" --browser-only", batch)
 
     def test_entrypoint_composes_camera_coordinator_and_preview_provider(self):
@@ -66,21 +88,20 @@ class HeadlessWindowsMainTests(unittest.TestCase):
             import importlib.abc, sys
             class Block(importlib.abc.MetaPathFinder):
                 def find_spec(self, name, path=None, target=None):
-                    if name in {{'tkinter', 'customtkinter', 'launcher'}}:
+                    if name in {{'tkinter', 'customtkinter'}}:
                         raise ImportError('blocked: ' + name)
             sys.meta_path.insert(0, Block())
-            sys.path.insert(0, r'{PROJECT_ROOT / 'launcher'}')
             for name in (
-                'browser_recording_target',
-                'headless_browser_supervisor',
-                'headless_windows_platform',
-                'supervisor_host',
-                'windows_backend_process',
-                'windows_launch_pipeline',
-                'windows_native_camera_setup',
-                'windows_physical_runtime',
-                'windows_supervisor_backend',
-                'headless_windows_main',
+                'launcher.browser_recording_target',
+                'launcher.headless_browser_supervisor',
+                'launcher.headless_windows_platform',
+                'launcher.supervisor_host',
+                'launcher.windows_backend_process',
+                'launcher.windows_launch_pipeline',
+                'launcher.windows_native_camera_setup',
+                'launcher.windows_physical_runtime',
+                'launcher.windows_supervisor_backend',
+                'launcher.headless_windows_main',
             ):
                 __import__(name)
             """
@@ -94,7 +115,8 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "launcher" / "headless_windows_main.py"),
+                "-m",
+                "launcher.headless_windows_main",
                 "--smoke-test",
             ],
             capture_output=True,

@@ -5,11 +5,10 @@ from unittest.mock import Mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from windows_camera_runtime import WindowsCameraRuntime  # noqa: E402
-from windows_native_camera_setup import WindowsNativeCameraSetup  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.windows_camera_runtime import WindowsCameraRuntime  # noqa: E402
+from launcher.windows_native_camera_setup import WindowsNativeCameraSetup  # noqa: E402
 
 
 class WindowsNativeCameraSetupTests(unittest.TestCase):

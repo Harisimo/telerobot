@@ -3,6 +3,10 @@ import subprocess
 import time
 
 
+USBIPD_COMMAND_TIMEOUT_SECONDS = 15
+USBIPD_ELEVATION_TIMEOUT_SECONDS = 120
+
+
 def is_usbipd_busid(value):
     """Return True only for attachable usbipd BUSIDs such as ``1-4``."""
     return isinstance(value, str) and re.match(r"^\d+-\d+$", value.strip()) is not None
@@ -27,6 +31,7 @@ def ensure_usbipd_buses_shared(app, buses, label):
             ["usbipd", "bind", "--busid", bus],
             capture_output=True,
             text=True,
+            timeout=USBIPD_COMMAND_TIMEOUT_SECONDS,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
@@ -114,6 +119,7 @@ def ensure_usbipd_buses_shared(app, buses, label):
         ],
         capture_output=True,
         text=True,
+        timeout=USBIPD_ELEVATION_TIMEOUT_SECONDS,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
 
@@ -130,6 +136,7 @@ def ensure_usbipd_buses_shared(app, buses, label):
             ["usbipd", "bind", "--busid", bus],
             capture_output=True,
             text=True,
+            timeout=USBIPD_COMMAND_TIMEOUT_SECONDS,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
@@ -153,6 +160,7 @@ def attach_usbipd_device_to_wsl(app, busid, label, attempts=3):
     subprocess.run(
         ["usbipd", "detach", "--busid", busid],
         capture_output=True,
+        timeout=USBIPD_COMMAND_TIMEOUT_SECONDS,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     time.sleep(0.8)
@@ -247,6 +255,7 @@ def find_wsl_serial_port(app, attempts=12, delay_s=1.0):
 
                 subprocess.run(
                     ["wsl", "-u", "root", "chmod", "666", detected],
+                    timeout=5,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
 

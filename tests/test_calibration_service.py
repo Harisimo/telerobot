@@ -5,14 +5,13 @@ import unittest
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from calibration_service import (  # noqa: E402
+from launcher.calibration_service import (  # noqa: E402
     CALIBRATION_JOINT_ORDER,
     CalibrationService,
     validate_calibration_document,
 )
-from maintenance_guard import mutation_rejection  # noqa: E402
+from launcher.maintenance_guard import mutation_rejection  # noqa: E402
 
 
 class _Result:

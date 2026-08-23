@@ -6,9 +6,8 @@ from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from windows_preflight import check_windows_runtime  # noqa: E402
+from launcher.windows_preflight import check_windows_runtime  # noqa: E402
 
 
 class WindowsPreflightTests(unittest.TestCase):
@@ -32,7 +31,7 @@ class WindowsPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self._program_tree(root)
-            with patch("windows_preflight.ssl.SSLContext.load_cert_chain"):
+            with patch("launcher.windows_preflight.ssl.SSLContext.load_cert_chain"):
                 result = check_windows_runtime(root, module_available=lambda _name: True)
         self.assertTrue(result.ready)
 
@@ -52,7 +51,7 @@ class WindowsPreflightTests(unittest.TestCase):
             root = Path(directory)
             self._program_tree(root)
             with patch(
-                "windows_preflight.ssl.SSLContext.load_cert_chain",
+                "launcher.windows_preflight.ssl.SSLContext.load_cert_chain",
                 side_effect=ssl_error(),
             ):
                 result = check_windows_runtime(root, module_available=lambda _name: True)

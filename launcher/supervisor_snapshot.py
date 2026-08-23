@@ -1,0 +1,173 @@
+"""Read-only projection of supervisor state into the dashboard contract."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .browser_recording_target import RecordingTargetDescription
+from .launcher_options import (
+    CAMERA_FPS_PRESETS,
+    CAMERA_RESOLUTION_PRESETS,
+    CAMERA_ROLE_PRESETS,
+    TELEOP_SETTING_OPTIONS,
+)
+from .launcher_settings import LauncherSettings
+from .policy_pose_controller import PolicyPoseSnapshot
+from .runtime_telemetry import RuntimeTelemetry
+from .training_checkpoint_controller import TrainingCheckpointSnapshot
+from .training_configuration import (
+    TRAINING_BATCH_SIZES,
+    TRAINING_POLICIES,
+    TRAINING_PRESETS,
+)
+
+
+def _camera_assignment(
+    assignment: object | None, supported_reads: Collection[str]
+) -> dict[str, Any]:
+    candidates = []
+    for candidate in getattr(assignment, "candidates", []):
+        preview_id = candidate.get("preview_id")
+        preview_url = (
+            f"/api/v1/cameras/previews/{preview_id}.jpg"
+            if "camera-previews" in supported_reads
+            and candidate.get("preview_status") == "ready"
+            and isinstance(preview_id, str)
+            and len(preview_id) == 16
+            else None
+        )
+        candidates.append(
+            {
+                "key": candidate.get("key"),
+                "name": candidate.get("usb_name")
+                or candidate.get("name")
+                or candidate.get("busid")
+                or "Camera",
+                "busid": candidate.get("busid"),
+                "role": candidate.get("role", "disabled"),
+                "preview_url": preview_url,
+                "preview_status": candidate.get("preview_status", "unavailable"),
+            }
+        )
+    return {
+        "scan_status": getattr(assignment, "scan_status", "idle"),
+        "resume_pending": bool(getattr(assignment, "pending_start", None)),
+        "workflow_state": getattr(assignment, "workflow", "idle"),
+        "launch_id": getattr(assignment, "launch_id", None),
+        "role_options": list(CAMERA_ROLE_PRESETS),
+        "candidates": candidates,
+    }
+
+
+def project_supervisor_observation(
+    *,
+    lifecycle: Mapping[str, Any],
+    settings: LauncherSettings,
+    recording: RecordingTargetDescription,
+    runtime_telemetry: RuntimeTelemetry,
+    assignment: object | None,
+    supported_commands: Collection[str],
+    supported_reads: Collection[str],
+    profile_requires_new_dataset: bool,
+    validation: Mapping[str, Any],
+    selected_dataset: Path | None,
+    dataset_library: Sequence[Mapping[str, Any]],
+    training_snapshot: TrainingCheckpointSnapshot | None,
+    trained_runs: Mapping[str, Any],
+    system_health: Mapping[str, Any] | None,
+    calibration: Mapping[str, Any] | None,
+    policy_snapshot: PolicyPoseSnapshot | None,
+    cameras: Sequence[Mapping[str, Any]],
+    last_error: str | None,
+) -> Mapping[str, Any]:
+    """Build one dashboard observation without mutating supervisor state."""
+    desired = {
+        **dict(vars(settings)),
+        "capabilities": {
+            "version": 1,
+            "commands": sorted(supported_commands),
+            "reads": sorted(supported_reads),
+            "features": {"teleop_live": False},
+        },
+        "launcher_toggles": {
+            "dummy_mode": settings.dummy_mode,
+            "no_cameras_mode": settings.no_cameras_mode,
+            "debug_logs": settings.debug_logs,
+        },
+        "camera_profile": {
+            "resolution": settings.camera_resolution,
+            "fps": int(settings.camera_fps),
+            "resolution_options": list(CAMERA_RESOLUTION_PRESETS),
+            "fps_options": [int(value) for value in CAMERA_FPS_PRESETS],
+        },
+        "camera_assignment": _camera_assignment(assignment, supported_reads),
+        "teleop_options": {
+            key: list(values) for key, values in TELEOP_SETTING_OPTIONS.items()
+        },
+        "recording_config": {
+            "enabled": settings.recording_enabled,
+            "dataset_name": settings.dataset_name,
+            "repository_id": settings.repository_id,
+            "push_to_hub": settings.push_to_hub,
+        },
+        "recording_target": recording.as_dict(),
+        "runtime_telemetry": runtime_telemetry.as_dict(),
+        "dataset_library": [dict(item) for item in dataset_library],
+    }
+
+    if training_snapshot is not None:
+        desired["training_config"] = {
+            "policy": training_snapshot.policy_type,
+            "batch_size": training_snapshot.batch_size,
+            "preset": training_snapshot.preset,
+            "resume": training_snapshot.resume,
+            "output_name": training_snapshot.output_name,
+            "policy_options": list(TRAINING_POLICIES),
+            "batch_size_options": list(TRAINING_BATCH_SIZES),
+            "preset_options": list(TRAINING_PRESETS),
+        }
+        desired["trained_runs"] = dict(trained_runs)
+    if system_health is not None:
+        desired["system_health"] = dict(system_health)
+    if calibration is not None:
+        desired["calibration"] = dict(calibration)
+
+    advanced = (
+        training_snapshot.as_dict()
+        if training_snapshot is not None
+        else {"training": {"status": "idle"}, "checkpoint": {"status": "idle"}}
+    )
+    return {
+        "server": dict(lifecycle),
+        "recording": {
+            "status": (
+                runtime_telemetry.recording_status
+                if settings.recording_enabled
+                else "disabled"
+            ),
+            "dataset_id": settings.repository_id,
+            "episode_index": runtime_telemetry.episode_index,
+        },
+        "dataset": {
+            "status": validation["status"],
+            "path": str(selected_dataset) if selected_dataset else "",
+            "repository_id": settings.repository_id,
+            "name": settings.dataset_name,
+            "fresh_target_required": profile_requires_new_dataset,
+        },
+        "validation": dict(validation),
+        "training": advanced["training"],
+        "checkpoint": advanced["checkpoint"],
+        "policy": {
+            "status": policy_snapshot.policy_state if policy_snapshot else "idle",
+            "pose_status": (
+                policy_snapshot.pose_state if policy_snapshot else "not_prepared"
+            ),
+            "reset_status": policy_snapshot.reset_state if policy_snapshot else "idle",
+        },
+        "settings": {"desired": desired, "applied": {}, "revisions": {}},
+        "cameras": [dict(camera) for camera in cameras],
+        "interlocks": ([{"code": last_error}] if last_error else []),
+    }

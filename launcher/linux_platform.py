@@ -7,16 +7,10 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-try:
-    from .launcher_settings import LauncherSettings
-    from .linux_backend_process import LinuxBackendProcess
-    from .linux_settings_repository import LinuxLauncherSettingsRepository
-    from .supervisor_runtime import BackendLifecycle, ShutdownRequest
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from launcher_settings import LauncherSettings
-    from linux_backend_process import LinuxBackendProcess
-    from linux_settings_repository import LinuxLauncherSettingsRepository
-    from supervisor_runtime import BackendLifecycle, ShutdownRequest
+from .launcher_settings import LauncherSettings
+from .linux_backend_process import LinuxBackendProcess
+from .linux_settings_repository import LinuxLauncherSettingsRepository
+from .supervisor_runtime import BackendLifecycle, ShutdownRequest
 
 
 class HeadlessLinuxPlatform:

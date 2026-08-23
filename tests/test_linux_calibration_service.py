@@ -7,9 +7,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from linux_calibration_service import LinuxCalibrationService  # noqa: E402
+from launcher.linux_calibration_service import LinuxCalibrationService  # noqa: E402
 
 
 def valid_calibration():

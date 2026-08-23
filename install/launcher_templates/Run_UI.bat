@@ -8,7 +8,7 @@ if %errorlevel%==0 (
         pause
         exit /b 1
     )
-    start "" pyw -3 "%~dp0launcher\headless_windows_main.py"
+    start "" pyw -3 -m launcher.headless_windows_main
     exit /b
 )
 
@@ -19,7 +19,7 @@ if %errorlevel%==0 (
         pause
         exit /b 1
     )
-    start "" pythonw "%~dp0launcher\headless_windows_main.py"
+    start "" pythonw -m launcher.headless_windows_main
     exit /b
 )
 

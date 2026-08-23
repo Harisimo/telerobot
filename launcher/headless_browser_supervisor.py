@@ -11,64 +11,33 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-try:
-    from .browser_camera_coordinator import BrowserCameraCoordinator
-    from .browser_recording_target import BrowserRecordingTargetService
-    from .dataset_validation_controller import DatasetValidationController
-    from .dataset_workspace import DatasetWorkspaceService
-    from .training_checkpoint_controller import TrainingCheckpointController
-    from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
-    from .calibration_service import CalibrationService
-    from .health_service import SystemHealthService
-    from .training_configuration import TRAINING_POLICIES, TRAINING_BATCH_SIZES, TRAINING_PRESETS
-    from .maintenance_guard import mutation_rejection
-    from .launcher_settings import LauncherSettings
-    from .launcher_settings_repository import LauncherSettingsRepository
-    from .supervisor_host import SupervisorHost
-    from .supervisor_runtime import BackendLifecycle, ShutdownRequest
-    from .supervisor_backend import SupervisorBackend
-    from .supervisor_api import FilteredLogBuffer
-    from .log_filters import should_hide_log_line
-    from .launcher_options import (
-        CAMERA_FPS_PRESETS,
-        CAMERA_RESOLUTION_PRESETS,
-        CAMERA_ROLE_PRESETS,
-        TELEOP_FREQUENCY_MAX,
-        TELEOP_FREQUENCY_MIN,
-        TELEOP_SETTING_OPTIONS,
-    )
-    from .config_writer import recording_dataset_dirname
-    from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
-    from .runtime_telemetry import RuntimeTelemetry
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from browser_camera_coordinator import BrowserCameraCoordinator
-    from browser_recording_target import BrowserRecordingTargetService
-    from dataset_validation_controller import DatasetValidationController
-    from dataset_workspace import DatasetWorkspaceService
-    from training_checkpoint_controller import TrainingCheckpointController
-    from policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
-    from calibration_service import CalibrationService
-    from health_service import SystemHealthService
-    from training_configuration import TRAINING_POLICIES, TRAINING_BATCH_SIZES, TRAINING_PRESETS
-    from maintenance_guard import mutation_rejection
-    from launcher_settings import LauncherSettings
-    from launcher_settings_repository import LauncherSettingsRepository
-    from supervisor_host import SupervisorHost
-    from supervisor_runtime import BackendLifecycle, ShutdownRequest
-    from supervisor_backend import SupervisorBackend
-    from supervisor_api import FilteredLogBuffer
-    from log_filters import should_hide_log_line
-    from launcher_options import (
-        CAMERA_FPS_PRESETS,
-        CAMERA_RESOLUTION_PRESETS,
-        CAMERA_ROLE_PRESETS,
-        TELEOP_FREQUENCY_MAX,
-        TELEOP_FREQUENCY_MIN,
-        TELEOP_SETTING_OPTIONS,
-    )
-    from config_writer import recording_dataset_dirname
-    from supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
-    from runtime_telemetry import RuntimeTelemetry
+from .browser_camera_coordinator import BrowserCameraCoordinator
+from .browser_recording_target import BrowserRecordingTargetService
+from .dataset_validation_controller import DatasetValidationController
+from .dataset_workspace import DatasetWorkspaceService
+from .training_checkpoint_controller import TrainingCheckpointController
+from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
+from .calibration_service import CalibrationService
+from .health_service import SystemHealthService
+from .maintenance_guard import mutation_rejection
+from .launcher_settings import LauncherSettings
+from .launcher_settings_repository import LauncherSettingsRepository
+from .supervisor_host import SupervisorHost
+from .supervisor_runtime import BackendLifecycle, ShutdownRequest
+from .supervisor_backend import SupervisorBackend
+from .supervisor_api import FilteredLogBuffer
+from .log_filters import should_hide_log_line
+from .launcher_options import (
+    CAMERA_FPS_PRESETS,
+    CAMERA_RESOLUTION_PRESETS,
+    TELEOP_FREQUENCY_MAX,
+    TELEOP_FREQUENCY_MIN,
+    TELEOP_SETTING_OPTIONS,
+)
+from .config_writer import recording_dataset_dirname
+from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
+from .runtime_telemetry import RuntimeTelemetry
+from .supervisor_snapshot import project_supervisor_observation
 
 
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
@@ -766,141 +735,54 @@ class HeadlessBrowserSupervisor:
             profile_requires_new_dataset=self._profile_requires_new_dataset,
         )
         assignment = self._camera.state if self._camera is not None else None
-        assignment_candidates = []
-        for candidate in getattr(assignment, "candidates", []):
-            preview_id = candidate.get("preview_id")
-            preview_url = (
-                f"/api/v1/cameras/previews/{preview_id}.jpg"
-                if "camera-previews" in self.supported_reads
-                and candidate.get("preview_status") == "ready"
-                and isinstance(preview_id, str)
-                and len(preview_id) == 16
-                else None
-            )
-            assignment_candidates.append(
-                {
-                    "key": candidate.get("key"),
-                    "name": candidate.get("usb_name")
-                    or candidate.get("name")
-                    or candidate.get("busid")
-                    or "Camera",
-                    "busid": candidate.get("busid"),
-                    "role": candidate.get("role", "disabled"),
-                    "preview_url": preview_url,
-                    "preview_status": candidate.get(
-                        "preview_status", "unavailable"
-                    ),
-                }
-            )
-        desired = {
-            **dict(vars(self._settings)),
-            "capabilities": {
-                "version": 1,
-                "commands": sorted(self.supported_commands),
-                "reads": sorted(self.supported_reads),
-                "features": {"teleop_live": False},
-            },
-            "launcher_toggles": {
-                "dummy_mode": self._settings.dummy_mode,
-                "no_cameras_mode": self._settings.no_cameras_mode,
-                "debug_logs": self._settings.debug_logs,
-            },
-            "camera_profile": {
-                "resolution": self._settings.camera_resolution,
-                "fps": int(self._settings.camera_fps),
-                "resolution_options": list(CAMERA_RESOLUTION_PRESETS),
-                "fps_options": [int(value) for value in CAMERA_FPS_PRESETS],
-            },
-            "camera_assignment": {
-                "scan_status": getattr(assignment, "scan_status", "idle"),
-                "resume_pending": bool(
-                    getattr(assignment, "pending_start", None)
-                ),
-                "workflow_state": getattr(assignment, "workflow", "idle"),
-                "launch_id": getattr(assignment, "launch_id", None),
-                "role_options": list(CAMERA_ROLE_PRESETS),
-                "candidates": assignment_candidates,
-            },
-            "teleop_options": {
-                key: list(values)
-                for key, values in TELEOP_SETTING_OPTIONS.items()
-            },
-            "recording_config": {
-                "enabled": self._settings.recording_enabled,
-                "dataset_name": self._settings.dataset_name,
-                "repository_id": self._settings.repository_id,
-                "push_to_hub": self._settings.push_to_hub,
-            },
-            "recording_target": recording.as_dict(),
-            "runtime_telemetry": self._runtime_telemetry.as_dict(),
-        }
         validation = (
             self._validation.snapshot().as_dict()
             if self._validation is not None
             else {"status": "idle", "mode": "", "progress": {}, "summary": {}}
         )
-        selected_dataset = self._datasets.selected_path if self._datasets is not None else None
-        desired["dataset_library"] = (
-            self._datasets.library() if self._datasets is not None else []
+        selected_dataset = (
+            self._datasets.selected_path if self._datasets is not None else None
         )
-        training_snapshot = self._training.snapshot() if self._training is not None else None
-        if training_snapshot is not None:
-            desired["training_config"] = {
-                "policy": training_snapshot.policy_type,
-                "batch_size": training_snapshot.batch_size,
-                "preset": training_snapshot.preset,
-                "resume": training_snapshot.resume,
-                "output_name": training_snapshot.output_name,
-                "policy_options": list(TRAINING_POLICIES),
-                "batch_size_options": list(TRAINING_BATCH_SIZES),
-                "preset_options": list(TRAINING_PRESETS),
-            }
-            desired["trained_runs"] = (
-                self._training.trained_run_choices(str(selected_dataset))
-                if selected_dataset else {}
-            )
-        if self._health is not None:
-            desired["system_health"] = dict(self._health.status)
-        if self._calibration is not None:
-            desired["calibration"] = self._calibration.state.as_dict()
-        advanced = training_snapshot.as_dict() if training_snapshot is not None else {
-            "training": {"status": "idle"}, "checkpoint": {"status": "idle"}
-        }
-        policy_snapshot = self._policy_pose.snapshot() if self._policy_pose is not None else None
-        return {
-            "server": lifecycle,
-            "recording": {
-                "status": (
-                    self._runtime_telemetry.recording_status
-                    if self._settings.recording_enabled
-                    else "disabled"
-                ),
-                "dataset_id": self._settings.repository_id,
-                "episode_index": self._runtime_telemetry.episode_index,
-            },
-            "dataset": {
-                "status": validation["status"],
-                "path": str(selected_dataset) if selected_dataset else "",
-                "repository_id": self._settings.repository_id,
-                "name": self._settings.dataset_name,
-                "fresh_target_required": self._profile_requires_new_dataset,
-            },
-            "validation": validation,
-            "training": advanced["training"],
-            "checkpoint": advanced["checkpoint"],
-            "policy": {
-                "status": policy_snapshot.policy_state if policy_snapshot else "idle",
-                "pose_status": policy_snapshot.pose_state if policy_snapshot else "not_prepared",
-                "reset_status": policy_snapshot.reset_state if policy_snapshot else "idle",
-            },
-            "settings": {"desired": desired, "applied": {}, "revisions": {}},
-            "cameras": (
-                [dict(camera) for camera in self._camera_snapshot()]
-                if self._camera_snapshot is not None
-                else []
+        training_snapshot = (
+            self._training.snapshot() if self._training is not None else None
+        )
+        policy_snapshot = (
+            self._policy_pose.snapshot() if self._policy_pose is not None else None
+        )
+        return project_supervisor_observation(
+            lifecycle=lifecycle,
+            settings=self._settings,
+            recording=recording,
+            runtime_telemetry=self._runtime_telemetry,
+            assignment=assignment,
+            supported_commands=self.supported_commands,
+            supported_reads=self.supported_reads,
+            profile_requires_new_dataset=self._profile_requires_new_dataset,
+            validation=validation,
+            selected_dataset=selected_dataset,
+            dataset_library=(
+                self._datasets.library() if self._datasets is not None else []
             ),
-            "interlocks": ([{"code": self._last_error}] if self._last_error else []),
-        }
+            training_snapshot=training_snapshot,
+            trained_runs=(
+                self._training.trained_run_choices(str(selected_dataset))
+                if self._training is not None and selected_dataset
+                else {}
+            ),
+            system_health=(
+                dict(self._health.status) if self._health is not None else None
+            ),
+            calibration=(
+                self._calibration.state.as_dict()
+                if self._calibration is not None
+                else None
+            ),
+            policy_snapshot=policy_snapshot,
+            cameras=(
+                self._camera_snapshot() if self._camera_snapshot is not None else []
+            ),
+            last_error=self._last_error,
+        )
 
     def _recover(self, exc: Exception) -> None:
         self._last_error = type(exc).__name__

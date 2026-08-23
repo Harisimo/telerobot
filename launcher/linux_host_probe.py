@@ -11,43 +11,26 @@ import socket
 import ssl
 import stat
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    from .linux_devices import (
-        LinuxCameraCandidate,
-        LinuxDeviceSelectionError,
-        LinuxSerialCandidate,
-        build_camera_candidates,
-        build_serial_candidates,
-        select_serial_candidate,
-    )
-    from .linux_preflight import (
-        LINUX_CAMERA_COMMANDS,
-        LINUX_REQUIRED_COMMANDS,
-        LINUX_REQUIRED_MODULES,
-        LINUX_REQUIRED_PORTS,
-        LinuxPreflightFacts,
-        LinuxPreflightRequirements,
-    )
-except ImportError:  # pragma: no cover - direct imports from launcher/.
-    from linux_devices import (
-        LinuxCameraCandidate,
-        LinuxDeviceSelectionError,
-        LinuxSerialCandidate,
-        build_camera_candidates,
-        build_serial_candidates,
-        select_serial_candidate,
-    )
-    from linux_preflight import (
-        LINUX_CAMERA_COMMANDS,
-        LINUX_REQUIRED_COMMANDS,
-        LINUX_REQUIRED_MODULES,
-        LINUX_REQUIRED_PORTS,
-        LinuxPreflightFacts,
-        LinuxPreflightRequirements,
-    )
+from .linux_devices import (
+    LinuxCameraCandidate,
+    LinuxDeviceSelectionError,
+    LinuxSerialCandidate,
+    build_camera_candidates,
+    build_serial_candidates,
+    select_serial_candidate,
+)
+from .linux_preflight import (
+    LINUX_CAMERA_COMMANDS,
+    LINUX_REQUIRED_COMMANDS,
+    LINUX_REQUIRED_MODULES,
+    LINUX_REQUIRED_PORTS,
+    LinuxPreflightFacts,
+    LinuxPreflightRequirements,
+)
 
 
 @dataclass(frozen=True)
@@ -142,6 +125,7 @@ def collect_linux_preflight_facts(
     cert_path: str | Path,
     key_path: str | Path,
     selected_serial_key: str | None = None,
+    selected_camera_keys: Sequence[str] | None = None,
     inventory: LinuxDeviceInventory | None = None,
 ) -> LinuxPreflightFacts:
     """Collect all facts once; evaluation remains pure and independently tested."""
@@ -165,9 +149,23 @@ def collect_linux_preflight_facts(
             selected = None
         if selected is not None:
             serial_access = os.access(selected.resolved_path, os.R_OK | os.W_OK)
-    camera_access = bool(devices.cameras) and all(
+    selected_keys = (
+        None
+        if selected_camera_keys is None
+        else {str(key) for key in selected_camera_keys}
+    )
+    cameras_to_check = (
+        tuple(devices.cameras)
+        if selected_keys is None
+        else tuple(
+            candidate for candidate in devices.cameras if candidate.key in selected_keys
+        )
+    )
+    camera_access = bool(cameras_to_check) and (
+        selected_keys is None or len(cameras_to_check) == len(selected_keys)
+    ) and all(
         os.access(candidate.resolved_path, os.R_OK | os.W_OK)
-        for candidate in devices.cameras
+        for candidate in cameras_to_check
     )
 
     return LinuxPreflightFacts(

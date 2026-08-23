@@ -4,10 +4,9 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from launcher_settings import LauncherSettings  # noqa: E402
-from launcher_options import TELEOP_SETTING_OPTIONS  # noqa: E402
+from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.launcher_options import TELEOP_SETTING_OPTIONS  # noqa: E402
 
 
 class LauncherSettingsTests(unittest.TestCase):

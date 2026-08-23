@@ -5,9 +5,8 @@ from unittest.mock import Mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
+from launcher.policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
 
 
 def ready(**changes):

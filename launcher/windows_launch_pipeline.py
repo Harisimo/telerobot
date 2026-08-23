@@ -14,10 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-try:
-    from .launcher_settings import LauncherSettings
-except ImportError:  # pragma: no cover - direct launcher imports
-    from launcher_settings import LauncherSettings
+from .launcher_settings import LauncherSettings
 
 
 class LaunchStatus(str, Enum):

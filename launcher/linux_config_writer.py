@@ -14,10 +14,7 @@ import re
 
 import yaml
 
-try:
-    from .launcher_settings import LauncherSettings
-except ImportError:  # pragma: no cover - direct launcher imports
-    from launcher_settings import LauncherSettings
+from .launcher_settings import LauncherSettings
 
 
 _ROLE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")

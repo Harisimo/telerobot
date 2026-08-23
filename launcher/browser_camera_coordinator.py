@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
-from windows_camera_runtime import CameraAssignmentState
+from .windows_camera_runtime import CameraAssignmentState
 
 
 class BrowserCameraCoordinator:

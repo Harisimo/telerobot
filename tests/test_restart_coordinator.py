@@ -4,9 +4,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT / "launcher"))
 
-from restart_coordinator import RestartCoordinator  # noqa: E402
+from launcher.restart_coordinator import RestartCoordinator  # noqa: E402
 
 
 class RestartCoordinatorTests(unittest.TestCase):
@@ -33,7 +32,12 @@ class RestartCoordinatorTests(unittest.TestCase):
             command_token=lambda: "a" * 43,
             create_handoff=lambda token: "b" * 32,
             discard_handoff=lambda handoff_id: calls.setdefault("discard", []).append(handoff_id),
-            successor_argv=lambda handoff_id: ("python", "headless_windows_main.py", f"--dashboard-handoff={handoff_id}"),
+            successor_argv=lambda handoff_id: (
+                "python",
+                "-m",
+                "launcher.headless_windows_main",
+                f"--dashboard-handoff={handoff_id}",
+            ),
             release_instance_guard=lambda: calls.__setitem__("release", calls["release"] + 1),
             spawn_process=lambda argv: calls["spawn"].append(tuple(argv)),
         )

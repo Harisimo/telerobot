@@ -14,6 +14,8 @@ class LinuxSetupScriptTests(unittest.TestCase):
         self.assertIn('if [ "$#" -eq 0 ]', script)
         self.assertIn("set -- --install", script)
         self.assertIn('exec "$project_dir/install/setup_linux.sh" "$@"', script)
+        self.assertIn("WSL_INTEROP", script)
+        self.assertIn("cannot run inside WSL", script)
 
     def test_setup_generates_and_checks_a_lan_usable_certificate(self):
         script = (PROJECT_ROOT / "install" / "setup_linux.sh").read_text(
@@ -37,6 +39,8 @@ class LinuxSetupScriptTests(unittest.TestCase):
         self.assertIn('sudo usermod -aG "$group" "$current_user"', script)
         self.assertIn("--profile", script)
         self.assertIn("nvidia-smi", script)
+        self.assertIn("platform.txt", script)
+        self.assertIn("native_linux", script)
         self.assertIn('resolved_profile=nvidia', script)
         self.assertIn('resolved_profile=cpu', script)
 
@@ -52,6 +56,8 @@ class LinuxSetupScriptTests(unittest.TestCase):
         self.assertIn("apt_packages_owned.txt", script)
         self.assertIn("groups_owned.txt", script)
         self.assertIn("refusing unexpected removal path", script)
+        self.assertIn("belongs to another platform", script)
+        self.assertIn("WSL_INTEROP", script)
         self.assertNotIn('rm -rf -- "$project_dir"', script)
 
 

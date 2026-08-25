@@ -58,6 +58,8 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             encoding="utf-8-sig"
         )
         self.assertIn("install_state.json", setup)
+        self.assertIn('platform = "windows_wsl"', setup)
+        self.assertIn('state.platform -ne "windows_wsl"', uninstall)
         self.assertIn("windows-venv", setup)
         for field in (
             "windows_python_installed",
@@ -100,6 +102,17 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         )
         self.assertIn("The source code is always preserved", uninstall)
         self.assertIn("the source code was preserved", uninstall)
+
+    def test_platform_entrypoints_preserve_failures_and_name_their_scope(self):
+        setup_wrapper = (ROOT / "Setup_TeLeRobot.bat").read_text(encoding="utf-8")
+        uninstall_wrapper = (ROOT / "Uninstall_TeLeRobot.bat").read_text(encoding="utf-8")
+
+        self.assertIn('not "%OS%"=="Windows_NT"', setup_wrapper)
+        self.assertIn("Windows + WSL edition only", setup_wrapper)
+        self.assertIn("exit /b %SETUP_EXIT%", setup_wrapper)
+        self.assertIn('not "%OS%"=="Windows_NT"', uninstall_wrapper)
+        self.assertIn("Windows + WSL edition only", uninstall_wrapper)
+        self.assertIn("exit /b %UNINSTALL_EXIT%", uninstall_wrapper)
 
 
 if __name__ == "__main__":

@@ -86,6 +86,19 @@ firewall rules.
 
 ## Updated Launcher Workflow
 
+### Choosing an edition
+
+The top-level entry point is the platform choice. Windows users run the `.bat`
+files; native Linux users run the `_Linux.sh` files. Each setup and uninstaller
+is deliberately limited to its own edition, and each uninstaller reverses only
+resources recorded as created by that edition. The native Linux installer
+refuses WSL because Windows camera and USB integration require the Windows +
+WSL edition.
+
+If only one edition is wanted, its unused top-level setup, run, and uninstall
+entry points may be moved or deleted without affecting the other edition. Keep
+the internal `install/` directory because the visible entry points call it.
+
 For the current Windows + WSL setup, first run the one-time installer:
 
 ```text

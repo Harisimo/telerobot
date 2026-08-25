@@ -14,9 +14,17 @@ New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
 
 if (Test-Path -LiteralPath $InstallStatePath) {
     $script:InstallState = Get-Content -LiteralPath $InstallStatePath -Raw | ConvertFrom-Json
+    if ($script:InstallState.PSObject.Properties.Name -contains "platform") {
+        if ($script:InstallState.platform -ne "windows_wsl") {
+            throw "The existing installation receipt belongs to another platform."
+        }
+    } else {
+        $script:InstallState | Add-Member -NotePropertyName platform -NotePropertyValue "windows_wsl"
+    }
 } else {
     $script:InstallState = [pscustomobject][ordered]@{
         schema_version = 1
+        platform = "windows_wsl"
         windows_python_installed = $false
         usbipd_installed = $false
         ubuntu_installed = $false

@@ -125,8 +125,11 @@ $state = $null
 if (Test-Path -LiteralPath $InstallStatePath) {
     try {
         $state = Get-Content -LiteralPath $InstallStatePath -Raw | ConvertFrom-Json
+        if (($state.PSObject.Properties.Name -contains "platform") -and $state.platform -ne "windows_wsl") {
+            throw "The installation receipt belongs to another platform."
+        }
     } catch {
-        throw "The TeLeRobot install-state file is unreadable. Rerun setup to repair it before uninstalling."
+        throw "The TeLeRobot install-state file is unreadable or belongs to another platform. Rerun the matching setup to repair it before uninstalling."
     }
 } else {
     Write-Warn "No ownership manifest was found. Only project-local state will be removed; shared system components will be preserved."

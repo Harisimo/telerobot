@@ -7,7 +7,21 @@ runtime_dir="$project_dir/.runtime"
 state_dir="$runtime_dir/linux/install"
 owned_packages_file="$state_dir/apt_packages_owned.txt"
 owned_groups_file="$state_dir/groups_owned.txt"
+platform_receipt="$state_dir/platform.txt"
 calibration_dir="$HOME/.cache/huggingface/lerobot/calibration/robots/so_follower"
+
+[ "$(uname -s)" = Linux ] || {
+    printf '%s\n' 'ERROR: native Linux uninstall requires Linux.' >&2
+    exit 1
+}
+if [ -n "${WSL_INTEROP:-}" ] || grep -Eqi '(microsoft|wsl)' /proc/sys/kernel/osrelease 2>/dev/null; then
+    printf '%s\n' 'ERROR: this removes only the native Linux edition; use Uninstall_TeLeRobot.bat on Windows.' >&2
+    exit 1
+fi
+if [ -f "$platform_receipt" ] && [ "$(sed -n '1p' "$platform_receipt")" != native_linux ]; then
+    printf '%s\n' 'ERROR: the installation receipt belongs to another platform.' >&2
+    exit 1
+fi
 
 ask_yes_no() {
     printf '%s [y/N] ' "$1"

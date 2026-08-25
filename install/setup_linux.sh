@@ -13,6 +13,7 @@ cpu_index=https://download.pytorch.org/whl/cpu
 state_dir="$project_dir/.runtime/linux/install"
 owned_packages_file="$state_dir/apt_packages_owned.txt"
 owned_groups_file="$state_dir/groups_owned.txt"
+platform_receipt="$state_dir/platform.txt"
 apt_packages='python3.12 python3.12-venv python3-pip v4l-utils openssl ffmpeg libgl1 libglib2.0-0'
 
 record_owned_item() {
@@ -108,6 +109,10 @@ is_wsl_mount() {
     esac
 }
 
+is_wsl_host() {
+    [ -n "${WSL_INTEROP:-}" ] || grep -Eqi '(microsoft|wsl)' /proc/sys/kernel/osrelease 2>/dev/null
+}
+
 print_plan() {
     printf '%s\n' \
         'TeLeRobot native Linux setup plan (no changes made):' \
@@ -174,6 +179,7 @@ fi
 
 [ "$mode" = install ] || fail "unsupported mode: $mode"
 is_ubuntu_2404 || fail 'the initial native release supports Ubuntu 24.04 only'
+is_wsl_host && fail 'native Linux setup cannot run inside WSL; use Setup_TeLeRobot.bat on Windows'
 is_wsl_mount && fail 'copy or clone TeLeRobot onto the native Linux filesystem before installing'
 command -v sudo >/dev/null 2>&1 || fail 'sudo is required to install Ubuntu packages'
 command -v "$python_bin" >/dev/null 2>&1 || fail "$python_bin is required"
@@ -223,6 +229,7 @@ else
 fi
 mkdir -p "$state_dir"
 printf '%s\n' "$resolved_profile" > "$state_dir/profile.txt"
+printf '%s\n' 'native_linux' > "$platform_receipt"
 
 lan_ip=$("$python_bin" -c 'import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

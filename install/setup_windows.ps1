@@ -3,7 +3,51 @@
 #   powershell -ExecutionPolicy Bypass -File install\setup_windows.ps1
 
 $ErrorActionPreference = "Stop"
-$script:SetupErrorLog = Join-Path (Join-Path $PSScriptRoot "..\_runtime") "setup_last_error.log"
+$ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$ProjectRootWin = $ProjectRoot.Path
+$ProjectRootWsl = $null
+$RuntimeDir = Join-Path $ProjectRootWin "_runtime"
+$InstallStatePath = Join-Path $RuntimeDir "install_state.json"
+$script:SetupErrorLog = Join-Path $RuntimeDir "setup_last_error.log"
+
+New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+
+if (Test-Path -LiteralPath $InstallStatePath) {
+    $script:InstallState = Get-Content -LiteralPath $InstallStatePath -Raw | ConvertFrom-Json
+} else {
+    $script:InstallState = [pscustomobject][ordered]@{
+        schema_version = 1
+        windows_python_installed = $false
+        usbipd_installed = $false
+        ubuntu_installed = $false
+        selected_wsl_distro = $null
+        previous_default_wsl_distro = $null
+        default_wsl_changed = $false
+        wslconfig_captured = $false
+        wslconfig_existed = $false
+        wslconfig_content_base64 = ""
+        wslconfig_changed = $false
+        firewall_rules_created = @()
+        wsl_packages_installed = @()
+    }
+}
+
+function Save-InstallState {
+    $temporary = "$InstallStatePath.new"
+    $script:InstallState | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath $temporary -Encoding UTF8
+    Move-Item -LiteralPath $temporary -Destination $InstallStatePath -Force
+}
+
+function Add-OwnedListItem([string]$Property, [string]$Value) {
+    $items = @($script:InstallState.$Property)
+    if ($Value -notin $items) {
+        $script:InstallState.$Property = @($items + $Value)
+        Save-InstallState
+    }
+}
+
+Save-InstallState
 
 trap {
     $errorDir = Split-Path -Parent $script:SetupErrorLog
@@ -58,6 +102,23 @@ function Refresh-Path {
     $env:Path = "$machinePath;$userPath"
 }
 
+function Get-DefaultWslDistro {
+    $lxss = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss"
+    try {
+        $defaultId = (Get-ItemProperty -LiteralPath $lxss -ErrorAction Stop).DefaultDistribution
+        if (-not $defaultId) { return $null }
+        return (Get-ItemProperty -LiteralPath (Join-Path $lxss $defaultId) -ErrorAction Stop).DistributionName
+    } catch {
+        return $null
+    }
+}
+
+function Test-WingetPackageInstalled([string]$Id) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $false }
+    $output = winget list --id $Id --exact --accept-source-agreements 2>$null | Out-String
+    return $LASTEXITCODE -eq 0 -and $output -match [regex]::Escape($Id)
+}
+
 
 function Ensure-WslCommandAvailable {
     Write-Step "Checking WSL availability"
@@ -86,7 +147,7 @@ function Test-PythonCommand {
         $result = cmd /c "$Command --version" 2>&1
         $text = ($result | Out-String)
 
-        if ($LASTEXITCODE -eq 0 -and $text -match "Python\s+3\.") {
+        if ($LASTEXITCODE -eq 0 -and $text -match "Python\s+3\.12(?:\.|\s|$)") {
             return $true
         }
 
@@ -98,8 +159,8 @@ function Test-PythonCommand {
 
 function Get-WorkingWindowsPythonCommand {
     if (Get-Command py -ErrorAction SilentlyContinue) {
-        if (Test-PythonCommand "py -3") {
-            return "py -3"
+        if (Test-PythonCommand "py -3.12") {
+            return "py -3.12"
         }
     }
 
@@ -132,10 +193,16 @@ function Ensure-WindowsPython {
         throw "Windows Python missing and winget unavailable."
     }
 
+    $pythonAlreadyInstalled = Test-WingetPackageInstalled "Python.Python.3.12"
     winget install -e --id Python.Python.3.12
 
     if ($LASTEXITCODE -ne 0) {
         throw "Python 3.12 installation failed. Install Python manually and rerun setup."
+    }
+
+    if (-not $pythonAlreadyInstalled) {
+        $script:InstallState.windows_python_installed = $true
+        Save-InstallState
     }
 
     Write-Host "Refreshing PowerShell PATH..." -ForegroundColor Cyan
@@ -214,10 +281,16 @@ function Install-UbuntuIfMissing {
     Write-Warn "When you reach the Ubuntu prompt, type: exit"
     Write-Host ""
 
+    $ubuntuWasRegistered = "Ubuntu-24.04" -in (Get-WslDistros)
     wsl --install -d Ubuntu-24.04 | Out-Host
 
     if ($LASTEXITCODE -ne 0) {
         throw "Ubuntu 24.04 installation failed. Install manually with: wsl --install -d Ubuntu-24.04"
+    }
+
+    if (-not $ubuntuWasRegistered) {
+        $script:InstallState.ubuntu_installed = $true
+        Save-InstallState
     }
 
     Start-Sleep -Seconds 2
@@ -245,6 +318,16 @@ function Ensure-WslMirroredNetworking {
     $wslConfig = Join-Path $env:USERPROFILE ".wslconfig"
     $needsWrite = $true
 
+    if (-not $script:InstallState.wslconfig_captured) {
+        $script:InstallState.wslconfig_existed = Test-Path -LiteralPath $wslConfig
+        if ($script:InstallState.wslconfig_existed) {
+            $bytes = [System.IO.File]::ReadAllBytes($wslConfig)
+            $script:InstallState.wslconfig_content_base64 = [Convert]::ToBase64String($bytes)
+        }
+        $script:InstallState.wslconfig_captured = $true
+        Save-InstallState
+    }
+
     if (Test-Path $wslConfig) {
         $existing = Get-Content $wslConfig -Raw -ErrorAction SilentlyContinue
         if ($existing -match "networkingMode\s*=\s*mirrored") {
@@ -267,13 +350,21 @@ function Ensure-WslMirroredNetworking {
             }
             Set-Content -Path $wslConfig -Value $existing -Encoding ASCII
         } else {
-@"
+            $wsl2Block = @"
 [wsl2]
 networkingMode=mirrored
-"@ | Set-Content -Path $wslConfig -Encoding ASCII
+"@
+            $updated = if ([string]::IsNullOrWhiteSpace($existing)) {
+                $wsl2Block
+            } else {
+                $existing.TrimEnd() + "`r`n`r`n" + $wsl2Block
+            }
+            Set-Content -Path $wslConfig -Value $updated -Encoding ASCII
         }
 
         Write-Ok "Enabled WSL mirrored networking in $wslConfig"
+        $script:InstallState.wslconfig_changed = $true
+        Save-InstallState
         Write-Warn "Restarting WSL to apply mirrored networking..."
         wsl --shutdown
     }
@@ -296,6 +387,7 @@ function Ensure-FirewallPort {
 
     try {
         New-NetFirewallRule -DisplayName $RuleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
+        Add-OwnedListItem "firewall_rules_created" $RuleName
         Write-Ok "Firewall rule added: $RuleName"
     } catch {
         Write-Warn "Could not add firewall rule without elevation. Requesting administrator permission..."
@@ -305,6 +397,7 @@ function Ensure-FirewallPort {
 
         $rule = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
         if ($rule) {
+            Add-OwnedListItem "firewall_rules_created" $RuleName
             Write-Ok "Firewall rule added after elevation: $RuleName"
         } else {
             throw "Failed to create firewall rule for port $Port. Add it manually or run setup as Administrator."
@@ -342,8 +435,15 @@ function Invoke-WslScript($ScriptText) {
     }
 }
 
-$ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$ProjectRootWin = $ProjectRoot.Path
+function Record-MissingWslPackages([string[]]$Packages) {
+    foreach ($package in $Packages) {
+        wsl -d $script:WslDistro -- dpkg-query -W '-f=${Status}' $package 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Add-OwnedListItem "wsl_packages_installed" $package
+        }
+    }
+}
+
 $ProjectRootWsl = Convert-ToWslPath $ProjectRootWin
 
 Write-Host "TeLeRobot Windows + WSL setup" -ForegroundColor Cyan
@@ -362,10 +462,16 @@ if (-not (Get-Command usbipd -ErrorAction SilentlyContinue)) {
         Write-Host "Attempting to install usbipd-win using winget..." -ForegroundColor Cyan
         Write-Host "A Windows installer window or UAC prompt may appear." -ForegroundColor Yellow
 
+        $usbipdAlreadyInstalled = Test-WingetPackageInstalled "dorssel.usbipd-win"
         winget install --interactive --exact dorssel.usbipd-win
 
         if ($LASTEXITCODE -ne 0) {
             throw "usbipd-win installation failed. Install it manually from https://github.com/dorssel/usbipd-win/releases and rerun setup."
+        }
+
+        if (-not $usbipdAlreadyInstalled) {
+            $script:InstallState.usbipd_installed = $true
+            Save-InstallState
         }
 
         Write-Host ""
@@ -388,9 +494,19 @@ Ensure-WindowsPython
 Write-Step "Checking/registering Ubuntu WSL distro"
 
 $script:WslDistro = Install-UbuntuIfMissing
+$script:InstallState.selected_wsl_distro = $script:WslDistro
 Write-Ok "Using WSL distro: $script:WslDistro"
 
 Write-Host "Setting Ubuntu as default WSL distro for launcher compatibility..." -ForegroundColor Cyan
+$previousDefault = Get-DefaultWslDistro
+if (-not $script:InstallState.previous_default_wsl_distro) {
+    $script:InstallState.previous_default_wsl_distro = $previousDefault
+}
+
+if ($previousDefault -and $previousDefault -ne $script:WslDistro) {
+    $script:InstallState.default_wsl_changed = $true
+}
+Save-InstallState
 wsl --set-default $script:WslDistro
 
 if ($LASTEXITCODE -ne 0) {
@@ -404,17 +520,29 @@ Ensure-FirewallPort -Port 8765 -RuleName "TeLeRobot 8765"
 Ensure-FirewallPort -Port 8080 -RuleName "TeLeRobot 8080"
 Ensure-FirewallPort -Port 8770 -RuleName "TeLeRobot Dashboard 8770"
 
-Write-Step "Installing Windows launcher Python packages"
+Write-Step "Creating the dedicated Windows launcher environment"
 
 $PythonCmd = $script:PythonCmd
 $WinReq = Join-Path $ProjectRootWin "install\requirements-windows.txt"
+$WinVenv = Join-Path $RuntimeDir "windows-venv"
+$WinPython = Join-Path $WinVenv "Scripts\python.exe"
 
-cmd /c "$PythonCmd -m pip install --upgrade pip"
+if (-not (Test-Path -LiteralPath $WinPython)) {
+    cmd /c "$PythonCmd -m venv `"$WinVenv`""
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not create the dedicated Windows launcher environment."
+    }
+}
+
+& $WinPython -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not prepare pip in the dedicated Windows launcher environment."
+}
 
 if (Test-Path $WinReq) {
-    cmd /c "$PythonCmd -m pip install -r `"$WinReq`""
+    & $WinPython -m pip install -r $WinReq
 } else {
-    cmd /c "$PythonCmd -m pip install pyyaml"
+    & $WinPython -m pip install pyyaml
 }
 
 if ($LASTEXITCODE -ne 0) {
@@ -423,13 +551,13 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Step "Checking Windows Camera Bridge dependency"
 
-cmd /c "$PythonCmd -c `"import cv2`""
+& $WinPython -c "import cv2"
 
 if ($LASTEXITCODE -eq 0) {
     Write-Ok "opencv-python is available for Windows Camera Bridge"
 } else {
     Write-Warn "opencv-python is missing. Installing Windows Camera Bridge dependency..."
-    cmd /c "$PythonCmd -m pip install opencv-python"
+    & $WinPython -m pip install opencv-python
 
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to install opencv-python. Windows Camera Bridge will not work without it."
@@ -441,6 +569,10 @@ if ($LASTEXITCODE -eq 0) {
 Write-Step "Preparing Ubuntu WSL system packages"
 
 Write-Host "You may be asked for your Ubuntu sudo password."
+Record-MissingWslPackages @(
+    "python3", "python3-venv", "python3-pip", "v4l-utils",
+    "openssl", "ffmpeg", "libgl1", "libglib2.0-0"
+)
 Invoke-WslScript @'
 set -e
 sudo apt-get update

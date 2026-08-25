@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 import time
@@ -5,6 +6,24 @@ import time
 
 USBIPD_COMMAND_TIMEOUT_SECONDS = 15
 USBIPD_ELEVATION_TIMEOUT_SECONDS = 120
+
+
+def _record_owned_usbipd_bus(app, bus):
+    """Remember only USB bindings TeLeRobot itself created."""
+    path = app.runtime_dir / "usbipd_owned_buses.json"
+    try:
+        buses = []
+        if path.exists():
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            buses = list(payload.get("buses", [])) if isinstance(payload, dict) else []
+        if bus not in buses:
+            buses.append(bus)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"buses": buses}, indent=2), encoding="utf-8")
+            temporary.replace(path)
+    except (OSError, ValueError, TypeError) as exc:
+        app.log_to_terminal(f"⚠️ Could not record USB sharing ownership: {exc}\n")
 
 
 def is_usbipd_busid(value):
@@ -39,6 +58,7 @@ def ensure_usbipd_buses_shared(app, buses, label):
         bind_lower = bind_text.lower()
 
         if bind_res.returncode == 0:
+            _record_owned_usbipd_bus(app, bus)
             app.log_to_terminal(f"✨ {label} BUSID {bus} shared with usbipd.\n")
             continue
 
@@ -150,6 +170,7 @@ def ensure_usbipd_buses_shared(app, buses, label):
             or "bound" in verify_lower
             or "attached" in verify_lower
         ):
+            _record_owned_usbipd_bus(app, bus)
             app.log_to_terminal(f"✨ {label} BUSID {bus} is now shared with usbipd.\n")
         else:
             app.log_to_terminal(f"⚠️ {label} BUSID {bus} still does not appear shared: {verify_text}\n")

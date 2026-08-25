@@ -8,7 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class WindowsLauncherBatchTests(unittest.TestCase):
     def test_launchers_verify_a_real_python_runtime(self):
         text = (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
-        self.assertIn('py -3 -c "import sys"', text)
+        self.assertIn('_runtime\\windows-venv\\Scripts\\python.exe', text)
+        self.assertIn('py -3.12 -c "import sys"', text)
         self.assertIn('python -c "import sys"', text)
         self.assertNotIn("where pyw", text)
         self.assertNotIn("where pythonw", text)
@@ -35,7 +36,7 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             template.read_text(encoding="utf-8"),
         )
         self.assertIn(
-            'py -3 -c "import sys"', template.read_text(encoding="utf-8")
+            'py -3.12 -c "import sys"', template.read_text(encoding="utf-8")
         )
         self.assertIn(
             "-m launcher.headless_windows_main",
@@ -49,18 +50,51 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertFalse((ROOT / "Run_Desktop_UI.bat").exists())
         self.assertFalse((ROOT / "Run_Headless_UI_Experimental.bat").exists())
 
-    def test_uninstaller_stops_this_runtime_and_preserves_shared_python_by_default(self):
+    def test_setup_and_uninstall_are_ownership_symmetric(self):
+        setup = (ROOT / "install" / "setup_windows.ps1").read_text(
+            encoding="utf-8-sig"
+        )
         uninstall = (ROOT / "install" / "uninstall_windows.ps1").read_text(
             encoding="utf-8-sig"
         )
-        self.assertIn("Stop-TeLeRobotWindowsSupervisor", uninstall)
+        self.assertIn("install_state.json", setup)
+        self.assertIn("windows-venv", setup)
+        for field in (
+            "windows_python_installed",
+            "usbipd_installed",
+            "ubuntu_installed",
+            "selected_wsl_distro",
+            "previous_default_wsl_distro",
+            "default_wsl_changed",
+            "wslconfig_content_base64",
+            "wslconfig_changed",
+            "firewall_rules_created",
+            "wsl_packages_installed",
+        ):
+            self.assertIn(field, setup)
+            self.assertIn(field, uninstall)
+        self.assertNotIn('$PythonCmd -m pip install', setup)
+
+        self.assertIn("Stop-TeLeRobotProcesses", uninstall)
         self.assertIn("launcher\\.headless_windows_main", uninstall)
         self.assertIn("pkill -f '[t]elerobot\\.cli'", uninstall)
-        self.assertIn("The safe default is to keep them", uninstall)
-        self.assertIn("pip uninstall -r", uninstall)
-        self.assertNotIn("pip uninstall customtkinter pyyaml -y", uninstall)
-        sharing_cleanup = uninstall.split("function Clean-ProjectFolderForSharing", 1)[1].split("function Remove-FileIfExists", 1)[0]
-        self.assertNotIn('"config.yaml"', sharing_cleanup)
+        self.assertIn('foreach ($name in @("config.yaml", "runtime_settings.yaml"))', uninstall)
+        self.assertIn("usbipd unbind --busid", uninstall)
+        self.assertIn("Restored the original .wslconfig exactly", uninstall)
+        self.assertIn("previous_default_wsl_distro", uninstall)
+        self.assertIn("firewall_rules_created", uninstall)
+        self.assertIn("wsl_packages_installed", uninstall)
+        self.assertNotIn("pip uninstall", uninstall)
+        self.assertNotIn('rm -rf -- "$HOME/telerobot_outputs"', uninstall)
+        self.assertNotIn('Remove-Item -LiteralPath (Join-Path $ProjectRootWin "datasets")', uninstall)
+        self.assertLess(
+            uninstall.index("winget uninstall -e --id Python.Python.3.12"),
+            uninstall.index("Remove-GeneratedProjectState", uninstall.index("Write-Host \"TeLeRobot uninstall\"")),
+        )
+        self.assertIn(
+            "The source code, datasets, training outputs, and robot calibration are preserved.",
+            uninstall,
+        )
 
 
 if __name__ == "__main__":

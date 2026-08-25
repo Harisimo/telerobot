@@ -1,4 +1,5 @@
 import sys
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,9 +33,14 @@ class USBTimeoutTests(unittest.TestCase):
             usb.ensure_usbipd_buses_shared(app, "2-4", "Arm")
             usb.attach_usbipd_device_to_wsl(app, "2-4", "Arm", attempts=1)
 
+            ownership = json.loads(
+                (Path(directory) / "usbipd_owned_buses.json").read_text(encoding="utf-8")
+            )
+
         self.assertEqual(run.call_args_list[0].kwargs["timeout"], 15)
         self.assertEqual(run.call_args_list[1].kwargs["timeout"], 15)
         self.assertEqual(run.call_args_list[2].kwargs["timeout"], 15)
+        self.assertEqual(ownership, {"buses": ["2-4"]})
 
     def test_serial_discovery_and_permission_change_are_bounded(self):
         results = [

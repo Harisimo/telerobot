@@ -1,42 +1,24 @@
-# TeLeRobot Windows + WSL uninstall / cleanup script
-# Run from the project root with:
-#   powershell -ExecutionPolicy Bypass -File install\uninstall_windows.ps1
-#
-# Important behavior:
-# - From the project/program folder, this script deletes ONLY:
-#     ssl_cert/server.key
-#     ssl_cert/server.crt
-# - It can remove generated runtime files such as _runtime and config.yaml.
-# - Ubuntu WSL deletion is optional and requires explicit user confirmation.
+# TeLeRobot Windows + WSL uninstall
+# Reverses setup-owned changes while preserving this source tree and user data.
 
 $ErrorActionPreference = "Stop"
+$ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$ProjectRootWin = $ProjectRoot.Path
+$RuntimeDir = Join-Path $ProjectRootWin "_runtime"
+$InstallStatePath = Join-Path $RuntimeDir "install_state.json"
 
 function Write-Step($Message) {
     Write-Host ""
     Write-Host "==> $Message" -ForegroundColor Cyan
 }
 
-function Write-Ok($Message) {
-    Write-Host "[OK] $Message" -ForegroundColor Green
-}
+function Write-Ok($Message) { Write-Host "[OK] $Message" -ForegroundColor Green }
+function Write-Skip($Message) { Write-Host "[SKIP] $Message" -ForegroundColor Yellow }
+function Write-Warn($Message) { Write-Host "[WARN] $Message" -ForegroundColor Yellow }
 
-function Write-Skip($Message) {
-    Write-Host "[SKIP] $Message" -ForegroundColor Yellow
-}
-
-function Write-Warn($Message) {
-    Write-Host "[WARN] $Message" -ForegroundColor Yellow
-}
-
-function Ask-YesNo($Message, $DefaultNo = $true) {
-    $suffix = if ($DefaultNo) { "[y/N]" } else { "[Y/n]" }
-    $answer = Read-Host "$Message $suffix"
-
-    if ([string]::IsNullOrWhiteSpace($answer)) {
-        return -not $DefaultNo
-    }
-
-    return $answer.Trim().ToLower().StartsWith("y")
+function Ask-YesNo($Message) {
+    $answer = Read-Host "$Message [y/N]"
+    return -not [string]::IsNullOrWhiteSpace($answer) -and $answer.Trim().ToLower().StartsWith("y")
 }
 
 function Convert-ToWslPath($WindowsPath) {
@@ -46,497 +28,212 @@ function Convert-ToWslPath($WindowsPath) {
     return "/mnt/$drive$rest"
 }
 
-function Get-TelerobotWslDistro {
-    if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) {
-        return $null
-    }
-
-    $distros = @(
+function Get-WslDistros {
+    if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { return @() }
+    return @(
         wsl --list --quiet 2>$null |
-        ForEach-Object {
-            ($_ -replace "`0", "").Trim()
-        } |
-        Where-Object {
-            $_
-        }
+            ForEach-Object { ($_ -replace "`0", "").Trim() } |
+            Where-Object { $_ }
     )
-
-    $ubuntu = $distros |
-        Where-Object {
-            $_ -match "^Ubuntu"
-        } |
-        Select-Object -First 1
-
-    return $ubuntu
 }
 
-function Invoke-WslScript($ScriptText) {
-    if (-not $script:WslDistro) {
-        throw "No WSL distro selected."
-    }
-
-    $tempFile = Join-Path $env:TEMP ("telerobot_uninstall_" + [System.Guid]::NewGuid().ToString() + ".sh")
-
+function Invoke-WslScript([string]$Distro, [string]$ScriptText) {
+    $tempFile = Join-Path $env:TEMP ("telerobot_uninstall_" + [guid]::NewGuid() + ".sh")
     try {
-        $cleanScript = $ScriptText -replace "`r`n", "`n"
-        $cleanScript = $cleanScript -replace "`r", "`n"
-
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($tempFile, $cleanScript, $utf8NoBom)
-
-        $tempFileWsl = Convert-ToWslPath $tempFile
-
-        wsl -d $script:WslDistro -- bash $tempFileWsl
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "WSL script failed."
-        }
-    }
-    finally {
-        if (Test-Path $tempFile) {
-            Remove-Item -Force $tempFile
-        }
+        $clean = ($ScriptText -replace "`r`n", "`n") -replace "`r", "`n"
+        [IO.File]::WriteAllText($tempFile, $clean, [Text.UTF8Encoding]::new($false))
+        wsl -d $Distro -- bash (Convert-ToWslPath $tempFile)
+        if ($LASTEXITCODE -ne 0) { throw "WSL cleanup script failed." }
+    } finally {
+        if (Test-Path -LiteralPath $tempFile) { Remove-Item -LiteralPath $tempFile -Force }
     }
 }
 
-function Clean-ProjectFolderForSharing {
-    Write-Step "Cleaning project folder for sharing"
-
-    $itemsToRemove = @(
-        "_arm_only_config.yaml",
-        "_check_runtime_imports.sh",
-        "_dev_backups",
-        "_runtime",
-        "telerobot_calibration_backup"
+function Stop-TeLeRobotProcesses {
+    Write-Step "Stopping TeLeRobot processes"
+    $projectPattern = [regex]::Escape($ProjectRootWin)
+    $processes = @(
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -and $_.CommandLine -match $projectPattern -and
+                $_.CommandLine -match "(?:launcher\.headless_windows_main|headless_windows_main\.py|camera_bridge_windows\.py)"
+            }
     )
+    foreach ($process in $processes) {
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Write-Ok "Stopped this folder's supervisor and camera processes"
+}
 
-    foreach ($item in $itemsToRemove) {
-        $path = Join-Path $ProjectRootWin $item
+function Remove-FirewallRule([string]$Name) {
+    if (-not (Get-NetFirewallRule -DisplayName $Name -ErrorAction SilentlyContinue)) {
+        Write-Skip "Firewall rule not found: $Name"
+        return
+    }
+    try {
+        Remove-NetFirewallRule -DisplayName $Name -ErrorAction Stop
+    } catch {
+        $command = "Remove-NetFirewallRule -DisplayName '$Name'"
+        Start-Process PowerShell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$command`""
+    }
+    if (Get-NetFirewallRule -DisplayName $Name -ErrorAction SilentlyContinue) {
+        throw "Could not remove setup-owned firewall rule: $Name"
+    } else {
+        Write-Ok "Removed firewall rule: $Name"
+    }
+}
 
+function Remove-GeneratedProjectState {
+    Write-Step "Removing generated application state"
+    foreach ($name in @("config.yaml", "runtime_settings.yaml")) {
+        $path = Join-Path $ProjectRootWin $name
         if (Test-Path -LiteralPath $path) {
-            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
-            Write-Ok "Removed $item"
+            Remove-Item -LiteralPath $path -Force
+            Write-Ok "Removed $name"
         }
     }
 
     $sslDir = Join-Path $ProjectRootWin "ssl_cert"
-
-    if (-not (Test-Path -LiteralPath $sslDir)) {
-        New-Item -ItemType Directory -Path $sslDir | Out-Null
-        Write-Ok "Created empty ssl_cert folder"
+    if (Test-Path -LiteralPath $sslDir) {
+        Remove-Item -LiteralPath $sslDir -Recurse -Force
+        Write-Ok "Removed generated HTTPS certificates"
     }
 
-    foreach ($certFile in @("server.key", "server.crt")) {
-        $certPath = Join-Path $sslDir $certFile
-
-        if (Test-Path -LiteralPath $certPath) {
-            Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
-            Write-Ok "Removed ssl_cert/$certFile"
-        } else {
-            Write-Skip "ssl_cert/$certFile not found"
-        }
+    $cacheDirs = @(
+        Get-ChildItem -LiteralPath $ProjectRootWin -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -in @("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache") }
+    )
+    foreach ($directory in $cacheDirs) {
+        Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    $cacheDirs = Get-ChildItem $ProjectRootWin -Recurse -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -eq "__pycache__" -or
-            $_.Name -eq ".pytest_cache" -or
-            $_.Name -eq ".mypy_cache" -or
-            $_.Name -eq ".ruff_cache"
-        }
-
-    foreach ($dir in $cacheDirs) {
-        Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    $junkFiles = Get-ChildItem $ProjectRootWin -Recurse -File -Force -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -match "\.pyc$|\.pyo$|\.bak($|-)|\.tmp$|\.temp$|\.old$|\.orig$|\.swp$|\.swo$|~$|desktop\.ini$|Thumbs\.db$"
-        }
-
-    foreach ($file in $junkFiles) {
-        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-    }
-
-    Write-Ok "Project folder sharing cleanup completed"
-}
-function Remove-FileIfExists($Path, $Description) {
-    if (Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Force
-        Write-Ok "Removed $Description"
-    } else {
-        Write-Skip "$Description not found"
+    if (Test-Path -LiteralPath $RuntimeDir) {
+        Remove-Item -LiteralPath $RuntimeDir -Recurse -Force
+        Write-Ok "Removed the dedicated Windows environment and runtime files"
     }
 }
 
-function Stop-TeLeRobotWindowsSupervisor {
-    Write-Step "Stopping the TeLeRobot Windows supervisor"
+Write-Host "TeLeRobot uninstall" -ForegroundColor Cyan
+Write-Host "This removes the installed environment and restores setup-owned system changes."
+Write-Host "The source code, datasets, training outputs, and robot calibration are preserved."
+if (-not (Ask-YesNo "Continue with TeLeRobot uninstall?")) {
+    Write-Skip "Uninstall cancelled"
+    exit 0
+}
+
+$state = $null
+if (Test-Path -LiteralPath $InstallStatePath) {
     try {
-        $projectPattern = [regex]::Escape($ProjectRootWin)
-        $processes = @(
-            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.CommandLine -and
-                $_.CommandLine -match "(?:launcher\.headless_windows_main|headless_windows_main\.py)" -and
-                $_.CommandLine -match $projectPattern
-            }
-        )
-        if ($processes.Count -eq 0) {
-            Write-Skip "No TeLeRobot supervisor process found for this folder"
-            return
-        }
-        foreach ($proc in $processes) {
-            Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop
-            Write-Ok "Stopped TeLeRobot supervisor PID $($proc.ProcessId)"
-        }
+        $state = Get-Content -LiteralPath $InstallStatePath -Raw | ConvertFrom-Json
     } catch {
-        Write-Warn "Could not stop the TeLeRobot supervisor automatically: $_"
+        throw "The TeLeRobot install-state file is unreadable. Rerun setup to repair it before uninstalling."
     }
-}
-
-function Stop-WindowsCameraBridge {
-    Write-Step "Stopping Windows Camera Bridge processes"
-
-    try {
-        $bridgeProcesses = @(
-            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.CommandLine -and
-                $_.CommandLine -match "camera_bridge_windows.py" -and
-                $_.CommandLine -match ([regex]::Escape($ProjectRootWin))
-            }
-        )
-
-        if ($bridgeProcesses.Count -eq 0) {
-            Write-Skip "No Windows Camera Bridge processes found"
-            return
-        }
-
-        foreach ($proc in $bridgeProcesses) {
-            try {
-                Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
-                Write-Ok "Stopped Windows Camera Bridge process PID $($proc.ProcessId)"
-            } catch {
-                Write-Warn "Could not stop Windows Camera Bridge process PID $($proc.ProcessId): $_"
-            }
-        }
-    } catch {
-        Write-Warn "Windows Camera Bridge cleanup failed: $_"
-    }
-}
-
-Write-Host "TeLeRobot Windows + WSL uninstall / cleanup" -ForegroundColor Cyan
-
-$ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$ProjectRootWin = $ProjectRoot.Path
-$ProjectRootWsl = Convert-ToWslPath $ProjectRootWin
-
-Write-Host "Project root: $ProjectRootWin"
-Write-Host "WSL path:     $ProjectRootWsl"
-
-Stop-TeLeRobotWindowsSupervisor
-Stop-WindowsCameraBridge
-
-Write-Step "Detecting Ubuntu WSL distro"
-
-$script:WslDistro = Get-TelerobotWslDistro
-
-if ($script:WslDistro) {
-    Write-Ok "Using WSL distro: $script:WslDistro"
-    Write-Step "Stopping TeLeRobot processes inside WSL"
-    wsl -d $script:WslDistro -- bash -lc "pkill -f '[t]elerobot\.cli' 2>/dev/null || true"
-    Write-Ok "Stopped remaining TeLeRobot backend processes"
 } else {
-    Write-Skip "No Ubuntu WSL distro found"
+    Write-Warn "No ownership manifest was found. Only project-local state will be removed; shared system components will be preserved."
 }
 
-Write-Step "Removing WSL TeLeRobot virtual environment"
+Stop-TeLeRobotProcesses
 
-if ($script:WslDistro) {
-    Invoke-WslScript @'
+$distros = Get-WslDistros
+$distro = if ($state) {
+    if ($state.selected_wsl_distro -in $distros) {
+        [string]$state.selected_wsl_distro
+    } else {
+        $null
+    }
+} else {
+    @($distros | Where-Object { $_ -match '^Ubuntu' } | Select-Object -First 1)[0]
+}
+
+if ($distro) {
+    wsl -d $distro -- bash -lc "pkill -f '[t]elerobot\.cli' 2>/dev/null || true"
+    Write-Ok "Stopped TeLeRobot processes in $distro"
+}
+
+Write-Step "Undoing TeLeRobot USB sharing"
+$usbOwnershipPath = Join-Path $RuntimeDir "usbipd_owned_buses.json"
+if ((Get-Command usbipd -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $usbOwnershipPath)) {
+    $ownedUsb = Get-Content -LiteralPath $usbOwnershipPath -Raw | ConvertFrom-Json
+    foreach ($bus in @($ownedUsb.buses)) {
+        if ($bus -match '^\d+-\d+$') {
+            usbipd detach --busid $bus 2>$null | Out-Null
+            usbipd unbind --busid $bus 2>$null | Out-Null
+            Write-Ok "Removed TeLeRobot USB sharing for BUSID $bus"
+        }
+    }
+} else {
+    Write-Skip "No TeLeRobot-owned USB bindings recorded"
+}
+
+if ($distro) {
+    Write-Step "Removing the TeLeRobot WSL environment"
+    Invoke-WslScript $distro @'
 set -e
-
-if [ -d "$HOME/telerobot-venv-0.6" ]; then
-    rm -rf "$HOME/telerobot-venv-0.6"
-    echo "Removed ~/telerobot-venv-0.6"
-else
-    echo "~/telerobot-venv-0.6 does not exist"
-fi
+rm -rf -- "$HOME/telerobot-venv-0.6"
+echo 'Removed the TeLeRobot WSL virtual environment.'
 '@
-} else {
-    Write-Skip "WSL venv cleanup skipped because no Ubuntu distro was found"
 }
 
-Write-Step "Removing certificate files only from project folder"
-
-$sslDir = Join-Path $ProjectRootWin "ssl_cert"
-$sslKey = Join-Path $sslDir "server.key"
-$sslCrt = Join-Path $sslDir "server.crt"
-
-Remove-FileIfExists -Path $sslKey -Description "ssl_cert/server.key"
-Remove-FileIfExists -Path $sslCrt -Description "ssl_cert/server.crt"
-
-Write-Step "Optional generated config cleanup"
-
-$configPath = Join-Path $ProjectRootWin "config.yaml"
-
-if (Test-Path -LiteralPath $configPath) {
-    if (Ask-YesNo "Remove generated config.yaml?") {
-        Remove-Item -LiteralPath $configPath -Force
-        Write-Ok "Removed config.yaml"
-    } else {
-        Write-Skip "Kept config.yaml"
+$ubuntuOwned = $state -and [bool]$state.ubuntu_installed
+$ownedWslPackages = if ($state) { @($state.wsl_packages_installed) } else { @() }
+if ($distro -and -not $ubuntuOwned -and $ownedWslPackages.Count -gt 0) {
+    $safePackages = @($ownedWslPackages | Where-Object { $_ -match '^[a-z0-9.+-]+$' })
+    if ($safePackages.Count -gt 0) {
+        Write-Step "Removing WSL packages installed specifically for TeLeRobot"
+        $packageText = $safePackages -join ' '
+        Invoke-WslScript $distro "set -e`nsudo apt-get remove --purge -y $packageText`nsudo apt-get autoremove --purge -y`n"
     }
-} else {
-    Write-Skip "config.yaml not found"
 }
 
-Write-Step "Removing generated runtime cleanup folder"
+Write-Step "Restoring Windows network configuration"
+$ownedFirewallRules = if ($state) { @($state.firewall_rules_created) } else { @() }
+foreach ($rule in $ownedFirewallRules) { Remove-FirewallRule ([string]$rule) }
 
-$runtimeDir = Join-Path $ProjectRootWin "_runtime"
-
-if (Test-Path -LiteralPath $runtimeDir) {
-    Remove-Item -LiteralPath $runtimeDir -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Ok "Removed _runtime folder"
-} else {
-    Write-Skip "_runtime folder not found"
-}
-
-
-
-
-
-Write-Step "Optional Windows Python package cleanup"
-
-$PythonCmd = $null
-
-if (Get-Command py -ErrorAction SilentlyContinue) {
-    $PythonCmd = "py -3"
-} elseif (Get-Command python -ErrorAction SilentlyContinue) {
-    $PythonCmd = "python"
-}
-
-if ($PythonCmd) {
-    Write-Warn "Windows Python packages are shared with other Python programs. The safe default is to keep them."
-    if (Ask-YesNo "Uninstall all packages listed in install\requirements-windows.txt? Only do this if this Python installation is dedicated to TeLeRobot.") {
-        $requirements = Join-Path $ProjectRootWin "install\requirements-windows.txt"
-        cmd /c "$PythonCmd -m pip uninstall -r `"$requirements`" customtkinter -y"
-
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "Windows Python package cleanup returned a non-zero exit code. Some packages may already be absent."
-        } else {
-            Write-Ok "Uninstalled the TeLeRobot Windows Python package set"
-        }
-    } else {
-        Write-Skip "Kept shared Windows Python packages"
-    }
-} else {
-    Write-Skip "Windows Python not found"
-}
-
-Write-Step "Removing Python cache files from project folder"
-
-$pycacheDirs = Get-ChildItem $ProjectRootWin -Recurse -Directory -Force -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -eq "__pycache__" }
-
-foreach ($dir in $pycacheDirs) {
-    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-$compiledPythonFiles = Get-ChildItem $ProjectRootWin -Recurse -File -Force -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match "\.pyc$|\.pyo$" }
-
-foreach ($file in $compiledPythonFiles) {
-    Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-}
-
-Write-Ok "Removed Python cache files if present"
-
-
-Write-Step "Optional Windows Python cleanup"
-
-if (Get-Command winget -ErrorAction SilentlyContinue) {
-    if (Ask-YesNo "Uninstall Windows Python 3.12? Only do this if you installed it only for TeLeRobot.") {
-        winget uninstall -e --id Python.Python.3.12
-
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "Python 3.12 uninstall may have failed or Python 3.12 was not found."
-        } else {
-            Write-Ok "Python 3.12 uninstall completed"
-        }
-    } else {
-        Write-Skip "Kept Windows Python 3.12"
-    }
-} else {
-    Write-Skip "winget not found, cannot uninstall Python automatically"
-}
-
-
-Clean-ProjectFolderForSharing
-
-Write-Step "Optional WSL apt package cleanup"
-
-if ($script:WslDistro) {
-    if (Ask-YesNo "Remove WSL apt packages installed by setup? This may affect other WSL projects.") {
-        Invoke-WslScript @'
-set -e
-
-CANDIDATES="
-v4l-utils
-ffmpeg
-libgl1
-libglib2.0-0
-libglib2.0-0t64
-"
-
-TO_REMOVE=""
-
-for pkg in $CANDIDATES; do
-    if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
-        TO_REMOVE="$TO_REMOVE $pkg"
-    else
-        echo "Package not installed or not known, skipping: $pkg"
-    fi
-done
-
-if [ -n "$TO_REMOVE" ]; then
-    echo "Removing installed apt packages:$TO_REMOVE"
-    sudo apt-get remove --purge -y $TO_REMOVE
-else
-    echo "No selected WSL apt packages were installed."
-fi
-
-sudo apt-get autoremove --purge -y
-sudo apt-get clean
-
-echo "WSL apt cleanup completed"
-'@
-
-        Write-Ok "WSL apt cleanup completed"
-    } else {
-        Write-Skip "Kept WSL apt packages"
-    }
-} else {
-    Write-Skip "WSL apt cleanup skipped"
-}
-
-Write-Step "Optional usbipd-win cleanup"
-
-if (Get-Command winget -ErrorAction SilentlyContinue) {
-    if (Ask-YesNo "Uninstall usbipd-win from Windows? Only do this if you installed it only for TeLeRobot.") {
-        winget uninstall --id dorssel.usbipd-win --exact
-
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warn "usbipd-win uninstall may have failed, may require admin rights, or package was not found."
-        } else {
-            Write-Ok "usbipd-win uninstall completed"
-        }
-    } else {
-        Write-Skip "Kept usbipd-win"
-    }
-} else {
-    Write-Skip "winget not found, cannot uninstall usbipd-win automatically"
-}
-
-
-
-Write-Step "Optional network cleanup"
-
-$firewallRules = @(
-    "TeLeRobot 8765",
-    "TeLeRobot 8080",
-    "TeLeRobot Dashboard 8770"
-)
-
-if (Ask-YesNo "Remove TeLeRobot Windows firewall rules for ports 8765, 8080, and 8770?") {
-    foreach ($ruleName in $firewallRules) {
-        if (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue) {
-            try {
-                Remove-NetFirewallRule -DisplayName $ruleName
-                Write-Ok "Removed firewall rule: $ruleName"
-            } catch {
-                Write-Warn "Could not remove firewall rule '$ruleName' without elevation. Requesting administrator permission..."
-
-                $cmd = "Remove-NetFirewallRule -DisplayName '$ruleName'"
-                Start-Process PowerShell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`""
-
-                if (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue) {
-                    Write-Warn "Firewall rule may still exist. Remove manually if needed: $ruleName"
-                } else {
-                    Write-Ok "Removed firewall rule after elevation: $ruleName"
-                }
-            }
-        } else {
-            Write-Skip "Firewall rule not found: $ruleName"
-        }
-    }
-} else {
-    Write-Skip "Kept TeLeRobot Windows firewall rules"
-}
-
-if (Ask-YesNo "Disable WSL mirrored networking in .wslconfig? This may affect other WSL projects.") {
+if ($state -and [bool]$state.wslconfig_changed) {
     $wslConfig = Join-Path $env:USERPROFILE ".wslconfig"
-
-    if (Test-Path $wslConfig) {
-        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $backup = Join-Path $env:USERPROFILE ".wslconfig.telerobot-backup-$stamp"
-        Copy-Item $wslConfig $backup -Force
-        Write-Ok "Backed up .wslconfig to: $backup"
-
-        $lines = Get-Content $wslConfig
-        $newLines = $lines | Where-Object {
-            $_ -notmatch "^\s*networkingMode\s*=\s*mirrored\s*$"
-        }
-
-        $newLines | Set-Content -Path $wslConfig -Encoding ASCII
-
-        Write-Ok "Removed networkingMode=mirrored from .wslconfig"
-        Write-Warn "Restarting WSL so networking changes take effect..."
-        wsl --shutdown
-        Write-Ok "WSL shutdown complete"
-    } else {
-        Write-Skip ".wslconfig not found"
+    if ([bool]$state.wslconfig_existed) {
+        $bytes = [Convert]::FromBase64String([string]$state.wslconfig_content_base64)
+        [IO.File]::WriteAllBytes($wslConfig, $bytes)
+        Write-Ok "Restored the original .wslconfig exactly"
+    } elseif (Test-Path -LiteralPath $wslConfig) {
+        Remove-Item -LiteralPath $wslConfig -Force
+        Write-Ok "Removed .wslconfig created by TeLeRobot setup"
     }
-} else {
-    Write-Skip "Kept WSL mirrored networking"
+    wsl --shutdown
 }
 
-
-Write-Step "Optional Ubuntu WSL distro deletion"
-
-if ($script:WslDistro) {
-    Write-Warn "Deleting Ubuntu WSL will permanently remove the entire Linux filesystem for distro: $script:WslDistro"
-    Write-Warn "This is not limited to TeLeRobot. It deletes everything inside that Ubuntu WSL distro."
-
-    if (Ask-YesNo "Delete/unregister Ubuntu WSL distro '$script:WslDistro'?") {
-        $confirmName = Read-Host "Type the distro name exactly to confirm deletion: $script:WslDistro"
-
-        if ($confirmName -eq $script:WslDistro) {
-            wsl --terminate $script:WslDistro 2>$null
-            wsl --unregister $script:WslDistro
-
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warn "Ubuntu WSL unregister may have failed."
-            } else {
-                Write-Ok "Deleted/unregistered Ubuntu WSL distro: $script:WslDistro"
-            }
-        } else {
-            Write-Skip "Confirmation did not match. Ubuntu WSL distro was not deleted."
-        }
-    } else {
-        Write-Skip "Ubuntu WSL distro was not deleted"
-    }
-} else {
-    Write-Skip "No Ubuntu WSL distro found to delete"
+if ($state -and [bool]$state.default_wsl_changed -and $state.previous_default_wsl_distro -in $distros) {
+    wsl --set-default ([string]$state.previous_default_wsl_distro)
+    if ($LASTEXITCODE -eq 0) { Write-Ok "Restored the previous default WSL distro" }
 }
 
-Write-Step "Cleanup complete"
+if ($ubuntuOwned -and $distro) {
+    Write-Step "Removing the Ubuntu distro installed by TeLeRobot setup"
+    wsl --terminate $distro 2>$null
+    wsl --unregister $distro
+    if ($LASTEXITCODE -ne 0) { throw "Could not remove setup-owned WSL distro: $distro" }
+    Write-Ok "Removed setup-owned WSL distro: $distro"
+}
 
-Write-Host ""
-Write-Host "Project folder cleanup performed:" -ForegroundColor Green
-Write-Host "  Removed generated/local files, cache files, certificates, and temporary test artifacts."
-Write-Host ""
-Write-Host "Project folder is now suitable for sharing after a final audit." -ForegroundColor Green
-Write-Host ""
+if ($state -and [bool]$state.usbipd_installed) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        throw "winget is required to remove setup-owned usbipd-win."
+    }
+    Write-Step "Removing usbipd-win installed by TeLeRobot setup"
+    winget uninstall --id dorssel.usbipd-win --exact
+    if ($LASTEXITCODE -ne 0) { throw "usbipd-win removal did not complete" }
+}
 
+if ($state -and [bool]$state.windows_python_installed) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        throw "winget is required to remove setup-owned Windows Python."
+    }
+    Write-Step "Removing Windows Python installed by TeLeRobot setup"
+    winget uninstall -e --id Python.Python.3.12
+    if ($LASTEXITCODE -ne 0) { throw "Windows Python removal did not complete" }
+}
 
+Remove-GeneratedProjectState
+
+Write-Step "Uninstall complete"
+Write-Ok "TeLeRobot is off; source code and user-created data were preserved."

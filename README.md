@@ -6,7 +6,7 @@ VR teleoperation for SO-ARM101 arms using a Meta Quest headset.
 
 - ### A Meta Quest headset 
 I only tested with Quest 3, but it should work with Quest 2 as well. If you have a different model and want to help support it, please open an issue or submit a PR!
-- ### Python 3.11+
+- ### Python 3.12
 - ### [Poetry](https://python-poetry.org/) for dependency management:
 ```bash
 curl -sSL https://install.python-poetry.org | python3 -
@@ -92,11 +92,13 @@ For the current Windows + WSL setup, first run the one-time installer:
 Setup_TeLeRobot.bat
 ```
 
-It installs the Windows launcher packages, selects a compatible Ubuntu WSL
-distribution, creates the locked LeRobot 0.6 environment under the current
-WSL user's home directory, installs TeLeRobot, configures the required firewall
-ports, and generates local HTTPS certificates. It is safe to rerun after moving
-the project folder to another Windows computer.
+It creates a dedicated Windows launcher environment under `_runtime`, selects a
+compatible Ubuntu WSL distribution, creates the locked LeRobot 0.6 environment
+under the current WSL user's home directory, installs TeLeRobot, configures the
+required firewall ports, and generates local HTTPS certificates. Setup records
+which system resources it created and the original Windows/WSL settings so the
+uninstaller can reverse them. It is safe to rerun after moving the project
+folder to another Windows computer.
 
 After setup, the recommended way to start TeLeRobot is:
 
@@ -287,8 +289,10 @@ same confirmed return-to-server-start-pose reset used by the robot backend.
 Robot-motion actions show an explicit workspace-clearance confirmation and
 then reuse the same supervisor-owned backend, interlocks, and stop paths.
 
-To remove the installed environment, run `Uninstall_TeLeRobot.bat`. Existing
-datasets and WSL training-output folders are not deleted by the uninstaller.
-It stops this folder's supervisor and camera services first. Shared Windows
-Python packages, firewall rules, Windows Python, usbipd, WSL packages, and the
-Ubuntu distribution are kept unless you explicitly confirm their removal.
+To turn the installed environment off, run `Uninstall_TeLeRobot.bat`. After one
+confirmation it stops this folder's processes, removes both dedicated virtual
+environments and generated project settings, and reverses only firewall, USB,
+Windows Python, usbipd, WSL package/distro, default-distro, and `.wslconfig`
+changes recorded as setup-owned. Pre-existing shared resources are untouched.
+The source tree, datasets, WSL training outputs, and robot calibration are
+preserved because they are user work rather than installation residue.

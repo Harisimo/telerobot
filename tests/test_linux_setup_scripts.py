@@ -26,6 +26,34 @@ class LinuxSetupScriptTests(unittest.TestCase):
         self.assertIn('chmod 600 "$certificate_dir/server.key"', script)
         self.assertIn("MISSING: valid local HTTPS certificate.", script)
 
+    def test_setup_tracks_only_packages_and_groups_it_adds(self):
+        script = (PROJECT_ROOT / "install" / "setup_linux.sh").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("apt_packages_owned.txt", script)
+        self.assertIn("groups_owned.txt", script)
+        self.assertIn("record_owned_item", script)
+        self.assertIn('sudo usermod -aG "$group" "$current_user"', script)
+        self.assertIn("--profile", script)
+        self.assertIn("nvidia-smi", script)
+        self.assertIn('resolved_profile=nvidia', script)
+        self.assertIn('resolved_profile=cpu', script)
+
+    def test_linux_uninstaller_preserves_source_and_has_separate_data_choices(self):
+        script = (PROJECT_ROOT / "install" / "uninstall_linux.sh").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("Program files were preserved", script)
+        self.assertIn("Permanently delete project datasets", script)
+        self.assertIn("Permanently delete training checkpoints", script)
+        self.assertIn("Permanently delete robot calibration", script)
+        self.assertIn("apt_packages_owned.txt", script)
+        self.assertIn("groups_owned.txt", script)
+        self.assertIn("refusing unexpected removal path", script)
+        self.assertNotIn('rm -rf -- "$project_dir"', script)
+
 
 if __name__ == "__main__":
     unittest.main()

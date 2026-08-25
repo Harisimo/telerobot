@@ -158,6 +158,34 @@ class PolicyPoseTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "authorization"):
             transport._require_authorization(stale)
 
+    def test_native_transport_uses_direct_python_and_injected_termination(self):
+        processes, terminated = [], []
+        report = {"passed": False, "error": "preview only"}
+        transport = PolicyPoseTransport(
+            project_root=PROJECT_ROOT,
+            wsl_venv_path="/opt/telerobot/.venv",
+            backend_process=_Backend(),
+            event_sink=lambda _event: None,
+            checkpoint_path=lambda: "/opt/checkpoint",
+            dataset_pose_target=lambda: TARGET,
+            policy_camera_map=lambda: {},
+            path_to_wsl=lambda path: path,
+            command_prefix=(),
+            process_factory=lambda argv, **_kwargs: processes.append(
+                (argv, _Process("__DATASET_POSE_JSON_START__" + json.dumps(report) + "__DATASET_POSE_JSON_END__"))
+            ) or processes[-1][1],
+            thread_factory=_InlineThread,
+            terminate_process=terminated.append,
+        )
+
+        transport.prepare_dataset_pose(readiness(), "manual")
+        self.assertEqual(processes[0][0][0], "/opt/telerobot/.venv/bin/python")
+        generation = transport._begin("policy", readiness())
+        process = _Process()
+        transport._attach(generation, "policy", process)
+        self.assertTrue(transport.stop_policy())
+        self.assertEqual(terminated, [process])
+
 
 if __name__ == "__main__":
     unittest.main()

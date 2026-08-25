@@ -92,6 +92,7 @@ function renderCameraRoles(assignment, serverStatus) {
   scan.disabled = !stopped || state.cameraRolesPending || scanning;
   scan.textContent = scanning ? "Capturing previews..." : "Scan Cameras";
   const candidates = assignment.candidates || [];
+  renderSerialSelection(assignment, stopped, scanning);
   const candidateKey = candidates.map((item) => item.key).join("\0");
   if (state.cameraRoleSelectionKey !== candidateKey) {
     state.cameraRoleSelectionKey = candidateKey;
@@ -105,16 +106,51 @@ function renderCameraRoles(assignment, serverStatus) {
   save.disabled = !stopped || !state.cameraRolesDirty || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning || !cameraRoleAssignmentsValid();
   if (!stopped) byId("camera-roles-status").textContent = "Stop the server before scanning or changing camera roles.";
   else if (assignment.scan_status === "required") byId("camera-roles-status").textContent = "Assign and save camera roles before launching the server. Scan Cameras to capture identification previews.";
-  else if (assignment.scan_status === "failed") byId("camera-roles-status").textContent = "No Windows cameras were found.";
+  else if (assignment.scan_status === "failed") byId("camera-roles-status").textContent = "No connected cameras were found.";
   else if (!state.cameraRolesDirty && !state.cameraRolesPending) byId("camera-roles-status").textContent = candidates.length ? "Camera roles are ready." : "Scan to identify connected cameras.";
   renderCameraAssignmentDialog(assignment, stopped, scanning);
+}
+function renderSerialSelection(assignment, stopped, scanning) {
+  const row = byId("robot-serial-row");
+  const select = byId("robot-serial-select");
+  const candidates = assignment.serial_candidates || [];
+  row.hidden = candidates.length === 0;
+  if (!candidates.length) {
+    state.serialKeySelection = "";
+    select.replaceChildren();
+    return;
+  }
+  const key = candidates.map((item) => `${item.key}\0${item.name}`).join("\1");
+  if (select.dataset.optionsKey !== key) {
+    select.replaceChildren();
+    if (candidates.length > 1) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Choose the robot arm port";
+      select.append(placeholder);
+    }
+    for (const candidate of candidates) {
+      const option = document.createElement("option");
+      option.value = candidate.key;
+      option.textContent = candidate.name || candidate.key;
+      select.append(option);
+    }
+    select.dataset.optionsKey = key;
+  }
+  if (!state.cameraRolesDirty && !state.cameraRolesPending) {
+    state.serialKeySelection = assignment.serial_key || (candidates.length === 1 ? candidates[0].key : "");
+  }
+  if (document.activeElement !== select) select.value = state.serialKeySelection;
+  select.disabled = !stopped || scanning || state.cameraRolesPending || state.cameraAssignmentSubmitting;
 }
 function cameraRoleAssignments() {
   return (state.cameraAssignment.candidates || []).map((camera) => ({ key: camera.key, role: state.cameraRoleSelections[camera.key] || "disabled" }));
 }
 function cameraRoleAssignmentsValid() {
   const enabled = cameraRoleAssignments().filter((item) => item.role !== "disabled");
-  return enabled.length > 0 && new Set(enabled.map((item) => item.role)).size === enabled.length;
+  const serialCandidates = state.cameraAssignment.serial_candidates || [];
+  const serialReady = serialCandidates.length <= 1 || Boolean(state.serialKeySelection);
+  return serialReady && enabled.length > 0 && new Set(enabled.map((item) => item.role)).size === enabled.length;
 }
 function createCameraRoleCard(camera) {
   const card = document.createElement("label");
@@ -137,7 +173,7 @@ function createCameraRoleCard(camera) {
 function updateCameraRoleCard(card, camera, roleOptions, stopped, scanning) {
   card.dataset.cameraKey = camera.key;
   card.querySelector(".camera-role-name").textContent = camera.name || camera.busid || "Camera";
-  card.querySelector(".camera-role-identity").textContent = camera.busid || "Windows camera";
+  card.querySelector(".camera-role-identity").textContent = camera.busid || "Camera device";
   let preview = card.querySelector("[data-camera-preview]");
   const previewIsImage = preview.tagName === "IMG";
   if (Boolean(camera.preview_url) !== previewIsImage) {
@@ -204,9 +240,9 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning) {
   const workflow = assignment.workflow_state || assignment.scan_status;
   const candidates = assignment.candidates || [];
   const message = byId("camera-assignment-message");
-  if (workflow === "scanning" || scanning) message.textContent = "Scanning Windows cameras and capturing identification previews…";
+  if (workflow === "scanning" || scanning) message.textContent = "Scanning connected cameras and device identities…";
   else if (workflow === "failed" || assignment.scan_status === "failed") message.textContent = "No camera preview was found. Check the camera connections, then scan again.";
-  else if (candidates.length) message.textContent = "Choose a role for each connected camera, then continue the server launch.";
+  else if (candidates.length) message.textContent = "Choose the robot port and a role for each connected camera, then continue.";
   else message.textContent = "Waiting for camera previews…";
   renderCameraRoleCards(byId("camera-assignment-role-list"), assignment, stopped, scanning);
   const canContinue = stopped && !scanning && !state.cameraRolesPending && !state.cameraAssignmentSubmitting && candidates.length > 0 && cameraRoleAssignmentsValid();

@@ -514,6 +514,11 @@ class SupervisorAPITests(unittest.TestCase):
                 "camera.roles",
             ),
             (
+                "/api/v1/cameras/roles",
+                {**role_payload, "serial_key": "linux-serial:/dev/ttyACM0"},
+                "camera.roles",
+            ),
+            (
                 "/api/v1/cameras/assignment/cancel",
                 {"launch_id": "a" * 32},
                 "camera.assignment.cancel",
@@ -542,6 +547,10 @@ class SupervisorAPITests(unittest.TestCase):
             (
                 "/api/v1/cameras/roles",
                 {"assignments": [{"key": "a", "role": "disabled"}]},
+            ),
+            (
+                "/api/v1/cameras/roles",
+                {**role_payload, "serial_key": ""},
             ),
             (
                 "/api/v1/cameras/assignment/cancel",

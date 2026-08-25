@@ -141,6 +141,8 @@ class PolicyPoseTransport:
         process_factory: Callable[..., Any] = subprocess.Popen,
         thread_factory: Callable[..., Any] = threading.Thread,
         command_runner: Callable[[list[str], float], Any] | None = None,
+        command_prefix: Sequence[str] = ("wsl.exe",),
+        terminate_process: Callable[[Any], None] | None = None,
         clock: Callable[[], float] = time.time,
         request_id_factory: Callable[[], str] = lambda: secrets.token_hex(16),
     ) -> None:
@@ -152,6 +154,12 @@ class PolicyPoseTransport:
             raise TypeError("policy transport dependencies must be callable")
         if not isinstance(wsl_venv_path, str) or not wsl_venv_path.strip():
             raise ValueError("wsl_venv_path must be non-empty")
+        if not isinstance(command_prefix, Sequence) or isinstance(
+            command_prefix, (str, bytes)
+        ) or not all(isinstance(item, str) and item for item in command_prefix):
+            raise ValueError("command_prefix must contain executable arguments")
+        if terminate_process is not None and not callable(terminate_process):
+            raise TypeError("terminate_process must be callable")
         self._project_root = Path(project_root).resolve()
         self._venv = wsl_venv_path.rstrip("/")
         self._backend_process = backend_process
@@ -164,6 +172,8 @@ class PolicyPoseTransport:
         self._process_factory = process_factory
         self._thread_factory = thread_factory
         self._command_runner = command_runner or self._run_command
+        self._command_prefix = tuple(command_prefix)
+        self._terminate_process = terminate_process
         self._clock = clock
         self._request_id_factory = request_id_factory
         self._lock = threading.RLock()
@@ -208,7 +218,7 @@ class PolicyPoseTransport:
         try:
             secret = self._require_authorization(readiness)
             argv = [
-                "wsl.exe", f"{self._venv}/bin/python", "-u",
+                *self._command_prefix, f"{self._venv}/bin/python", "-u",
                 self._path_to_wsl(str(self._project_root / "scripts" / "run_policy_rollout.py")),
                 self._path_to_wsl(checkpoint), "--cam-map",
                 json.dumps(dict(camera_map), allow_nan=False, separators=(",", ":")),
@@ -311,6 +321,7 @@ class PolicyPoseTransport:
         argv = build_dataset_pose_helper_argv(
             self._path_to_wsl(str(self._project_root / "scripts" / "_request_dataset_pose.py")),
             target, digest, preview=preview, venv_python=f"{self._venv}/bin/python",
+            command_prefix=self._command_prefix,
         )
         output = self._run_helper(generation, "dataset_pose", argv, request, 35)
         return parse_dataset_pose_output(output)
@@ -320,7 +331,7 @@ class PolicyPoseTransport:
         request: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         argv = [
-            "wsl.exe", f"{self._venv}/bin/python", "-u",
+            *self._command_prefix, f"{self._venv}/bin/python", "-u",
             self._path_to_wsl(str(self._project_root / "scripts" / "_request_server_reset.py")),
         ]
         if preview:
@@ -481,6 +492,9 @@ class PolicyPoseTransport:
             return generation == self._generation and operation == self._operation
 
     def _terminate(self, process: Any, label: str | None) -> None:
+        if self._terminate_process is not None:
+            self._terminate_process(process)
+            return
         try:
             if getattr(process, "poll", lambda: None)() is None:
                 process.terminate()

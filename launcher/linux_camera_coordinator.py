@@ -19,6 +19,8 @@ from .linux_host_probe import LinuxDeviceInventory
 @dataclass
 class LinuxCameraAssignmentState:
     candidates: list[dict] = field(default_factory=list)
+    serial_candidates: list[dict] = field(default_factory=list)
+    serial_key: str | None = None
     scan_status: str = "idle"
     pending_start: dict | None = None
     workflow: str = "idle"
@@ -89,11 +91,29 @@ class LinuxCameraCoordinator:
         except Exception:
             self.state.scan_status = "failed"
             self.state.candidates = []
+            self.state.serial_candidates = []
+            self.state.serial_key = None
             return False
         if not isinstance(inventory, LinuxDeviceInventory):
             raise TypeError("inventory_provider must return LinuxDeviceInventory")
         self._inventory = inventory
         saved = self.role_store.load()
+        saved_serial = saved.serial_key if saved is not None else None
+        serial_keys = {candidate.key for candidate in inventory.serial}
+        self.state.serial_key = (
+            saved_serial if saved_serial in serial_keys else None
+        )
+        if saved_serial is None and len(inventory.serial) == 1:
+            self.state.serial_key = inventory.serial[0].key
+        self.state.serial_candidates = [
+            {
+                "key": candidate.key,
+                "name": candidate.label,
+                "path": candidate.path,
+                "persistent": candidate.persistent,
+            }
+            for candidate in inventory.serial
+        ]
         saved_roles = (
             {key: role for role, key in saved.camera_roles}
             if saved is not None
@@ -133,7 +153,7 @@ class LinuxCameraCoordinator:
         ):
             return {"status": "rejected", "reason_code": "camera_scan_expired"}
         saved = self.role_store.load()
-        serial_key = saved.serial_key if saved is not None else None
+        serial_key = self.state.serial_key
         try:
             selection = build_linux_role_selection(
                 serial_key=serial_key,
@@ -162,6 +182,14 @@ class LinuxCameraCoordinator:
             else {"status": "failed", "reason_code": "camera_role_resume_failed"}
         )
 
+    def set_serial_key(self, serial_key: str) -> dict[str, str]:
+        if not isinstance(serial_key, str) or serial_key not in {
+            candidate.key for candidate in self._inventory.serial
+        }:
+            return {"status": "rejected", "reason_code": "invalid_serial_device"}
+        self.state.serial_key = serial_key
+        return {"status": "succeeded"}
+
     def cancel(self, launch_id: str | None = None, *, stop_scan: bool = False) -> bool:
         pending = self.state.pending_start
         if launch_id is not None and (
@@ -174,6 +202,8 @@ class LinuxCameraCoordinator:
         if stop_scan:
             self.state.scan_status = "idle"
             self.state.candidates = []
+            self.state.serial_candidates = []
+            self.state.serial_key = None
             self._scan_completed_at = None
         return True
 
@@ -203,7 +233,8 @@ class LinuxCameraCoordinator:
         enabled = [
             item for item in self.state.candidates if item.get("role") != "disabled"
         ]
-        return bool(enabled) and all(
+        serial_ready = len(self._inventory.serial) <= 1 or self.state.serial_key is not None
+        return serial_ready and bool(enabled) and all(
             item.get("recognized") and item.get("role") in self.role_presets
             for item in enabled
         ) and len({item["role"] for item in enabled}) == len(enabled)

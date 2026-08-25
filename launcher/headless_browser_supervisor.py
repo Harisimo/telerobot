@@ -188,6 +188,11 @@ class HeadlessBrowserSupervisor:
         return self._settings
 
     @property
+    def recording_active(self) -> bool:
+        """Report only an episode currently observed as recording."""
+        return self._runtime_telemetry.recording_status == "recording"
+
+    @property
     def supported_commands(self) -> frozenset[str]:
         """Expose the intentionally small command surface of this shell."""
         commands = HEADLESS_CORE_COMMANDS
@@ -385,6 +390,14 @@ class HeadlessBrowserSupervisor:
         payload = command.get("payload", {})
         assignments = payload.get("assignments", []) if isinstance(payload, Mapping) else []
         launch_id = payload.get("launch_id") if isinstance(payload, Mapping) else None
+        serial_key = payload.get("serial_key") if isinstance(payload, Mapping) else None
+        if serial_key is not None:
+            set_serial_key = getattr(self._camera, "set_serial_key", None)
+            if not callable(set_serial_key):
+                return {"status": "rejected", "reason_code": "serial_selection_unavailable"}
+            serial_result = set_serial_key(serial_key)
+            if serial_result.get("status") != "succeeded":
+                return serial_result
         return self._camera.apply_roles(launch_id, assignments)
 
     @staticmethod

@@ -211,7 +211,9 @@ async function saveCameraRoles({ fromDialog = false } = {}) {
   let accepted = false;
   try {
     const launchId = state.cameraAssignment.launch_id;
-    await postCommand("/api/v1/cameras/roles", launchId ? { assignments, launch_id: launchId } : { assignments }, (snapshot) => ["idle", "failed", "succeeded", "cancelled", "starting", "running"].includes(snapshot.server?.status));
+    const payload = launchId ? { assignments, launch_id: launchId } : { assignments };
+    if ((state.cameraAssignment.serial_candidates || []).length) payload.serial_key = state.serialKeySelection;
+    await postCommand("/api/v1/cameras/roles", payload, (snapshot) => ["idle", "failed", "succeeded", "cancelled", "starting", "running"].includes(snapshot.server?.status));
     accepted = true;
     if (fromDialog) {
       state.cameraAssignmentDialogActive = false;
@@ -650,6 +652,7 @@ byId("camera-scan").addEventListener("click", scanCameras);
 byId("camera-roles-apply").addEventListener("click", saveCameraRoles);
 byId("camera-assignment-rescan").addEventListener("click", () => scanCameras({ fromDialog: true }));
 byId("camera-assignment-continue").addEventListener("click", () => saveCameraRoles({ fromDialog: true }));
+byId("robot-serial-select").addEventListener("change", (event) => { state.serialKeySelection = event.target.value; state.cameraRolesDirty = true; renderCameraRoles(state.cameraAssignment, state.serverStatus); });
 byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
 byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
 for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);

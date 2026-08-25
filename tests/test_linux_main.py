@@ -70,7 +70,12 @@ class LinuxMainTests(unittest.TestCase):
                 self.assertIn("dataset.select", app.supervisor.supported_commands)
                 self.assertEqual(snapshot["training"]["status"], "idle")
                 self.assertIn("training.start", app.supervisor.supported_commands)
+                self.assertIn("policy.start", app.supervisor.supported_commands)
+                self.assertIn("server.reset_pose", app.supervisor.supported_commands)
                 self.assertIn("calibration.import", app.supervisor.supported_commands)
+                self.assertIn("health.refresh", app.supervisor.supported_commands)
+                self.assertIn("camera.profile.restart", app.supervisor.supported_commands)
+                self.assertIn("launcher.restart", app.supervisor.supported_commands)
                 self.assertIn("calibration-export", app.supervisor.supported_reads)
             finally:
                 app.stop()

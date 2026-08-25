@@ -1,6 +1,6 @@
 # Native Linux Portability Audit
 
-Status: native dashboard and dummy/no-camera lifecycle verified; hardware launch implemented and awaiting supervised validation
+Status: native Linux code-complete and no-hardware-verified; clean-host and hardware acceptance pending
 Baseline: `e36ef2f` (`checkpoint: lifecycle and camera fixes pending hardware test`)  
 Initial target: Ubuntu 24.04 LTS, x86-64, Python 3.12
 
@@ -17,7 +17,8 @@ Implementation progress:
   passed through WebXR readiness and graceful process-group shutdown.
 - Native robot and direct V4L2 camera launch: implemented with fail-closed
   identity resolution, but not yet hardware-validated or claimed. Recording
-  follows the shared backend path. Policy execution remains gated. Offline
+  follows the shared backend path. Native policy/reset transport is implemented
+  behind the shared authorization and interlock controller. Offline
   dataset selection/validation and training/checkpoint command ownership are
   enabled; an actual native training run is not yet claimed.
 - Stable Linux serial/camera role documents, exact inventory validation, and
@@ -27,8 +28,9 @@ Implementation progress:
   paused-start resumption. Assigned devices now feed the direct V4L2 backend;
   role-menu previews remain unavailable until hardware validation.
 - CPU-only dependency derivation and bounded Linux setup entrypoint: complete
-  and tested in check/dry-run mode. No installation was executed; clean Ubuntu
-  24.04 validation remains required.
+  and tested in check/dry-run mode. A reversible native uninstaller tracks only
+  setup-created apt packages and device-group memberships. No installation or
+  removal was executed; clean Ubuntu 24.04 validation remains required.
 - Native dataset library, import, quick motion audit, and deep validation
   command composition: complete and no-hardware tested through the Linux
   dashboard owner. The direct commands also passed a real read-only motion
@@ -372,7 +374,8 @@ performed with supervised hardware.
 ### Stage D — packaging and hardware matrix
 
 1. Create a CPU-safe Linux dependency profile and installer. **Complete;**
-   check/dry-run paths verified, installation deliberately not executed here.
+   check/dry-run paths verified, reversible ownership cleanup implemented,
+   installation deliberately not executed here.
 2. Validate Ubuntu 24.04 installation on a clean machine.
 3. Validate serial persistence and one camera, then two cameras.
 4. Validate 30 Hz teleoperation, distinct camera cadence, recording

@@ -57,6 +57,14 @@ def _camera_assignment(
         "workflow_state": getattr(assignment, "workflow", "idle"),
         "launch_id": getattr(assignment, "launch_id", None),
         "role_options": list(CAMERA_ROLE_PRESETS),
+        "serial_key": getattr(assignment, "serial_key", None),
+        "serial_candidates": [
+            {
+                "key": item.get("key"),
+                "name": item.get("name") or item.get("path") or "Serial device",
+            }
+            for item in getattr(assignment, "serial_candidates", [])
+        ],
         "candidates": candidates,
     }
 

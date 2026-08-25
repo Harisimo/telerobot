@@ -689,15 +689,28 @@ class SupervisorAPIServer:
         elif action == "camera.roles":
             assignments = payload.get("assignments") if isinstance(payload, dict) else None
             valid_roles = set(CAMERA_ROLE_PRESETS)
+            valid_fields = {
+                frozenset({"assignments"}),
+                frozenset({"assignments", "launch_id"}),
+                frozenset({"assignments", "serial_key"}),
+                frozenset({"assignments", "launch_id", "serial_key"}),
+            }
             if (
                 not isinstance(payload, dict)
-                or set(payload) not in ({"assignments"}, {"assignments", "launch_id"})
+                or frozenset(payload) not in valid_fields
                 or (
                     "launch_id" in payload
                     and (
                         not isinstance(payload["launch_id"], str)
                         or re.fullmatch(r"[0-9a-f]{32}", payload["launch_id"])
                         is None
+                    )
+                )
+                or (
+                    "serial_key" in payload
+                    and (
+                        not isinstance(payload["serial_key"], str)
+                        or not 1 <= len(payload["serial_key"]) <= 512
                     )
                 )
                 or not isinstance(assignments, list)

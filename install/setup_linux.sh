@@ -4,15 +4,29 @@ set -eu
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 mode=check
+profile=auto
 python_bin=python3.12
 venv_dir="$project_dir/.venv"
 source_lock="$script_dir/requirements-wsl-lock.txt"
 profile_builder="$script_dir/linux_cpu_profile.py"
 cpu_index=https://download.pytorch.org/whl/cpu
+state_dir="$project_dir/.runtime/linux/install"
+owned_packages_file="$state_dir/apt_packages_owned.txt"
+owned_groups_file="$state_dir/groups_owned.txt"
+apt_packages='python3.12 python3.12-venv python3-pip v4l-utils openssl ffmpeg libgl1 libglib2.0-0'
+
+record_owned_item() {
+    file=$1
+    item=$2
+    mkdir -p "$(dirname -- "$file")"
+    if [ ! -f "$file" ] || ! grep -Fxq -- "$item" "$file"; then
+        printf '%s\n' "$item" >> "$file"
+    fi
+}
 
 usage() {
     printf '%s\n' \
-        'Usage: setup_linux.sh [--check | --dry-run | --install] [--venv PATH] [--python COMMAND]' \
+        'Usage: setup_linux.sh [--check | --dry-run | --install] [--profile auto|cpu|nvidia] [--venv PATH] [--python COMMAND]' \
         '' \
         '  --check     Read-only environment verification (default).' \
         '  --dry-run   Print the bounded installation plan without changing anything.' \
@@ -39,6 +53,11 @@ while [ "$#" -gt 0 ]; do
             python_bin=$2
             shift
             ;;
+        --profile)
+            [ "$#" -ge 2 ] || fail '--profile requires auto, cpu, or nvidia'
+            profile=$2
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -50,6 +69,26 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+case "$profile" in
+    auto|cpu|nvidia) ;;
+    *) fail '--profile requires auto, cpu, or nvidia' ;;
+esac
+
+resolved_profile=$profile
+if [ "$resolved_profile" = auto ]; then
+    stored_profile=''
+    if [ -f "$state_dir/profile.txt" ]; then
+        stored_profile=$(sed -n '1p' "$state_dir/profile.txt" 2>/dev/null || true)
+    fi
+    if [ "$stored_profile" = cpu ] || [ "$stored_profile" = nvidia ]; then
+        resolved_profile=$stored_profile
+    elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+        resolved_profile=nvidia
+    else
+        resolved_profile=cpu
+    fi
+fi
 
 [ "$(uname -s)" = Linux ] || fail 'native setup requires Linux'
 [ -f "$source_lock" ] || fail "missing dependency lock: $source_lock"
@@ -76,17 +115,20 @@ print_plan() {
         '  2. Install: python3.12, python3.12-venv, python3-pip, v4l-utils,' \
         '     openssl, ffmpeg, libgl1, and libglib2.0-0.' \
         "  3. Create virtual environment: $venv_dir" \
-        '  4. Install pinned CPU-only torch 2.10.0 and torchvision 0.25.0.' \
+        "  4. Install the pinned $resolved_profile dependency profile." \
         '  5. Install the exact non-GPU application profile and TeLeRobot.' \
         '  6. Generate a local HTTPS certificate for localhost and the LAN IP.' \
-        '  7. Run pip dependency and runtime import checks.' \
+        '  7. Add the current user to dialout/video only when membership is missing.' \
+        '  8. Run pip dependency and runtime import checks.' \
         '' \
-        'No camera, serial device, robot, firewall, group, or udev setting is touched.'
+        'No camera, serial device, robot, firewall, or udev setting is touched.'
 }
 
 if [ "$mode" = dry-run ]; then
     command -v "$python_bin" >/dev/null 2>&1 || fail "$python_bin is required to validate the package profile"
-    "$python_bin" "$profile_builder" --source "$source_lock" --check
+    if [ "$resolved_profile" = cpu ]; then
+        "$python_bin" "$profile_builder" --source "$source_lock" --check
+    fi
     print_plan
     exit 0
 fi
@@ -108,7 +150,12 @@ if [ "$mode" = check ]; then
         printf 'MISSING: virtual environment %s\n' "$venv_dir"
         status=1
     else
-        "$venv_dir/bin/python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml; assert torch.version.cuda is None, "CUDA-enabled torch is not the CPU profile"' || status=1
+        "$venv_dir/bin/python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml' || status=1
+        if [ "$resolved_profile" = cpu ]; then
+            "$venv_dir/bin/python" -c 'import torch; assert torch.version.cuda is None, "CUDA-enabled torch is not the CPU profile"' || status=1
+        else
+            "$venv_dir/bin/python" -c 'import torch; assert torch.version.cuda is not None and torch.cuda.is_available(), "NVIDIA profile cannot access the GPU"' || status=1
+        fi
         "$venv_dir/bin/python" -m pip check || status=1
     fi
     if [ ! -f "$project_dir/ssl_cert/server.key" ] || \
@@ -132,20 +179,50 @@ command -v sudo >/dev/null 2>&1 || fail 'sudo is required to install Ubuntu pack
 command -v "$python_bin" >/dev/null 2>&1 || fail "$python_bin is required"
 
 printf '%s\n' 'Installing the bounded TeLeRobot native Linux environment...'
+missing_packages=''
+for package in $apt_packages; do
+    if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -Fq 'install ok installed'; then
+        missing_packages="$missing_packages $package"
+    fi
+done
 sudo apt-get update
-sudo apt-get install -y python3.12 python3.12-venv python3-pip v4l-utils openssl ffmpeg libgl1 libglib2.0-0
+# shellcheck disable=SC2086
+sudo apt-get install -y $apt_packages
+for package in $missing_packages; do
+    record_owned_item "$owned_packages_file" "$package"
+done
+
+current_user=$(id -un)
+for group in dialout video; do
+    if ! id -nG "$current_user" | tr ' ' '\n' | grep -Fxq -- "$group"; then
+        sudo usermod -aG "$group" "$current_user"
+        record_owned_item "$owned_groups_file" "$group"
+    fi
+done
 
 "$python_bin" -m venv "$venv_dir"
 venv_python="$venv_dir/bin/python"
 temporary_lock=$(mktemp)
 trap 'rm -f -- "$temporary_lock"' EXIT HUP INT TERM
-"$python_bin" "$profile_builder" --source "$source_lock" --output "$temporary_lock"
 "$venv_python" -m pip install --upgrade pip wheel 'setuptools>=71,<81'
-"$venv_python" -m pip install --index-url "$cpu_index" --no-deps torch==2.10.0 torchvision==0.25.0
-"$venv_python" -m pip install --no-deps -r "$temporary_lock"
+if [ "$resolved_profile" = cpu ]; then
+    "$python_bin" "$profile_builder" --source "$source_lock" --output "$temporary_lock"
+    "$venv_python" -m pip install --index-url "$cpu_index" --no-deps torch==2.10.0 torchvision==0.25.0
+    "$venv_python" -m pip install --no-deps -r "$temporary_lock"
+else
+    nvidia-smi >/dev/null 2>&1 || fail 'the NVIDIA profile requires a working NVIDIA driver and nvidia-smi'
+    "$venv_python" -m pip install --no-deps -r "$source_lock"
+fi
 "$venv_python" -m pip install --no-deps -e "$project_dir"
 "$venv_python" -m pip check
-"$venv_python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml; assert torch.version.cuda is None, "expected CPU-only torch"'
+"$venv_python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml'
+if [ "$resolved_profile" = cpu ]; then
+    "$venv_python" -c 'import torch; assert torch.version.cuda is None, "expected CPU-only torch"'
+else
+    "$venv_python" -c 'import torch; assert torch.version.cuda is not None and torch.cuda.is_available(), "NVIDIA profile cannot access the GPU"'
+fi
+mkdir -p "$state_dir"
+printf '%s\n' "$resolved_profile" > "$state_dir/profile.txt"
 
 lan_ip=$("$python_bin" -c 'import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -173,4 +250,7 @@ if [ ! -f "$certificate_dir/server.key" ] || \
     mv "$certificate_dir/server.crt.new" "$certificate_dir/server.crt"
 fi
 chmod 600 "$certificate_dir/server.key"
+if [ -s "$owned_groups_file" ]; then
+    printf '%s\n' 'Device group access was added. Log out and back in before hardware testing.'
+fi
 printf '%s\n' 'TeLeRobot native Linux environment installed. Run ./Run_UI_Linux.sh --preflight next.'

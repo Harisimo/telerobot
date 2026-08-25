@@ -150,6 +150,16 @@ Or start the Linux dashboard:
 ./Run_UI_Linux.sh
 ```
 
+To remove the native Linux installation while preserving the program files:
+
+```bash
+./Uninstall_TeLeRobot_Linux.sh
+```
+
+The uninstaller reverses only apt packages and `dialout`/`video` memberships
+recorded as setup-created. It separately asks whether to delete datasets,
+training checkpoints, and robot calibration; all data choices default to No.
+
 The Linux checkout must live on a native Linux filesystem and use Python 3.12.
 Inspect the bounded CPU-only setup without changing the machine:
 
@@ -159,8 +169,11 @@ Inspect the bounded CPU-only setup without changing the machine:
 
 The internal setup script defaults to a read-only `--check`; the friendly
 top-level setup launcher invokes its explicit `--install` mode. It installs a
-pinned CPU-only PyTorch profile, generates the local HTTPS certificate, and
-does not change camera, serial, robot, firewall, group, or udev settings. A
+pinned NVIDIA profile when a working NVIDIA driver is detected, otherwise the
+CPU-only profile. An explicit `--profile cpu` or `--profile nvidia` can override
+automatic selection. Setup generates the local HTTPS certificate and
+adds the current user to `dialout`/`video` only if needed. It does not change
+camera, serial, robot, firewall, or udev settings. A
 clean Ubuntu 24.04 installation test is still required before calling this a
 supported Linux release.
 Linux robot, camera, recording, and 30 Hz hardware operation remain unclaimed
@@ -172,12 +185,17 @@ camera roles backed by stable `/dev/v4l/by-id` or `/dev/v4l/by-path` links.
 At launch it re-resolves those identities and fails closed if a saved device is
 missing or the serial selection is ambiguous.
 
+Native policy rollout, dataset-derived pose movement, reset, health repair,
+camera-profile restart, and application restart are wired through the same
+dashboard safety contracts. Their no-hardware behavior is tested; robot motion
+and native training results remain pending physical acceptance.
+
 The shared dataset library is also enabled on Linux. Selecting or importing a
 local dataset runs the existing quick motion audit natively, and the deeper
 validation command no longer depends on `wsl.exe`. Offline training and
 checkpoint inspection now use direct native processes with bounded process-
 group shutdown. Their command/state paths are tested, but an actual clean-host
-training run is still required. Robot policy launch remains gated.
+training run and policy rollout are still required.
 
 Calibration JSON import, export, and deletion are available through the Linux
 dashboard and are confined to LeRobot's native SO-follower calibration folder.

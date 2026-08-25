@@ -265,6 +265,7 @@ class WebDashboardAssetTests(unittest.TestCase):
             "camera-assignment-continue",
             "camera-assignment-rescan",
             "camera-assignment-cancel",
+            "robot-serial-select",
         ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("cameraAssignmentWaiting", script)
@@ -272,6 +273,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("workflow_state", script)
         self.assertIn("launch_id", script)
         self.assertIn("/api/v1/cameras/assignment/cancel", script)
+        self.assertIn("serial_key", script)
 
     def test_camera_assignment_polling_preserves_active_role_controls(self):
         script = _dashboard_script()

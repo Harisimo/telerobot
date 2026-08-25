@@ -11,9 +11,10 @@ def build_dataset_pose_helper_argv(
     *,
     venv_python,
     preview=False,
+    command_prefix=("wsl.exe",),
 ):
     argv = [
-        "wsl.exe",
+        *command_prefix,
         venv_python,
         "-u",
         script,

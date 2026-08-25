@@ -12,18 +12,27 @@ from launcher.linux_device_roles import (  # noqa: E402
     LinuxDeviceRoleSelection,
     LinuxDeviceRoleStore,
 )
-from launcher.linux_devices import build_camera_candidates  # noqa: E402
+from launcher.linux_devices import (  # noqa: E402
+    build_camera_candidates,
+    build_serial_candidates,
+)
 from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
 
 
-def inventory(*, stable=True):
+def inventory(*, stable=True, serial_count=0):
     links = (
         {"/dev/v4l/by-id/usb-wrist-video-index0": "../../video2"}
         if stable
         else {}
     )
     return LinuxDeviceInventory(
-        serial=(),
+        serial=build_serial_candidates(
+            {
+                f"/dev/serial/by-id/usb-arm-{index}": f"../../ttyACM{index}"
+                for index in range(serial_count)
+            },
+            [f"/dev/ttyACM{index}" for index in range(serial_count)],
+        ),
         cameras=build_camera_candidates(links, {}, ["/dev/video2"]),
     )
 
@@ -136,6 +145,26 @@ class LinuxCameraCoordinatorTests(unittest.TestCase):
             self.assertFalse(coordinator.queue_start({}))
             self.assertEqual(coordinator.state.scan_status, "failed")
             self.assertEqual(starts, [])
+
+    def test_multiple_serial_devices_require_and_persist_an_explicit_choice(self):
+        current = inventory(serial_count=2)
+        with tempfile.TemporaryDirectory() as directory:
+            coordinator, starts, _logs = self._coordinator(directory, current)
+            coordinator.queue_start({})
+            self.assertEqual(coordinator.state.workflow, "awaiting_roles")
+            self.assertIsNone(coordinator.state.serial_key)
+            selected = current.serial[1].key
+            self.assertEqual(
+                coordinator.set_serial_key(selected), {"status": "succeeded"}
+            )
+            result = coordinator.apply_roles(
+                "launch-1",
+                [{"key": current.cameras[0].key, "role": "right_wrist"}],
+            )
+
+            self.assertEqual(result, {"status": "succeeded"})
+            self.assertEqual(coordinator.role_store.load().serial_key, selected)
+            self.assertEqual(len(starts), 1)
 
 
 if __name__ == "__main__":

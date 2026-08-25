@@ -93,12 +93,16 @@ Setup_TeLeRobot.bat
 ```
 
 It creates a dedicated Windows launcher environment under `_runtime`, selects a
-compatible Ubuntu WSL distribution, creates the locked LeRobot 0.6 environment
+compatible Ubuntu WSL distribution (installing Ubuntu 24.04 when needed),
+installs Python 3.12 and usbipd-win when absent, creates the locked LeRobot 0.6 environment
 under the current WSL user's home directory, installs TeLeRobot, configures the
 required firewall ports, and generates local HTTPS certificates. Setup records
 which system resources it created and the original Windows/WSL settings so the
 uninstaller can reverse them. It is safe to rerun after moving the project
-folder to another Windows computer.
+folder to another Windows computer. The Windows WSL platform itself is the one
+prerequisite setup does not enable automatically; if it is absent, setup gives
+the official `wsl --install` and restart instructions, then continues safely
+when rerun.
 
 After setup, the recommended way to start TeLeRobot is:
 
@@ -295,4 +299,8 @@ environments and generated project settings, and reverses only firewall, USB,
 Windows Python, usbipd, WSL package/distro, default-distro, and `.wslconfig`
 changes recorded as setup-owned. Pre-existing shared resources are untouched.
 The source tree, datasets, WSL training outputs, and robot calibration are
-preserved because they are user work rather than installation residue.
+preserved by default because they are user work rather than installation
+residue. The uninstaller asks separately whether to delete each data category.
+If setup created the Ubuntu distro, unregistering that distro requires a
+separate exact-name confirmation and is unavailable while either WSL data
+category is being preserved.

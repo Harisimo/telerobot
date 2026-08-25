@@ -115,7 +115,7 @@ function Remove-GeneratedProjectState {
 
 Write-Host "TeLeRobot uninstall" -ForegroundColor Cyan
 Write-Host "This removes the installed environment and restores setup-owned system changes."
-Write-Host "The source code, datasets, training outputs, and robot calibration are preserved."
+Write-Host "The source code is always preserved. You will choose separately whether user data is deleted."
 if (-not (Ask-YesNo "Continue with TeLeRobot uninstall?")) {
     Write-Skip "Uninstall cancelled"
     exit 0
@@ -143,6 +143,25 @@ $distro = if ($state) {
     }
 } else {
     @($distros | Where-Object { $_ -match '^Ubuntu' } | Select-Object -First 1)[0]
+}
+$ubuntuOwned = $state -and [bool]$state.ubuntu_installed
+
+Write-Step "Optional TeLeRobot user-data removal"
+$datasetsPath = Join-Path $ProjectRootWin "datasets"
+$removeDatasets = Ask-YesNo "Permanently delete all project datasets at '$datasetsPath'?"
+$removeTrainingOutputs = Ask-YesNo "Permanently delete WSL training outputs at '~/telerobot_outputs'?"
+$removeCalibration = Ask-YesNo "Permanently delete the saved SO-follower robot calibration?"
+
+$removeOwnedDistro = $false
+if ($ubuntuOwned -and $distro) {
+    Write-Warn "Setup installed WSL distro '$distro'. Unregistering it deletes its entire Linux filesystem, including any non-TeLeRobot files added later."
+    if ($removeTrainingOutputs -and $removeCalibration -and (Ask-YesNo "Also unregister setup-owned WSL distro '$distro' completely?")) {
+        $typedDistro = Read-Host "Type the distro name exactly to confirm: $distro"
+        $removeOwnedDistro = $typedDistro -eq $distro
+        if (-not $removeOwnedDistro) { Write-Skip "Distro name did not match; preserving $distro" }
+    } elseif (-not $removeTrainingOutputs -or -not $removeCalibration) {
+        Write-Skip "Preserving $distro because WSL training outputs or calibration were kept"
+    }
 }
 
 if ($distro) {
@@ -172,11 +191,26 @@ set -e
 rm -rf -- "$HOME/telerobot-venv-0.6"
 echo 'Removed the TeLeRobot WSL virtual environment.'
 '@
+
+    if ($removeTrainingOutputs) {
+        Invoke-WslScript $distro @'
+set -e
+rm -rf -- "$HOME/telerobot_outputs"
+echo 'Removed TeLeRobot WSL training outputs.'
+'@
+    }
+
+    if ($removeCalibration) {
+        Invoke-WslScript $distro @'
+set -e
+rm -rf -- "$HOME/.cache/huggingface/lerobot/calibration/robots/so_follower"
+echo 'Removed SO-follower robot calibration.'
+'@
+    }
 }
 
-$ubuntuOwned = $state -and [bool]$state.ubuntu_installed
 $ownedWslPackages = if ($state) { @($state.wsl_packages_installed) } else { @() }
-if ($distro -and -not $ubuntuOwned -and $ownedWslPackages.Count -gt 0) {
+if ($distro -and -not $removeOwnedDistro -and $ownedWslPackages.Count -gt 0) {
     $safePackages = @($ownedWslPackages | Where-Object { $_ -match '^[a-z0-9.+-]+$' })
     if ($safePackages.Count -gt 0) {
         Write-Step "Removing WSL packages installed specifically for TeLeRobot"
@@ -207,12 +241,22 @@ if ($state -and [bool]$state.default_wsl_changed -and $state.previous_default_ws
     if ($LASTEXITCODE -eq 0) { Write-Ok "Restored the previous default WSL distro" }
 }
 
-if ($ubuntuOwned -and $distro) {
+if ($removeOwnedDistro -and $distro) {
     Write-Step "Removing the Ubuntu distro installed by TeLeRobot setup"
     wsl --terminate $distro 2>$null
     wsl --unregister $distro
     if ($LASTEXITCODE -ne 0) { throw "Could not remove setup-owned WSL distro: $distro" }
     Write-Ok "Removed setup-owned WSL distro: $distro"
+}
+
+if ($removeDatasets -and (Test-Path -LiteralPath $datasetsPath)) {
+    $resolvedDatasets = (Resolve-Path -LiteralPath $datasetsPath).Path
+    $expectedDatasets = [IO.Path]::GetFullPath((Join-Path $ProjectRootWin "datasets"))
+    if ($resolvedDatasets -ne $expectedDatasets -or (Split-Path -Parent $resolvedDatasets) -ne $ProjectRootWin) {
+        throw "Refusing to remove an unexpected datasets path: $resolvedDatasets"
+    }
+    Remove-Item -LiteralPath $resolvedDatasets -Recurse -Force
+    Write-Ok "Removed project datasets"
 }
 
 if ($state -and [bool]$state.usbipd_installed) {
@@ -236,4 +280,4 @@ if ($state -and [bool]$state.windows_python_installed) {
 Remove-GeneratedProjectState
 
 Write-Step "Uninstall complete"
-Write-Ok "TeLeRobot is off; source code and user-created data were preserved."
+Write-Ok "TeLeRobot is off; the source code was preserved."

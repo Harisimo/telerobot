@@ -85,16 +85,21 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("firewall_rules_created", uninstall)
         self.assertIn("wsl_packages_installed", uninstall)
         self.assertNotIn("pip uninstall", uninstall)
-        self.assertNotIn('rm -rf -- "$HOME/telerobot_outputs"', uninstall)
-        self.assertNotIn('Remove-Item -LiteralPath (Join-Path $ProjectRootWin "datasets")', uninstall)
+        self.assertIn("Optional TeLeRobot user-data removal", uninstall)
+        self.assertIn('rm -rf -- "$HOME/telerobot_outputs"', uninstall)
+        self.assertIn(
+            'rm -rf -- "$HOME/.cache/huggingface/lerobot/calibration/robots/so_follower"',
+            uninstall,
+        )
+        self.assertIn("Refusing to remove an unexpected datasets path", uninstall)
+        self.assertIn("Type the distro name exactly to confirm", uninstall)
+        self.assertIn("Preserving $distro because WSL training outputs or calibration were kept", uninstall)
         self.assertLess(
             uninstall.index("winget uninstall -e --id Python.Python.3.12"),
             uninstall.index("Remove-GeneratedProjectState", uninstall.index("Write-Host \"TeLeRobot uninstall\"")),
         )
-        self.assertIn(
-            "The source code, datasets, training outputs, and robot calibration are preserved.",
-            uninstall,
-        )
+        self.assertIn("The source code is always preserved", uninstall)
+        self.assertIn("the source code was preserved", uninstall)
 
 
 if __name__ == "__main__":

@@ -196,19 +196,39 @@ AFRAME.registerComponent('video-panel', {
     const connected = await WebRTCManager.connectToCamera(streamData.cameraName, streamData.videoEl);
 
     if (connected) {
-      streamData.videoEl.addEventListener('loadeddata', () => {
-        this.onStreamReady(streamData);
-      });
-
-      // Backup timeout
-      setTimeout(() => {
-        if (!streamData.ready) {
-          this.onStreamReady(streamData);
-        }
-      }, 3000);
+      const frameReady = await this.waitForVideoFrame(streamData.videoEl);
+      if (frameReady) this.onStreamReady(streamData);
+      else streamData.textEl.setAttribute('value', `${streamData.cameraName}\nNo video frames received`);
     } else {
       streamData.textEl.setAttribute('value', `${streamData.cameraName}\nFailed to connect`);
     }
+  },
+
+  waitForVideoFrame: function(videoEl, timeoutMs = 5000) {
+    return new Promise(resolve => {
+      let settled = false;
+      let frameCallback = null;
+      const finish = ready => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        videoEl.removeEventListener('loadeddata', onReady);
+        videoEl.removeEventListener('playing', onReady);
+        if (frameCallback !== null && videoEl.cancelVideoFrameCallback) {
+          videoEl.cancelVideoFrameCallback(frameCallback);
+        }
+        resolve(ready);
+      };
+      const onReady = () => finish(videoEl.readyState >= 2 && videoEl.videoWidth > 0);
+      const timeout = window.setTimeout(() => finish(false), timeoutMs);
+      videoEl.addEventListener('loadeddata', onReady);
+      videoEl.addEventListener('playing', onReady);
+      if (videoEl.requestVideoFrameCallback) {
+        frameCallback = videoEl.requestVideoFrameCallback(() => finish(true));
+      }
+      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) onReady();
+      else videoEl.play().catch(() => {});
+    });
   },
 
   onStreamReady: function(streamData) {
@@ -455,11 +475,25 @@ AFRAME.registerComponent('video-panel', {
     this.refreshing = true;
     this.lastRefreshAt = now;
     try {
-      this.clearPanels();
-      // Give the WebRTC server a moment to observe closed peers before new
-      // offers arrive. This prevents refresh storms on slower headsets.
-      await new Promise(resolve => setTimeout(resolve, 250));
-      await this.createUnifiedPanel();
+      const cameras = await WebRTCManager.getCameras();
+      const expected = this.sortCameras(cameras.slice()).join('|');
+      const current = this.videoStreams.map(stream => stream.cameraName).join('|');
+      if (cameras.length && expected === current && this.videoStreams.length) {
+        // Preserve the existing video elements and A-Frame textures. Replacing
+        // them during an active WebRTC handoff can permanently cache a black
+        // texture on Chromium-based headsets.
+        WebRTCManager.disconnectAll();
+        await new Promise(resolve => setTimeout(resolve, 250));
+        await Promise.all(this.videoStreams.map(async stream => {
+          stream.lastVideoTime = -1;
+          stream.stalledChecks = 0;
+          const connected = await WebRTCManager.connectToCamera(stream.cameraName, stream.videoEl);
+          if (connected) await this.waitForVideoFrame(stream.videoEl);
+        }));
+      } else {
+        this.clearPanels();
+        await this.createUnifiedPanel();
+      }
     } finally {
       this.refreshing = false;
     }

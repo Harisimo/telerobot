@@ -55,15 +55,22 @@ const WebRTCManager = {
    * @returns {Promise<boolean>} True if connection was successful
    */
   async connectToCamera(cameraName, videoElement) {
+    let pc = null;
     try {
-      const pc = new RTCPeerConnection({
+      // A refresh must never leave two peers competing for the same camera.
+      // Close any previous peer before negotiating its replacement.
+      this.disconnect(cameraName);
+      pc = new RTCPeerConnection({
         iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
       });
 
+      let markTrackReady;
+      const trackReady = new Promise(resolve => { markTrackReady = resolve; });
       pc.ontrack = (event) => {
         console.log(`Received track for camera: ${cameraName}`);
-        videoElement.srcObject = event.streams[0];
+        videoElement.srcObject = event.streams[0] || new MediaStream([event.track]);
         videoElement.play().catch(e => console.log('Autoplay prevented:', e));
+        markTrackReady();
       };
 
       let firefoxIceWarningShown = false;
@@ -102,11 +109,20 @@ const WebRTCManager = {
       const answer = await response.json();
 
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
+      await Promise.race([
+        trackReady,
+        new Promise((_, reject) => setTimeout(
+          () => reject(new Error('Camera track was not received in time')),
+          5000
+        ))
+      ]);
 
       this.connections[cameraName] = pc;
       console.log(`Connected to camera: ${cameraName}`);
       return true;
     } catch (error) {
+      if (pc) pc.close();
+      if (this.connections[cameraName] === pc) delete this.connections[cameraName];
       console.error(`Failed to connect to camera ${cameraName}:`, error);
       return false;
     }

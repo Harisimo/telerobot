@@ -78,7 +78,8 @@ print_plan() {
         "  3. Create virtual environment: $venv_dir" \
         '  4. Install pinned CPU-only torch 2.10.0 and torchvision 0.25.0.' \
         '  5. Install the exact non-GPU application profile and TeLeRobot.' \
-        '  6. Run pip dependency and runtime import checks.' \
+        '  6. Generate a local HTTPS certificate for localhost and the LAN IP.' \
+        '  7. Run pip dependency and runtime import checks.' \
         '' \
         'No camera, serial device, robot, firewall, group, or udev setting is touched.'
 }
@@ -110,6 +111,12 @@ if [ "$mode" = check ]; then
         "$venv_dir/bin/python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml; assert torch.version.cuda is None, "CUDA-enabled torch is not the CPU profile"' || status=1
         "$venv_dir/bin/python" -m pip check || status=1
     fi
+    if [ ! -f "$project_dir/ssl_cert/server.key" ] || \
+       [ ! -f "$project_dir/ssl_cert/server.crt" ] || \
+       ! openssl x509 -in "$project_dir/ssl_cert/server.crt" -noout -checkend 86400 >/dev/null 2>&1; then
+        printf '%s\n' 'MISSING: valid local HTTPS certificate.'
+        status=1
+    fi
     if [ "$status" -eq 0 ]; then
         printf '%s\n' 'TeLeRobot native Linux environment check passed.'
     else
@@ -139,4 +146,31 @@ trap 'rm -f -- "$temporary_lock"' EXIT HUP INT TERM
 "$venv_python" -m pip install --no-deps -e "$project_dir"
 "$venv_python" -m pip check
 "$venv_python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml; assert torch.version.cuda is None, "expected CPU-only torch"'
+
+lan_ip=$("$python_bin" -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(("10.255.255.255", 1))
+    print(s.getsockname()[0])
+except OSError:
+    print("127.0.0.1")
+finally:
+    s.close()')
+case "$lan_ip" in
+    ''|*[!0-9.]*) lan_ip=127.0.0.1 ;;
+esac
+certificate_dir="$project_dir/ssl_cert"
+mkdir -p "$certificate_dir"
+if [ ! -f "$certificate_dir/server.key" ] || \
+   [ ! -f "$certificate_dir/server.crt" ] || \
+   ! openssl x509 -in "$certificate_dir/server.crt" -noout -checkip "$lan_ip" >/dev/null 2>&1; then
+    openssl req -x509 -newkey rsa:4096 \
+        -keyout "$certificate_dir/server.key.new" \
+        -out "$certificate_dir/server.crt.new" \
+        -days 365 -nodes -subj '/CN=localhost' \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:$lan_ip"
+    mv "$certificate_dir/server.key.new" "$certificate_dir/server.key"
+    mv "$certificate_dir/server.crt.new" "$certificate_dir/server.crt"
+fi
+chmod 600 "$certificate_dir/server.key"
 printf '%s\n' 'TeLeRobot native Linux environment installed. Run ./Run_UI_Linux.sh --preflight next.'

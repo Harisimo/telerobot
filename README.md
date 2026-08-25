@@ -127,19 +127,24 @@ or directly:
 python -m launcher.headless_windows_main
 ```
 
-### Native Linux foundation status
+### Native Linux status
 
-The native Linux dashboard and process lifecycle are now implemented and
-verified in **Dummy Mode + No Cameras**. This includes HTTPS dashboard startup,
-read-only preflight, safe first-run settings, native configuration paths,
-backend/WebXR startup, two consecutive Start/Stop cycles, graceful process
-group shutdown, and idle dashboard exit. Run the read-only readiness report:
+The native Linux dashboard and process lifecycle are implemented. Dummy/no-
+camera lifecycle is verified; native serial and V4L2 hardware launch is enabled
+with stable identity resolution but still requires its first supervised Ubuntu
+hardware acceptance test. Install the environment on Ubuntu 24.04 with:
+
+```bash
+./Setup_TeLeRobot_Linux.sh
+```
+
+Then run the read-only readiness report:
 
 ```bash
 ./Run_UI_Linux.sh --preflight
 ```
 
-Or start the current Linux dashboard foundation:
+Or start the Linux dashboard:
 
 ```bash
 ./Run_UI_Linux.sh
@@ -152,18 +157,20 @@ Inspect the bounded CPU-only setup without changing the machine:
 ./install/setup_linux.sh --dry-run
 ```
 
-The setup script defaults to a read-only `--check`; installation only happens
-with an explicit `--install`. It installs a pinned CPU-only PyTorch profile and
+The internal setup script defaults to a read-only `--check`; the friendly
+top-level setup launcher invokes its explicit `--install` mode. It installs a
+pinned CPU-only PyTorch profile, generates the local HTTPS certificate, and
 does not change camera, serial, robot, firewall, group, or udev settings. A
 clean Ubuntu 24.04 installation test is still required before calling this a
 supported Linux release.
-Linux robot, camera, recording, and 30 Hz hardware operation remain deliberately
-blocked until their supervised validation phase; the Windows edition remains
-the supported hardware reference.
+Linux robot, camera, recording, and 30 Hz hardware operation remain unclaimed
+until that supervised validation; the Windows edition remains the supported
+hardware reference.
 
 The Linux dashboard can already enumerate V4L2 identities read-only and save
-camera roles backed by stable `/dev/v4l/by-id` or `/dev/v4l/by-path` links. It
-does not open those cameras or enable a real robot launch yet.
+camera roles backed by stable `/dev/v4l/by-id` or `/dev/v4l/by-path` links.
+At launch it re-resolves those identities and fails closed if a saved device is
+missing or the serial selection is ambiguous.
 
 The shared dataset library is also enabled on Linux. Selecting or importing a
 local dataset runs the existing quick motion audit natively, and the deeper

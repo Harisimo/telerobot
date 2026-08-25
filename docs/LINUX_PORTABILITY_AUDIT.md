@@ -1,6 +1,6 @@
 # Native Linux Portability Audit
 
-Status: native dashboard and dummy/no-camera lifecycle verified; hardware gated
+Status: native dashboard and dummy/no-camera lifecycle verified; hardware launch implemented and awaiting supervised validation
 Baseline: `e36ef2f` (`checkpoint: lifecycle and camera fixes pending hardware test`)  
 Initial target: Ubuntu 24.04 LTS, x86-64, Python 3.12
 
@@ -15,14 +15,17 @@ Implementation progress:
 - Native dashboard composition: complete for dummy/no-camera mode.
 - Native dummy/no-camera HTTPS/API smoke: two consecutive Start/Stop cycles
   passed through WebXR readiness and graceful process-group shutdown.
-- Native robot, cameras, recording, and policy execution: not yet enabled or
-  claimed. Offline dataset selection/validation and training/checkpoint command
-  ownership are enabled; an actual native training run is not yet claimed.
+- Native robot and direct V4L2 camera launch: implemented with fail-closed
+  identity resolution, but not yet hardware-validated or claimed. Recording
+  follows the shared backend path. Policy execution remains gated. Offline
+  dataset selection/validation and training/checkpoint command ownership are
+  enabled; an actual native training run is not yet claimed.
 - Stable Linux serial/camera role documents, exact inventory validation, and
   native config resolution: complete and fixture-tested without device access.
 - Linux dashboard camera scan/assignment adapter: complete for read-only
   identity enumeration, stable role persistence, cancellation, expiry, and
-  paused-start resumption; camera opening and live previews remain gated.
+  paused-start resumption. Assigned devices now feed the direct V4L2 backend;
+  role-menu previews remain unavailable until hardware validation.
 - CPU-only dependency derivation and bounded Linux setup entrypoint: complete
   and tested in check/dry-run mode. No installation was executed; clean Ubuntu
   24.04 validation remains required.
@@ -360,11 +363,11 @@ Windows hardware, camera, or motor behavior changed.
 4. Add native camera discovery and role selection.
 5. Perform supervised robot and camera tests only after the simulated gate.
 
-Implementation progress: items 1-3 are complete in dummy/no-camera mode,
-including a real HTTPS dashboard/API lifecycle smoke. Item 4 now has stable
-identity, read-only dashboard scan/assignment, and role persistence; live
-stream validation remains gated. Item 5 remains blocked on supervised hardware
-availability.
+Implementation progress: items 1-4 are complete in code, including a real
+dummy/no-camera HTTPS dashboard/API lifecycle smoke, stable device identity,
+dashboard scan/assignment, role persistence, and direct native backend
+configuration. Live stream and robot behavior remain unclaimed until item 5 is
+performed with supervised hardware.
 
 ### Stage D — packaging and hardware matrix
 
@@ -396,6 +399,6 @@ No stage may claim completion without its gate:
 ## Recommended next checkpoint
 
 Run the bounded installer on a clean native Ubuntu 24.04 environment, then run
-the existing preflight and dummy/no-camera lifecycle smoke there. That clean
-machine result must not be inferred from the existing WSL environment. Live
-camera delivery and robot access remain separate supervised gates.
+preflight and the dummy/no-camera lifecycle smoke there. Next validate one arm
+and one camera, then two cameras, before teleoperation and recording. Those
+clean-host and hardware results must not be inferred from WSL tests.

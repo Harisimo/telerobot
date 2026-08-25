@@ -1,9 +1,4 @@
-"""Native Linux browser-dashboard entrypoint for TeLeRobot.
-
-The current supported execution gate is Dummy Mode with No Cameras. Native
-device discovery is read-only and real hardware launch remains disabled until
-its supervised validation phase.
-"""
+"""Native Linux browser-dashboard entrypoint for TeLeRobot."""
 
 from __future__ import annotations
 
@@ -231,6 +226,8 @@ def build_application(
             "stop_log_mirror": log_mirror.stop,
         },
         preflight=preflight,
+        inventory_provider=collect_linux_device_inventory,
+        role_store=role_store,
     )
     camera_coordinator = LinuxCameraCoordinator(
         inventory_provider=collect_linux_device_inventory,

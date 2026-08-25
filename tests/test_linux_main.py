@@ -117,7 +117,7 @@ class LinuxMainTests(unittest.TestCase):
                 )
                 self.assertEqual(response["status"], "accepted")
                 deadline = time.monotonic() + 3
-                while app.snapshot()["validation"]["status"] == "idle":
+                while app.snapshot()["validation"]["status"] in {"idle", "running"}:
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.01)
                 snapshot = app.snapshot()

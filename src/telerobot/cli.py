@@ -554,6 +554,7 @@ def main():
     last_vr_runtime_settings = None
     robot_io_failures = 0
     robot_io_failure_limit = 5
+    controller_input_active = False
 
     try:
         while True:
@@ -693,13 +694,20 @@ def main():
 
                     last_vr_runtime_settings = vr_runtime_tuple
 
-            # Get teleop action
-            vr_obs = teleop_device.last_observation
+            # Get only the active owner's fresh teleop action. A timeout or
+            # disconnect produces one transition, so mapper state is reset once.
+            vr_obs = teleop_device.get_fresh_observation()
+            if teleop_device.consume_input_loss_transition():
+                if controller_input_active:
+                    controller.release_teleop_input()
+                    controller_input_active = False
+                    log_message(logger, "Controller input lost; arm commands are paused.")
             camera_frames = {}
 
             if vr_obs is None:
                 pass
             else:
+                controller_input_active = True
                 action_str = vr_obs.get("action", "none")
 
                 if action_str == "reset":
@@ -1105,6 +1113,9 @@ def main():
     except KeyboardInterrupt:
         log_message(logger, "\nStopping teleop...")
     finally:
+        teleop_device.clear_controller_input()
+        if controller_input_active:
+            controller.release_teleop_input()
         for reader in url_camera_readers.values():
             try:
                 reader.release()

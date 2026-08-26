@@ -135,6 +135,13 @@ class Controller(ABC):
 
         return any_changed
 
+    def release_teleop_input(self) -> None:
+        """Clear controller-only latches while preserving robot connections."""
+        for processor in self._iter_vr_processors():
+            for step in getattr(processor, "steps", []):
+                if isinstance(step, MapVRActionToRobotAction):
+                    step.reset_input_state()
+
 
     def _apply_base_button_control(
         self,

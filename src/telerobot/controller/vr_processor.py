@@ -68,6 +68,15 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     _wrist_roll_offset: float = field(default=0.0, init=False, repr=False)
     _last_roll_time: float | None = field(default=None, init=False, repr=False)
 
+    def reset_input_state(self) -> None:
+        """Forget controller latches without rebuilding the robot pipeline."""
+        self._enabled_prev = False
+        self._pos_reference = None
+        self._rotvec_reference = None
+        self._wrist_roll_offset = 0.0
+        self._last_roll_time = None
+        self._motion_smoother.reset()
+
     def _deadzone(self, value: float, threshold: float = 0.15) -> float:
         return 0.0 if abs(value) < threshold else value
 
@@ -123,12 +132,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 changed = True
 
         if scale_changed:
-            self._pos_reference = None
-            self._rotvec_reference = None
-            self._wrist_roll_offset = 0.0
-            self._last_roll_time = None
-            self._enabled_prev = False
-            self._motion_smoother.reset()
+            self.reset_input_state()
 
         return changed
 

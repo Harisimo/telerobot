@@ -1,0 +1,218 @@
+import sys
+import unittest
+from importlib import import_module
+from pathlib import Path
+from unittest.mock import patch
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+websocket_server = import_module("telerobot.server.websocket_server")
+WebSocketServer = websocket_server.WebSocketServer
+CONTROLLER_INPUT_TIMEOUT_SECONDS = websocket_server.CONTROLLER_INPUT_TIMEOUT_SECONDS
+try:
+    vr_processor = import_module("telerobot.controller.vr_processor")
+    MapVRActionToRobotAction = vr_processor.MapVRActionToRobotAction
+except ModuleNotFoundError:
+    vr_processor = None
+    MapVRActionToRobotAction = None
+
+
+class FakeClock:
+    def __init__(self, value=10.0):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+def controller_frame(*, enabled=False, joystick_x=0.0, action="none"):
+    packet = {
+        "pos": [0.0, 0.0, 0.0],
+        "rot": [0.0, 0.0, 0.0, 1.0],
+        "joystickX": joystick_x,
+        "enabled": enabled,
+    }
+    return {"action": action, "left": dict(packet), "right": dict(packet)}
+
+
+class ControllerInputSafetyTests(unittest.TestCase):
+    def make_server(self, clock=None):
+        return WebSocketServer(use_ssl=False, monotonic_clock=clock or FakeClock())
+
+    def test_first_controller_claims_owner_and_fresh_frame_is_returned(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        frame = controller_frame(enabled=True)
+
+        self.assertTrue(server._store_controller_observation(frame, owner))
+        self.assertIs(server.get_fresh_observation(), frame)
+        self.assertIs(server._observation_owner, owner)
+
+    def test_monotonic_receive_time_controls_bounded_expiration(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        frame = controller_frame(enabled=True)
+
+        server._store_controller_observation(frame, owner)
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS - 0.001)
+        self.assertIs(server.get_fresh_observation(), frame)
+        clock.advance(0.002)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertIsNone(server.last_observation)
+        self.assertIsNone(server._observation_owner)
+
+    def test_expiration_emits_one_loss_transition(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        server._store_controller_observation(controller_frame(enabled=True), object())
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertTrue(server.consume_input_loss_transition())
+        self.assertFalse(server.consume_input_loss_transition())
+        self.assertFalse(server.consume_input_loss_transition())
+
+    def test_owner_disconnect_clears_input_but_non_owner_disconnect_does_not(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        other = object()
+        frame = controller_frame(enabled=True)
+        server._store_controller_observation(frame, owner)
+
+        self.assertFalse(server._release_controller_input(other))
+        self.assertIs(server.get_fresh_observation(), frame)
+        self.assertTrue(server._release_controller_input(owner))
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertTrue(server.consume_input_loss_transition())
+
+    def test_other_connection_cannot_replace_fresh_owner(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        other = object()
+        owner_frame = controller_frame(enabled=True)
+
+        self.assertTrue(server._store_controller_observation(owner_frame, owner))
+        self.assertFalse(server._store_controller_observation(controller_frame(enabled=True), other))
+        self.assertIs(server.get_fresh_observation(), owner_frame)
+        self.assertIs(server._observation_owner, owner)
+
+    def test_protocol_messages_never_claim_teleop_ownership(self):
+        server = self.make_server(FakeClock())
+        websocket = object()
+        messages = (
+            {"type": "runtime_settings", "workspace_scale": "1:1 (Normal)"},
+            {"type": "execute_reset"},
+            {"type": "get_dataset_pose_preview"},
+            {"type": "policy_action"},
+            {"type": "get_observation"},
+            {"type": "send_action"},
+        )
+
+        for message in messages:
+            self.assertFalse(server._store_controller_observation(message, websocket))
+        self.assertIsNone(server._observation_owner)
+        self.assertIsNone(server.last_observation)
+
+    def test_active_frame_is_rejected_until_a_neutral_frame_rearms(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        server._store_controller_observation(controller_frame(enabled=True), owner)
+        server._release_controller_input(owner)
+        server.consume_input_loss_transition()
+
+        reconnect = object()
+        self.assertFalse(server._store_controller_observation(controller_frame(enabled=True), reconnect))
+        self.assertIsNone(server.get_fresh_observation())
+        neutral = controller_frame(enabled=False, joystick_x=0.0)
+        self.assertTrue(server._store_controller_observation(neutral, reconnect))
+        self.assertIs(server.get_fresh_observation(), neutral)
+        active = controller_frame(enabled=True)
+        self.assertTrue(server._store_controller_observation(active, reconnect))
+        self.assertIs(server.get_fresh_observation(), active)
+
+    def test_thumbstick_outside_deadzone_cannot_rearm(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        server._store_controller_observation(controller_frame(enabled=True), owner)
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        server.get_fresh_observation()
+        server.consume_input_loss_transition()
+
+        self.assertFalse(
+            server._store_controller_observation(
+                controller_frame(enabled=False, joystick_x=0.15), object()
+            )
+        )
+
+
+@unittest.skipUnless(MapVRActionToRobotAction is not None, "LeRobot processor runtime unavailable")
+class MapperInputSafetyTests(unittest.TestCase):
+    @staticmethod
+    def action(*, enabled, pos=(0.0, 0.0, 0.0), joystick_x=0.0):
+        return {
+            "enabled": enabled,
+            "pos": list(pos),
+            "rot": [0.0, 0.0, 0.0, 1.0],
+            "joystickX": joystick_x,
+            "trigger": 0.5,
+        }
+
+    def test_reset_clears_pose_smoothing_and_wrist_roll_state(self):
+        mapper = MapVRActionToRobotAction()
+        mapper._enabled_prev = True
+        mapper._pos_reference = (1.0, 2.0, 3.0)
+        mapper._rotvec_reference = (4.0, 5.0, 6.0)
+        mapper._wrist_roll_offset = 0.75
+        mapper._last_roll_time = 20.0
+        mapper.action(self.action(enabled=True, joystick_x=0.8))
+
+        mapper.reset_input_state()
+
+        self.assertFalse(mapper._enabled_prev)
+        self.assertIsNone(mapper._pos_reference)
+        self.assertIsNone(mapper._rotvec_reference)
+        self.assertEqual(mapper._wrist_roll_offset, 0.0)
+        self.assertIsNone(mapper._last_roll_time)
+        self.assertEqual(len(mapper._motion_smoother.filters), 6)
+
+    def test_first_enabled_frame_after_reset_relatches_without_pose_jump(self):
+        mapper = MapVRActionToRobotAction(motion_smoothing="Off")
+        mapper.action(self.action(enabled=True, pos=(0.1, 0.2, 0.3)))
+        moved = mapper.action(self.action(enabled=True, pos=(0.3, 0.4, 0.5)))
+        self.assertNotEqual(
+            (moved["target_x"], moved["target_y"], moved["target_z"]),
+            (0.0, 0.0, 0.0),
+        )
+
+        mapper.reset_input_state()
+        relatched = mapper.action(self.action(enabled=True, pos=(3.0, 4.0, 5.0)))
+
+        self.assertEqual(
+            (relatched["target_x"], relatched["target_y"], relatched["target_z"]),
+            (0.0, 0.0, 0.0),
+        )
+
+    def test_reset_prevents_old_thumbstick_roll_from_accumulating(self):
+        mapper = MapVRActionToRobotAction(motion_smoothing="Off")
+        with patch.object(vr_processor.time, "time", side_effect=(10.0, 10.1, 20.0)):
+            mapper.action(self.action(enabled=True, joystick_x=1.0))
+            mapper.action(self.action(enabled=True, joystick_x=1.0))
+            mapper.reset_input_state()
+            after_reset = mapper.action(self.action(enabled=True, joystick_x=0.0))
+
+        self.assertEqual(after_reset["target_wz"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

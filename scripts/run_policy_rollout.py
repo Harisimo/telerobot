@@ -17,6 +17,10 @@ from pathlib import Path
 from backend_client import exchange as _backend_exchange
 from backend_client import local_ssl_context
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 
 JOINT_ORDER = (
     "shoulder_pan.pos",
@@ -72,16 +76,26 @@ def _policy_path(checkpoint):
     raise ValueError("Checkpoint not found")
 
 
-def _load_runtime(checkpoint, cam_map):
-    import torch
-    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+def _load_runtime(checkpoint, cam_map, task=None):
+    from launcher.training_configuration import get_policy_spec
 
     path = _policy_path(checkpoint)
     with (path / "config.json").open(encoding="utf-8") as file:
         config = json.load(file)
-    policy_type = config.get("type")
-    if policy_type not in {"act", "diffusion"}:
-        raise ValueError(f"Unsupported policy type: {policy_type}")
+    policy_type = config.get("type") or config.get("policy", {}).get("type")
+    spec = get_policy_spec(policy_type)
+    if spec.requires_task and not str(task or "").strip():
+        raise ValueError("VLA rollout requires a task instruction")
+    # Keep the VLA path fail-closed until its chunk inference/buffering timing
+    # is verified against the backend's fixed-rate action protocol.
+    if not spec.rollout_supported:
+        raise ValueError(
+            f"Policy rollout is unavailable for {spec.label}; "
+            "30 Hz VLA chunk inference is intentionally gated until verified."
+        )
+
+    import torch
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 
     print(f"Policy Rollout: loading {policy_type.upper()} checkpoint...", flush=True)
     policy = get_policy_class(policy_type).from_pretrained(str(path))
@@ -109,6 +123,7 @@ def _load_runtime(checkpoint, cam_map):
         "cam_map": dict(cam_map),
         "device": device,
         "policy_type": policy_type,
+        "task": str(task or "").strip(),
     }
 
 
@@ -140,6 +155,8 @@ def _policy_observation(runtime, observation):
             _state_from_observation(observation), dtype=torch.float32
         )
     }
+    if runtime.get("task"):
+        result["task"] = runtime["task"]
     expected = runtime["expected_shapes"]
     live_cameras = observation.get("cameras", {})
     mapping = dict(runtime["cam_map"])
@@ -209,7 +226,7 @@ def _select_action(runtime, observation):
 async def _run(args, secret):
     import websockets
 
-    runtime = _load_runtime(args.checkpoint, json.loads(args.cam_map))
+    runtime = _load_runtime(args.checkpoint, json.loads(args.cam_map), args.task)
     protocol = await _select_protocol()
     kwargs = {"ping_timeout": 5, "close_timeout": 2}
     if protocol == "wss":
@@ -294,6 +311,7 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--cam-map", default="{}")
     parser.add_argument("--fps", type=float, default=30.0)
+    parser.add_argument("--task", default="")
     args = parser.parse_args()
     if not math.isfinite(args.fps) or not 1 <= args.fps <= 60:
         raise SystemExit("Rollout FPS must be between 1 and 60")

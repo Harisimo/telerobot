@@ -125,6 +125,7 @@ class WebSocketServer:
             "configured": False,
             "recording": False,
             "finalized": False,
+            "auto_return": True,
         }
         self.robot = robot
         self.camera_readers = camera_readers if camera_readers is not None else {}
@@ -175,7 +176,7 @@ class WebSocketServer:
     def is_connected(self) -> bool:
         return self.connected
 
-    def set_dataset_state(self, *, configured, recording, finalized):
+    def set_dataset_state(self, *, configured, recording, finalized, auto_return=None):
         """Publish the backend's authoritative recording lifecycle state."""
         with self._dataset_state_lock:
             self._dataset_state = {
@@ -183,6 +184,8 @@ class WebSocketServer:
                 "recording": bool(recording),
                 "finalized": bool(finalized),
             }
+            if auto_return is not None:
+                self._dataset_state["auto_return"] = bool(auto_return)
 
     def get_dataset_state(self):
         with self._dataset_state_lock:
@@ -319,6 +322,9 @@ class WebSocketServer:
         }
 
     def _execute_policy_action(self, data, websocket):
+        # One signed request produces at most one motor command. The backend
+        # owns the motor call and releases the policy session on protocol or
+        # transport loss; a network client never owns a free-running actuator.
         if set(data) != POLICY_ACTION_KEYS:
             return self._policy_error(
                 "invalid_policy_action", "Policy action has missing or unexpected fields"

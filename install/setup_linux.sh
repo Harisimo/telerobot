@@ -155,7 +155,7 @@ if [ "$mode" = check ]; then
         printf 'MISSING: virtual environment %s\n' "$venv_dir"
         status=1
     else
-        "$venv_dir/bin/python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml' || status=1
+        "$venv_dir/bin/python" -c 'import accelerate, aiohttp, aiortc, cv2, lerobot, num2words, placo, qrcode, scipy, scservo_sdk, telerobot, torch, transformers, yaml' || status=1
         if [ "$resolved_profile" = cpu ]; then
             "$venv_dir/bin/python" -c 'import torch; assert torch.version.cuda is None, "CUDA-enabled torch is not the CPU profile"' || status=1
         else
@@ -221,7 +221,7 @@ else
 fi
 "$venv_python" -m pip install --no-deps -e "$project_dir"
 "$venv_python" -m pip check
-"$venv_python" -c 'import aiohttp, aiortc, cv2, lerobot, placo, qrcode, scservo_sdk, telerobot, torch, yaml'
+"$venv_python" -c 'import accelerate, aiohttp, aiortc, cv2, lerobot, num2words, placo, qrcode, scipy, scservo_sdk, telerobot, torch, transformers, yaml'
 if [ "$resolved_profile" = cpu ]; then
     "$venv_python" -c 'import torch; assert torch.version.cuda is None, "expected CPU-only torch"'
 else

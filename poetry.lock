@@ -2793,16 +2793,13 @@ files = [
 
 [[package]]
 name = "lerobot"
-version = "0.4.4"
+version = "0.6.0"
 description = "🤗 LeRobot: State-of-the-art Machine Learning for Real-World Robotics in Pytorch"
 optional = false
 python-versions = ">=3.10"
 groups = ["dev"]
 markers = "sys_platform == \"win32\" or sys_platform == \"emscripten\" or sys_platform != \"win32\" and sys_platform != \"emscripten\""
-files = [
-    {file = "lerobot-0.4.4-py3-none-any.whl", hash = "sha256:e53800ead8216861540ad3aebaf12e3cf87a399b3c1f234eeead33716c9c24fd"},
-    {file = "lerobot-0.4.4.tar.gz", hash = "sha256:50ad61441b1e1260010031406ca836a514af20ae1d2c0149892fe040380b1016"},
-]
+files = []
 
 [package.dependencies]
 accelerate = ">=1.10.0,<2.0.0"
@@ -2858,6 +2855,7 @@ reachy2 = ["reachy2_sdk (>=1.0.15,<1.1.0)"]
 robstride = ["lerobot[can-dep]"]
 sarm = ["faker (>=33.0.0,<35.0.0)", "lerobot[transformers-dep]", "matplotlib (>=3.10.3,<4.0.0)", "qwen-vl-utils (>=0.0.14,<0.1.0)"]
 smolvla = ["accelerate (>=1.7.0,<2.0.0)", "lerobot[transformers-dep]", "num2words (>=0.5.14,<0.6.0)", "safetensors (>=0.4.3,<1.0.0)"]
+pi = ["lerobot[transformers-dep]", "scipy (>=1.11.0,<2.0.0)"]
 test = ["mock-serial (>=0.0.1,<0.1.0) ; sys_platform != \"win32\"", "pytest (>=8.1.0,<9.0.0)", "pytest-cov (>=5.0.0,<8.0.0)", "pytest-timeout (>=2.4.0,<3.0.0)"]
 transformers-dep = ["transformers (>=4.57.1,<5.0.0)"]
 unitree-g1 = ["casadi (>=3.6.0,<4.0.0)", "matplotlib (>=3.9.0,<4.0.0)", "meshcat (>=0.3.0,<0.4.0)", "onnxruntime (>=1.16.0,<2.0.0)", "pin (>=3.0.0,<4.0.0)", "pyzmq (>=26.2.1,<28.0.0)"]
@@ -7091,4 +7089,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "adb89127971fc51811e52b4b407949dd46777aa5b09843cd144fc47dcc1ef4c6"
+content-hash = "4d5d1c80930f49598049eb182f7043bc173f6ae9e8204e92135c121bcd5e643a"

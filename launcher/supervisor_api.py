@@ -770,13 +770,20 @@ class SupervisorAPIServer:
         elif action == "recording.config":
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"enabled", "dataset_name", "repository_id", "push_to_hub"}
+                or set(payload) not in (
+                    {"enabled", "dataset_name", "repository_id", "push_to_hub"},
+                    {"enabled", "dataset_name", "repository_id", "push_to_hub", "reset_after_recording"},
+                )
                 or not isinstance(payload["enabled"], bool)
                 or not isinstance(payload["dataset_name"], str)
                 or not 1 <= len(payload["dataset_name"].strip()) <= 120
                 or not isinstance(payload["repository_id"], str)
                 or len(payload["repository_id"].strip()) > 255
                 or not isinstance(payload["push_to_hub"], bool)
+                or (
+                    "reset_after_recording" in payload
+                    and not isinstance(payload["reset_after_recording"], bool)
+                )
                 or (payload["push_to_hub"] and not payload["repository_id"].strip())
             ):
                 raise _RequestError("invalid_payload", "Recording configuration is invalid")

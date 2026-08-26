@@ -1,31 +1,189 @@
-"""Reviewed training UI choices and LeRobot command argument construction."""
+"""Central policy catalog and safe LeRobot training argument construction.
 
+The dashboard, training controller, checkpoint inspection, and platform
+preflight all consume this catalog. Keeping policy facts here prevents the UI
+from silently drifting away from the command that it eventually starts.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib.util
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class PolicySpec:
+    label: str
+    type: str
+    source: str
+    pretrained_id: str | None
+    default_batch_size: int
+    reference_steps: int
+    dependency_group: str
+    dependencies: tuple[str, ...]
+    requires_task: bool
+    device: str
+    dtype: str
+    warning: str
+    rollout_supported: bool
+
+    @property
+    def default_preset(self) -> str:
+        return {
+            "act": "ACT Reference: 100,000 steps",
+            "diffusion": "Diffusion Reference: 50,000 steps",
+            "smolvla": "SmolVLA Reference: 20,000 steps",
+            "pi0": "Pi0 Reference: 3,000 steps",
+        }[self.type]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "label": self.label,
+            "type": self.type,
+            "source": self.source,
+            "pretrained_id": self.pretrained_id,
+            "default_batch_size": self.default_batch_size,
+            "reference_steps": self.reference_steps,
+            "reference_preset": self.default_preset,
+            "default_preset": self.default_preset,
+            "dependency_group": self.dependency_group,
+            "dependencies": list(self.dependencies),
+            "requires_task": self.requires_task,
+            "device": self.device,
+            "dtype": self.dtype,
+            "warning": self.warning,
+            "rollout_supported": self.rollout_supported,
+        }
+
+
+POLICY_REGISTRY: tuple[PolicySpec, ...] = (
+    PolicySpec(
+        label="ACT (Recommended)", type="act", source="type", pretrained_id=None,
+        default_batch_size=8, reference_steps=100_000, dependency_group="lerobot[training]",
+        dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
+        dtype="float32", warning="Standard ACT training; CPU is acceptable for small smoke tests.",
+        rollout_supported=True,
+    ),
+    PolicySpec(
+        label="Diffusion", type="diffusion", source="type", pretrained_id=None,
+        default_batch_size=2, reference_steps=50_000, dependency_group="lerobot[training]",
+        dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
+        dtype="float32", warning="Higher memory use than ACT; CPU runs are likely slow.",
+        rollout_supported=True,
+    ),
+    PolicySpec(
+        label="SmolVLA (Pretrained)", type="smolvla", source="path",
+        pretrained_id="lerobot/smolvla_base", default_batch_size=64, reference_steps=20_000,
+        dependency_group="lerobot[smolvla]",
+        dependencies=("lerobot", "torch", "transformers", "num2words", "accelerate"),
+        requires_task=True, device="cuda", dtype="float32",
+        warning="Requires Transformers/num2words/Accelerate, CUDA, images, and a task instruction. Model weights download on first training start.",
+        rollout_supported=False,
+    ),
+    PolicySpec(
+        label="Pi0 (Pretrained)", type="pi0", source="pretrained_path",
+        pretrained_id="lerobot/pi0_base", default_batch_size=32, reference_steps=3_000,
+        dependency_group="lerobot[pi]",
+        dependencies=("lerobot", "torch", "transformers", "scipy"),
+        requires_task=True, device="cuda", dtype="bfloat16",
+        warning="Requires Transformers/SciPy, CUDA, bfloat16 support, images, and a task instruction. Model weights download on first training start.",
+        rollout_supported=False,
+    ),
+)
+
+POLICY_BY_LABEL = {spec.label: spec for spec in POLICY_REGISTRY}
+POLICY_BY_TYPE = {spec.type: spec for spec in POLICY_REGISTRY}
+
+# Keep the original public mapping shape for callers and older integrations.
 TRAINING_POLICIES = {
-    "ACT (Recommended)": {"type": "act", "batch_size": 8},
-    "Diffusion": {"type": "diffusion", "batch_size": 2},
+    spec.label: {
+        "type": spec.type,
+        "batch_size": spec.default_batch_size,
+        "source": spec.source,
+        "pretrained_id": spec.pretrained_id,
+        "requires_task": spec.requires_task,
+        "reference_steps": spec.reference_steps,
+        "default_preset": spec.default_preset,
+        "dependency_group": spec.dependency_group,
+        "device": spec.device,
+        "dtype": spec.dtype,
+        "warning": spec.warning,
+        "rollout_supported": spec.rollout_supported,
+    }
+    for spec in POLICY_REGISTRY
 }
-TRAINING_BATCH_SIZES = ("2", "4", "8", "16", "32")
+
+TRAINING_BATCH_SIZES = ("1", "2", "4", "8", "16", "32", "64")
 TRAINING_PRESETS = {
     "Quick Test: 200 steps": 200,
     "Short Run: 5,000 steps": 5_000,
     "Full Training: 50,000 steps": 50_000,
     "Extended Training: 100,000 steps": 100_000,
+    "ACT Reference: 100,000 steps": 100_000,
+    "SmolVLA Reference: 20,000 steps": 20_000,
+    "Pi0 Reference: 3,000 steps": 3_000,
+    "Diffusion Reference: 50,000 steps": 50_000,
 }
+
+
+def get_policy_spec(policy: str | PolicySpec) -> PolicySpec:
+    """Resolve either a catalog label, LeRobot type, or spec instance."""
+    if isinstance(policy, PolicySpec):
+        return policy
+    if policy in POLICY_BY_LABEL:
+        return POLICY_BY_LABEL[policy]
+    if policy in POLICY_BY_TYPE:
+        return POLICY_BY_TYPE[policy]
+    raise ValueError(f"Unsupported policy: {policy}")
+
+
+def policy_catalog() -> list[dict[str, object]]:
+    """Return JSON-safe policy metadata for the launcher snapshot."""
+    return [spec.as_dict() for spec in POLICY_REGISTRY]
+
+
+def policy_environment_status(
+    policy: str | PolicySpec,
+    *,
+    module_checker: Callable[[str], bool] | None = None,
+    cuda_available: bool | None = None,
+) -> dict[str, object]:
+    """Check local prerequisites without importing models or downloading weights."""
+    spec = get_policy_spec(policy)
+    checker = module_checker or (lambda name: importlib.util.find_spec(name) is not None)
+    missing = [name for name in spec.dependencies if not checker(name)]
+    if cuda_available is None:
+        try:
+            import torch
+            cuda_available = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_available = False
+    if spec.device == "cuda" and not cuda_available:
+        missing.append("CUDA")
+    missing = list(dict.fromkeys(missing))
+    if missing:
+        message = f"{spec.label} prerequisites missing: {', '.join(missing)}"
+    else:
+        message = f"{spec.label} prerequisites available; pretrained weights are not checked or downloaded."
+    return {
+        "available": not missing,
+        "missing_dependencies": missing,
+        "cuda_available": bool(cuda_available),
+        "message": message,
+        "policy_type": spec.type,
+    }
 
 
 def resolve_training_configuration(policy_label, preset_label, batch_size_text=None):
     """Resolve reviewed UI choices into safe LeRobot command values."""
-    if policy_label not in TRAINING_POLICIES:
-        raise ValueError(f"Unsupported policy: {policy_label}")
+    spec = get_policy_spec(policy_label)
     if preset_label not in TRAINING_PRESETS:
         raise ValueError(f"Unsupported training preset: {preset_label}")
-    policy = TRAINING_POLICIES[policy_label]
-    batch_size_text = (
-        str(policy["batch_size"]) if batch_size_text is None else str(batch_size_text)
-    )
+    batch_size_text = str(spec.default_batch_size) if batch_size_text is None else str(batch_size_text)
     if batch_size_text not in TRAINING_BATCH_SIZES:
         raise ValueError(f"Unsupported batch size: {batch_size_text}")
-    return policy["type"], TRAINING_PRESETS[preset_label], int(batch_size_text)
+    return spec.type, TRAINING_PRESETS[preset_label], int(batch_size_text)
 
 
 def build_lerobot_training_arguments(
@@ -35,34 +193,42 @@ def build_lerobot_training_arguments(
     batch_size,
     steps,
     resume_config_path=None,
+    *,
+    task_instruction: str | None = None,
 ):
     """Build fresh or native-resume LeRobot arguments without invoking training."""
+    spec = get_policy_spec(policy_type)
+    if spec.requires_task and not str(task_instruction or "").strip():
+        raise ValueError("vla_task_required")
     arguments = []
     if resume_config_path:
-        arguments.extend(
-            [
-                f"--config_path={resume_config_path}",
-                "--resume=true",
-            ]
-        )
+        arguments.extend([f"--config_path={resume_config_path}", "--resume=true"])
     else:
-        arguments.extend(
-            [
-                f"--policy.type={policy_type}",
-                "--policy.push_to_hub=false",
-                f"--dataset.root={dataset_path}",
-                "--dataset.repo_id=telerobot_training",
-            ]
-        )
-    arguments.extend(
-        [
-            f"--output_dir={output_dir}",
-            "--wandb.enable=false",
-            f"--batch_size={batch_size}",
-            f"--steps={steps}",
-            f"--save_freq={min(steps, 5_000)}",
-            "--log_freq=100",
-            "--env_eval_freq=0",
-        ]
-    )
+        arguments.extend([
+            f"--policy.type={spec.type}",
+            "--policy.push_to_hub=false",
+            f"--dataset.root={dataset_path}",
+            "--dataset.repo_id=telerobot_training",
+        ])
+        if spec.type == "smolvla":
+            arguments.extend([f"--policy.path={spec.pretrained_id}", "--policy.device=cuda"])
+        elif spec.type == "pi0":
+            arguments.extend([
+                f"--policy.pretrained_path={spec.pretrained_id}",
+                "--policy.device=cuda",
+                "--policy.dtype=bfloat16",
+                "--policy.compile_model=true",
+                "--policy.gradient_checkpointing=true",
+                "--policy.freeze_vision_encoder=false",
+                "--policy.train_expert_only=false",
+            ])
+    arguments.extend([
+        f"--output_dir={output_dir}",
+        "--wandb.enable=false",
+        f"--batch_size={batch_size}",
+        f"--steps={steps}",
+        f"--save_freq={min(steps, 5_000)}",
+        "--log_freq=100",
+        "--env_eval_freq=0",
+    ])
     return arguments

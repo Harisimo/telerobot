@@ -342,3 +342,112 @@ residue. The uninstaller asks separately whether to delete each data category.
 If setup created the Ubuntu distro, unregistering that distro requires a
 separate exact-name confirmation and is unavailable while either WSL data
 category is being preserved.
+
+## Developer Guide
+
+TeLeRobot's runtime is layered. The Windows or native-Linux entry point builds
+the platform composition and starts the supervisor; the supervisor owns process
+lifecycle, dashboard commands, persisted settings, readiness checks, and
+interlocks; the backend owns the connected robot, WebSocket protocol, reset
+authorization, teleoperation, and policy motor sessions. Cameras are captured
+by the platform camera service/readers, while the VR/WebXR client only sends
+controller input and receives state. Recording converts backend observations
+into LeRobot frames, closes episodes, and finalizes datasets. Validation audits
+dataset metadata and motion/camera health. Training launches LeRobot 0.6.0 in a
+bounded worker, and policy helpers inspect checkpoints and send only signed,
+supervisor-authorized actions.
+
+### Platform boundaries and entry points
+
+- Windows + WSL starts with `Setup_TeLeRobot.bat` and `Run_UI.bat`.
+  `launcher/headless_windows_main.py` composes the Windows camera/USB layer,
+  WSL backend and training processes, then
+  `launcher/headless_browser_supervisor.py` serves the dashboard contract.
+  Cameras remain native to Windows; the robot serial device and LeRobot
+  backend are reached through WSL. A USB/usbipd failure is a device handoff
+  failure, distinct from a headset or dashboard network disconnect.
+- Native Linux starts with `Setup_TeLeRobot_Linux.sh` and
+  `Run_UI_Linux.sh`. `launcher/linux_main.py` composes native serial, V4L2,
+  backend, dataset, training, and dashboard services directly. It rejects a
+  WSL-mounted checkout and does not use Windows camera or usbipd paths.
+- `src/telerobot/cli.py` is the backend runtime entry point. Configuration is
+  loaded by `src/telerobot/config.py`; camera and robot adapters are owned by
+  the backend, not by the browser. `launcher/web_dashboard/` is the laptop
+  control surface; `src/telerobot/web_ui/` is the headset/WebXR surface.
+
+The normal control loop retains the configured 30 Hz robot command cadence.
+Camera capture and WebRTC/WebXR delivery may run at a different rate: recording
+uses the newest distinct camera samples and does not turn a repeated image into
+a fresh frame. Do not infer control timing from camera FPS.
+
+### Common modification points
+
+Change platform composition in `launcher/*_main.py`, supervisor commands and
+state in `launcher/headless_browser_supervisor.py` and
+`launcher/supervisor_snapshot.py`, backend behavior in `src/telerobot/cli.py`
+and `src/telerobot/server/websocket_server.py`, camera discovery/roles in
+`launcher/camera_*`, `launcher/usb.py`, and the Linux device modules, and
+browser presentation in the corresponding dashboard/WebXR files. Change
+recording schema and episode lifecycle in `src/telerobot/dataset/` and
+`src/telerobot/cli.py`. Add or change training policies only through the
+central catalog and argument builder in `launcher/training_configuration.py`;
+checkpoint compatibility and policy safety belong in `launcher/policy_runtime.py`,
+`launcher/policy_pose_controller.py`, and `launcher/policy_pose_transport.py`.
+The signed WebSocket policy protocol and its session interlocks are an
+extension point; a new policy must not bypass them or call the robot directly.
+
+### Training and policy choices
+
+The training dashboard exposes the registry-backed choices below. ACT and
+Diffusion are trained from the selected dataset with `--policy.type=act` or
+`--policy.type=diffusion`; existing ACT/Diffusion workflows remain supported.
+SmolVLA uses the pretrained `lerobot/smolvla_base` through
+`--policy.path=lerobot/smolvla_base`. Pi0 uses
+`lerobot/pi0_base` through `--policy.pretrained_path=lerobot/pi0_base` and its
+configured CUDA/bfloat16/compile/checkpointing options. The registry also owns
+defaults, reference step counts, warnings, device/dtype hints, and rollout
+availability, keeping UI metadata and command construction aligned.
+
+ACT and Diffusion need the base `lerobot[training]` environment. SmolVLA adds
+Transformers, `num2words`, and Accelerate; Pi0 adds Transformers and SciPy.
+Environment checks only inspect local prerequisites. Pretrained model weights
+are not downloaded by the dashboard or preflight; a selected pretrained
+training run downloads them when LeRobot training actually starts and requires
+the relevant Hugging Face access/cache. SmolVLA and Pi0 require image inputs,
+`observation.state`, and a non-empty natural-language task. The recording path
+writes the configured `dataset.single_task` into each frame and validation/task
+metadata is checked before VLA training. A missing task is a fail-closed VLA
+error, not a reason to remove task-free ACT/Diffusion support.
+
+The current policy rollout helper is intentionally available for compatible
+ACT/Diffusion checkpoints only. SmolVLA and Pi0 are recognized and inspected,
+but their 30 Hz chunked inference/buffering path remains explicitly gated until
+hardware timing and safe action delivery are verified. Checkpoint selection,
+dataset compatibility, task presence, server session, signed authorization,
+and the dataset-derived pose interlock all still apply before any policy action.
+
+### Recording and automatic reset
+
+Recording is an optional dataset configuration. `reset_after_recording` defaults
+to enabled and is shown read-only to the WebXR client as auto-return state. On
+Save or Discard, the active episode is closed first; only after a successful
+close does the backend attempt the existing bounded reset to the server-start
+pose. Disabling the setting skips that automatic reset but does not remove the
+explicit, cooldown-protected reset action. If episode closing fails, reset is
+not started; if reset fails after a successful save/discard, the completed
+episode is preserved and the failure is reported.
+
+### Validation and tests
+
+The repository has broad hardware-free coverage for supervisor/API contracts,
+Windows launch and camera/USB handoff, native-Linux preflight/device paths,
+dataset roots and motion audits, camera cadence, episode save/discard/reset
+ordering, WebSocket action authorization, policy pose/rollout interlocks,
+training command/resume/checkpoint handling, settings/config writers, and
+release hygiene. `tests/test_policy_pose_controller.py` covers the VLA rollout
+gate; `tests/test_recording_episode_safety.py` covers close-before-reset and
+the opt-out; `tests/test_training_configuration.py` covers registry arguments.
+Native Linux robot/camera operation still needs supervised physical acceptance,
+and SmolVLA/Pi0 rollout remains hardware-untested by design. Do not describe
+those paths as validated until the required clean-host and timing tests have
+been run.

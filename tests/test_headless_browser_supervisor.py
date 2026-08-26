@@ -363,6 +363,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                     "dataset_name": "pick_plush_v1",
                     "repository_id": "my_org/pick_plush_v1",
                     "push_to_hub": False,
+                    "reset_after_recording": False,
                 },
                 "recording-1",
             )
@@ -374,6 +375,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(supervisor.settings.camera_resolution, "960x720")
             self.assertEqual(supervisor.settings.camera_fps, "30")
             self.assertEqual(supervisor.settings.dataset_name, "pick_plush_v1")
+            self.assertFalse(supervisor.settings.reset_after_recording)
             self.assertEqual(supervisor.settings.teleop_frequency, 24)
 
     def test_settings_validation_and_idle_interlock_use_dashboard_reason_codes(self):
@@ -422,6 +424,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                         "dataset_name": "../bad",
                         "repository_id": "my_org/bad",
                         "push_to_hub": False,
+                        "reset_after_recording": True,
                     },
                     "bad-recording",
                 )["reason_code"],

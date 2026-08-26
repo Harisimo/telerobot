@@ -1,7 +1,57 @@
-"""Pure policy rollout and dataset-pose preparation helpers."""
+"""Pure policy rollout, dataset-task, and pose preparation helpers."""
 
 import json
 import re
+from pathlib import Path
+from collections.abc import Mapping
+
+
+def _first_task(value):
+    """Extract one non-empty natural-language task from common metadata forms."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, Mapping):
+        for key in ("task", "instruction", "language", "text", "name"):
+            task = _first_task(value.get(key))
+            if task:
+                return task
+        for item in value.values():
+            task = _first_task(item)
+            if task:
+                return task
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            task = _first_task(item)
+            if task:
+                return task
+    return None
+
+
+def extract_dataset_task(dataset_info, dataset_path=None):
+    """Read a stable task instruction without loading frames or model assets."""
+    if isinstance(dataset_info, Mapping):
+        for key in ("single_task", "task", "instruction", "language", "tasks"):
+            task = _first_task(dataset_info.get(key))
+            if task:
+                return task
+    if dataset_path:
+        root = Path(dataset_path)
+        for relative in ("meta/tasks.json", "meta/tasks.jsonl"):
+            candidate = root / relative
+            try:
+                if candidate.suffix == ".json":
+                    task = _first_task(json.loads(candidate.read_text(encoding="utf-8")))
+                    if task:
+                        return task
+                else:
+                    for line in candidate.read_text(encoding="utf-8").splitlines():
+                        if line.strip():
+                            task = _first_task(json.loads(line))
+                            if task:
+                                return task
+            except (OSError, ValueError, TypeError):
+                continue
+    return None
 
 
 def build_dataset_pose_helper_argv(
@@ -54,8 +104,17 @@ def policy_rollout_final_status(returncode, requested):
     return f"Policy Rollout: failed (exit {returncode})."
 
 
-def evaluate_offline_compatibility(config, dataset_info):
+def evaluate_offline_compatibility(config, dataset_info, dataset_path=None):
     """Compare checkpoint requirements against loaded dataset metadata."""
+    from .training_configuration import get_policy_spec
+
+    policy_type = config.get("type") or config.get("policy", {}).get("type")
+    try:
+        spec = get_policy_spec(policy_type)
+    except ValueError:
+        return False, f"Unsupported policy type: {policy_type}", None
+    if spec.requires_task and not extract_dataset_task(dataset_info, dataset_path):
+        return False, "Task instruction missing from dataset metadata", None
     checkpoint_cameras = {
         key.replace("observation.images.", "")
         for key in config.get("input_features", {})

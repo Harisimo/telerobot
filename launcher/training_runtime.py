@@ -5,6 +5,30 @@ import re
 import shlex
 
 
+def build_policy_environment_command(project_wsl, venv_path, policy_type):
+    """Build a no-download WSL prerequisite check for one policy."""
+    return [
+        "wsl.exe", f"{venv_path}/bin/python",
+        f"{project_wsl}/scripts/check_policy_environment.py",
+        "--policy", policy_type,
+    ]
+
+
+def parse_policy_environment_result(returncode, stdout, stderr):
+    """Parse the final JSON line emitted by the environment checker."""
+    lines = [line for line in str(stdout or "").splitlines() if line.strip()]
+    try:
+        result = json.loads(lines[-1]) if lines else {}
+    except json.JSONDecodeError:
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    if returncode != 0:
+        result.setdefault("available", False)
+        result.setdefault("message", str(stderr or "Policy environment is unavailable").strip())
+    return result
+
+
 def build_resume_inspector_command(project_wsl, venv_path, checkpoint, prepare=False):
     """Build the no-hardware WSL checkpoint resume inspection command."""
     command = [

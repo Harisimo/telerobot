@@ -178,6 +178,8 @@ def ensure_usbipd_buses_shared(app, buses, label):
 
 def attach_usbipd_device_to_wsl(app, busid, label, attempts=3):
     """Detach then attach one usbipd device to WSL with retries."""
+    # This is the Windows USB ownership boundary. A headset/network loss is
+    # handled by the server/session layer and is not USB attachment state.
     subprocess.run(
         ["usbipd", "detach", "--busid", busid],
         capture_output=True,

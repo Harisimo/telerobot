@@ -274,11 +274,12 @@ function renderTeleop(settings, options) {
 function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
 function renderRecordingConfig(config, serverStatus) {
   const stopped = serverIsStopped(serverStatus);
-  const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"];
+  const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
   if (!state.recordingDirty && !state.recordingPending) {
     byId("recording-enabled").checked = Boolean(config.enabled);
     byId("recording-dataset-name").value = config.dataset_name || "";
     byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
+    byId("recording-reset-after").checked = config.reset_after_recording !== false;
     const repository = String(config.repository_id || "");
     const separator = repository.indexOf("/");
     byId("recording-hf-owner").value = separator >= 0 ? repository.slice(0, separator) : "";
@@ -322,6 +323,7 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus) {
 }
 function renderTraining(config, training, validation) {
   const running = ["running", "starting", "stopping"].includes(training.status);
+  state.trainingPolicyCatalog = config.policy_catalog || [];
   const fields = [["training-policy", config.policy_options], ["training-batch", config.batch_size_options], ["training-preset", config.preset_options]];
   for (const [id, values] of fields) setOptions(byId(id), values);
   if (!state.trainingDirty && !state.trainingPending) {
@@ -331,13 +333,22 @@ function renderTraining(config, training, validation) {
     byId("training-resume").checked = Boolean(config.resume);
     byId("training-output-name").value = config.output_name || "";
   }
+  const selectedSpec = state.trainingPolicyCatalog.find((spec) => spec.label === byId("training-policy").value);
+  byId("training-policy-details").textContent = selectedSpec
+    ? `${selectedSpec.warning} Reference: ${Number(selectedSpec.reference_steps || 0).toLocaleString()} steps, batch ${selectedSpec.default_batch_size}. Dependencies: ${selectedSpec.dependency_group}.`
+    : "Policy metadata unavailable.";
+  const environment = training.environment || {};
+  const environmentBlocked = environment.available === false;
+  if (environmentBlocked) byId("training-policy-details").textContent += ` ${environment.message || "This policy cannot run in the current environment."}`;
   for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).disabled = running || state.trainingPending;
   const action = byId("training-action");
   action.dataset.action = running ? "stop" : "start";
   action.textContent = training.status === "stopping" ? "Stopping Training..." : (running ? "Stop Training" : "Train Policy");
-  action.disabled = state.trainingPending || (!running && (validation.status !== "succeeded" || state.trainingDirty));
+  action.disabled = state.trainingPending || (!running && (validation.status !== "succeeded" || state.trainingDirty || environmentBlocked));
   byId("training-output-open").disabled = running || !config.output_available;
-  byId("training-progress").textContent = running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "";
+  byId("training-progress").textContent = environmentBlocked
+    ? (environment.message || "Training is disabled until the selected policy environment is available.")
+    : (running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "");
 }
 function renderPolicy(runs, checkpoint, policy, server, dataset) {
   const select = byId("trained-run");

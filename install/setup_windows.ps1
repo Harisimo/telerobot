@@ -704,7 +704,7 @@ source ~/telerobot-venv-0.6/bin/activate
 PY_SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])')
 export LD_LIBRARY_PATH=$PY_SITE/cmeel.prefix/lib:$LD_LIBRARY_PATH
 
-python3 -c 'import telerobot; import cv2; import yaml; import aiortc; import aiohttp; import scservo_sdk; import placo'
+python3 -c 'import telerobot; import cv2; import yaml; import aiortc; import aiohttp; import accelerate; import num2words; import scipy; import transformers; import scservo_sdk; import placo'
 '@
 
 Write-Step "Setup complete"

@@ -209,6 +209,8 @@ def record_step(
     action,
 ) -> None:
     """Record a single observation/action step into the dataset."""
+    # The frame is sampled from the current control iteration, while each
+    # camera may have its own freshness/repeat cadence; preserve that distinction.
     if dataset is None:
         return
 

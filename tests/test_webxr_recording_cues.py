@@ -14,7 +14,7 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
             index.index('src="js/recording-cues.js?v=2"'),
             index.index('src="js/components/dataset-panel.js'),
         )
-        self.assertIn('src="js/components/dataset-panel.js?v=6"', index)
+        self.assertIn('src="js/components/dataset-panel.js?v=7"', index)
 
     def test_recording_cues_use_web_audio_and_do_not_require_media_assets(self):
         script = (WEB_UI / "js" / "recording-cues.js").read_text(encoding="utf-8")
@@ -40,6 +40,8 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("this.datasetState", websocket)
         self.assertIn("action === 'reset' && this.datasetState.recording", websocket)
         self.assertIn("this.requestDatasetState()", websocket)
+        self.assertIn("auto_return", websocket)
+        self.assertIn("Auto-return", panel)
 
     def test_camera_reconnect_and_window_controls_share_settings_panel(self):
         index = (WEB_UI / "index.html").read_text(encoding="utf-8")

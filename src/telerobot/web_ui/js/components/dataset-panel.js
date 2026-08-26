@@ -23,7 +23,8 @@ AFRAME.registerComponent('dataset-panel', {
     this.backendState = {
       configured: !!(window.telerobotConfig && window.telerobotConfig.datasetConfigured),
       recording: false,
-      finalized: false
+      finalized: false,
+      auto_return: true
     };
 
     this.onRecordAction = this.onRecordAction.bind(this);
@@ -93,6 +94,13 @@ AFRAME.registerComponent('dataset-panel', {
     this.statusText.setAttribute('width', width * 2.2);
     this.panel.appendChild(this.statusText);
 
+    this.autoReturnText = document.createElement('a-text');
+    this.autoReturnText.setAttribute('align', 'center');
+    this.autoReturnText.setAttribute('position', `0 ${height * 0.13} 0.015`);
+    this.autoReturnText.setAttribute('width', width * 2.1);
+    this.autoReturnText.setAttribute('color', '#b0bec5');
+    this.panel.appendChild(this.autoReturnText);
+
     this.recordButton = this.createButton(
       'Start Recording', '#4CAF50', '#66BB6A', '#2E7D32', height * 0.08,
       this.onRecordAction
@@ -148,6 +156,11 @@ AFRAME.registerComponent('dataset-panel', {
     }
     this.statusText.setAttribute('value', status);
     this.statusText.setAttribute('color', color);
+    if (this.autoReturnText) {
+      this.autoReturnText.setAttribute(
+        'value', `Auto-return: ${this.backendState.auto_return ? 'On' : 'Off'}`
+      );
+    }
 
     const usable = connected && configured && !pending && !this.isCountingDown;
     const recordButton = this.recordButton && this.recordButton.components['vr-button'];
@@ -204,7 +217,8 @@ AFRAME.registerComponent('dataset-panel', {
     this.backendState = {
       configured: state.configured === true,
       recording: state.recording === true,
-      finalized: state.finalized === true
+      finalized: state.finalized === true,
+      auto_return: state.auto_return !== false
     };
     if (!wasRecording && this.backendState.recording && this.pendingAudioCue === 'start') {
       window.telerobotRecordingCues?.recordingStarted();
@@ -272,7 +286,7 @@ AFRAME.registerComponent('dataset-panel', {
   onStopAction: function() {
     if (!this.backendState.recording) return;
     this.pendingAudioCue = 'stop';
-    this.beginPending('saving & resetting...', state => !state.recording);
+    this.beginPending(this.backendState.auto_return ? 'saving & resetting...' : 'saving...', state => !state.recording);
     window.webSocketManager.triggerAction('stop_episode')
       .catch(error => this.failPending(error));
   },
@@ -280,7 +294,7 @@ AFRAME.registerComponent('dataset-panel', {
   onExternalStopRequested: function() {
     if (!this.backendState.recording || this.pendingExpected) return;
     this.pendingAudioCue = 'stop';
-    this.beginPending('saving & resetting...', state => !state.recording);
+    this.beginPending(this.backendState.auto_return ? 'saving & resetting...' : 'saving...', state => !state.recording);
   },
 
   onDiscardAction: function() {
@@ -299,7 +313,7 @@ AFRAME.registerComponent('dataset-panel', {
       return;
     }
     this.clearDiscardConfirmation();
-    this.beginPending('discarding & resetting...', state => !state.recording);
+    this.beginPending(this.backendState.auto_return ? 'discarding & resetting...' : 'discarding...', state => !state.recording);
     window.webSocketManager.triggerAction('discard_episode')
       .catch(error => this.failPending(error));
   },

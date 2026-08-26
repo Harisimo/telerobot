@@ -407,6 +407,9 @@ class HeadlessBrowserSupervisor:
         reason = getattr(result, "reason_code", None)
         if reason:
             response["reason_code"] = reason
+        message = getattr(result, "message", None)
+        if message:
+            response["message"] = message
         return response
 
     def _execute_training_command(self, command_type: str, payload: object) -> Mapping[str, Any]:
@@ -417,9 +420,13 @@ class HeadlessBrowserSupervisor:
         if command_type == "training.start":
             path = self._datasets.selected_path if self._datasets is not None else None
             valid = self._validation is not None and self._validation.snapshot().status == "succeeded"
+            validation_snapshot = self._validation.snapshot() if self._validation is not None else None
+            summary = validation_snapshot.summary if validation_snapshot is not None else {}
+            dataset_task = summary.get("task_instruction") if isinstance(summary, Mapping) else None
             return self._operation_result(self._training.start(
                 dataset_path=str(path or ""), dataset_valid=valid,
                 confirm_batch_change=bool(payload.get("confirm_batch_change", False)),
+                dataset_task=str(dataset_task) if dataset_task else None,
             ))
         if command_type == "training.stop":
             return self._operation_result(self._training.stop())
@@ -567,16 +574,25 @@ class HeadlessBrowserSupervisor:
         return {"status": "succeeded"}
 
     def _set_recording_config(self, payload: object) -> Mapping[str, Any]:
-        expected = {"enabled", "dataset_name", "repository_id", "push_to_hub"}
+        required = {
+            "enabled",
+            "dataset_name",
+            "repository_id",
+            "push_to_hub",
+        }
         if (
             not isinstance(payload, Mapping)
-            or set(payload) != expected
+            or set(payload) not in (required, required | {"reset_after_recording"})
             or not isinstance(payload["enabled"], bool)
             or not isinstance(payload["dataset_name"], str)
             or not 1 <= len(payload["dataset_name"].strip()) <= 120
             or not isinstance(payload["repository_id"], str)
             or len(payload["repository_id"].strip()) > 255
             or not isinstance(payload["push_to_hub"], bool)
+            or (
+                "reset_after_recording" in payload
+                and not isinstance(payload["reset_after_recording"], bool)
+            )
             or (payload["push_to_hub"] and not payload["repository_id"].strip())
         ):
             return {"status": "rejected", "reason_code": "invalid_payload"}
@@ -589,6 +605,9 @@ class HeadlessBrowserSupervisor:
             dataset_name=normalized_name,
             repository_id=payload["repository_id"].strip(),
             push_to_hub=payload["push_to_hub"],
+            reset_after_recording=payload.get(
+                "reset_after_recording", self._settings.reset_after_recording
+            ),
         )
         return {"status": "succeeded"}
 

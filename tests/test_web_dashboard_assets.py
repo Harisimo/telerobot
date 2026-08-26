@@ -352,6 +352,11 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('addEventListener("click", openDatasetDialog)', script)
         self.assertIn("validation.summary", script)
         self.assertIn("Enable Dataset Recording", index)
+        self.assertIn('id="recording-reset-after"', index)
+        self.assertIn("Return robot to start pose after each episode", index)
+        self.assertIn('id="training-policy-details"', index)
+        self.assertIn("policy_catalog", script)
+        self.assertIn("default_batch_size", script)
 
     def test_dashboard_exposes_advanced_control_paths(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")

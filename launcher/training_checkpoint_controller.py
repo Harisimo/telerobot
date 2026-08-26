@@ -23,8 +23,10 @@ from .training_configuration import (
     TRAINING_POLICIES,
     TRAINING_PRESETS,
     build_lerobot_training_arguments,
+    get_policy_spec,
     resolve_training_configuration,
 )
+from .policy_runtime import extract_dataset_task
 from .training_runtime import build_training_wsl_command, parse_training_progress_line
 from .training_runs import (
     load_training_run_links,
@@ -38,6 +40,7 @@ class OperationResult:
     accepted: bool
     reason_code: str | None = None
     checkpoint_path: str | None = None
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ class TrainingCheckpointSnapshot:
     checkpoint_path: str = ""
     checkpoint_valid: bool = False
     checkpoint_details: str = "Checkpoint Status: Not selected"
+    environment_available: bool | None = None
+    environment_message: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +80,10 @@ class TrainingCheckpointSnapshot:
                 },
                 "output_id": self.output_dir,
                 "stop_requested": self.stop_requested,
+                "environment": {
+                    "available": self.environment_available,
+                    "message": self.environment_message,
+                },
             },
             "checkpoint": {
                 "status": "valid" if self.checkpoint_valid else "invalid",
@@ -109,6 +118,7 @@ class TrainingCheckpointController:
         terminate_process: Callable[[Any], None] | None = None,
         output_opener: Callable[[str], bool] | None = None,
         timestamp: Callable[[], str] | None = None,
+        environment_checker: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> None:
         self._event_sink = event_sink
         self._project_wsl = project_wsl.rstrip("/")
@@ -131,6 +141,7 @@ class TrainingCheckpointController:
         self._terminate_process = terminate_process or self._kill
         self._output_opener = output_opener or (lambda _path: False)
         self._timestamp = timestamp or (lambda: time.strftime("%Y%m%d_%H%M%S"))
+        self._environment_checker = environment_checker
         self._lock = threading.RLock()
         self._generation = 0
         self._process: Any = None
@@ -143,6 +154,25 @@ class TrainingCheckpointController:
     def snapshot(self) -> TrainingCheckpointSnapshot:
         with self._lock:
             return self._snapshot
+
+    def refresh_environment(self) -> None:
+        """Refresh the selected policy's local prerequisites without loading weights."""
+        if self._environment_checker is None:
+            return
+        policy = self.snapshot().policy_type
+        try:
+            environment = self._environment_checker(policy)
+            available = bool(environment.get("available"))
+            message = str(environment.get("message") or "")
+        except Exception as exc:
+            available = False
+            message = f"Policy environment check failed: {type(exc).__name__}: {exc}"
+        with self._lock:
+            self._snapshot = replace(
+                self._snapshot,
+                environment_available=available,
+                environment_message=message,
+            )
 
     def configure(self, payload: Mapping[str, Any]) -> OperationResult:
         expected = {"policy", "batch_size", "preset", "resume", "output_name"}
@@ -159,11 +189,25 @@ class TrainingCheckpointController:
         with self._lock:
             if self.active:
                 return OperationResult(False, "training_active")
+            environment_available = self._snapshot.environment_available
+            environment_message = self._snapshot.environment_message
+            if self._environment_checker is not None:
+                try:
+                    environment = self._environment_checker(str(payload["policy"]))
+                    environment_available = bool(environment.get("available"))
+                    environment_message = str(environment.get("message") or "")
+                except Exception as exc:
+                    environment_available = False
+                    environment_message = (
+                        f"Policy environment check failed: {type(exc).__name__}: {exc}"
+                    )
             self._snapshot = replace(
                 self._snapshot,
                 policy_type=str(payload["policy"]), batch_size=str(payload["batch_size"]),
                 preset=str(payload["preset"]), resume=bool(payload["resume"]),
                 output_name=output_name,
+                environment_available=environment_available,
+                environment_message=environment_message,
             )
         return OperationResult(True)
 
@@ -198,7 +242,7 @@ class TrainingCheckpointController:
 
     def start(
         self, *, dataset_path: str, dataset_valid: bool,
-        confirm_batch_change: bool = False,
+        confirm_batch_change: bool = False, dataset_task: str | None = None,
     ) -> OperationResult:
         if self.active:
             return OperationResult(False, "training_active")
@@ -212,6 +256,30 @@ class TrainingCheckpointController:
             policy, steps, batch_size = resolve_training_configuration(
                 snapshot.policy_type, snapshot.preset, snapshot.batch_size
             )
+            spec = get_policy_spec(policy)
+            if spec.requires_task and not extract_dataset_task(
+                {"task": dataset_task} if dataset_task else {}, dataset_path
+            ):
+                raise ValueError("vla_task_required")
+            if self._environment_checker is not None:
+                try:
+                    environment = self._environment_checker(policy)
+                except Exception as exc:
+                    return OperationResult(
+                        False, "policy_environment_unavailable",
+                        message=f"Policy environment check failed: {type(exc).__name__}: {exc}",
+                    )
+                if not environment.get("available"):
+                    with self._lock:
+                        self._snapshot = replace(
+                            self._snapshot,
+                            environment_available=False,
+                            environment_message=str(environment.get("message") or "Policy environment is unavailable"),
+                        )
+                    return OperationResult(
+                        False, "policy_environment_unavailable",
+                        message=str(environment.get("message") or "Policy environment is unavailable"),
+                    )
             resume_step, resume_config = self._prepare_resume(
                 snapshot, dataset_wsl, policy, steps, batch_size, confirm_batch_change
             )
@@ -232,7 +300,10 @@ class TrainingCheckpointController:
                 total=steps, loss=None, steps_per_second=None, stop_requested=False,
                 message=f"Preparing training — {resume_step} / {steps} — Loss: waiting...",
             )
-        command = self._build_command(policy, dataset_wsl, output_dir, batch_size, steps, resume_config, output_name)
+        command = self._build_command(
+            policy, dataset_wsl, output_dir, batch_size, steps, resume_config,
+            output_name, dataset_task=dataset_task,
+        )
         thread = self._thread_factory(
             target=self._run, args=(generation, run_id, command, dataset_path), daemon=True
         )
@@ -313,6 +384,10 @@ class TrainingCheckpointController:
         except Exception:
             pass
         policy = config.get("type") or config.get("policy", {}).get("type") or "?"
+        try:
+            policy_spec = get_policy_spec(str(policy))
+        except ValueError:
+            return False, f"Checkpoint Status: Unsupported policy type: {policy}"
         input_features = config.get("input_features", {})
         output_features = config.get("output_features", {})
         action_shape = output_features.get("action", {}).get("shape", [])
@@ -323,6 +398,7 @@ class TrainingCheckpointController:
             f"Action dim: {action_shape[0] if action_shape else '?'}",
             f"State dim: {state_shape[0] if state_shape else '?'}",
             f"Cameras: {', '.join(cameras) if cameras else '?'}", "Status: Valid",
+            f"Rollout: {'available' if policy_spec.rollout_supported else 'gated for this policy'}",
         ))
 
     def remember_training_run(self, checkpoint_path: str, dataset_path: str, **metadata: Any) -> None:
@@ -357,8 +433,14 @@ class TrainingCheckpointController:
         prepared = self._resume_inspector(checkpoint, True)
         return resume_step, str(prepared["resume_config_path"])
 
-    def _build_command(self, policy, dataset, output_dir, batch_size, steps, resume_config, output_name):
-        args = build_lerobot_training_arguments(policy, dataset, output_dir, batch_size, steps, resume_config_path=resume_config)
+    def _build_command(
+        self, policy, dataset, output_dir, batch_size, steps, resume_config,
+        output_name, *, dataset_task=None,
+    ):
+        args = build_lerobot_training_arguments(
+            policy, dataset, output_dir, batch_size, steps,
+            resume_config_path=resume_config, task_instruction=dataset_task,
+        )
         log_dir = f"{self._output_root}/train/logs"
         return self._training_command_builder(
             self._project_wsl, f"{self._venv_path}/bin/lerobot-train", args,
@@ -399,7 +481,7 @@ class TrainingCheckpointController:
             message = (
                 f"Training completed {step} / {total}"
                 if success else f"Training stopped — {step} / {total}"
-                if stopped else f"Training failed/incomplete — {step} / {total}"
+                if stopped else self._failure_message(step, total, tail)
             )
             self._event_sink({"type": "training_finished", "generation": generation, "run_id": run_id,
                               "status": "succeeded" if success else "stopped" if stopped else "failed",
@@ -411,6 +493,20 @@ class TrainingCheckpointController:
                               "status": "failed", "step": snapshot.step, "total": snapshot.total,
                               "loss": snapshot.loss, "message": f"Training failed — {type(exc).__name__}: {exc}",
                               "checkpoint_path": None, "tail": tail})
+
+    @staticmethod
+    def _failure_message(step: int, total: int, tail: list[str]) -> str:
+        """Turn common dependency/Hub/GPU failures into actionable UI text."""
+        text = "\n".join(tail).lower()
+        if "out of memory" in text or "cuda out of memory" in text:
+            detail = "GPU memory is insufficient; reduce batch size or use a smaller policy."
+        elif "huggingface" in text or "401" in text or "403" in text or "download" in text:
+            detail = "Hugging Face access or pretrained model download failed; check network/authentication."
+        elif "modulenotfounderror" in text or "no module named" in text:
+            detail = "A policy dependency is missing; run the matching locked environment setup."
+        else:
+            detail = "See the Activity Log for the training process details."
+        return f"Training failed/incomplete — {step} / {total}. {detail}"
 
     def _progress(self, generation: int, line: str, step: int, total: int,
                   loss: float | None, sps: str | None) -> tuple[int, int, float | None, str | None]:

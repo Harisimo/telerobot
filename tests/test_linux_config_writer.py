@@ -57,6 +57,7 @@ class LinuxConfigWriterTests(unittest.TestCase):
             document["dataset"]["root"],
             "/opt/telerobot/datasets/recorded/my_org__linux_run",
         )
+        self.assertTrue(document["dataset"]["reset_after_recording"])
         self.assertNotIn("/mnt/", str(document))
 
     def test_invalid_or_ambiguous_configuration_fails_closed(self):

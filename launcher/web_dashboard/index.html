@@ -116,6 +116,7 @@
             <label class="check"><input id="recording-enabled" type="checkbox" disabled> Enable Dataset Recording</label>
             <label>Dataset Name:<input id="recording-dataset-name" maxlength="120" disabled></label>
             <label class="check"><input id="recording-push-to-hub" type="checkbox" disabled> Push to Hugging Face when recording stops (Optional)</label>
+            <label class="check"><input id="recording-reset-after" type="checkbox" disabled> Return robot to start pose after each episode</label>
             <div id="recording-hub-fields" hidden>
               <label>Hugging Face ID (username or organization):<input id="recording-hf-owner" maxlength="120" pattern="[A-Za-z0-9._-]+" autocomplete="off" disabled></label>
               <label>Repository ID:<input id="recording-hf-repository" maxlength="120" pattern="[A-Za-z0-9._-]+" autocomplete="off" disabled></label>
@@ -136,6 +137,7 @@
           <section class="panel">
             <h2>Training</h2>
             <label>Policy:<select id="training-policy" disabled></select></label>
+            <p id="training-policy-details" class="hint" role="status"></p>
             <label>Batch Size:<select id="training-batch" disabled></select></label>
             <label>Preset:<select id="training-preset" disabled></select></label>
             <label class="check"><input id="training-resume" type="checkbox" disabled> Resume Selected Checkpoint</label>

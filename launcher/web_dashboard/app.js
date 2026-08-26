@@ -320,10 +320,11 @@ async function saveRecordingConfig() {
     enabled: byId("recording-enabled").checked,
     dataset_name: byId("recording-dataset-name").value.trim(),
     repository_id: hubOwner && hubRepository ? `${hubOwner}/${hubRepository}` : (hubOwner || hubRepository),
-    push_to_hub: pushToHub
+    push_to_hub: pushToHub,
+    reset_after_recording: byId("recording-reset-after").checked
   };
   state.recordingPending = true;
-  for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"]) byId(id).disabled = true;
+  for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).disabled = true;
   byId("recording-config-status").textContent = "Saving recording setup...";
   try {
     await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
@@ -379,8 +380,15 @@ async function toggleDeepValidation() {
     byId("dataset-library-status").textContent = `Deep validation rejected: ${error.message}`;
   } finally { state.validationPending = false; }
 }
-function trainingChanged() {
+function trainingChanged(event) {
   if (state.trainingPending) return;
+  if (event?.target?.id === "training-policy") {
+    const selected = (state.trainingPolicyCatalog || []).find((spec) => spec.label === event.target.value);
+    if (selected) {
+      byId("training-batch").value = String(selected.default_batch_size);
+      byId("training-preset").value = selected.reference_preset;
+    }
+  }
   state.trainingDirty = true;
   byId("training-progress").textContent = "Saving training settings...";
   void saveTrainingConfig();
@@ -629,7 +637,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -656,7 +664,7 @@ byId("robot-serial-select").addEventListener("change", (event) => { state.serial
 byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
 byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
 for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);
-for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
+for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
 byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
 byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
 byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });

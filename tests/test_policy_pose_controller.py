@@ -46,6 +46,15 @@ class PolicyPoseControllerTests(unittest.TestCase):
         self.assertEqual(self.prepare.call_count, 0)
         self.assertEqual(self.start.call_count, 0)
 
+    def test_vla_rollout_is_explicitly_gated_until_chunk_timing_is_verified(self):
+        result = self.controller.request_policy_start(
+            ready(rollout_supported=False, policy_type="smolvla", task_instruction="pick"),
+            pose_notice_acknowledged=True,
+        )
+        self.assertEqual(result.reason_code, "policy_rollout_unavailable")
+        self.prepare.assert_not_called()
+        self.start.assert_not_called()
+
     def test_policy_requires_pose_then_exact_current_completion_before_start(self):
         context = ready()
         self.assertTrue(self.controller.request_policy_start(context, pose_notice_acknowledged=True).accepted)

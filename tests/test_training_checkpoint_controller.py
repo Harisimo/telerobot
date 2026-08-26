@@ -76,6 +76,31 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             self.assertIn("Step: 199", snapshot.checkpoint_details)
             self.assertIn("Cameras: wrist", snapshot.checkpoint_details)
 
+    def test_vla_checkpoint_is_inspectable_but_rollout_is_marked_gated(self):
+        checkpoint = "/runs/smol/checkpoints/000200"
+        files = {
+            f"{checkpoint}/pretrained_model/config.json",
+            f"{checkpoint}/pretrained_model/model.safetensors",
+        }
+
+        def read_json(path):
+            return {
+                "type": "smolvla",
+                "input_features": {
+                    "observation.state": {"shape": [6]},
+                    "observation.images.wrist": {"shape": [3, 512, 512]},
+                },
+                "output_features": {"action": {"shape": [6]}},
+            }
+
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(
+                root, exists=files.__contains__, read_json=read_json
+            )
+            result = controller.select_checkpoint_path(checkpoint)
+            self.assertTrue(result.accepted)
+            self.assertIn("Rollout: gated for this policy", controller.snapshot().checkpoint_details)
+
     def test_training_emits_events_and_completion_remembers_checkpoint(self):
         process = _Process(["step: 200 loss: 0.25 100%| 200/200 [00:00, 3.0step/s]\n"])
         checkpoint = "/outputs/train/demo/checkpoints/000200"

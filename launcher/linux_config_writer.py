@@ -141,6 +141,7 @@ def build_linux_config_document(
             "repo_id": repo_id,
             "single_task": settings.task,
             "push_to_hub": settings.push_to_hub,
+            "reset_after_recording": settings.reset_after_recording,
             "root": str(local_root),
         }
     return document

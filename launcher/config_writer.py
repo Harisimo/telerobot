@@ -22,6 +22,7 @@ class LauncherConfigSnapshot:
     dataset_name: str
     task: str
     push_to_hub: bool
+    reset_after_recording: bool
 
 
 def config_snapshot_from_settings(settings, detected_port, detected_cameras):
@@ -41,6 +42,7 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
         dataset_name=settings.dataset_name,
         task=settings.task,
         push_to_hub=settings.push_to_hub,
+        reset_after_recording=settings.reset_after_recording,
     )
 
 
@@ -200,6 +202,7 @@ teleop:
   repo_id: "{repo_id}"
   single_task: "{config.task}"
   push_to_hub: {str(push_to_hub).lower()}
+  reset_after_recording: {str(config.reset_after_recording).lower()}
   root: "{recording_root_wsl}"
 """
 

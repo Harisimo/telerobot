@@ -21,6 +21,8 @@ from .training_configuration import (
     TRAINING_BATCH_SIZES,
     TRAINING_POLICIES,
     TRAINING_PRESETS,
+    policy_catalog,
+    get_policy_spec,
 )
 
 
@@ -119,6 +121,7 @@ def project_supervisor_observation(
             "dataset_name": settings.dataset_name,
             "repository_id": settings.repository_id,
             "push_to_hub": settings.push_to_hub,
+            "reset_after_recording": settings.reset_after_recording,
         },
         "recording_target": recording.as_dict(),
         "runtime_telemetry": runtime_telemetry.as_dict(),
@@ -126,8 +129,12 @@ def project_supervisor_observation(
     }
 
     if training_snapshot is not None:
+        try:
+            policy_label = get_policy_spec(training_snapshot.policy_type).label
+        except ValueError:
+            policy_label = training_snapshot.policy_type
         desired["training_config"] = {
-            "policy": training_snapshot.policy_type,
+            "policy": policy_label,
             "batch_size": training_snapshot.batch_size,
             "preset": training_snapshot.preset,
             "resume": training_snapshot.resume,
@@ -135,6 +142,7 @@ def project_supervisor_observation(
             "policy_options": list(TRAINING_POLICIES),
             "batch_size_options": list(TRAINING_BATCH_SIZES),
             "preset_options": list(TRAINING_PRESETS),
+            "policy_catalog": policy_catalog(),
         }
         desired["trained_runs"] = dict(trained_runs)
     if system_health is not None:

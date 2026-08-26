@@ -69,6 +69,7 @@ class DatasetConfig:
     single_task: str
     root: str | None = None
     push_to_hub: bool = False
+    reset_after_recording: bool = True
 
 
 @dataclass
@@ -160,11 +161,15 @@ def load_config(path: str | Path) -> RobotConfig:
         single_task = dataset_section.get("single_task")
         if not repo_id or not single_task:
             raise ValueError("dataset section requires both 'repo_id' and 'single_task'.")
+        reset_after_recording = dataset_section.get("reset_after_recording", True)
+        if not isinstance(reset_after_recording, bool):
+            reset_after_recording = True
         dataset_cfg = DatasetConfig(
             repo_id=repo_id,
             single_task=single_task,
             root=dataset_section.get("root"),
             push_to_hub=dataset_section.get("push_to_hub", False),
+            reset_after_recording=reset_after_recording,
         )
 
     # Parse teleop config

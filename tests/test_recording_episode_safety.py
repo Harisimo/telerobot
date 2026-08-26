@@ -421,6 +421,49 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(events, ["discard", "reset"])
         self.assertEqual(dataset.num_episodes, 0)
 
+    def test_thumbstick_stop_uses_save_then_reset_when_enabled(self):
+        events = []
+        dataset = FakeDataset(events)
+
+        # The thumbstick reset action shares this close-before-reset path.
+        _close_episode_before_reset(
+            dataset,
+            Mock(),
+            discard=False,
+            reset_callback=lambda: events.append("reset"),
+            reset_after_recording=True,
+        )
+
+        self.assertEqual(events, ["save", "reset"])
+
+    def test_save_can_skip_automatic_reset_when_disabled(self):
+        events = []
+        dataset = FakeDataset(events)
+
+        _close_episode_before_reset(
+            dataset,
+            Mock(),
+            discard=False,
+            reset_callback=lambda: events.append("reset"),
+            reset_after_recording=False,
+        )
+
+        self.assertEqual(events, ["save"])
+
+    def test_discard_can_skip_automatic_reset_when_disabled(self):
+        events = []
+        dataset = FakeDataset(events)
+
+        _close_episode_before_reset(
+            dataset,
+            Mock(),
+            discard=True,
+            reset_callback=lambda: events.append("reset"),
+            reset_after_recording=False,
+        )
+
+        self.assertEqual(events, ["discard"])
+
     def test_close_failure_never_starts_reset(self):
         events = []
         dataset = FakeDataset(events, fail_save=True)

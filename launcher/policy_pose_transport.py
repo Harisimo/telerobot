@@ -224,6 +224,8 @@ class PolicyPoseTransport:
                 json.dumps(dict(camera_map), allow_nan=False, separators=(",", ":")),
                 "--fps", f"{fps:g}",
             ]
+            if readiness.task_instruction.strip():
+                argv.extend(["--task", readiness.task_instruction])
             process = self._process_factory(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",

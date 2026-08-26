@@ -22,6 +22,7 @@ class LauncherSettings:
     dataset_name: str = "telerobot_data"
     task: str = "Teleoperated robot demonstration"
     push_to_hub: bool = False
+    reset_after_recording: bool = True
 
     def updated(self, **changes):
         """Return a new settings value so in-flight snapshots stay stable."""

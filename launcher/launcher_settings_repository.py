@@ -117,4 +117,6 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
             changes["task"] = task
         if isinstance(push_to_hub, bool):
             changes["push_to_hub"] = push_to_hub
+        if isinstance(dataset.get("reset_after_recording"), bool):
+            changes["reset_after_recording"] = dataset["reset_after_recording"]
     return defaults.updated(**changes)

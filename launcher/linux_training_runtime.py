@@ -6,6 +6,17 @@ from pathlib import Path
 from typing import Iterable
 
 
+def build_linux_policy_environment_command(
+    project_root: str | Path, python_executable: str | Path, policy_type: str
+) -> list[str]:
+    """Build a no-download native prerequisite check for one policy."""
+    return [
+        native_linux_path(python_executable),
+        str(Path(project_root).resolve() / "scripts" / "check_policy_environment.py"),
+        "--policy", policy_type,
+    ]
+
+
 def native_linux_path(value: str | Path) -> str:
     raw = str(value).strip()
     return str(Path(raw).expanduser().resolve()) if raw else ""

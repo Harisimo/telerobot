@@ -20,7 +20,7 @@ class WebSocketManager {
     this.actionLocked = false; // Prevents multiple actions within 500ms
     this._connectionObservers = []; // Observers for connection state changes
     this._datasetStateObservers = [];
-    this.datasetState = { configured: false, recording: false, finalized: false };
+    this.datasetState = { configured: false, recording: false, finalized: false, auto_return: true };
     this._datasetStateTimer = null;
     
     // Store controller data
@@ -63,7 +63,8 @@ class WebSocketManager {
     this.datasetState = {
       configured: state.configured === true,
       recording: state.recording === true,
-      finalized: state.finalized === true
+      finalized: state.finalized === true,
+      auto_return: state.auto_return !== false
     };
     for (const cb of this._datasetStateObservers) {
       try { cb(this.datasetState); } catch (e) { console.error('Dataset state observer error:', e); }

@@ -39,6 +39,13 @@ aiohttp = "^3.10.0"
 aiohttp-cors = "^0.7.0"
 matplotlib = "^3.10.8"
 
+# Optional pretrained VLA support. The base ACT/Diffusion workflow does not
+# import these modules; the WSL lock installs them for a reproducible VLA-capable environment.
+[tool.poetry.group.vla.dependencies]
+transformers = "^4.57.1"
+num2words = ">=0.5.14,<0.6.0"
+scipy = "^1.16.3"
+
 [build-system]
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"

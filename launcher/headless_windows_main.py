@@ -32,7 +32,12 @@ from .headless_windows_platform import BridgeLaunchDependencies, HeadlessWindows
 from .dataset_validation_controller import DatasetValidationController
 from .dataset_workspace import DatasetWorkspaceService
 from .training_checkpoint_controller import TrainingCheckpointController
-from .training_runtime import build_resume_inspector_command, parse_resume_inspector_result
+from .training_runtime import (
+    build_policy_environment_command,
+    build_resume_inspector_command,
+    parse_policy_environment_result,
+    parse_resume_inspector_result,
+)
 from .training_runs import completed_checkpoint_candidate
 from .calibration_service import CalibrationService
 from .health_service import SystemHealthService
@@ -41,7 +46,8 @@ from .launcher_settings import LauncherSettings
 from .launcher_settings_repository import LauncherSettingsRepository
 from .launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
 from .network_utils import local_lan_ip
-from .policy_runtime import evaluate_offline_compatibility
+from .policy_runtime import evaluate_offline_compatibility, extract_dataset_task
+from .training_configuration import get_policy_spec
 from .path_utils import to_wsl_path
 from .supervisor_runtime import BackendLifecycle
 from .usb import is_usbipd_busid, release_usbipd_devices_to_windows
@@ -74,6 +80,8 @@ RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 ASSET_DIR = ROOT_DIR / "launcher" / "web_dashboard"
 UI_ABSENCE_TIMEOUT_SECONDS = 60.0
 
+# Windows owns camera capture and USB enumeration; WSL owns the robot/backend
+# process. Keep this composition boundary explicit when adding launch stages.
 
 def _local_lan_ip() -> str:
     return local_lan_ip()
@@ -294,6 +302,15 @@ def build_application(
         )
         return parse_resume_inspector_result(result.returncode, result.stdout, result.stderr)
 
+    def check_policy_environment(policy_type: str) -> object:
+        result = subprocess.run(
+            build_policy_environment_command(
+                to_wsl_path(str(ROOT_DIR)), wsl_venv_path, policy_type
+            ), capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return parse_policy_environment_result(result.returncode, result.stdout, result.stderr)
+
     def terminate_training(process: object) -> None:
         try:
             subprocess.run(
@@ -333,6 +350,7 @@ def build_application(
         registry_path=RUNTIME_DIR / "training_run_links.json",
         checkpoint_file_exists=wsl_file_exists, read_json=read_wsl_json,
         resume_inspector=inspect_resume,
+        environment_checker=check_policy_environment,
         output_exists=lambda path: subprocess.run(
             ["wsl.exe", "--", "test", "-d", path], capture_output=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -346,6 +364,7 @@ def build_application(
         terminate_process=terminate_training,
         output_opener=open_wsl_folder,
     )
+    training.refresh_environment()
     calibration = CalibrationService(
         runtime_dir=RUNTIME_DIR, wsl_home=wsl_home, to_wsl_path=to_wsl_path,
     )
@@ -418,6 +437,9 @@ def build_application(
         target = pose_target() if selected and validation_state.status == "succeeded" else []
         digest = dataset_pose_digest(str(selected), target) if target else ""
         compatible = False
+        policy_type = ""
+        rollout_supported = True
+        task_instruction = ""
         checkpoint = training.snapshot().checkpoint_path
         if checkpoint and selected:
             try:
@@ -425,9 +447,14 @@ def build_application(
                 dataset_info = json.loads(
                     (selected / "meta" / "info.json").read_text(encoding="utf-8")
                 )
-                compatible = bool(evaluate_offline_compatibility(config, dataset_info)[0])
+                policy_type = str(config.get("type") or config.get("policy", {}).get("type") or "")
+                spec = get_policy_spec(policy_type)
+                rollout_supported = spec.rollout_supported
+                task_instruction = extract_dataset_task(dataset_info, selected) or ""
+                compatible = bool(evaluate_offline_compatibility(config, dataset_info, selected)[0])
             except Exception:
                 compatible = False
+                rollout_supported = False
         return PolicyPoseReadiness(
             backend_session_id=lifecycle_state.get("session_id"),
             backend_ready=bool(lifecycle_state.get("ready")),
@@ -436,6 +463,8 @@ def build_application(
             dataset_path=str(selected or ""), dataset_digest=digest,
             action_authorized=bool(platform.backend_process.action_secret),
             compatible=compatible, operation_busy=transport.active,
+            rollout_supported=rollout_supported, policy_type=policy_type,
+            task_instruction=task_instruction,
         )
 
     supervisor.configure_policy_pose(policy, policy_readiness)

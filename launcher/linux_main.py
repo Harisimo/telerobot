@@ -54,17 +54,19 @@ from .linux_settings_repository import LinuxLauncherSettingsRepository
 from .linux_training_runtime import (
     build_linux_resume_inspector_command,
     build_linux_training_command,
+    build_linux_policy_environment_command,
     native_linux_path,
 )
 from .network_utils import local_lan_ip
 from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
 from .policy_pose_transport import PolicyPoseTransport, dataset_pose_digest
-from .policy_runtime import evaluate_offline_compatibility
+from .policy_runtime import evaluate_offline_compatibility, extract_dataset_task
+from .training_configuration import get_policy_spec
 from .restart_coordinator import RestartCoordinator
 from .supervisor_runtime import BackendLifecycle
 from .training_checkpoint_controller import TrainingCheckpointController
 from .training_runs import completed_checkpoint_candidate
-from .training_runtime import parse_resume_inspector_result
+from .training_runtime import parse_policy_environment_result, parse_resume_inspector_result
 from .webxr_log_mirror import WebXRLogMirror
 
 
@@ -279,6 +281,15 @@ def build_application(
             completed.returncode, completed.stdout, completed.stderr
         )
 
+    def check_policy_environment(policy_type: str) -> object:
+        completed = subprocess.run(
+            build_linux_policy_environment_command(root, python_executable, policy_type),
+            capture_output=True, text=True, timeout=30,
+        )
+        return parse_policy_environment_result(
+            completed.returncode, completed.stdout, completed.stderr
+        )
+
     def resolve_checkpoint(output: str, step: int) -> str | None:
         candidate = completed_checkpoint_candidate(output, step)
         model = Path(candidate) / "pretrained_model" / "model.safetensors"
@@ -296,11 +307,13 @@ def build_application(
         checkpoint_file_exists=lambda path: Path(path).is_file(),
         read_json=read_json,
         resume_inspector=inspect_resume,
+        environment_checker=check_policy_environment,
         output_exists=lambda path: Path(path).is_dir(),
         checkpoint_resolver=resolve_checkpoint,
         terminate_process=_terminate_linux_training_process,
         output_opener=_open_linux_directory,
     )
+    training.refresh_environment()
     supervisor = HeadlessBrowserSupervisor(
         config_path=config_path,
         launch_server=platform.launch_server,
@@ -337,7 +350,7 @@ def build_application(
             )
             dataset_info = read_json(str(selected / "meta" / "info.json"))
             compatible, _message, camera_map = evaluate_offline_compatibility(
-                config, dataset_info
+                config, dataset_info, selected
             )
             return bool(compatible), dict(camera_map or {})
         except Exception:
@@ -382,6 +395,21 @@ def build_application(
         digest = dataset_pose_digest(str(selected), target) if target else ""
         compatible, _camera_map = policy_compatibility()
         checkpoint_state = training.snapshot()
+        policy_type = ""
+        rollout_supported = True
+        task_instruction = ""
+        if checkpoint_state.checkpoint_path and selected is not None:
+            try:
+                config = read_json(
+                    str(Path(checkpoint_state.checkpoint_path) / "pretrained_model" / "config.json")
+                )
+                policy_type = str(config.get("type") or config.get("policy", {}).get("type") or "")
+                rollout_supported = get_policy_spec(policy_type).rollout_supported
+                task_instruction = extract_dataset_task(
+                    read_json(str(selected / "meta" / "info.json")), selected
+                ) or ""
+            except Exception:
+                rollout_supported = False
         return PolicyPoseReadiness(
             backend_session_id=lifecycle_state.get("session_id"),
             backend_ready=bool(lifecycle_state.get("ready")),
@@ -392,6 +420,9 @@ def build_application(
             action_authorized=bool(platform.backend_process.action_secret),
             compatible=compatible,
             operation_busy=transport.active,
+            rollout_supported=rollout_supported,
+            policy_type=policy_type,
+            task_instruction=task_instruction,
         )
 
     supervisor.configure_policy_pose(policy, policy_readiness)

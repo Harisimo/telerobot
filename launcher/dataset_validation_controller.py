@@ -15,6 +15,7 @@ from .dataset_validation import (
     format_quick_dataset_summary,
     summarize_dataset_validation,
 )
+from .policy_runtime import extract_dataset_task
 
 
 @dataclass(frozen=True)
@@ -290,6 +291,7 @@ class DatasetValidationController:
             "total_frames": info.get("total_frames", 0), "fps": info.get("fps", 0),
             "action_dim": action_dim or 0, "state_dim": state_dim or 0,
             "cameras": cameras, "data_folder": data_exists, "issues": issues,
+            "task_instruction": extract_dataset_task(info, path),
         }
         summary["display"] = format_quick_dataset_summary(summary)
         return summary

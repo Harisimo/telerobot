@@ -95,6 +95,7 @@ def format_quick_dataset_summary(summary):
     if cameras:
         cam_names = ", ".join(camera["key"] for camera in cameras)
         lines.append(f"Cameras: {cam_names}")
+    lines.append(f"Task: {summary.get('task_instruction') or 'not found'}")
     lines.append(f"Data: {'OK' if summary.get('data_folder') else 'MISSING'}")
     lines.append(f"Status: {'PASS' if summary.get('passed') else 'FAIL'}")
     return "\n".join(lines)

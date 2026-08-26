@@ -30,6 +30,9 @@ class PolicyPoseReadiness:
     action_authorized: bool
     compatible: bool
     operation_busy: bool = False
+    rollout_supported: bool = True
+    policy_type: str = ""
+    task_instruction: str = ""
 
     def context_key(self) -> tuple[str, str, str] | None:
         if (
@@ -266,6 +269,12 @@ class PolicyPoseController:
             return PolicyPoseResult(False, "checkpoint_not_valid", "idle")
         if not readiness.dataset_valid:
             return PolicyPoseResult(False, "dataset_not_valid", "idle")
+        if readiness.policy_type in {"smolvla", "pi0"} and not str(readiness.task_instruction or "").strip():
+            return PolicyPoseResult(False, "vla_task_required", "idle")
+        # VLA model loading may be recognized by the registry, but chunk timing
+        # and buffered action delivery are not yet hardware-validated at 30 Hz.
+        if not readiness.rollout_supported:
+            return PolicyPoseResult(False, "policy_rollout_unavailable", "idle")
         if not readiness.compatible:
             return PolicyPoseResult(False, "policy_incompatible", "idle")
         return None

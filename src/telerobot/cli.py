@@ -54,21 +54,25 @@ def _close_episode_before_reset(
     *,
     discard: bool,
     reset_callback,
+    reset_after_recording: bool = True,
 ) -> None:
     """Close the recording buffer before any automatic robot reset begins."""
+    # Never move the robot while the episode buffer is still open: a failed
+    # save/discard must leave reset unapplied and the recording state intact.
     if discard:
         discard_active_episode(dataset, logger)
         outcome = "discarded"
     else:
         end_active_episode(dataset, logger)
         outcome = "saved"
-    try:
-        reset_callback()
-    except Exception as e:
-        log_message(
-            logger,
-            f"Episode {outcome}, but automatic reset failed: {type(e).__name__}: {e}",
-        )
+    if reset_after_recording:
+        try:
+            reset_callback()
+        except Exception as e:
+            log_message(
+                logger,
+                f"Episode {outcome}, but automatic reset failed: {type(e).__name__}: {e}",
+            )
 
 
 def _load_action_secret():
@@ -250,6 +254,8 @@ def main():
     # control loop is intentionally much faster than the camera; retain the
     # latest frame in WebRTC instead of copying/converting the same image on
     # every control iteration.
+    # Robot commands still follow the configured 30 Hz control cadence; camera
+    # capture/delivery cadence must never be used as a control-rate substitute.
     streamed_camera_frame_ids = {}
     inference_only = os.getenv("TELEROBOT_INFERENCE_ONLY", "0") == "1"
 
@@ -402,6 +408,7 @@ def main():
             configured=dataset is not None,
             recording=recording,
             finalized=finalized_dataset,
+            auto_return=bool(cfg.dataset and cfg.dataset.reset_after_recording),
         )
 
     _publish_dataset_state()
@@ -704,6 +711,7 @@ def main():
                                 dataset,
                                 logger,
                                 discard=False,
+                                reset_after_recording=cfg.dataset.reset_after_recording,
                                 reset_callback=_reset_after_recording,
                             )
                         except Exception as e:
@@ -783,6 +791,7 @@ def main():
                             dataset,
                             logger,
                             discard=False,
+                            reset_after_recording=cfg.dataset.reset_after_recording,
                             reset_callback=_reset_after_recording,
                         )
                     except Exception as e:
@@ -805,6 +814,7 @@ def main():
                             dataset,
                             logger,
                             discard=True,
+                            reset_after_recording=cfg.dataset.reset_after_recording,
                             reset_callback=_reset_after_recording,
                         )
                     except Exception as e:

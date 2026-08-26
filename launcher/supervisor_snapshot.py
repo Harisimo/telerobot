@@ -120,6 +120,7 @@ def project_supervisor_observation(
             "enabled": settings.recording_enabled,
             "dataset_name": settings.dataset_name,
             "repository_id": settings.repository_id,
+            "task_instruction": settings.task,
             "push_to_hub": settings.push_to_hub,
             "reset_after_recording": settings.reset_after_recording,
         },
@@ -164,6 +165,7 @@ def project_supervisor_observation(
                 else "disabled"
             ),
             "dataset_id": settings.repository_id,
+            "task_instruction": settings.task,
             "episode_index": runtime_telemetry.episode_index,
         },
         "dataset": {

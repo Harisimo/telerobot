@@ -44,6 +44,11 @@ To record episodes to a LeRobot dataset, uncomment the `dataset` section and upd
 huggingface-cli login
 ```
 
+When Dataset Recording is enabled, the browser confirms both the dataset name and
+task instruction before creating a new recording dataset. Resuming an existing
+dataset shows its task from LeRobot's canonical task metadata and does not allow
+that task to be changed; use a new dataset name for a different instruction.
+
 #### Other notable settings (optional):
 - `regularization` â€” adjust to increase/decrease the smoothness of the robot's motion (higher = smoother but less responsive) A regularization of 3.0e-3 or 4.0e-3 should allow you to move the controller fast all the way to the edge of it's reach without the arm shaking, but it also means that the arm will be less responsive to small controller movements.
 - `end_effector_step_sizes` â€” adjust to increase/decrease the robot's reach compared to the VR controller's movement (with values of { x: 0.8, y: 0.8, z: 0.8 }, the robot's end effector will move 80cm when you move the controller by 1m)
@@ -403,7 +408,7 @@ Diffusion are trained from the selected dataset with `--policy.type=act` or
 `--policy.type=diffusion`; existing ACT/Diffusion workflows remain supported.
 SmolVLA uses the pretrained `lerobot/smolvla_base` through
 `--policy.path=lerobot/smolvla_base`. Pi0 uses
-`lerobot/pi0_base` through `--policy.pretrained_path=lerobot/pi0_base` and its
+`lerobot/pi0_base` through `--policy.path=lerobot/pi0_base` and its
 configured CUDA/bfloat16/compile/checkpointing options. The registry also owns
 defaults, reference step counts, warnings, device/dtype hints, and rollout
 availability, keeping UI metadata and command construction aligned.

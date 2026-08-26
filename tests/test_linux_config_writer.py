@@ -57,6 +57,7 @@ class LinuxConfigWriterTests(unittest.TestCase):
             document["dataset"]["root"],
             "/opt/telerobot/datasets/recorded/my_org__linux_run",
         )
+        self.assertEqual(document["dataset"]["single_task"], settings.task)
         self.assertTrue(document["dataset"]["reset_after_recording"])
         self.assertNotIn("/mnt/", str(document))
 
@@ -99,6 +100,26 @@ class LinuxConfigWriterTests(unittest.TestCase):
             self.assertIn("native Linux supervisor", text)
             self.assertEqual(yaml.safe_load(text), document)
             self.assertFalse(path.with_suffix(".yaml.tmp").exists())
+
+    def test_task_instruction_round_trips_quotes_and_unicode(self):
+        task = 'Pick: "the cube" — Павло\'s test'
+        settings = LauncherSettings(
+            dummy_mode=True,
+            no_cameras_mode=True,
+            recording_enabled=True,
+            task=task,
+        )
+        document = build_linux_config_document(
+            settings,
+            config_path="/opt/telerobot/config.yaml",
+            detected_port="unused",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.yaml"
+            save_linux_config(document, path)
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(loaded["dataset"]["single_task"], task)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from launcher import usb
 from launcher.launcher_settings import LauncherSettings
 
 
-def recording_config(repo_id, dataset_name="telerobot_data"):
+def recording_config(repo_id, dataset_name="telerobot_data", task="Test recording"):
     settings = LauncherSettings(
         workspace_scale="Normal",
         gripper_trigger_mode="Analog",
@@ -23,12 +23,26 @@ def recording_config(repo_id, dataset_name="telerobot_data"):
         recording_enabled=True,
         repository_id=repo_id,
         dataset_name=dataset_name,
-        task="Test recording",
+        task=task,
     )
     return config_writer.config_snapshot_from_settings(settings, "dummy", [])
 
 
 class RecordingConfigTests(unittest.TestCase):
+    def test_windows_task_scalar_escapes_quotes_and_unicode(self):
+        task = 'Pick: "the cube" — Павло\'s test'
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
+            config_path = Path(temp_dir) / "config.yaml"
+            config_writer.save_launcher_config(
+                recording_config("my_org/telerobot_data", task=task), config_path
+            )
+            content = config_path.read_text(encoding="utf-8")
+
+        self.assertIn(
+            f"single_task: {config_writer.yaml_scalar(task)}", content
+        )
+        self.assertNotIn('single_task: "' + task, content)
+
     def test_camera_fps_does_not_change_robot_control_rate(self):
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"

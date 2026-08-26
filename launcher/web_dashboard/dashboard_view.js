@@ -274,6 +274,7 @@ function renderTeleop(settings, options) {
 function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
 function renderRecordingConfig(config, serverStatus) {
   const stopped = serverIsStopped(serverStatus);
+  byId("recording-task-status").textContent = `Task instruction: ${config.task_instruction || "not selected"}`;
   const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
   if (!state.recordingDirty && !state.recordingPending) {
     byId("recording-enabled").checked = Boolean(config.enabled);

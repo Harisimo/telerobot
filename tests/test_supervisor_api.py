@@ -293,7 +293,13 @@ class SupervisorAPITests(unittest.TestCase):
 
         valid, _body = self.post(
             "/api/v1/server/start",
-            self.envelope(payload={"recording_mode": "new", "new_dataset_name": "run_two"}),
+            self.envelope(
+                payload={
+                    "recording_mode": "new",
+                    "new_dataset_name": "run_two",
+                    "task_instruction": "Pick up the cube",
+                }
+            ),
         )
         self.assertEqual(valid.code, 202)
         self.assertEqual(self.dispatched[-1][0], "start")

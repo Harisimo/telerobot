@@ -82,7 +82,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         rollout_supported=False,
     ),
     PolicySpec(
-        label="Pi0 (Pretrained)", type="pi0", source="pretrained_path",
+        label="Pi0 (Pretrained)", type="pi0", source="path",
         pretrained_id="lerobot/pi0_base", default_batch_size=32, reference_steps=3_000,
         dependency_group="lerobot[pi]",
         dependencies=("lerobot", "torch", "transformers", "scipy"),
@@ -204,17 +204,19 @@ def build_lerobot_training_arguments(
     if resume_config_path:
         arguments.extend([f"--config_path={resume_config_path}", "--resume=true"])
     else:
+        if spec.source == "type":
+            arguments.append(f"--policy.type={spec.type}")
+        else:
+            arguments.append(f"--policy.path={spec.pretrained_id}")
         arguments.extend([
-            f"--policy.type={spec.type}",
             "--policy.push_to_hub=false",
             f"--dataset.root={dataset_path}",
             "--dataset.repo_id=telerobot_training",
         ])
         if spec.type == "smolvla":
-            arguments.extend([f"--policy.path={spec.pretrained_id}", "--policy.device=cuda"])
+            arguments.append("--policy.device=cuda")
         elif spec.type == "pi0":
             arguments.extend([
-                f"--policy.pretrained_path={spec.pretrained_id}",
                 "--policy.device=cuda",
                 "--policy.dtype=bfloat16",
                 "--policy.compile_model=true",

@@ -6,6 +6,21 @@ from pathlib import Path
 from collections.abc import Mapping
 
 
+TASK_INSTRUCTION_MAX_LENGTH = 500
+
+
+def normalize_task_instruction(value, *, max_length=TASK_INSTRUCTION_MAX_LENGTH):
+    """Return a safe one-line task instruction, or ``None`` when invalid."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    if not normalized or len(normalized) > max_length:
+        return None
+    if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
+        return None
+    return normalized
+
+
 def _first_task(value):
     """Extract one non-empty natural-language task from common metadata forms."""
     if isinstance(value, str) and value.strip():
@@ -27,30 +42,60 @@ def _first_task(value):
     return None
 
 
+def _task_values(value):
+    """Collect task values while preserving the one-task-per-dataset rule."""
+    if isinstance(value, str):
+        task = normalize_task_instruction(value)
+        return [task] if task else []
+    if isinstance(value, Mapping):
+        if any(key in value for key in ("task", "instruction", "language", "text")):
+            task = normalize_task_instruction(_first_task(value))
+            return [task] if task else []
+        tasks = []
+        for item in value.values():
+            tasks.extend(_task_values(item))
+        return tasks
+    if isinstance(value, (list, tuple)):
+        tasks = []
+        for item in value:
+            tasks.extend(_task_values(item))
+        return tasks
+    return []
+
+
 def extract_dataset_task(dataset_info, dataset_path=None):
-    """Read a stable task instruction without loading frames or model assets."""
-    if isinstance(dataset_info, Mapping):
-        for key in ("single_task", "task", "instruction", "language", "tasks"):
-            task = _first_task(dataset_info.get(key))
-            if task:
-                return task
+    """Read one task from canonical LeRobot metadata without loading frames."""
     if dataset_path:
         root = Path(dataset_path)
-        for relative in ("meta/tasks.json", "meta/tasks.jsonl"):
+        for relative in ("meta/tasks.jsonl", "meta/tasks.json"):
             candidate = root / relative
+            tasks = []
             try:
                 if candidate.suffix == ".json":
-                    task = _first_task(json.loads(candidate.read_text(encoding="utf-8")))
-                    if task:
-                        return task
+                    tasks.extend(
+                        _task_values(json.loads(candidate.read_text(encoding="utf-8")))
+                    )
                 else:
                     for line in candidate.read_text(encoding="utf-8").splitlines():
                         if line.strip():
-                            task = _first_task(json.loads(line))
-                            if task:
-                                return task
+                            tasks.extend(_task_values(json.loads(line)))
             except (OSError, ValueError, TypeError):
                 continue
+            unique_tasks = list(dict.fromkeys(tasks))
+            if len(unique_tasks) == 1:
+                return unique_tasks[0]
+            if len(unique_tasks) > 1:
+                return None
+    if isinstance(dataset_info, Mapping):
+        for key in ("single_task", "task", "instruction", "language", "tasks"):
+            if key == "tasks":
+                unique_tasks = list(dict.fromkeys(_task_values(dataset_info.get(key))))
+                if len(unique_tasks) == 1:
+                    return unique_tasks[0]
+                continue
+            task = normalize_task_instruction(_first_task(dataset_info.get(key)))
+            if task:
+                return task
     return None
 
 

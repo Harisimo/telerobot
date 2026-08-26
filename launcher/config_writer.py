@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from .path_utils import to_wsl_path
 
@@ -63,6 +64,11 @@ def recording_repo_id(repo_id, dataset_name, push_to_hub=False):
     namespace = configured.split("/", 1)[0] if "/" in configured else "my_org"
     safe_name = recording_dataset_dirname(dataset_name)
     return f"{namespace}/{safe_name}"
+
+
+def yaml_scalar(value):
+    """Serialize one scalar as a JSON-compatible YAML quoted scalar."""
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 def recording_dataset_root(config_path, repo_id, dataset_name):
@@ -200,7 +206,7 @@ teleop:
         recording_root_wsl = windows_path_to_wsl(recording_root)
         yaml_content += f"""dataset:
   repo_id: "{repo_id}"
-  single_task: "{config.task}"
+  single_task: {yaml_scalar(config.task)}
   push_to_hub: {str(push_to_hub).lower()}
   reset_after_recording: {str(config.reset_after_recording).lower()}
   root: "{recording_root_wsl}"

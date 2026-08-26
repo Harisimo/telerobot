@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from .supervisor_state import SupervisorStateStore
 from .supervisor_contract import ACTION_ENDPOINTS
+from .policy_runtime import normalize_task_instruction
 
 from .log_filters import is_live_telemetry_line
 from .qr_code import QRCodeUnavailable, render_qr_svg
@@ -640,10 +641,13 @@ class SupervisorAPIServer:
                 and (
                     (set(payload) == {"recording_mode"} and payload["recording_mode"] == "resume")
                     or (
-                        set(payload) == {"recording_mode", "new_dataset_name"}
+                        set(payload)
+                        == {"recording_mode", "new_dataset_name", "task_instruction"}
                         and payload["recording_mode"] == "new"
                         and isinstance(payload["new_dataset_name"], str)
                         and 1 <= len(payload["new_dataset_name"].strip()) <= 120
+                        and normalize_task_instruction(payload["task_instruction"])
+                        is not None
                     )
                 )
             )

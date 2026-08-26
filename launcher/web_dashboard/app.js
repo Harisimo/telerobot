@@ -107,9 +107,22 @@ function openRecordingStartDialog() {
   const message = byId("recording-start-message");
   const nameRow = byId("recording-new-name-row");
   const name = byId("recording-new-dataset-name");
+  const existingTask = byId("recording-existing-task");
+  const taskRow = byId("recording-new-task-row");
+  const task = byId("recording-new-task");
+  const taskConfirmRow = byId("recording-task-confirm-row");
+  const taskConfirm = byId("recording-task-confirm");
   const resume = byId("recording-start-resume");
   const create = byId("recording-start-new");
   const decision = target.decision;
+  existingTask.hidden = !target.task_instruction;
+  existingTask.textContent = target.task_instruction
+    ? `Stored task instruction (read-only): ${target.task_instruction}`
+    : "";
+  taskRow.hidden = false;
+  taskConfirmRow.hidden = false;
+  taskConfirm.checked = false;
+  task.value = target.task_suggestion || "";
   if (decision === "resume_or_new") {
     message.textContent = `A recording dataset named “${target.dataset_name}” already exists. Resume it or provide a distinct new name.`;
     nameRow.hidden = false; resume.hidden = false; create.hidden = false;
@@ -119,8 +132,13 @@ function openRecordingStartDialog() {
     nameRow.hidden = false; resume.hidden = true; create.hidden = false;
     name.value = target.suggested_new_name || `${target.dataset_name}_new`;
   } else if (decision === "new") {
-    sendServerCommand({ recording_mode: "new", new_dataset_name: target.dataset_name });
-    return;
+    message.textContent = `No recording dataset named “${target.dataset_name}” exists. Confirm its name and task instruction before the first recording.`;
+    nameRow.hidden = false; resume.hidden = true; create.hidden = false;
+    name.value = target.dataset_name || "";
+  } else if (decision === "task_missing") {
+    message.textContent = `The existing dataset “${target.dataset_name}” has no usable task metadata and cannot be resumed. Create a new dataset with a task instruction.`;
+    nameRow.hidden = false; resume.hidden = true; create.hidden = false;
+    name.value = target.suggested_new_name || `${target.dataset_name}_new`;
   } else {
     byId("server-action-status").textContent = "Recording setup is invalid or unavailable. Review the recording settings.";
     return;
@@ -130,10 +148,17 @@ function openRecordingStartDialog() {
 function closeRecordingStartDialog() { const dialog = byId("recording-start-dialog"); if (dialog.open) dialog.close(); }
 function startRecordingWith(mode) {
   const target = state.recordingTarget || {};
+  if (mode === "resume" && target.decision !== "resume_or_new") return;
   const payload = mode === "resume"
     ? { recording_mode: "resume" }
-    : { recording_mode: "new", new_dataset_name: byId("recording-new-dataset-name").value.trim() };
+    : {
+      recording_mode: "new",
+      new_dataset_name: byId("recording-new-dataset-name").value.trim(),
+      task_instruction: byId("recording-new-task").value.trim(),
+    };
   if (mode === "new" && !payload.new_dataset_name) { byId("recording-start-message").textContent = "Enter a new dataset name."; return; }
+  if (mode === "new" && !payload.task_instruction) { byId("recording-start-message").textContent = "Enter a task instruction for the new dataset."; return; }
+  if (mode === "new" && !byId("recording-task-confirm").checked) { byId("recording-start-message").textContent = "Confirm the task instruction before creating the dataset."; return; }
   closeRecordingStartDialog(); sendServerCommand(payload);
 }
 function cameraProfileChanged() {

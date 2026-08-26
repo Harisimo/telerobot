@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from launcher.browser_recording_target import (  # noqa: E402
     RecordingTargetDescription,
 )
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.policy_runtime import normalize_task_instruction  # noqa: E402
 
 
 class BrowserRecordingTargetServiceTests(unittest.TestCase):
@@ -35,10 +37,14 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
             / f"owner__{name}"
         )
 
-    def _valid_dataset(self, name="demo"):
+    def _valid_dataset(self, name="demo", task="Pick up the cube"):
         info = self._dataset_root(name) / "meta" / "info.json"
         info.parent.mkdir(parents=True)
         info.write_text("{}", encoding="utf-8")
+        (info.parent / "tasks.jsonl").write_text(
+            json.dumps({"task_index": 0, "task": task}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
     def test_describe_covers_disabled_new_unavailable_and_resume_choices(self):
         disabled = self.service.describe(
@@ -51,7 +57,12 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
         new = self.service.describe(self.settings)
         self.assertEqual(
             new.as_dict(),
-            {"enabled": True, "decision": "new", "dataset_name": "demo"},
+            {
+                "enabled": True,
+                "decision": "new",
+                "dataset_name": "demo",
+                "task_suggestion": "Teleoperated robot demonstration",
+            },
         )
 
         self._dataset_root().mkdir(parents=True)
@@ -62,6 +73,7 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
         resume = self.service.describe(self.settings)
         self.assertEqual(resume.decision, "resume_or_new")
         self.assertEqual(resume.suggested_new_name, "demo_2")
+        self.assertEqual(resume.task_instruction, "Pick up the cube")
 
         fresh = self.service.describe(
             self.settings, profile_requires_new_dataset=True
@@ -79,7 +91,11 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
             ({}, "recording_target_confirmation_required"),
             ({"recording_mode": "other"}, "recording_target_confirmation_required"),
             (
-                {"recording_mode": "new", "new_dataset_name": "../unsafe"},
+                {
+                    "recording_mode": "new",
+                    "new_dataset_name": "../unsafe",
+                    "task_instruction": "pick",
+                },
                 "invalid_dataset_name",
             ),
             ({"recording_mode": "resume"}, "recording_resume_unavailable"),
@@ -94,7 +110,12 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
         invalid_settings = self.settings.updated(dataset_name="../unsafe")
         self.assertEqual(
             self.service.validate(
-                invalid_settings, {"recording_mode": "new", "new_dataset_name": "ok"}
+                invalid_settings,
+                {
+                    "recording_mode": "new",
+                    "new_dataset_name": "ok",
+                    "task_instruction": "pick",
+                },
             ).reason_code,
             "invalid_dataset_name",
         )
@@ -103,7 +124,11 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
         self.assertEqual(
             self.service.validate(
                 self.settings,
-                {"recording_mode": "new", "new_dataset_name": "taken"},
+                {
+                    "recording_mode": "new",
+                    "new_dataset_name": "taken",
+                    "task_instruction": "pick",
+                },
             ).reason_code,
             "dataset_already_exists",
         )
@@ -111,7 +136,9 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
     def test_resume_requires_info_json_and_a_fresh_compatible_profile(self):
         self._valid_dataset()
         decision = {"recording_mode": "resume"}
-        self.assertTrue(self.service.validate(self.settings, decision).accepted)
+        validation = self.service.validate(self.settings, decision)
+        self.assertTrue(validation.accepted)
+        self.assertEqual(validation.task_instruction, "Pick up the cube")
         blocked = self.service.validate(
             self.settings, decision, profile_requires_new_dataset=True
         )
@@ -122,28 +149,103 @@ class BrowserRecordingTargetServiceTests(unittest.TestCase):
         original = self.settings
         fresh = self.service.prepare(
             original,
-            {"recording_mode": "new", "new_dataset_name": " fresh "},
+            {
+                "recording_mode": "new",
+                "new_dataset_name": " fresh ",
+                "task_instruction": "Pick: the cube — сьогодні",
+            },
             profile_requires_new_dataset=True,
         )
         self.assertTrue(fresh.accepted)
         self.assertIsNot(fresh.settings, original)
         self.assertEqual(original.dataset_name, "demo")
         self.assertEqual(fresh.settings.dataset_name, "fresh")
+        self.assertEqual(fresh.settings.task, "Pick: the cube — сьогодні")
         self.assertFalse(fresh.profile_requires_new_dataset)
         self.assertEqual(fresh.log_message, "New dataset selected: fresh\n")
 
         self._valid_dataset()
         resume = self.service.prepare(original, {"recording_mode": "resume"})
         self.assertTrue(resume.accepted)
-        self.assertIs(resume.settings, original)
+        self.assertIsNot(resume.settings, original)
+        self.assertEqual(resume.settings.task, "Pick up the cube")
         self.assertEqual(
             resume.log_message, "Dataset recording will resume: demo\n"
+        )
+
+    def test_resume_cannot_replace_the_canonical_task(self):
+        self._valid_dataset(task="Stored task")
+        result = self.service.validate(
+            self.settings,
+            {"recording_mode": "resume", "task_instruction": "Replacement"},
+        )
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.reason_code, "recording_resume_task_forbidden")
+
+    def test_missing_legacy_task_metadata_is_explicit_and_not_fabricated(self):
+        info = self._dataset_root() / "meta" / "info.json"
+        info.parent.mkdir(parents=True)
+        info.write_text("{}", encoding="utf-8")
+        description = self.service.describe(self.settings)
+        self.assertEqual(description.decision, "task_missing")
+        self.assertIsNone(description.task_instruction)
+        self.assertIsNone(self.service.validate(self.settings, {"recording_mode": "resume"}).task_instruction)
+        self.assertEqual(
+            self.service.validate(self.settings, {"recording_mode": "resume"}).reason_code,
+            "recording_task_missing",
+        )
+
+    def test_new_dataset_rejects_empty_task_and_accepts_unicode_punctuation(self):
+        empty = self.service.validate(
+            self.settings,
+            {
+                "recording_mode": "new",
+                "new_dataset_name": "fresh",
+                "task_instruction": "   ",
+            },
+        )
+        self.assertFalse(empty.accepted)
+        self.assertEqual(empty.reason_code, "invalid_task_instruction")
+        text = 'Pick “the cube”: Павло\'s test'
+        self.assertEqual(normalize_task_instruction(f"  {text}  "), text)
+        accepted = self.service.validate(
+            self.settings,
+            {
+                "recording_mode": "new",
+                "new_dataset_name": "fresh",
+                "task_instruction": text,
+            },
+        )
+        self.assertTrue(accepted.accepted)
+        self.assertEqual(accepted.task_instruction, text)
+
+    def test_forced_new_dataset_requires_a_new_task(self):
+        self._valid_dataset(task="Existing task")
+        description = self.service.describe(
+            self.settings, profile_requires_new_dataset=True
+        )
+        self.assertEqual(description.decision, "new_required")
+        self.assertEqual(description.task_instruction, "Existing task")
+        self.assertFalse(
+            self.service.validate(
+                self.settings,
+                {
+                    "recording_mode": "new",
+                    "new_dataset_name": "fresh",
+                    "task_instruction": "",
+                },
+                profile_requires_new_dataset=True,
+            ).accepted
         )
 
     def test_dataset_roots_remain_below_recorded_repository_root(self):
         result = self.service.validate(
             self.settings.updated(repository_id="../../outside"),
-            {"recording_mode": "new", "new_dataset_name": "safe"},
+            {
+                "recording_mode": "new",
+                "new_dataset_name": "safe",
+                "task_instruction": "pick",
+            },
         )
         self.assertTrue(result.accepted)
         result.dataset_root.relative_to(

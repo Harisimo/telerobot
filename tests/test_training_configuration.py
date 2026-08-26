@@ -1,3 +1,4 @@
+import argparse
 import json
 import tempfile
 import unittest
@@ -36,7 +37,10 @@ class TrainingConfigurationTests(unittest.TestCase):
             task_instruction="pick up the plush toy",
         )
         self.assertIn("--policy.path=lerobot/smolvla_base", smol)
-        self.assertIn("--policy.pretrained_path=lerobot/pi0_base", pi)
+        self.assertIn("--policy.path=lerobot/pi0_base", pi)
+        self.assertNotIn("--policy.type=smolvla", smol)
+        self.assertNotIn("--policy.type=pi0", pi)
+        self.assertNotIn("--policy.pretrained_path=", pi)
         self.assertIn("--policy.dtype=bfloat16", pi)
         self.assertIn("--policy.compile_model=true", pi)
 
@@ -55,6 +59,41 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertIn("--steps=50000", diffusion)
         self.assertFalse(any("pretrained" in arg or "policy.path" in arg for arg in act))
         self.assertFalse(any("pretrained" in arg or "policy.path" in arg for arg in diffusion))
+
+    def test_vla_arguments_match_the_v06_path_parser_shape(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--policy.type", dest="policy_type")
+        parser.add_argument("--policy.path", dest="policy_path")
+        parser.add_argument("--policy.pretrained_path", dest="legacy_path")
+        parser.add_argument("--policy.push_to_hub", dest="push_to_hub")
+        parser.add_argument("--policy.device", dest="device")
+        parser.add_argument("--policy.dtype", dest="dtype")
+        parser.add_argument("--policy.compile_model", dest="compile_model")
+        parser.add_argument("--policy.gradient_checkpointing", dest="gradient_checkpointing")
+        parser.add_argument("--policy.freeze_vision_encoder", dest="freeze_vision_encoder")
+        parser.add_argument("--policy.train_expert_only", dest="train_expert_only")
+        parser.add_argument("--dataset.root", dest="dataset_root")
+        parser.add_argument("--dataset.repo_id", dest="dataset_repo_id")
+        parser.add_argument("--output_dir", dest="output_dir")
+        parser.add_argument("--wandb.enable", dest="wandb_enable")
+        parser.add_argument("--batch_size", dest="batch_size")
+        parser.add_argument("--steps", dest="steps")
+        parser.add_argument("--save_freq", dest="save_freq")
+        parser.add_argument("--log_freq", dest="log_freq")
+        parser.add_argument("--env_eval_freq", dest="env_eval_freq")
+        for policy, expected_path in (
+            ("smolvla", "lerobot/smolvla_base"),
+            ("pi0", "lerobot/pi0_base"),
+        ):
+            arguments = build_lerobot_training_arguments(
+                policy, "/dataset", "/output", 2, 200,
+                task_instruction="pick up the plush toy",
+            )
+            parsed, unknown = parser.parse_known_args(arguments)
+            self.assertEqual(unknown, [])
+            self.assertIsNone(parsed.policy_type)
+            self.assertEqual(parsed.policy_path, expected_path)
+            self.assertIsNone(parsed.legacy_path)
 
     def test_environment_check_does_not_import_or_download_weights(self):
         status = policy_environment_status(
@@ -87,6 +126,18 @@ class TrainingConfigurationTests(unittest.TestCase):
                 json.dumps({"task": "place the cup"}) + "\n", encoding="utf-8"
             )
             self.assertEqual(extract_dataset_task({}, root), "place the cup")
+
+    def test_task_extraction_rejects_multiple_canonical_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "meta").mkdir()
+            (root / "meta" / "tasks.jsonl").write_text(
+                json.dumps({"task_index": 0, "task": "pick"}) + "\n"
+                + json.dumps({"task_index": 1, "task": "place"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(extract_dataset_task({}, root))
+        self.assertIsNone(extract_dataset_task({"tasks": ["pick", "place"]}))
 
     def test_vla_compatibility_requires_task_metadata(self):
         config = {

@@ -332,10 +332,14 @@ class WebDashboardAssetTests(unittest.TestCase):
         for element_id in (
             "recording-enabled",
             "recording-dataset-name",
+            "recording-task-status",
             "recording-push-to-hub",
             "recording-hub-fields",
             "recording-hf-owner",
             "recording-hf-repository",
+            "recording-existing-task",
+            "recording-new-task",
+            "recording-task-confirm",
             "dataset-library",
             "dataset-select",
             "deep-validation-action",
@@ -354,6 +358,8 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("Enable Dataset Recording", index)
         self.assertIn('id="recording-reset-after"', index)
         self.assertIn("Return robot to start pose after each episode", index)
+        self.assertIn("task_instruction", script)
+        self.assertIn("Stored task instruction (read-only)", script)
         self.assertIn('id="training-policy-details"', index)
         self.assertIn("policy_catalog", script)
         self.assertIn("default_batch_size", script)

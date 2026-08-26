@@ -10,8 +10,10 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
-import websockets
+try:
+    import websockets as _websockets
+except ModuleNotFoundError:  # pragma: no cover - exercised by minimal hosts
+    _websockets = None
 
 
 JOINT_ORDER = (
@@ -831,6 +833,8 @@ class WebSocketServer:
                                     frame = reader.latest_frame
 
                                 if frame is not None:
+                                    import cv2
+
                                     _, jpeg = cv2.imencode(".jpg", frame)
                                     b64 = base64.b64encode(jpeg).decode("utf-8")
                                     frame_id = (
@@ -968,21 +972,30 @@ class WebSocketServer:
                     continue
 
                 self.last_observation = data
-        except websockets.ConnectionClosedOK:
-            print("🔌 Connection closed normally.")
-        except websockets.ConnectionClosedError as e:
-            print(f"⚠️ Connection closed with error: {e}")
         except Exception as e:
-            print(f"❌ Unexpected error in handler: {e}")
+            if _websockets is not None and isinstance(
+                e, _websockets.ConnectionClosedOK
+            ):
+                print("🔌 Connection closed normally.")
+            elif _websockets is not None and isinstance(
+                e, _websockets.ConnectionClosedError
+            ):
+                print(f"⚠️ Connection closed with error: {e}")
+            else:
+                print(f"❌ Unexpected error in handler: {e}")
 
         finally:
             with self._robot_action_lock:
                 self._release_policy_session_locked(websocket)
 
     async def start_websocket_server(self):
+        if _websockets is None:
+            raise RuntimeError(
+                "The WebSocket server requires the optional 'websockets' package."
+            )
         protocol = "wss" if self.ssl_context else "ws"
         print(f"🌐 WebSocket server listening on {protocol}://0.0.0.0:8080")
-        self._server = await websockets.serve(
+        self._server = await _websockets.serve(
             self.on_observation_received, "0.0.0.0", 8080, ssl=self.ssl_context
         )
         self._ready_event.set()

@@ -3,13 +3,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
-from launcher.launcher_settings_repository import LauncherSettingsRepository  # noqa: E402
+if module_available("yaml"):
+    from launcher.launcher_settings_repository import LauncherSettingsRepository  # noqa: E402
 
 
+@skip_unless_modules("yaml", purpose="launcher YAML settings tests")
 class LauncherSettingsRepositoryTests(unittest.TestCase):
     def test_missing_and_bad_config_return_defaults(self):
         with tempfile.TemporaryDirectory() as parent:

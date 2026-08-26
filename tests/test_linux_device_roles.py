@@ -3,21 +3,23 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.linux_device_roles import (  # noqa: E402
-    LinuxDeviceRoleSelection,
-    LinuxDeviceRoleStore,
-    build_linux_role_selection,
-    resolve_linux_role_selection,
-)
-from launcher.linux_devices import (  # noqa: E402
-    MissingLinuxDeviceError,
-    build_camera_candidates,
-    build_serial_candidates,
-)
-from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
+if module_available("yaml"):
+    from launcher.linux_device_roles import (  # noqa: E402
+        LinuxDeviceRoleSelection,
+        LinuxDeviceRoleStore,
+        build_linux_role_selection,
+        resolve_linux_role_selection,
+    )
+    from launcher.linux_devices import (  # noqa: E402
+        MissingLinuxDeviceError,
+        build_camera_candidates,
+        build_serial_candidates,
+    )
+    from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
 
 
 def stable_inventory(serial_node="/dev/ttyACM0", camera_node="/dev/video2"):
@@ -37,6 +39,7 @@ def stable_inventory(serial_node="/dev/ttyACM0", camera_node="/dev/video2"):
     )
 
 
+@skip_unless_modules("yaml", purpose="native Linux camera-role YAML tests")
 class LinuxDeviceRoleTests(unittest.TestCase):
     def test_exact_assignment_ignores_disabled_and_sorts_enabled_roles(self):
         inventory = stable_inventory()

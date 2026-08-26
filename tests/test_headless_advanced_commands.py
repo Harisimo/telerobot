@@ -4,10 +4,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
+if module_available("yaml"):
+    from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
 
 
 class _Training:
@@ -46,6 +48,7 @@ class _Health:
     def refresh(self): self.refreshed += 1; self.status = {"WSL": "Ready"}
 
 
+@skip_unless_modules("yaml", purpose="headless supervisor settings tests")
 class HeadlessAdvancedCommandTests(unittest.TestCase):
     def test_services_are_advertised_and_commands_delegate(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
 from launcher.supervisor_runtime import BackendLifecycle, BackendProcessIdentity  # noqa: E402
 from launcher.windows_backend_process import WindowsBackendProcess  # noqa: E402
+from tests.support import assert_private_file
 
 
 class CapturedThread:
@@ -125,7 +126,7 @@ class WindowsBackendProcessTests(unittest.TestCase):
             secret_path = runtime.action_secret_path
             self.assertEqual(secret_path.name, f"action_secret_{'a' * 32}.txt")
             self.assertEqual(secret_path.read_text(encoding="utf-8"), "S" * 43)
-            self.assertEqual(stat.S_IMODE(secret_path.stat().st_mode), 0o600)
+            assert_private_file(self, secret_path)
             command, kwargs = popen_calls[0]
             self.assertEqual(command[:4], ["wsl.exe", "--", "bash", "-lc"])
             script = command[4]

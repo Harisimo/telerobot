@@ -3,11 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.dataset_workspace import DatasetWorkspaceService  # noqa: E402
-from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
+if module_available("yaml"):
+    from launcher.dataset_workspace import DatasetWorkspaceService  # noqa: E402
+    from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
 
 
 class _Snapshot:
@@ -55,6 +57,7 @@ class _Validation:
         pass
 
 
+@skip_unless_modules("yaml", purpose="headless dataset command settings tests")
 class HeadlessDatasetCommandTests(unittest.TestCase):
     def _build(self, directory):
         workspace = DatasetWorkspaceService(Path(directory) / "datasets")

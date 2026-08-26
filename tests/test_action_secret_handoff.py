@@ -4,9 +4,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from telerobot.cli import _load_action_secret
+from tests.support import TELEROBOT_RUNTIME_MODULES, module_available, skip_unless_modules
+
+if all(module_available(name) for name in TELEROBOT_RUNTIME_MODULES):
+    from telerobot.cli import _load_action_secret
 
 
+@skip_unless_modules(*TELEROBOT_RUNTIME_MODULES, purpose="TeLeRobot CLI secret handoff tests")
 class ActionSecretHandoffTests(unittest.TestCase):
     def _secret_file(self, value):
         handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False)

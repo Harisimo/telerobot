@@ -3,15 +3,20 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
+from tests.support import module_available, skip_unless_modules
+
+if module_available("yaml"):
+    import yaml
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
-from launcher.linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
+if module_available("yaml"):
+    from launcher.linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
 
 
+@skip_unless_modules("yaml", purpose="native Linux YAML settings tests")
 class LinuxSettingsRepositoryTests(unittest.TestCase):
     def _repository(self, directory):
         root = Path(directory)

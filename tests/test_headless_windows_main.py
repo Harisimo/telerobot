@@ -7,17 +7,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.headless_windows_main import (  # noqa: E402
-    DashboardPresenceMonitor,
-    _wsl_venv_path,
-    build_application,
-)
-from launcher.supervisor_contract import ALL_COMMANDS  # noqa: E402
+if module_available("yaml"):
+    from launcher.headless_windows_main import (  # noqa: E402
+        DashboardPresenceMonitor,
+        _wsl_venv_path,
+        build_application,
+    )
+    from launcher.supervisor_contract import ALL_COMMANDS  # noqa: E402
 
 
+@skip_unless_modules("yaml", purpose="Windows dashboard composition settings tests")
 class HeadlessWindowsMainTests(unittest.TestCase):
     def test_wsl_environment_path_uses_the_real_linux_home(self):
         completed = SimpleNamespace(

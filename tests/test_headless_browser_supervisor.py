@@ -4,10 +4,12 @@ import threading
 import unittest
 from pathlib import Path
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
+if module_available("yaml"):
+    from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
 
 
 class _Camera:
@@ -37,6 +39,7 @@ class _Camera:
         return True
 
 
+@skip_unless_modules("yaml", purpose="headless supervisor settings tests")
 class HeadlessBrowserSupervisorTests(unittest.TestCase):
     def _supervisor(
         self, directory, *, no_cameras=True, camera=None, request_exit=None

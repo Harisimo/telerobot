@@ -8,6 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.linux_health_service import LinuxSystemHealthService  # noqa: E402
 from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
+from tests.support import assert_private_file
 
 
 class _Result:
@@ -70,12 +71,12 @@ class LinuxHealthServiceTests(unittest.TestCase):
         ):
             service = self._service(directory, runner)
             result = service.ensure_certificates()
-            mode = (Path(directory) / "ssl_cert" / "server.key").stat().st_mode
+            key_path = Path(directory) / "ssl_cert" / "server.key"
+            assert_private_file(self, key_path)
 
         self.assertTrue(result.succeeded)
         request = next(argv for argv in commands if argv[:2] == ["openssl", "req"])
         self.assertIn("subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.1.40", request)
-        self.assertEqual(mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

@@ -3,19 +3,23 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
+from tests.support import module_available, skip_unless_modules
 
+if module_available("yaml"):
+    import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
-from launcher.linux_config_writer import (  # noqa: E402
-    LinuxConfiguredCamera,
-    build_linux_config_document,
-    save_linux_config,
-)
+if module_available("yaml"):
+    from launcher.linux_config_writer import (  # noqa: E402
+        LinuxConfiguredCamera,
+        build_linux_config_document,
+        save_linux_config,
+    )
 
 
+@skip_unless_modules("yaml", purpose="native Linux YAML configuration tests")
 class LinuxConfigWriterTests(unittest.TestCase):
     def test_dummy_no_camera_config_is_native_and_minimal(self):
         settings = LauncherSettings(

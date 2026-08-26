@@ -2,9 +2,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from telerobot.dataset.dataset import prepare_dataset_root_for_create
+from tests.support import module_available, skip_unless_modules
+
+if module_available("lerobot"):
+    from telerobot.dataset.dataset import prepare_dataset_root_for_create
 
 
+@skip_unless_modules("lerobot", purpose="LeRobot dataset-root safety tests")
 class DatasetRootSafetyTests(unittest.TestCase):
     def test_empty_stale_root_is_removed_for_lerobot_create(self):
         with tempfile.TemporaryDirectory() as parent:

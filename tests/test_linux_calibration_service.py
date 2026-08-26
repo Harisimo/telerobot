@@ -9,6 +9,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.linux_calibration_service import LinuxCalibrationService  # noqa: E402
+from tests.support import assert_private_file
 
 
 def valid_calibration():
@@ -37,7 +38,7 @@ class LinuxCalibrationServiceTests(unittest.TestCase):
 
             self.assertEqual(imported.status, "succeeded")
             self.assertEqual(service.export()["filename"], "arm.json")
-            self.assertEqual(os.stat(root / "arm.json").st_mode & 0o777, 0o600)
+            assert_private_file(self, root / "arm.json")
             (root / "keep.txt").write_text("keep", encoding="utf-8")
             deleted = service.delete()
             self.assertIn("Deleted 1", deleted.message)

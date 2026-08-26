@@ -3,27 +3,29 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from tests.support import TELEROBOT_RUNTIME_MODULES, module_available, skip_unless_modules
 
-from telerobot.camera_runtime import (
-    LatestUrlCameraReader,
-    _NativeMjpegReader,
-    _initialize_reader_frame_state,
-    _read_mjpeg_chunk,
-    configure_v4l2_stream,
-    format_recording_camera_cadence,
-    read_recording_camera_batch,
-    update_recording_camera_cadence,
-)
-from telerobot.cli import (
-    _close_episode_before_reset,
-    _finalize_request_allowed,
-    _move_controller_to_dataset_pose,
-    _reset_request_allowed,
-)
-from telerobot.controller.controller import SingleController
-from telerobot.dataset import discard_active_episode, end_active_episode
-from telerobot.dataset.dataset import recording_rgb_encoder_config
-from telerobot.logger import maybe_log_loop_timing
+if all(module_available(name) for name in TELEROBOT_RUNTIME_MODULES):
+    from telerobot.camera_runtime import (
+        LatestUrlCameraReader,
+        _NativeMjpegReader,
+        _initialize_reader_frame_state,
+        _read_mjpeg_chunk,
+        configure_v4l2_stream,
+        format_recording_camera_cadence,
+        read_recording_camera_batch,
+        update_recording_camera_cadence,
+    )
+    from telerobot.cli import (
+        _close_episode_before_reset,
+        _finalize_request_allowed,
+        _move_controller_to_dataset_pose,
+        _reset_request_allowed,
+    )
+    from telerobot.controller.controller import SingleController
+    from telerobot.dataset import discard_active_episode, end_active_episode
+    from telerobot.dataset.dataset import recording_rgb_encoder_config
+    from telerobot.logger import maybe_log_loop_timing
 
 
 class FakeDataset:
@@ -55,6 +57,7 @@ class LegacyFakeDataset:
         self.events.append("legacy_discard")
 
 
+@skip_unless_modules(*TELEROBOT_RUNTIME_MODULES, purpose="TeLeRobot recording safety runtime tests")
 class RecordingEpisodeSafetyTests(unittest.TestCase):
     def test_saved_episode_display_count_starts_at_one(self):
         events = []

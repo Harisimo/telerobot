@@ -13,6 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
 from launcher.linux_backend_process import LinuxBackendProcess  # noqa: E402
 from launcher.supervisor_runtime import BackendLifecycle, BackendProcessIdentity  # noqa: E402
+from tests.support import assert_private_file
 
 
 class CapturedThread:
@@ -126,7 +127,7 @@ class LinuxBackendProcessTests(unittest.TestCase):
                 str(Path(temporary) / "native-libs"),
             )
             self.assertNotIn("S" * 43, repr(command) + repr(kwargs["env"]))
-            self.assertEqual(stat.S_IMODE(runtime.action_secret_path.stat().st_mode), 0o600)
+            assert_private_file(self, runtime.action_secret_path)
             self.assertEqual(order, ["attached", ("mirror", "S" * 43)])
             self.assertIs(handle.process, process)
             self.assertEqual(lifecycle.snapshot()["status"], "starting")
@@ -159,6 +160,10 @@ class LinuxBackendProcessTests(unittest.TestCase):
         )
         self.assertTrue(all(event["identity"] is identity for event in events))
 
+    @unittest.skipUnless(
+        hasattr(signal, "SIGKILL"),
+        "native Linux process-group signals are unavailable on this platform",
+    )
     def test_shutdown_prefers_sigint_and_reports_clean_completion(self):
         signals = []
         events = []
@@ -181,6 +186,10 @@ class LinuxBackendProcessTests(unittest.TestCase):
         self.assertEqual(events[-1]["errors"], ())
         self.assertEqual(events[-1]["exit_code"], 0)
 
+    @unittest.skipUnless(
+        hasattr(signal, "SIGKILL"),
+        "native Linux process-group signals are unavailable on this platform",
+    )
     def test_shutdown_escalates_only_after_bounded_timeouts(self):
         signals = []
         events = []

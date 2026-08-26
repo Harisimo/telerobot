@@ -8,6 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from tests.support import skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -59,6 +60,7 @@ class ValidateDatasetTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parser.parse_args(["dataset", "--video-samples", "5"])
 
+    @skip_unless_modules("torch", purpose="tensor-backed dataset validation test")
     def test_multiple_camera_errors_count_as_one_failed_frame(self):
         import torch
 

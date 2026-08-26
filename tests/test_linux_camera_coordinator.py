@@ -3,15 +3,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.launcher_options import CAMERA_ROLE_PRESETS  # noqa: E402
-from launcher.linux_camera_coordinator import LinuxCameraCoordinator  # noqa: E402
-from launcher.linux_device_roles import (  # noqa: E402
-    LinuxDeviceRoleSelection,
-    LinuxDeviceRoleStore,
-)
+if module_available("yaml"):
+    from launcher.launcher_options import CAMERA_ROLE_PRESETS  # noqa: E402
+    from launcher.linux_camera_coordinator import LinuxCameraCoordinator  # noqa: E402
+    from launcher.linux_device_roles import (  # noqa: E402
+        LinuxDeviceRoleSelection,
+        LinuxDeviceRoleStore,
+    )
 from launcher.linux_devices import (  # noqa: E402
     build_camera_candidates,
     build_serial_candidates,
@@ -37,6 +39,7 @@ def inventory(*, stable=True, serial_count=0):
     )
 
 
+@skip_unless_modules("yaml", purpose="native Linux camera-role YAML tests")
 class LinuxCameraCoordinatorTests(unittest.TestCase):
     def _coordinator(self, directory, current, starts=None, logs=None, clock=None):
         starts = starts if starts is not None else []

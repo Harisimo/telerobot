@@ -1,6 +1,7 @@
 import argparse
 import io
 import json
+import os
 import signal
 import ssl
 import subprocess
@@ -13,21 +14,28 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+from tests.support import module_available
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.dashboard_presence import DashboardPresenceMonitor  # noqa: E402
-from launcher.linux_instance_guard import acquire_linux_instance  # noqa: E402
-from launcher.linux_main import (  # noqa: E402
-    _dashboard_port,
-    _open_linux_directory,
-    _positive_seconds,
-    _terminate_linux_training_process,
-    build_application,
-    run_preflight,
+LINUX_MAIN_AVAILABLE = os.name == "posix" and module_available("yaml")
+if LINUX_MAIN_AVAILABLE:
+    from launcher.dashboard_presence import DashboardPresenceMonitor  # noqa: E402
+    from launcher.linux_instance_guard import acquire_linux_instance  # noqa: E402
+    from launcher.linux_main import (  # noqa: E402
+        _dashboard_port,
+        _open_linux_directory,
+        _positive_seconds,
+        _terminate_linux_training_process,
+        build_application,
+        run_preflight,
+    )
+
+
+@unittest.skipUnless(
+    LINUX_MAIN_AVAILABLE,
+    "native Linux launcher tests require POSIX APIs and PyYAML",
 )
-
-
 class LinuxMainTests(unittest.TestCase):
     def test_native_https_dashboard_starts_with_safe_first_run_settings(self):
         context = ssl.create_default_context()

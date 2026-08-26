@@ -5,19 +5,21 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.launcher_settings import LauncherSettings  # noqa: E402
-from launcher.linux_device_roles import LinuxDeviceRoleStore  # noqa: E402
-from launcher.linux_devices import (  # noqa: E402
-    LinuxCameraCandidate,
-    LinuxSerialCandidate,
-)
-from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
-from launcher.linux_platform import HeadlessLinuxPlatform  # noqa: E402
-from launcher.linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
-from launcher.supervisor_runtime import BackendLifecycle  # noqa: E402
+if module_available("yaml"):
+    from launcher.launcher_settings import LauncherSettings  # noqa: E402
+    from launcher.linux_device_roles import LinuxDeviceRoleStore  # noqa: E402
+    from launcher.linux_devices import (  # noqa: E402
+        LinuxCameraCandidate,
+        LinuxSerialCandidate,
+    )
+    from launcher.linux_host_probe import LinuxDeviceInventory  # noqa: E402
+    from launcher.linux_platform import HeadlessLinuxPlatform  # noqa: E402
+    from launcher.linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
+    from launcher.supervisor_runtime import BackendLifecycle  # noqa: E402
 
 
 class FakeProcess:
@@ -52,6 +54,7 @@ class FakeBackend:
         return "worker"
 
 
+@skip_unless_modules("yaml", purpose="native Linux platform YAML configuration tests")
 class LinuxPlatformTests(unittest.TestCase):
     def _platform(
         self, directory, events=None, logs=None, preflight=None, inventory=None

@@ -8,15 +8,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-webxr_server = import_module("telerobot.server.webxr_server")
-WebXRServer = webxr_server.WebXRServer
-CameraStreamTrack = webxr_server.CameraStreamTrack
+WEBXR_MODULES = ("aiortc", "av", "aiohttp", "aiohttp_cors", "cv2", "numpy")
+if all(module_available(name) for name in WEBXR_MODULES):
+    webxr_server = import_module("telerobot.server.webxr_server")
+    WebXRServer = webxr_server.WebXRServer
+    CameraStreamTrack = webxr_server.CameraStreamTrack
 
 
+@skip_unless_modules(*WEBXR_MODULES, purpose="optional WebXR/WebRTC startup tests")
 class WebXRStartupHandshakeTests(unittest.TestCase):
     def test_each_peer_gets_a_fresh_track_over_the_shared_frame_source(self):
         server = WebXRServer(host="127.0.0.1", port=0)

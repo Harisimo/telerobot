@@ -5,11 +5,13 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from tests.support import module_available, skip_unless_modules
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.headless_browser_app import HeadlessBrowserApplication  # noqa: E402
-from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
+if module_available("yaml"):
+    from launcher.headless_browser_app import HeadlessBrowserApplication  # noqa: E402
+    from launcher.headless_browser_supervisor import HeadlessBrowserSupervisor  # noqa: E402
 
 
 class FakeAPI:
@@ -31,6 +33,7 @@ class FakeAPI:
         self.stops += 1
 
 
+@skip_unless_modules("yaml", purpose="headless browser application settings tests")
 class HeadlessBrowserApplicationTests(unittest.TestCase):
     def _app(self, directory, *, api_factory=FakeAPI, **options):
         supervisor = HeadlessBrowserSupervisor(

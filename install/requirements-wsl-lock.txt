@@ -37,6 +37,7 @@ decorator==5.2.1
 deepdiff==8.6.2
 diffusers==0.35.2
 dill==0.4.1
+docopt==0.6.2
 dnspython==2.8.0
 draccus==0.10.0
 eigenpy==3.10.3
@@ -151,9 +152,10 @@ smmap==5.0.3
 stack-data==0.6.3
 sympy==1.14.0
 termcolor==3.3.0
+tokenizers==0.22.2
 toml==0.10.2
 torch==2.10.0
-transformers==4.57.1
+transformers==5.4.0
 torchcodec==0.10.0
 torchvision==0.25.0
 tornado==6.5.5

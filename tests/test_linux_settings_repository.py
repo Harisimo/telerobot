@@ -1,4 +1,4 @@
-import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +16,9 @@ if module_available("yaml"):
     from launcher.linux_settings_repository import LinuxLauncherSettingsRepository  # noqa: E402
 
 
+@unittest.skipUnless(
+    os.name == "posix", "native Linux settings tests are unsupported on Windows"
+)
 @skip_unless_modules("yaml", purpose="native Linux YAML settings tests")
 class LinuxSettingsRepositoryTests(unittest.TestCase):
     def _repository(self, directory):

@@ -444,12 +444,32 @@ function Invoke-WslScript($ScriptText) {
 }
 
 function Record-MissingWslPackages([string[]]$Packages) {
+    $missing = @()
+
     foreach ($package in $Packages) {
-        wsl -d $script:WslDistro -- dpkg-query -W '-f=${Status}' $package 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        # Avoid dpkg-query's ${Status} format placeholder crossing PowerShell
+        # and WSL argument parsing. The status form is still exact: a package
+        # with only residual configuration files must be treated as missing.
+        $previousErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "SilentlyContinue"
+            $packageStatus = @(
+                wsl -d $script:WslDistro -- dpkg-query -s $package 2>$null
+            )
+            $queryExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorPreference
+        }
+        $installed = $queryExitCode -eq 0 -and (
+            $packageStatus -contains "Status: install ok installed"
+        )
+        if (-not $installed) {
+            $missing += $package
             Add-OwnedListItem "wsl_packages_installed" $package
         }
     }
+
+    return $missing
 }
 
 $ProjectRootWsl = Convert-ToWslPath $ProjectRootWin
@@ -576,16 +596,23 @@ if ($LASTEXITCODE -eq 0) {
 
 Write-Step "Preparing Ubuntu WSL system packages"
 
-Write-Host "You may be asked for your Ubuntu sudo password."
-Record-MissingWslPackages @(
+$missingWslPackages = @(Record-MissingWslPackages @(
     "python3", "python3-venv", "python3-pip", "v4l-utils",
-    "openssl", "ffmpeg", "libgl1", "libglib2.0-0"
-)
-Invoke-WslScript @'
+    "openssl", "ffmpeg", "libgl1", "libglib2.0-0t64"
+))
+
+if ($missingWslPackages.Count -gt 0) {
+    Write-Host "Missing WSL packages: $($missingWslPackages -join ', ')" -ForegroundColor Yellow
+    Write-Host "You may be asked for your Ubuntu sudo password."
+    $missingPackageList = $missingWslPackages -join ' '
+    Invoke-WslScript @"
 set -e
 sudo apt-get update
-sudo apt-get install -y python3 python3-venv python3-pip v4l-utils openssl ffmpeg libgl1 libglib2.0-0
-'@
+sudo apt-get install -y $missingPackageList
+"@
+} else {
+    Write-Skip "All declared WSL system packages are already installed"
+}
 
 Write-Step "Creating/updating WSL virtual environment from locked dependencies"
 

@@ -43,6 +43,12 @@ class LinuxSetupScriptTests(unittest.TestCase):
         self.assertIn("native_linux", script)
         self.assertIn('resolved_profile=nvidia', script)
         self.assertIn('resolved_profile=cpu', script)
+        self.assertIn("libglib2.0-0t64", script)
+        self.assertIn('if [ -n "$missing_packages" ]', script)
+        self.assertIn('sudo apt-get install -y $missing_packages', script)
+        self.assertIn(
+            "All declared Ubuntu system packages are already installed.", script
+        )
 
     def test_linux_uninstaller_preserves_source_and_has_separate_data_choices(self):
         script = (PROJECT_ROOT / "install" / "uninstall_linux.sh").read_text(

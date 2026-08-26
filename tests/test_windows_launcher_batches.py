@@ -103,6 +103,17 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("The source code is always preserved", uninstall)
         self.assertIn("the source code was preserved", uninstall)
 
+    def test_setup_installs_only_missing_wsl_system_packages(self):
+        setup = (ROOT / "install" / "setup_windows.ps1").read_text(
+            encoding="utf-8-sig"
+        )
+
+        self.assertIn("dpkg-query -s $package", setup)
+        self.assertIn('Status: install ok installed', setup)
+        self.assertIn("$missingWslPackages.Count -gt 0", setup)
+        self.assertIn("sudo apt-get install -y $missingPackageList", setup)
+        self.assertIn("All declared WSL system packages are already installed", setup)
+
     def test_platform_entrypoints_preserve_failures_and_name_their_scope(self):
         setup_wrapper = (ROOT / "Setup_TeLeRobot.bat").read_text(encoding="utf-8")
         uninstall_wrapper = (ROOT / "Uninstall_TeLeRobot.bat").read_text(encoding="utf-8")

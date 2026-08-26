@@ -14,7 +14,7 @@ state_dir="$project_dir/.runtime/linux/install"
 owned_packages_file="$state_dir/apt_packages_owned.txt"
 owned_groups_file="$state_dir/groups_owned.txt"
 platform_receipt="$state_dir/platform.txt"
-apt_packages='python3.12 python3.12-venv python3-pip v4l-utils openssl ffmpeg libgl1 libglib2.0-0'
+apt_packages='python3.12 python3.12-venv python3-pip v4l-utils openssl ffmpeg libgl1 libglib2.0-0t64'
 
 record_owned_item() {
     file=$1
@@ -118,7 +118,7 @@ print_plan() {
         'TeLeRobot native Linux setup plan (no changes made):' \
         '  1. Require Ubuntu 24.04 and Python 3.12.' \
         '  2. Install: python3.12, python3.12-venv, python3-pip, v4l-utils,' \
-        '     openssl, ffmpeg, libgl1, and libglib2.0-0.' \
+        '     openssl, ffmpeg, libgl1, and libglib2.0-0t64.' \
         "  3. Create virtual environment: $venv_dir" \
         "  4. Install the pinned $resolved_profile dependency profile." \
         '  5. Install the exact non-GPU application profile and TeLeRobot.' \
@@ -191,12 +191,16 @@ for package in $apt_packages; do
         missing_packages="$missing_packages $package"
     fi
 done
-sudo apt-get update
-# shellcheck disable=SC2086
-sudo apt-get install -y $apt_packages
-for package in $missing_packages; do
-    record_owned_item "$owned_packages_file" "$package"
-done
+if [ -n "$missing_packages" ]; then
+    sudo apt-get update
+    # shellcheck disable=SC2086
+    sudo apt-get install -y $missing_packages
+    for package in $missing_packages; do
+        record_owned_item "$owned_packages_file" "$package"
+    done
+else
+    printf '%s\n' 'All declared Ubuntu system packages are already installed.'
+fi
 
 current_user=$(id -un)
 for group in dialout video; do

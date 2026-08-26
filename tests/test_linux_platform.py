@@ -1,4 +1,4 @@
-import sys
+import os
 import tempfile
 import threading
 import unittest
@@ -54,6 +54,9 @@ class FakeBackend:
         return "worker"
 
 
+@unittest.skipUnless(
+    os.name == "posix", "native Linux platform tests are unsupported on Windows"
+)
 @skip_unless_modules("yaml", purpose="native Linux platform YAML configuration tests")
 class LinuxPlatformTests(unittest.TestCase):
     def _platform(

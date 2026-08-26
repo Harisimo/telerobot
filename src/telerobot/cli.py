@@ -48,6 +48,20 @@ def _finalize_request_allowed(*, recording: bool, finalized: bool) -> bool:
     return not recording and not finalized
 
 
+def _fetch_controller_input(
+    teleop_device, controller, controller_input_active, logger
+):
+    """Fetch one frame, discarding it if input loss was just observed."""
+    vr_obs = teleop_device.get_fresh_observation()
+    if teleop_device.consume_input_loss_transition():
+        vr_obs = None
+        if controller_input_active:
+            controller.release_teleop_input()
+            controller_input_active = False
+            log_message(logger, "Controller input lost; arm commands are paused.")
+    return vr_obs, controller_input_active
+
+
 def _close_episode_before_reset(
     dataset,
     logger,
@@ -696,12 +710,9 @@ def main():
 
             # Get only the active owner's fresh teleop action. A timeout or
             # disconnect produces one transition, so mapper state is reset once.
-            vr_obs = teleop_device.get_fresh_observation()
-            if teleop_device.consume_input_loss_transition():
-                if controller_input_active:
-                    controller.release_teleop_input()
-                    controller_input_active = False
-                    log_message(logger, "Controller input lost; arm commands are paused.")
+            vr_obs, controller_input_active = _fetch_controller_input(
+                teleop_device, controller, controller_input_active, logger
+            )
             camera_frames = {}
 
             if vr_obs is None:

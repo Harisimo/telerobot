@@ -13,6 +13,8 @@ import re
 import threading
 from typing import Callable
 
+from .training_configuration import get_policy_spec
+
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -269,7 +271,11 @@ class PolicyPoseController:
             return PolicyPoseResult(False, "checkpoint_not_valid", "idle")
         if not readiness.dataset_valid:
             return PolicyPoseResult(False, "dataset_not_valid", "idle")
-        if readiness.policy_type in {"smolvla", "pi0"} and not str(readiness.task_instruction or "").strip():
+        try:
+            requires_task = get_policy_spec(readiness.policy_type).requires_task
+        except ValueError:
+            return PolicyPoseResult(False, "unsupported_policy", "idle")
+        if requires_task and not str(readiness.task_instruction or "").strip():
             return PolicyPoseResult(False, "vla_task_required", "idle")
         # VLA model loading may be recognized by the registry, but chunk timing
         # and buffered action delivery are not yet hardware-validated at 30 Hz.

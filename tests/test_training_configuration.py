@@ -7,7 +7,10 @@ from pathlib import Path
 from launcher.policy_runtime import evaluate_offline_compatibility, extract_dataset_task
 from launcher.training_configuration import (
     POLICY_REGISTRY,
+    TRAINING_PRESETS,
+    PolicySpec,
     build_lerobot_training_arguments,
+    policy_catalog,
     policy_environment_status,
     resolve_training_configuration,
 )
@@ -22,6 +25,69 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertTrue(entries["pi0"].requires_task)
         self.assertFalse(entries["smolvla"].rollout_supported)
         self.assertFalse(entries["pi0"].rollout_supported)
+
+    def test_catalog_preserves_all_legacy_values_and_generates_reference_presets(self):
+        entries = {spec.type: spec for spec in POLICY_REGISTRY}
+        expected = {
+            "act": ("ACT Reference: 100,000 steps", 100_000, 8, False, True),
+            "diffusion": ("Diffusion Reference: 50,000 steps", 50_000, 2, False, True),
+            "smolvla": ("SmolVLA Reference: 20,000 steps", 20_000, 64, True, False),
+            "pi0": ("Pi0 Reference: 3,000 steps", 3_000, 32, True, False),
+        }
+        for policy_type, (preset, steps, batch_size, requires_task, rollout) in expected.items():
+            spec = entries[policy_type]
+            self.assertEqual(spec.default_preset, preset)
+            self.assertEqual(TRAINING_PRESETS[preset], steps)
+            self.assertEqual(spec.default_batch_size, batch_size)
+            self.assertEqual(spec.requires_task, requires_task)
+            self.assertEqual(spec.rollout_supported, rollout)
+        self.assertEqual([item["type"] for item in policy_catalog()], list(entries))
+        self.assertEqual(
+            set(policy_catalog()[0]),
+            {
+                "label", "type", "source", "pretrained_id", "default_batch_size",
+                "reference_steps", "reference_preset", "default_preset", "dependency_group",
+                "dependencies", "requires_task", "device", "dtype", "warning",
+                "rollout_supported",
+            },
+        )
+
+    def test_training_override_serialization_supports_catalog_types(self):
+        spec = PolicySpec(
+            label="Test", type="test", source="type", pretrained_id=None,
+            default_batch_size=1, reference_steps=1, reference_preset="Test Reference",
+            dependency_group="test", dependencies=(), requires_task=False,
+            device="cpu", dtype="float32", warning="", rollout_supported=True,
+            training_overrides=(
+                ("policy.device", "cpu"), ("policy.dtype", "float32"),
+                ("policy.compile_model", True), ("policy.gradient_checkpointing", False),
+                ("policy.freeze_vision_encoder", True), ("policy.train_expert_only", False),
+            ),
+        )
+        arguments = build_lerobot_training_arguments(spec, "/dataset", "/output", 1, 1)
+        self.assertEqual(
+            arguments[4:10], [
+                "--policy.device=cpu", "--policy.dtype=float32", "--policy.compile_model=true",
+                "--policy.gradient_checkpointing=false", "--policy.freeze_vision_encoder=true",
+                "--policy.train_expert_only=false",
+            ],
+        )
+
+    def test_training_override_validation_rejects_unknown_keys_and_values(self):
+        base = dict(
+            label="Test", type="test", source="type", pretrained_id=None,
+            default_batch_size=1, reference_steps=1, reference_preset="Test Reference",
+            dependency_group="test", dependencies=(), requires_task=False,
+            device="cpu", dtype="float32", warning="", rollout_supported=True,
+        )
+        with self.assertRaisesRegex(ValueError, "Unsupported training override key"):
+            PolicySpec(**base, training_overrides=(("policy.unknown", "x"),))
+        with self.assertRaisesRegex(ValueError, "Unsupported training override value"):
+            PolicySpec(**base, training_overrides=(("policy.compile_model", "true"),))
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            PolicySpec(**base, training_overrides=(("policy.dtype", ""),))
+        with self.assertRaisesRegex(ValueError, "Duplicate training override key"):
+            PolicySpec(**base, training_overrides=(("policy.device", "cpu"), ("policy.device", "cuda")))
 
     def test_pretrained_arguments_are_explicit_and_vla_requires_task(self):
         with self.assertRaisesRegex(ValueError, "vla_task_required"):

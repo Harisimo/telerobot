@@ -13,7 +13,7 @@ def ready(**changes):
     values = dict(
         backend_session_id="session-1", backend_ready=True, checkpoint_valid=True,
         dataset_valid=True, dataset_path="/datasets/demo", dataset_digest="a" * 64,
-        action_authorized=True, compatible=True, operation_busy=False,
+        action_authorized=True, compatible=True, operation_busy=False, policy_type="act",
     )
     values.update(changes)
     return PolicyPoseReadiness(**values)
@@ -52,6 +52,40 @@ class PolicyPoseControllerTests(unittest.TestCase):
             pose_notice_acknowledged=True,
         )
         self.assertEqual(result.reason_code, "policy_rollout_unavailable")
+        self.prepare.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_task_interlock_uses_catalog_requirement_not_policy_name(self):
+        result = self.controller.request_policy_start(
+            ready(policy_type="act", task_instruction=""),
+            pose_notice_acknowledged=True,
+        )
+        self.assertNotEqual(result.reason_code, "vla_task_required")
+        self.prepare.assert_called_once()
+
+    def test_catalog_task_requirement_applies_to_pretrained_policy(self):
+        result = self.controller.request_policy_start(
+            ready(policy_type="pi0", task_instruction=""),
+            pose_notice_acknowledged=True,
+        )
+        self.assertEqual(result.reason_code, "vla_task_required")
+        self.prepare.assert_not_called()
+
+    def test_unknown_policy_fails_closed_before_pose_preparation(self):
+        result = self.controller.request_policy_start(
+            ready(policy_type="unknown-policy", task_instruction="pick"),
+            pose_notice_acknowledged=True,
+        )
+        self.assertEqual(result.reason_code, "unsupported_policy")
+        self.prepare.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_unknown_policy_does_not_mask_checkpoint_interlock(self):
+        result = self.controller.request_policy_start(
+            ready(policy_type="unknown-policy", checkpoint_valid=False),
+            pose_notice_acknowledged=True,
+        )
+        self.assertEqual(result.reason_code, "checkpoint_not_valid")
         self.prepare.assert_not_called()
         self.start.assert_not_called()
 

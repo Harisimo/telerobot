@@ -12,6 +12,31 @@ import importlib.util
 from typing import Callable
 
 
+TrainingOverrideValue = str | bool
+_TRAINING_OVERRIDE_TYPES = {
+    "policy.device": str,
+    "policy.dtype": str,
+    "policy.compile_model": bool,
+    "policy.gradient_checkpointing": bool,
+    "policy.freeze_vision_encoder": bool,
+    "policy.train_expert_only": bool,
+}
+
+
+def _serialize_training_override(key: str, value: TrainingOverrideValue) -> str:
+    """Validate and serialize one catalog override using LeRobot's CLI syntax."""
+    expected_type = _TRAINING_OVERRIDE_TYPES.get(key)
+    if expected_type is None:
+        raise ValueError(f"Unsupported training override key: {key}")
+    if type(value) is not expected_type:
+        raise ValueError(f"Unsupported training override value for {key}")
+    if isinstance(value, str) and not value:
+        raise ValueError(f"Training override value for {key} must not be empty")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 @dataclass(frozen=True)
 class PolicySpec:
     label: str
@@ -20,6 +45,7 @@ class PolicySpec:
     pretrained_id: str | None
     default_batch_size: int
     reference_steps: int
+    reference_preset: str
     dependency_group: str
     dependencies: tuple[str, ...]
     requires_task: bool
@@ -27,15 +53,19 @@ class PolicySpec:
     dtype: str
     warning: str
     rollout_supported: bool
+    training_overrides: tuple[tuple[str, TrainingOverrideValue], ...] = ()
 
     @property
     def default_preset(self) -> str:
-        return {
-            "act": "ACT Reference: 100,000 steps",
-            "diffusion": "Diffusion Reference: 50,000 steps",
-            "smolvla": "SmolVLA Reference: 20,000 steps",
-            "pi0": "Pi0 Reference: 3,000 steps",
-        }[self.type]
+        return self.reference_preset
+
+    def __post_init__(self) -> None:
+        seen_keys: set[str] = set()
+        for key, value in self.training_overrides:
+            if key in seen_keys:
+                raise ValueError(f"Duplicate training override key: {key}")
+            _serialize_training_override(key, value)
+            seen_keys.add(key)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -60,14 +90,16 @@ class PolicySpec:
 POLICY_REGISTRY: tuple[PolicySpec, ...] = (
     PolicySpec(
         label="ACT (Recommended)", type="act", source="type", pretrained_id=None,
-        default_batch_size=8, reference_steps=100_000, dependency_group="lerobot[training]",
+        default_batch_size=8, reference_steps=100_000,
+        reference_preset="ACT Reference: 100,000 steps", dependency_group="lerobot[training]",
         dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
         dtype="float32", warning="Standard ACT training; CPU is acceptable for small smoke tests.",
         rollout_supported=True,
     ),
     PolicySpec(
         label="Diffusion", type="diffusion", source="type", pretrained_id=None,
-        default_batch_size=2, reference_steps=50_000, dependency_group="lerobot[training]",
+        default_batch_size=2, reference_steps=50_000,
+        reference_preset="Diffusion Reference: 50,000 steps", dependency_group="lerobot[training]",
         dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
         dtype="float32", warning="Higher memory use than ACT; CPU runs are likely slow.",
         rollout_supported=True,
@@ -75,20 +107,27 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
     PolicySpec(
         label="SmolVLA (Pretrained)", type="smolvla", source="path",
         pretrained_id="lerobot/smolvla_base", default_batch_size=64, reference_steps=20_000,
+        reference_preset="SmolVLA Reference: 20,000 steps",
         dependency_group="lerobot[smolvla]",
         dependencies=("lerobot", "torch", "transformers", "num2words", "accelerate"),
         requires_task=True, device="cuda", dtype="float32",
         warning="Requires Transformers/num2words/Accelerate, CUDA, images, and a task instruction. Model weights download on first training start.",
-        rollout_supported=False,
+        rollout_supported=False, training_overrides=(("policy.device", "cuda"),),
     ),
     PolicySpec(
         label="Pi0 (Pretrained)", type="pi0", source="path",
         pretrained_id="lerobot/pi0_base", default_batch_size=32, reference_steps=3_000,
+        reference_preset="Pi0 Reference: 3,000 steps",
         dependency_group="lerobot[pi]",
         dependencies=("lerobot", "torch", "transformers", "scipy"),
         requires_task=True, device="cuda", dtype="bfloat16",
         warning="Requires Transformers/SciPy, CUDA, bfloat16 support, images, and a task instruction. Model weights download on first training start.",
         rollout_supported=False,
+        training_overrides=(
+            ("policy.device", "cuda"), ("policy.dtype", "bfloat16"),
+            ("policy.compile_model", True), ("policy.gradient_checkpointing", True),
+            ("policy.freeze_vision_encoder", False), ("policy.train_expert_only", False),
+        ),
     ),
 )
 
@@ -120,10 +159,7 @@ TRAINING_PRESETS = {
     "Short Run: 5,000 steps": 5_000,
     "Full Training: 50,000 steps": 50_000,
     "Extended Training: 100,000 steps": 100_000,
-    "ACT Reference: 100,000 steps": 100_000,
-    "SmolVLA Reference: 20,000 steps": 20_000,
-    "Pi0 Reference: 3,000 steps": 3_000,
-    "Diffusion Reference: 50,000 steps": 50_000,
+    **{spec.reference_preset: spec.reference_steps for spec in POLICY_REGISTRY},
 }
 
 
@@ -213,17 +249,10 @@ def build_lerobot_training_arguments(
             f"--dataset.root={dataset_path}",
             "--dataset.repo_id=telerobot_training",
         ])
-        if spec.type == "smolvla":
-            arguments.append("--policy.device=cuda")
-        elif spec.type == "pi0":
-            arguments.extend([
-                "--policy.device=cuda",
-                "--policy.dtype=bfloat16",
-                "--policy.compile_model=true",
-                "--policy.gradient_checkpointing=true",
-                "--policy.freeze_vision_encoder=false",
-                "--policy.train_expert_only=false",
-            ])
+        arguments.extend(
+            f"--{key}={_serialize_training_override(key, value)}"
+            for key, value in spec.training_overrides
+        )
     arguments.extend([
         f"--output_dir={output_dir}",
         "--wandb.enable=false",

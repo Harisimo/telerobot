@@ -98,8 +98,19 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("QuoteCommandArgument(batchPath)", root_vbs)
         self.assertIn('shell.Run(command, 0, True)', root_vbs)
         self.assertIn('shell.Environment("Process")("TELEROBOT_UI_HIDDEN")', root_vbs)
-        self.assertIn("Run_UI.bat directly for the visible diagnostic console", root_vbs)
-        self.assertIn("run_ui_last_error.log", root_vbs)
+        self.assertIn("Run Run_UI.bat directly to see the full diagnostic", root_vbs)
+        self.assertNotIn("run_ui_last_error.log", root_vbs)
+        self.assertNotIn("ReadDiagnostic", root_vbs)
+
+    def test_background_python_does_not_inherit_wrapper_diagnostic_log(self):
+        text = (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
+        launch_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip().lower().startswith("start \"\"")
+        ]
+        self.assertEqual(len(launch_lines), 3)
+        self.assertTrue(all(line.endswith(">nul 2>nul") for line in launch_lines))
 
     def test_setup_and_uninstall_are_ownership_symmetric(self):
         setup = (ROOT / "install" / "setup_windows.ps1").read_text(

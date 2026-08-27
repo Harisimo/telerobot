@@ -130,10 +130,10 @@ Run_UI.vbs
 ```
 
 `Run_UI.vbs` is a standard Windows Script Host wrapper around `Run_UI.bat`.
-It starts the Tk-free Windows supervisor without a console window, captures
-startup diagnostics, and shows them if launch fails. `Run_UI.bat` remains the
-visible diagnostic fallback; a BAT file itself necessarily uses a console
-host. Before the hidden process starts, the launcher checks the dashboard
+It starts the Tk-free Windows supervisor without a console window and shows a
+clear repair message if launch fails. `Run_UI.bat` remains the visible
+diagnostic fallback with the full error; a BAT file itself necessarily uses a
+console host. Before the hidden process starts, the launcher checks the dashboard
 files, PyYAML, and the local certificate/key pair; a failed check remains
 repairable instead of silently disappearing. For validation, confirm in
 order: camera

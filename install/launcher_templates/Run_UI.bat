@@ -39,7 +39,7 @@ if errorlevel 1 (
     echo [ERROR] TeLeRobot Windows preflight failed in the project environment.
     goto :launch_failed
 )
-start "" "%TELEROBOT_WIN_PYW%" -m launcher.headless_windows_main
+start "" "%TELEROBOT_WIN_PYW%" -m launcher.headless_windows_main >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Could not start the TeLeRobot Windows supervisor.
     goto :launch_failed
@@ -52,7 +52,7 @@ if errorlevel 1 (
     echo [ERROR] TeLeRobot Windows preflight failed with system Python 3.12.
     goto :launch_failed
 )
-start "" pyw -3.12 -m launcher.headless_windows_main
+start "" pyw -3.12 -m launcher.headless_windows_main >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Could not start the TeLeRobot Windows supervisor.
     goto :launch_failed
@@ -65,7 +65,7 @@ if errorlevel 1 (
     echo [ERROR] TeLeRobot Windows preflight failed with python.exe.
     goto :launch_failed
 )
-start "" pythonw -m launcher.headless_windows_main
+start "" pythonw -m launcher.headless_windows_main >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Could not start the TeLeRobot Windows supervisor.
     goto :launch_failed

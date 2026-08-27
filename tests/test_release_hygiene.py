@@ -28,6 +28,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             "tests/test_example.py",
             "datasets/private/video.mp4",
             "Run_UI.bat",
+            "Run_UI.vbs",
             "launcher/headless_windows_main.py",
             "src/telerobot/cli.py",
         )
@@ -36,6 +37,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             (
                 "launcher/headless_windows_main.py",
                 "Run_UI.bat",
+                "Run_UI.vbs",
                 "src/telerobot/cli.py",
             ),
         )

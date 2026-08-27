@@ -32,6 +32,7 @@ TEXT_SUFFIXES = frozenset(
     {
         ".bat", ".css", ".html", ".ini", ".js", ".json", ".md",
         ".ps1", ".py", ".toml", ".txt", ".yaml", ".yml",
+        ".vbs",
     }
 )
 

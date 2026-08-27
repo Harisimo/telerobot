@@ -122,17 +122,21 @@ prerequisite setup does not enable automatically; if it is absent, setup gives
 the official `wsl --install` and restart instructions, then continues safely
 when rerun.
 
-After setup, the recommended way to start TeLeRobot is:
+After setup, the recommended way to start TeLeRobot without a brief console
+flash is:
 
 ```text
-Run_UI.bat
+Run_UI.vbs
 ```
 
-`Run_UI.bat` starts the Tk-free Windows supervisor in the background and opens
-the browser interface automatically. Before the hidden process starts, it
-checks the dashboard files, PyYAML, and the local certificate/key pair; a
-failed check remains visible with a direct repair instruction instead of
-silently disappearing. For validation, confirm in order: camera
+`Run_UI.vbs` is a standard Windows Script Host wrapper around `Run_UI.bat`.
+It starts the Tk-free Windows supervisor without a console window, captures
+startup diagnostics, and shows them if launch fails. `Run_UI.bat` remains the
+visible diagnostic fallback; a BAT file itself necessarily uses a console
+host. Before the hidden process starts, the launcher checks the dashboard
+files, PyYAML, and the local certificate/key pair; a failed check remains
+repairable instead of silently disappearing. For validation, confirm in
+order: camera
 role scan, server Start, both camera streams, teleoperation at
 30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
 workflow fails, enable technical logs and retain the Activity Log output.

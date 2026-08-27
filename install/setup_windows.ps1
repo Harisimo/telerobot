@@ -165,6 +165,49 @@ function Test-PythonCommand {
     }
 }
 
+function Test-WindowsPythonExecutable {
+    param([string]$ExecutablePath)
+
+    if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
+        return $false
+    }
+
+    try {
+        & $ExecutablePath -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" *> $null
+        return $LASTEXITCODE -eq 0
+    } catch {
+        return $false
+    }
+}
+
+function Test-WindowsVenvUsable {
+    param([string]$VenvPath)
+
+    $venvPython = Join-Path $VenvPath "Scripts\python.exe"
+    $venvPythonw = Join-Path $VenvPath "Scripts\pythonw.exe"
+    return (Test-WindowsPythonExecutable $venvPython) -and
+        (Test-WindowsPythonExecutable $venvPythonw)
+}
+
+function Remove-StaleWindowsVenv {
+    param(
+        [string]$VenvPath,
+        [string]$RuntimePath
+    )
+
+    $resolvedRuntime = (Resolve-Path -LiteralPath $RuntimePath -ErrorAction Stop).Path
+    $resolvedVenv = (Resolve-Path -LiteralPath $VenvPath -ErrorAction Stop).Path
+    $expectedVenv = [System.IO.Path]::GetFullPath((Join-Path $resolvedRuntime "windows-venv"))
+    $actualVenv = [System.IO.Path]::GetFullPath($resolvedVenv)
+
+    if (-not ([StringComparer]::OrdinalIgnoreCase.Equals($actualVenv, $expectedVenv))) {
+        throw "Refusing to remove an unexpected Windows venv path: $actualVenv"
+    }
+
+    Write-Warn "Removing only the unusable Windows venv: $actualVenv"
+    Remove-Item -LiteralPath $actualVenv -Recurse -Force
+}
+
 function Get-WorkingWindowsPythonCommand {
     if (Get-Command py -ErrorAction SilentlyContinue) {
         if (Test-PythonCommand "py -3.12") {
@@ -555,11 +598,25 @@ $WinReq = Join-Path $ProjectRootWin "install\requirements-windows.txt"
 $WinVenv = Join-Path $RuntimeDir "windows-venv"
 $WinPython = Join-Path $WinVenv "Scripts\python.exe"
 
-if (-not (Test-Path -LiteralPath $WinPython)) {
+if (Test-Path -LiteralPath $WinVenv) {
+    if (Test-WindowsVenvUsable $WinVenv) {
+        Write-Ok "Dedicated Windows launcher environment is usable"
+    } else {
+        Write-Warn "The existing dedicated Windows launcher environment is stale or unusable."
+        Remove-StaleWindowsVenv -VenvPath $WinVenv -RuntimePath $RuntimeDir
+    }
+}
+
+if (-not (Test-WindowsVenvUsable $WinVenv)) {
+    Write-Host "Creating the dedicated Windows launcher environment with $PythonCmd..." -ForegroundColor Cyan
     cmd /c "$PythonCmd -m venv `"$WinVenv`""
     if ($LASTEXITCODE -ne 0) {
         throw "Could not create the dedicated Windows launcher environment."
     }
+}
+
+if (-not (Test-WindowsVenvUsable $WinVenv)) {
+    throw "The dedicated Windows launcher environment was created but cannot run Python 3.12."
 }
 
 & $WinPython -m pip install --upgrade pip
@@ -716,6 +773,10 @@ $batPath = Join-Path $ProjectRootWin "Run_UI.bat"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_UI.bat") -Destination $batPath -Force
 Write-Ok "Updated Run_UI.bat from the runtime-verifying template"
 
+$vbsPath = Join-Path $ProjectRootWin "Run_UI.vbs"
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "launcher_templates\Run_UI.vbs") -Destination $vbsPath -Force
+Write-Ok "Updated Run_UI.vbs no-console launcher from the template"
+
 $obsoleteDesktopBat = Join-Path $ProjectRootWin "Run_Desktop_UI.bat"
 if (Test-Path -LiteralPath $obsoleteDesktopBat) {
     Remove-Item -LiteralPath $obsoleteDesktopBat -Force
@@ -743,7 +804,7 @@ if (Test-Path -LiteralPath $script:SetupErrorLog) {
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Green
 Write-Host "1. Plug in the robot arm and cameras."
-Write-Host "2. Run Run_UI.bat; the browser dashboard opens automatically."
+Write-Host "2. Run Run_UI.vbs for a no-console start; Run_UI.bat remains the visible diagnostic fallback."
 Write-Host "3. Use Copy Remote Link to open the dashboard on a trusted device."
 Write-Host "4. Launch the server, then open the printed https://<PC-IP>:8765 WebXR address."
 Write-Host ""

@@ -9,8 +9,18 @@ class WindowsLauncherBatchTests(unittest.TestCase):
     def test_launchers_verify_a_real_python_runtime(self):
         text = (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
         self.assertIn('_runtime\\windows-venv\\Scripts\\python.exe', text)
-        self.assertIn('py -3.12 -c "import sys"', text)
-        self.assertIn('python -c "import sys"', text)
+        self.assertIn(
+            '"%TELEROBOT_WIN_PY%" -c "import sys; raise SystemExit', text
+        )
+        self.assertIn(
+            'py -3.12 -c "import sys; raise SystemExit', text
+        )
+        self.assertIn(
+            'python -c "import sys; raise SystemExit', text
+        )
+        self.assertIn("The existing _runtime\\windows-venv is unusable", text)
+        self.assertIn("goto :run_py_launcher", text)
+        self.assertIn("goto :run_python_launcher", text)
         self.assertNotIn("where pyw", text)
         self.assertNotIn("where pythonw", text)
         self.assertIn("Setup_TeLeRobot.bat", text)
@@ -22,6 +32,22 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         )
         self.assertNotIn(
             "--browser-only", (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
+        )
+        self.assertIn("if defined TELEROBOT_UI_HIDDEN exit /b 1", text)
+
+    def test_broken_existing_venv_falls_through_before_preflight(self):
+        text = (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
+        self.assertLess(
+            text.index("The existing _runtime\\windows-venv is unusable"),
+            text.index("py -3.12 -c"),
+        )
+        self.assertLess(text.index("goto :run_py_launcher"), text.index("\n:run_project_venv"))
+        self.assertIn(
+            '"%TELEROBOT_WIN_PYW%" -c "import sys; raise SystemExit', text
+        )
+        self.assertNotIn(
+            'if exist "%TELEROBOT_WIN_PY%" (\n    "%TELEROBOT_WIN_PY%" "%~dp0launcher',
+            text,
         )
 
     def test_setup_preserves_runtime_verifying_templates(self):
@@ -35,9 +61,7 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             (ROOT / "Run_UI.bat").read_text(encoding="utf-8"),
             template.read_text(encoding="utf-8"),
         )
-        self.assertIn(
-            'py -3.12 -c "import sys"', template.read_text(encoding="utf-8")
-        )
+        self.assertIn('py -3.12 -c "import sys; raise SystemExit', template.read_text(encoding="utf-8"))
         self.assertIn(
             "-m launcher.headless_windows_main",
             (ROOT / "install" / "launcher_templates" / "Run_UI.bat").read_text(
@@ -47,8 +71,35 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertNotIn("@echo off", setup)
         self.assertIn("setup_last_error.log", setup)
         self.assertIn("setup is safe to rerun", setup)
+        self.assertIn("Test-WindowsVenvUsable", setup)
+        self.assertIn("Remove-StaleWindowsVenv", setup)
+        self.assertIn("Resolve-Path -LiteralPath $VenvPath", setup)
+        self.assertIn('Join-Path $resolvedRuntime "windows-venv"', setup)
+        self.assertIn("Remove-Item -LiteralPath $actualVenv -Recurse -Force", setup)
+        self.assertLess(
+            setup.index("Remove-StaleWindowsVenv -VenvPath $WinVenv"),
+            setup.index('cmd /c "$PythonCmd -m venv'),
+        )
+        self.assertLess(
+            setup.index("\nEnsure-WindowsPython\n"),
+            setup.index("\nWrite-Step \"Creating the dedicated Windows launcher environment\""),
+        )
+        self.assertIn("Updated Run_UI.vbs no-console launcher", setup)
         self.assertFalse((ROOT / "Run_Desktop_UI.bat").exists())
         self.assertFalse((ROOT / "Run_Headless_UI_Experimental.bat").exists())
+
+    def test_no_console_launcher_is_template_driven_and_error_preserving(self):
+        root_vbs = (ROOT / "Run_UI.vbs").read_text(encoding="utf-8")
+        template_vbs = (ROOT / "install" / "launcher_templates" / "Run_UI.vbs").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(root_vbs, template_vbs)
+        self.assertIn('"cmd.exe /d /c call "', root_vbs)
+        self.assertIn("QuoteCommandArgument(batchPath)", root_vbs)
+        self.assertIn('shell.Run(command, 0, True)', root_vbs)
+        self.assertIn('shell.Environment("Process")("TELEROBOT_UI_HIDDEN")', root_vbs)
+        self.assertIn("Run_UI.bat directly for the visible diagnostic console", root_vbs)
+        self.assertIn("run_ui_last_error.log", root_vbs)
 
     def test_setup_and_uninstall_are_ownership_symmetric(self):
         setup = (ROOT / "install" / "setup_windows.ps1").read_text(

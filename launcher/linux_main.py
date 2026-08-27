@@ -57,11 +57,17 @@ from .linux_training_runtime import (
     build_linux_policy_environment_command,
     native_linux_path,
 )
+from .optional_policy_lifecycle import (
+    LocalEnvironmentOperations,
+    OptionalPolicyEnvironmentService,
+    build_native_optional_health_command,
+    build_native_optional_install_command,
+)
 from .network_utils import local_lan_ip
 from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
 from .policy_pose_transport import PolicyPoseTransport, dataset_pose_digest
 from .policy_runtime import evaluate_offline_compatibility, extract_dataset_task
-from .training_configuration import get_policy_spec
+from .training_configuration import get_policy_spec, optional_policy_targets
 from .restart_coordinator import RestartCoordinator
 from .supervisor_runtime import BackendLifecycle
 from .training_checkpoint_controller import TrainingCheckpointController
@@ -265,6 +271,35 @@ def build_application(
     )
     environment_root = Path(python_executable).resolve().parent.parent
 
+    optional_operations = LocalEnvironmentOperations(
+        runtime / "optional-policies", source_root=root
+    )
+
+    def optional_runner(command: list[str], timeout: float) -> object:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+
+    optional_environments = OptionalPolicyEnvironmentService(
+        targets=optional_policy_targets(),
+        operations=optional_operations,
+        command_builder=lambda target, staging, environment: build_native_optional_install_command(
+            target, project_root=root, staging_path=staging,
+            environment_path=environment, python_executable=python_executable,
+        ),
+        health_command_builder=lambda target, environment: build_native_optional_health_command(
+            target, environment
+        ),
+        runner=optional_runner,
+    )
+
+    def resolve_policy_environment(policy_type: str) -> object:
+        spec = get_policy_spec(policy_type)
+        if spec.optional_environment is None:
+            return {
+                **dict(check_policy_environment(policy_type)),
+                "python_environment": str(environment_root),
+            }
+        return optional_environments.resolve(spec.optional_environment.family)
+
     def read_json(path: str) -> object:
         return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -307,7 +342,7 @@ def build_application(
         checkpoint_file_exists=lambda path: Path(path).is_file(),
         read_json=read_json,
         resume_inspector=inspect_resume,
-        environment_checker=check_policy_environment,
+        environment_resolver=resolve_policy_environment,
         output_exists=lambda path: Path(path).is_dir(),
         checkpoint_resolver=resolve_checkpoint,
         terminate_process=_terminate_linux_training_process,
@@ -322,6 +357,7 @@ def build_application(
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
         training=training,
+        optional_policy_environments=optional_environments,
         calibration=calibration,
         health=health,
         backend_process=platform.backend_process,
@@ -330,6 +366,7 @@ def build_application(
         log=console_log,
     )
     holder["supervisor"] = supervisor
+    optional_environments.refresh_async()
 
     def pose_target() -> list[float]:
         report = dataset_validation.motion_audit()
@@ -374,6 +411,7 @@ def build_application(
         command_prefix=(),
         process_factory=_start_linux_training_process,
         terminate_process=_terminate_linux_training_process,
+        environment_resolver=resolve_policy_environment,
     )
     policy = PolicyPoseController(
         prepare_dataset_pose=transport.prepare_dataset_pose,
@@ -398,6 +436,8 @@ def build_application(
         policy_type = ""
         rollout_supported = True
         task_instruction = ""
+        environment_available = True
+        environment_message = ""
         if checkpoint_state.checkpoint_path and selected is not None:
             try:
                 config = read_json(
@@ -408,8 +448,13 @@ def build_application(
                 task_instruction = extract_dataset_task(
                     read_json(str(selected / "meta" / "info.json")), selected
                 ) or ""
+                environment = resolve_policy_environment(policy_type)
+                environment_available = bool(environment.get("available"))
+                environment_message = str(environment.get("message") or "")
             except Exception:
                 rollout_supported = False
+                environment_available = False
+                environment_message = "Selected policy environment is unavailable"
         return PolicyPoseReadiness(
             backend_session_id=lifecycle_state.get("session_id"),
             backend_ready=bool(lifecycle_state.get("ready")),
@@ -423,6 +468,8 @@ def build_application(
             rollout_supported=rollout_supported,
             policy_type=policy_type,
             task_instruction=task_instruction,
+            environment_available=environment_available,
+            environment_message=environment_message,
         )
 
     supervisor.configure_policy_pose(policy, policy_readiness)

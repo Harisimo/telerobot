@@ -16,6 +16,7 @@ from .browser_recording_target import BrowserRecordingTargetService
 from .dataset_validation_controller import DatasetValidationController
 from .dataset_workspace import DatasetWorkspaceService
 from .training_checkpoint_controller import TrainingCheckpointController
+from .optional_policy_lifecycle import OptionalPolicyEnvironmentService
 from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
 from .calibration_service import CalibrationService
 from .health_service import SystemHealthService
@@ -70,6 +71,7 @@ class HeadlessBrowserSupervisor:
         dataset_workspace: DatasetWorkspaceService | None = None,
         dataset_validation: DatasetValidationController | None = None,
         training: TrainingCheckpointController | None = None,
+        optional_policy_environments: OptionalPolicyEnvironmentService | None = None,
         policy_pose: PolicyPoseController | None = None,
         policy_readiness: Callable[[], PolicyPoseReadiness] | None = None,
         calibration: CalibrationService | None = None,
@@ -114,6 +116,7 @@ class HeadlessBrowserSupervisor:
         self._datasets = dataset_workspace
         self._validation = dataset_validation
         self._training = training
+        self._optional_policy_environments = optional_policy_environments
         self._policy_pose = policy_pose
         self._policy_readiness = policy_readiness
         self._calibration = calibration
@@ -203,6 +206,8 @@ class HeadlessBrowserSupervisor:
                 "training.config", "training.start", "training.stop", "training.output.open",
                 "checkpoint.select", "checkpoint.select_path",
             }
+        if self._optional_policy_environments is not None:
+            commands |= {"policy.environment.install", "policy.environment.uninstall"}
         if self._policy_pose is not None:
             commands |= {"policy.start", "policy.stop", "policy.pose", "server.reset_pose"}
         if self._calibration is not None:
@@ -250,6 +255,8 @@ class HeadlessBrowserSupervisor:
             self._validation.shutdown()
         if self._training is not None:
             self._training.shutdown()
+        if self._optional_policy_environments is not None:
+            self._optional_policy_environments.shutdown()
         if self._policy_pose is not None:
             self._policy_pose.shutdown()
         self.host.stop()
@@ -368,6 +375,8 @@ class HeadlessBrowserSupervisor:
             return self._execute_dataset_command(command_type, command.get("payload"))
         if command_type.startswith("training.") or command_type.startswith("checkpoint."):
             return self._execute_training_command(command_type, command.get("payload"))
+        if command_type.startswith("policy.environment."):
+            return self._execute_optional_environment_command(command_type, command.get("payload"))
         if command_type.startswith("policy.") or command_type == "server.reset_pose":
             return self._execute_policy_command(command_type, command.get("payload"))
         if command_type.startswith("calibration."):
@@ -454,6 +463,52 @@ class HeadlessBrowserSupervisor:
         else:
             result = self._policy_pose.request_server_reset(readiness, pose_notice_acknowledged=acknowledged)
         return self._operation_result(result)
+
+    def _execute_optional_environment_command(
+        self, command_type: str, payload: object
+    ) -> Mapping[str, Any]:
+        assert self._optional_policy_environments is not None
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("policy"), str):
+            return {"status": "rejected", "reason_code": "invalid_payload"}
+        try:
+            from .training_configuration import get_policy_spec
+            family = get_policy_spec(payload["policy"]).optional_environment
+            if family is None:
+                return {"status": "rejected", "reason_code": "policy_environment_not_optional"}
+            family_name = family.family
+            result = (
+                self._optional_policy_environments.install(family_name)
+                if command_type.endswith("install")
+                else self._optional_policy_environments.uninstall(
+                    family_name, active_use=self._optional_family_active
+                )
+            )
+            return self._operation_result(result)
+        except ValueError:
+            return {"status": "rejected", "reason_code": "unsupported_policy"}
+
+    def _optional_family_active(self, family: str) -> bool:
+        if self._training is not None and self._training.active:
+            try:
+                from .training_configuration import get_policy_spec
+                selected = get_policy_spec(self._training.snapshot().policy_type).optional_environment
+                if selected is not None and selected.family == family:
+                    return True
+            except ValueError:
+                return True
+        if self._policy_readiness is not None:
+            try:
+                readiness = self._policy_readiness()
+            except Exception:
+                return True
+            try:
+                from .training_configuration import get_policy_spec
+                selected = get_policy_spec(readiness.policy_type).optional_environment
+                if selected is not None and selected.family == family:
+                    return bool(readiness.operation_busy)
+            except ValueError:
+                return True
+        return False
 
     def _execute_calibration_command(self, command_type: str, payload: object) -> Mapping[str, Any]:
         assert self._calibration is not None
@@ -814,6 +869,10 @@ class HeadlessBrowserSupervisor:
                 self._camera_snapshot() if self._camera_snapshot is not None else []
             ),
             last_error=self._last_error,
+            policy_environments=(
+                self._optional_policy_environments.snapshot()
+                if self._optional_policy_environments is not None else None
+            ),
         )
 
     def _recover(self, exc: Exception) -> None:

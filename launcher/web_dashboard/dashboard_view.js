@@ -38,7 +38,7 @@ function renderSnapshot(snapshot) {
   state.recordingTarget = desired.recording_target || {};
   renderRecordingConfig(desired.recording_config || {}, server.status);
   renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
-  renderTraining(desired.training_config || {}, training, validation);
+  renderTraining(desired.training_config || {}, training, validation, desired.policy_environments || {});
   renderPolicy(desired.trained_runs || {}, checkpoint, policy, server, dataset);
   renderHealth(desired.system_health || {}, server.status);
   renderCalibration(desired.calibration || {}, server.status);
@@ -322,7 +322,7 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus) {
   byId("dataset-summary").textContent = lines.length ? lines.join("\n") : "None selected";
   byId("dataset-status").textContent = presentation.status_text || "Dataset Status: Not selected";
 }
-function renderTraining(config, training, validation) {
+function renderTraining(config, training, validation, policyEnvironments) {
   const running = ["running", "starting", "stopping"].includes(training.status);
   state.trainingPolicyCatalog = config.policy_catalog || [];
   const fields = [["training-policy", config.policy_options], ["training-batch", config.batch_size_options], ["training-preset", config.preset_options]];
@@ -350,6 +350,40 @@ function renderTraining(config, training, validation) {
   byId("training-progress").textContent = environmentBlocked
     ? (environment.message || "Training is disabled until the selected policy environment is available.")
     : (running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "");
+  renderPolicyEnvironments(state.trainingPolicyCatalog, policyEnvironments, training.status);
+}
+
+function renderPolicyEnvironments(catalog, environments, trainingStatus) {
+  const container = byId("policy-environments");
+  container.replaceChildren();
+  const optional = catalog.filter((spec) => spec.environment_family);
+  if (!optional.length) return;
+  const heading = document.createElement("p");
+  heading.className = "hint";
+  heading.textContent = "Optional policy environments";
+  container.appendChild(heading);
+  for (const spec of optional) {
+    const status = environments[spec.environment_family] || { status: "available", message: "Available to install", progress: 0 };
+    const row = document.createElement("div");
+    row.className = "policy-environment-row";
+    const label = document.createElement("span");
+    label.textContent = `${spec.label}: ${status.message || status.status}`;
+    row.appendChild(label);
+    if (status.status === "installing") {
+      const progress = document.createElement("progress");
+      progress.max = 100; progress.value = Number(status.progress || 0);
+      row.appendChild(progress);
+    } else {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.policyEnvironmentAction = status.status === "installed" ? "uninstall" : "install";
+      button.dataset.policy = spec.label;
+      button.textContent = status.status === "installed" ? "Uninstall" : "Install";
+      button.disabled = !supportsCommand(`policy.environment.${button.dataset.policyEnvironmentAction}`) || ["running", "starting", "stopping"].includes(trainingStatus || "");
+      row.appendChild(button);
+    }
+    container.appendChild(row);
+  }
 }
 function renderPolicy(runs, checkpoint, policy, server, dataset) {
   const select = byId("trained-run");

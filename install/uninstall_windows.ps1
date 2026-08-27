@@ -195,6 +195,21 @@ rm -rf -- "$HOME/telerobot-venv-0.6"
 echo 'Removed the TeLeRobot WSL virtual environment.'
 '@
 
+    Invoke-WslScript $distro @'
+set -e
+optional_root="$HOME/.local/share/telerobot/optional-policies"
+if [ -L "$optional_root" ]; then
+  echo 'ERROR: refusing a symlinked optional policy environment root.' >&2; exit 1
+fi
+if [ -e "$optional_root" ]; then
+  case "$(realpath -m -- "$optional_root")" in
+    "$HOME/.local/share/telerobot/optional-policies") rm -rf -- "$optional_root" ;;
+    *) echo 'ERROR: refusing unexpected optional policy environment root.' >&2; exit 1 ;;
+  esac
+fi
+echo 'Removed TeLeRobot optional policy environments.'
+'@
+
     if ($removeTrainingOutputs) {
         Invoke-WslScript $distro @'
 set -e

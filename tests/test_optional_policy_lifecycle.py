@@ -1,0 +1,338 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from launcher.optional_policy_lifecycle import (
+    LocalEnvironmentOperations,
+    OptionalPolicyEnvironmentService,
+    OptionalPolicyTarget,
+    WslEnvironmentOperations,
+    build_native_optional_health_command,
+    build_native_optional_install_command,
+    build_wsl_optional_health_command,
+    build_wsl_optional_install_command,
+)
+
+
+TARGET = OptionalPolicyTarget(
+    family="smolvla", lerobot_extra="smolvla",
+    health_modules=(
+        "transformers", "num2words", "accelerate",
+        "lerobot.policies.smolvla.modeling_smolvla",
+    ),
+)
+PI_TARGET = OptionalPolicyTarget(
+    family="pi", lerobot_extra="pi", health_modules=(
+        "transformers", "scipy", "lerobot.policies.pi0.modeling_pi0",
+    ),
+)
+
+
+class ImmediateThread:
+    def __init__(self, target, args=(), **_kwargs):
+        self._target, self._args = target, args
+
+    def start(self):
+        self._target(*self._args)
+
+
+class DeferredThread(ImmediateThread):
+    pending = []
+
+    def start(self):
+        self.pending.append((self._target, self._args))
+
+
+def service(root, *, runner, thread_factory=ImmediateThread, command_builder=None, targets=(TARGET,), source_root=None):
+    operations = LocalEnvironmentOperations(
+        root, source_root=source_root or Path(root).parent / "source"
+    )
+    command_builder = command_builder or (lambda _target, staging, _environment: ["fake", staging])
+    return OptionalPolicyEnvironmentService(
+        targets=targets, operations=operations,
+        command_builder=command_builder,
+        health_command_builder=lambda target, environment: build_native_optional_health_command(target, environment),
+        runner=runner, thread_factory=thread_factory,
+    ), operations
+
+
+class OptionalPolicyLifecycleTests(unittest.TestCase):
+    def test_command_builders_are_reviewed_and_shell_quoted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            native = build_native_optional_install_command(
+                TARGET, project_root=root / "project dir", staging_path=root / "stage",
+                environment_path=root / "env", python_executable=root / "python",
+            )
+            self.assertEqual(native[:2], ["bash", "-lc"])
+            self.assertIn("requirements-wsl-lock.txt", native[2])
+            self.assertIn("lerobot[smolvla]==0.6.0", native[2])
+            self.assertIn("setuptools==80.10.2", native[2])
+            self.assertIn("wheel==0.47.0", native[2])
+            self.assertNotIn("--upgrade pip", native[2])
+            self.assertNotIn(">=", native[2])
+            self.assertNotIn("<81", native[2])
+            self.assertIn("importlib.import_module", native[2])
+            self.assertNotIn("cmd.exe", native[2])
+            wsl = build_wsl_optional_install_command(
+                TARGET, distro="Ubuntu-24.04", project_root_wsl="/mnt/c/TeLe Robot",
+                staging_path="/home/user/.local/share/telerobot/optional-policies/staging/smolvla-a",
+                environment_path="/home/user/.local/share/telerobot/optional-policies/environments/smolvla",
+                python_executable="python3",
+            )
+            self.assertEqual(wsl[:4], ["wsl.exe", "-d", "Ubuntu-24.04", "--"])
+            self.assertIn("/mnt/c/TeLe Robot", wsl[-1])
+            self.assertEqual(
+                build_wsl_optional_health_command(TARGET, distro="Ubuntu-24.04", environment_path="/env" )[0:4],
+                ["wsl.exe", "-d", "Ubuntu-24.04", "--"],
+            )
+
+    def test_install_is_transactional_and_status_uses_health(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+            def runner(command, _timeout):
+                calls.append(command)
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+
+            lifecycle, operations = service(directory, runner=runner)
+            self.assertEqual(lifecycle.install("smolvla").accepted, True)
+            self.assertEqual(lifecycle.status_for("smolvla").status, "installed")
+            state = operations.read_state("smolvla")
+            self.assertEqual(state["lerobot_version"], "0.6.0")
+            self.assertEqual(state["target_fingerprint"], TARGET.target_fingerprint)
+            self.assertTrue(any(command[0] == "fake" for command in calls))
+
+            broken, _ = service(directory, runner=lambda command, _timeout: subprocess.CompletedProcess(command, 1))
+            self.assertEqual(broken.status_for("smolvla").status, "broken")
+
+    def test_failed_install_preserves_previous_environment_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def success(command, _timeout):
+                if command[0] == "fake": Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=success)
+            lifecycle.install("smolvla")
+            old_state = dict(operations.read_state("smolvla"))
+            old_environment = Path(operations.environment_path("smolvla"))
+            stale = Path(directory) / "staging" / "smolvla-stale"
+            stale.mkdir(parents=True)
+            lifecycle._runner = lambda command, _timeout: subprocess.CompletedProcess(command, 1)
+            result = lifecycle.install("smolvla")
+            self.assertTrue(result.accepted)
+            status = lifecycle.status_for("smolvla", refresh=False)
+            self.assertEqual(status.status, "installed")
+            self.assertIn("previous operation failed", status.message)
+            self.assertTrue(old_environment.is_dir())
+            self.assertEqual(dict(operations.read_state("smolvla")), old_state)
+            self.assertFalse(stale.exists())
+            self.assertEqual(list((Path(directory) / "staging").iterdir()), [])
+
+    def test_failed_install_then_clean_success_clears_previous_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            should_fail = [False]
+            def runner(command, _timeout):
+                if should_fail[0]:
+                    return subprocess.CompletedProcess(command, 1)
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=runner)
+            lifecycle.install("smolvla")
+            should_fail[0] = True
+            lifecycle.install("smolvla")
+            self.assertIn("previous operation failed", lifecycle.status_for("smolvla").message)
+            should_fail[0] = False
+            lifecycle.install("smolvla")
+            status = lifecycle.status_for("smolvla")
+            self.assertEqual(status.message, "Installed")
+            resolved = lifecycle.resolve("smolvla")
+            self.assertTrue(resolved["available"])
+            self.assertEqual(resolved["message"], "Installed")
+            self.assertTrue(Path(operations.environment_path("smolvla")).is_dir())
+
+    def test_state_publish_failure_rolls_back_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def success(command, _timeout):
+                if command[0] == "fake": Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=success)
+            lifecycle.install("smolvla")
+            old_state = dict(operations.read_state("smolvla"))
+            old_environment = Path(operations.environment_path("smolvla"))
+            original_write = operations.write_state
+            operations.write_state = lambda *_args: (_ for _ in ()).throw(RuntimeError("state write failed"))
+            lifecycle._runner = success
+            lifecycle.install("smolvla")
+            self.assertEqual(lifecycle.status_for("smolvla", refresh=False).status, "installed")
+            self.assertTrue(old_environment.is_dir())
+            self.assertEqual(dict(operations.read_state("smolvla")), old_state)
+            operations.write_state = original_write
+
+    def test_first_install_state_failure_removes_published_orphan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def success(command, _timeout):
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=success)
+            operations.write_state = lambda *_args: (_ for _ in ()).throw(RuntimeError("state write failed"))
+            lifecycle.install("smolvla")
+            self.assertFalse(Path(operations.environment_path("smolvla")).exists())
+            self.assertIsNone(operations.read_state("smolvla"))
+
+    def test_commit_cleanup_failure_keeps_environment_and_state_matched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def success(command, _timeout):
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=success)
+            operations.commit_publish = lambda _token: (_ for _ in ()).throw(RuntimeError("backup cleanup failed"))
+            lifecycle.install("smolvla")
+            state = operations.read_state("smolvla")
+            self.assertEqual(lifecycle.status_for("smolvla").status, "installed")
+            self.assertTrue(Path(operations.environment_path("smolvla")).is_dir())
+            self.assertEqual(state["target_fingerprint"], TARGET.target_fingerprint)
+
+    def test_concurrent_operation_is_rejected_and_uninstall_is_scoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            DeferredThread.pending = []
+            lifecycle, operations = service(
+                directory,
+                runner=lambda command, _timeout: subprocess.CompletedProcess(command, 0),
+                thread_factory=DeferredThread,
+            )
+            self.assertTrue(lifecycle.install("smolvla").accepted)
+            self.assertEqual(lifecycle.install("smolvla").reason_code, "optional_environment_operation_active")
+            # Complete the deferred worker with a staging directory so the install can publish.
+            target, args = DeferredThread.pending.pop(0)
+            lifecycle._runner = lambda command, timeout: (Path(command[1]).mkdir(parents=True), subprocess.CompletedProcess(command, 0))[1]
+            target(*args)
+            self.assertEqual(lifecycle.uninstall("smolvla").accepted, True)
+            self.assertFalse(Path(operations.environment_path("smolvla")).exists())
+            self.assertIsNone(operations.read_state("smolvla"))
+
+    def test_path_escape_and_symlink_removal_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            operations = LocalEnvironmentOperations(Path(directory) / "optional", source_root=Path(directory) / "source")
+            operations.ensure_layout()
+            with self.assertRaises(ValueError):
+                operations.validate_environment_path(operations.root)
+            with self.assertRaises(ValueError):
+                operations.validate_environment_path(str(Path(operations.root) / "environments" / ".." / ".." / "home"))
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            link = Path(operations.root) / "environments" / "smolvla"
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation is unavailable")
+            with self.assertRaises(ValueError):
+                operations.remove_environment(str(link))
+
+    def test_state_only_false_positive_and_other_family_preservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lifecycle, operations = service(
+                directory,
+                runner=lambda command, _timeout: subprocess.CompletedProcess(command, 0),
+            )
+            operations.ensure_layout()
+            operations.write_state("smolvla", {
+                "schema_version": 1, "family": "smolvla",
+                "environment_path": operations.environment_path("smolvla"),
+                "environment_identity": "smolvla:old", "lerobot_version": "0.6.0",
+                "status": "complete",
+            })
+            self.assertEqual(lifecycle.status_for("smolvla").status, "broken")
+
+    def test_changed_reviewed_install_contract_marks_old_state_broken(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def success(command, _timeout):
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=success)
+            lifecycle.install("smolvla")
+            changed = OptionalPolicyTarget(
+                family="smolvla", lerobot_extra="smolvla",
+                health_modules=("transformers", "num2words", "accelerate", "different.contract"),
+            )
+            changed_lifecycle, _ = service(
+                directory, runner=success, targets=(changed,),
+            )
+            self.assertEqual(changed_lifecycle.status_for("smolvla").status, "broken")
+
+    def test_uninstall_preserves_another_dependency_family(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def runner(command, _timeout):
+                if command[0] == "fake": Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+            lifecycle, operations = service(directory, runner=runner, targets=(TARGET, PI_TARGET))
+            lifecycle.install("smolvla")
+            lifecycle.install("pi")
+            other = Path(operations.environment_path("pi"))
+            self.assertTrue(lifecycle.uninstall("smolvla").accepted)
+            self.assertTrue(other.is_dir())
+            self.assertIsNotNone(operations.read_state("pi"))
+
+    def test_native_runtime_layout_allows_owned_descendant_and_scopes_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            runtime = source / ".runtime" / "linux"
+            optional_root = runtime / "optional-policies"
+            source.mkdir(parents=True)
+            (source / "source-sentinel.txt").write_text("keep", encoding="utf-8")
+            (runtime / "training-output").mkdir(parents=True)
+            (runtime / "training-output" / "checkpoint.bin").write_text("keep", encoding="utf-8")
+            lifecycle, operations = service(optional_root, source_root=source, runner=lambda command, _timeout: (
+                Path(command[1]).mkdir(parents=True), subprocess.CompletedProcess(command, 0)
+            )[1] if command[0] == "fake" else subprocess.CompletedProcess(command, 0))
+            lifecycle.install("smolvla")
+            operations.ensure_layout()
+            sibling = Path(operations.root) / "environments" / "pi"
+            sibling.mkdir(parents=True)
+            (sibling / "marker").write_text("keep", encoding="utf-8")
+            self.assertTrue(lifecycle.uninstall("smolvla").accepted)
+            self.assertTrue((source / "source-sentinel.txt").exists())
+            self.assertTrue((runtime / "training-output" / "checkpoint.bin").exists())
+            self.assertTrue(sibling.is_dir())
+
+    def test_wsl_layout_checks_all_owned_directories_before_state_operations(self):
+        calls = []
+        def runner(command, _timeout):
+            calls.append(command)
+            if command[-3:] == ["cat", "--", "/home/user/.local/share/telerobot/optional-policies/state/smolvla.json"]:
+                return subprocess.CompletedProcess(command, 0, stdout="{}")
+            return subprocess.CompletedProcess(command, 0)
+        operations = WslEnvironmentOperations(
+            "/home/user/.local/share/telerobot/optional-policies", "Ubuntu-24.04", runner,
+        )
+        operations.ensure_layout()
+        operations.read_state("smolvla")
+        operations.delete_state("smolvla")
+        scripts = [call[-1] for call in calls if call[-3:-1] == ["bash", "-lc"]]
+        self.assertTrue(scripts)
+        for name in ("optional-policies", "environments", "state", "staging"):
+            self.assertIn("test ! -L", scripts[0] if name == "optional-policies" else "\n".join(scripts))
+        self.assertIn("realpath -m", "\n".join(scripts))
+
+    def test_wsl_linked_layout_refuses_state_read_and_delete(self):
+        def refusing_runner(command, _timeout):
+            if command[-1].find("test ! -L") >= 0:
+                return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+        operations = WslEnvironmentOperations(
+            "/home/user/.local/share/telerobot/optional-policies", "Ubuntu-24.04", refusing_runner,
+        )
+        self.assertIsNone(operations.read_state("smolvla"))
+        with self.assertRaises(RuntimeError):
+            operations.delete_state("smolvla")
+
+
+if __name__ == "__main__":
+    unittest.main()

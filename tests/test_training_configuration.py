@@ -13,10 +13,18 @@ from launcher.training_configuration import (
     policy_catalog,
     policy_environment_status,
     resolve_training_configuration,
+    optional_policy_targets,
 )
 
 
 class TrainingConfigurationTests(unittest.TestCase):
+    def test_optional_family_metadata_is_typed_and_reviewed(self):
+        entries = {spec.type: spec for spec in POLICY_REGISTRY}
+        self.assertIsNone(entries["act"].optional_environment)
+        self.assertEqual(entries["smolvla"].optional_environment.family, "smolvla")
+        self.assertEqual(entries["pi0"].optional_environment.family, "pi")
+        self.assertEqual([target.family for target in optional_policy_targets()], ["smolvla", "pi"])
+        self.assertEqual(policy_catalog()[2]["environment_family"], "smolvla")
     def test_registry_contains_exact_pretrained_vla_entries(self):
         entries = {spec.type: spec for spec in POLICY_REGISTRY}
         self.assertEqual(entries["smolvla"].pretrained_id, "lerobot/smolvla_base")
@@ -48,7 +56,7 @@ class TrainingConfigurationTests(unittest.TestCase):
                 "label", "type", "source", "pretrained_id", "default_batch_size",
                 "reference_steps", "reference_preset", "default_preset", "dependency_group",
                 "dependencies", "requires_task", "device", "dtype", "warning",
-                "rollout_supported",
+                "rollout_supported", "environment_family",
             },
         )
 

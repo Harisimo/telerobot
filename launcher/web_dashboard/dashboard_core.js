@@ -15,7 +15,10 @@ const FRIENDLY_ERRORS = Object.freeze({
   server_must_be_stopped: "Stop the server before using this action.",
   server_transition_active: "Wait for the current server operation to finish.",
   stale_revision: "The dashboard state changed. Please try the action again.",
-  validation_active: "Wait for the current dataset validation to finish."
+  validation_active: "Wait for the current dataset validation to finish.",
+  optional_environment_operation_active: "Wait for the current optional policy environment operation to finish.",
+  optional_environment_in_use: "Stop training or policy use before uninstalling this environment.",
+  policy_environment_unavailable: "Install or repair the selected policy environment before using it."
 });
 function setConnectionStatus(message, status = "connected") {
   const node = byId("connection-status");

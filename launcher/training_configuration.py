@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import importlib.util
 from typing import Callable
 
+from .optional_policy_lifecycle import OptionalPolicyTarget
+
 
 TrainingOverrideValue = str | bool
 _TRAINING_OVERRIDE_TYPES = {
@@ -54,6 +56,7 @@ class PolicySpec:
     warning: str
     rollout_supported: bool
     training_overrides: tuple[tuple[str, TrainingOverrideValue], ...] = ()
+    optional_environment: OptionalPolicyTarget | None = None
 
     @property
     def default_preset(self) -> str:
@@ -84,6 +87,10 @@ class PolicySpec:
             "dtype": self.dtype,
             "warning": self.warning,
             "rollout_supported": self.rollout_supported,
+            "environment_family": (
+                self.optional_environment.family
+                if self.optional_environment is not None else None
+            ),
         }
 
 
@@ -113,6 +120,13 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         requires_task=True, device="cuda", dtype="float32",
         warning="Requires Transformers/num2words/Accelerate, CUDA, images, and a task instruction. Model weights download on first training start.",
         rollout_supported=False, training_overrides=(("policy.device", "cuda"),),
+        optional_environment=OptionalPolicyTarget(
+            family="smolvla", lerobot_extra="smolvla",
+            health_modules=(
+                "transformers", "num2words", "accelerate",
+                "lerobot.policies.smolvla.modeling_smolvla",
+            ),
+        ),
     ),
     PolicySpec(
         label="Pi0 (Pretrained)", type="pi0", source="path",
@@ -127,6 +141,12 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
             ("policy.device", "cuda"), ("policy.dtype", "bfloat16"),
             ("policy.compile_model", True), ("policy.gradient_checkpointing", True),
             ("policy.freeze_vision_encoder", False), ("policy.train_expert_only", False),
+        ),
+        optional_environment=OptionalPolicyTarget(
+            family="pi", lerobot_extra="pi",
+            health_modules=(
+                "transformers", "scipy", "lerobot.policies.pi0.modeling_pi0",
+            ),
         ),
     ),
 )
@@ -177,6 +197,21 @@ def get_policy_spec(policy: str | PolicySpec) -> PolicySpec:
 def policy_catalog() -> list[dict[str, object]]:
     """Return JSON-safe policy metadata for the launcher snapshot."""
     return [spec.as_dict() for spec in POLICY_REGISTRY]
+
+
+def optional_policy_targets() -> tuple[OptionalPolicyTarget, ...]:
+    """Return reviewed family targets without exposing install details."""
+    unique: dict[str, OptionalPolicyTarget] = {}
+    for spec in POLICY_REGISTRY:
+        if spec.optional_environment is not None:
+            unique.setdefault(spec.optional_environment.family, spec.optional_environment)
+    return tuple(unique.values())
+
+
+def policy_environment_family(policy: str | PolicySpec) -> str | None:
+    """Resolve optional-environment ownership from catalog metadata."""
+    environment = get_policy_spec(policy).optional_environment
+    return environment.family if environment is not None else None
 
 
 def policy_environment_status(

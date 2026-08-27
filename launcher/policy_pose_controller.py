@@ -35,6 +35,8 @@ class PolicyPoseReadiness:
     rollout_supported: bool = True
     policy_type: str = ""
     task_instruction: str = ""
+    environment_available: bool = True
+    environment_message: str = ""
 
     def context_key(self) -> tuple[str, str, str] | None:
         if (
@@ -267,6 +269,8 @@ class PolicyPoseController:
             return PolicyPoseResult(False, "action_not_authorized", "idle")
         if readiness.operation_busy or self._snapshot.reset_state == "preparing":
             return PolicyPoseResult(False, "robot_operation_active", "idle")
+        if not readiness.environment_available:
+            return PolicyPoseResult(False, "policy_environment_unavailable", "idle")
         if not readiness.checkpoint_valid:
             return PolicyPoseResult(False, "checkpoint_not_valid", "idle")
         if not readiness.dataset_valid:

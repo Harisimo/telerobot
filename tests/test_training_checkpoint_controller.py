@@ -120,6 +120,29 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             self.assertEqual(snapshot.checkpoint_path, checkpoint)
             self.assertTrue(controller.trained_run_choices("/datasets/demo"))
 
+    def test_catalog_environment_resolver_routes_optional_training_executable(self):
+        process = _Process()
+        commands = []
+        def command_builder(project, train_bin, arguments, log_dir, log_path):
+            commands.append((project, train_bin, arguments, log_dir, log_path))
+            return [train_bin, *arguments]
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(
+                root, process=process, command_builder=command_builder
+            )
+            controller._environment_resolver = lambda policy: {
+                "available": True,
+                "message": "installed",
+                "python_environment": "/optional/smolvla",
+            }
+            payload = dict(self.config(), policy="SmolVLA (Pretrained)", batch_size="64", preset="Quick Test: 200 steps")
+            self.assertTrue(controller.configure(payload).accepted)
+            self.assertTrue(controller.start(
+                dataset_path="/datasets/demo", dataset_valid=True,
+                dataset_task="pick up the toy",
+            ).accepted)
+            self.assertEqual(commands[0][1], "/optional/smolvla/bin/lerobot-train")
+
     def test_stop_terminates_live_process(self):
         process = _Process()
         with tempfile.TemporaryDirectory() as root:

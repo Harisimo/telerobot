@@ -32,6 +32,12 @@ from .headless_windows_platform import BridgeLaunchDependencies, HeadlessWindows
 from .dataset_validation_controller import DatasetValidationController
 from .dataset_workspace import DatasetWorkspaceService
 from .training_checkpoint_controller import TrainingCheckpointController
+from .optional_policy_lifecycle import (
+    OptionalPolicyEnvironmentService,
+    WslEnvironmentOperations,
+    build_wsl_optional_health_command,
+    build_wsl_optional_install_command,
+)
 from .training_runtime import (
     build_policy_environment_command,
     build_resume_inspector_command,
@@ -47,7 +53,7 @@ from .launcher_settings_repository import LauncherSettingsRepository
 from .launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
 from .network_utils import local_lan_ip
 from .policy_runtime import evaluate_offline_compatibility, extract_dataset_task
-from .training_configuration import get_policy_spec
+from .training_configuration import get_policy_spec, optional_policy_targets
 from .path_utils import to_wsl_path
 from .supervisor_runtime import BackendLifecycle
 from .usb import is_usbipd_busid, release_usbipd_devices_to_windows
@@ -277,6 +283,42 @@ def build_application(
 
     wsl_home = str(PurePosixPath(wsl_venv_path).parent)
 
+    wsl_distro = os.environ.get("TELEROBOT_WSL_DISTRO", "").strip()
+    if not wsl_distro:
+        install_state_path = RUNTIME_DIR / "install_state.json"
+        try:
+            install_state = json.loads(install_state_path.read_text(encoding="utf-8"))
+            wsl_distro = str(install_state.get("selected_wsl_distro") or "").strip()
+        except (OSError, ValueError, AttributeError):
+            wsl_distro = ""
+    wsl_distro = wsl_distro or "Ubuntu-24.04"
+
+    def optional_runner(command: list[str], timeout: float) -> object:
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    optional_operations = WslEnvironmentOperations(
+        f"{wsl_home}/.local/share/telerobot/optional-policies",
+        wsl_distro,
+        optional_runner,
+    )
+    project_root_wsl = to_wsl_path(str(ROOT_DIR))
+    optional_environments = OptionalPolicyEnvironmentService(
+        targets=optional_policy_targets(),
+        operations=optional_operations,
+        command_builder=lambda target, staging, environment: build_wsl_optional_install_command(
+            target, distro=wsl_distro, project_root_wsl=project_root_wsl,
+            staging_path=staging, environment_path=environment,
+            python_executable="python3",
+        ),
+        health_command_builder=lambda target, environment: build_wsl_optional_health_command(
+            target, distro=wsl_distro, environment_path=environment,
+        ),
+        runner=optional_runner,
+    )
+
     def wsl_file_exists(path: str) -> bool:
         result = subprocess.run(
             ["wsl.exe", "--", "test", "-f", path], capture_output=True,
@@ -310,6 +352,15 @@ def build_application(
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return parse_policy_environment_result(result.returncode, result.stdout, result.stderr)
+
+    def resolve_policy_environment(policy_type: str) -> object:
+        spec = get_policy_spec(policy_type)
+        if spec.optional_environment is None:
+            return {
+                **dict(check_policy_environment(policy_type)),
+                "python_environment": wsl_venv_path,
+            }
+        return optional_environments.resolve(spec.optional_environment.family)
 
     def terminate_training(process: object) -> None:
         try:
@@ -350,7 +401,7 @@ def build_application(
         registry_path=RUNTIME_DIR / "training_run_links.json",
         checkpoint_file_exists=wsl_file_exists, read_json=read_wsl_json,
         resume_inspector=inspect_resume,
-        environment_checker=check_policy_environment,
+        environment_resolver=resolve_policy_environment,
         output_exists=lambda path: subprocess.run(
             ["wsl.exe", "--", "test", "-d", path], capture_output=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -390,6 +441,7 @@ def build_application(
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
         training=training,
+        optional_policy_environments=optional_environments,
         calibration=calibration,
         health=health,
         camera_snapshot=lambda: tuple(
@@ -401,6 +453,7 @@ def build_application(
         log=None,
     )
     holder["supervisor"] = supervisor
+    optional_environments.refresh_async()
 
     def pose_target() -> list[float]:
         report = dataset_validation.motion_audit()
@@ -421,6 +474,7 @@ def build_application(
             dataset_validation.snapshot().summary.get("motion_audit", {})
             .get("dataset", {}).get("fps", dataset_validation.snapshot().summary.get("fps", 30))
         ),
+        environment_resolver=resolve_policy_environment,
     )
     policy = PolicyPoseController(
         prepare_dataset_pose=transport.prepare_dataset_pose,
@@ -440,6 +494,8 @@ def build_application(
         policy_type = ""
         rollout_supported = True
         task_instruction = ""
+        environment_available = True
+        environment_message = ""
         checkpoint = training.snapshot().checkpoint_path
         if checkpoint and selected:
             try:
@@ -452,9 +508,14 @@ def build_application(
                 rollout_supported = spec.rollout_supported
                 task_instruction = extract_dataset_task(dataset_info, selected) or ""
                 compatible = bool(evaluate_offline_compatibility(config, dataset_info, selected)[0])
+                environment = resolve_policy_environment(policy_type)
+                environment_available = bool(environment.get("available"))
+                environment_message = str(environment.get("message") or "")
             except Exception:
                 compatible = False
                 rollout_supported = False
+                environment_available = False
+                environment_message = "Selected policy environment is unavailable"
         return PolicyPoseReadiness(
             backend_session_id=lifecycle_state.get("session_id"),
             backend_ready=bool(lifecycle_state.get("ready")),
@@ -465,6 +526,8 @@ def build_application(
             compatible=compatible, operation_busy=transport.active,
             rollout_supported=rollout_supported, policy_type=policy_type,
             task_instruction=task_instruction,
+            environment_available=environment_available,
+            environment_message=environment_message,
         )
 
     supervisor.configure_policy_pose(policy, policy_readiness)

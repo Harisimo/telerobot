@@ -91,6 +91,7 @@ def project_supervisor_observation(
     policy_snapshot: PolicyPoseSnapshot | None,
     cameras: Sequence[Mapping[str, Any]],
     last_error: str | None,
+    policy_environments: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Mapping[str, Any]:
     """Build one dashboard observation without mutating supervisor state."""
     desired = {
@@ -146,6 +147,11 @@ def project_supervisor_observation(
             "policy_catalog": policy_catalog(),
         }
         desired["trained_runs"] = dict(trained_runs)
+    if policy_environments is not None:
+        desired["policy_environments"] = {
+            str(family): dict(status)
+            for family, status in policy_environments.items()
+        }
     if system_health is not None:
         desired["system_health"] = dict(system_health)
     if calibration is not None:

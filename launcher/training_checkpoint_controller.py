@@ -119,6 +119,7 @@ class TrainingCheckpointController:
         output_opener: Callable[[str], bool] | None = None,
         timestamp: Callable[[], str] | None = None,
         environment_checker: Callable[[str], Mapping[str, Any]] | None = None,
+        environment_resolver: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> None:
         self._event_sink = event_sink
         self._project_wsl = project_wsl.rstrip("/")
@@ -142,6 +143,7 @@ class TrainingCheckpointController:
         self._output_opener = output_opener or (lambda _path: False)
         self._timestamp = timestamp or (lambda: time.strftime("%Y%m%d_%H%M%S"))
         self._environment_checker = environment_checker
+        self._environment_resolver = environment_resolver
         self._lock = threading.RLock()
         self._generation = 0
         self._process: Any = None
@@ -157,11 +159,11 @@ class TrainingCheckpointController:
 
     def refresh_environment(self) -> None:
         """Refresh the selected policy's local prerequisites without loading weights."""
-        if self._environment_checker is None:
+        if self._environment_checker is None and self._environment_resolver is None:
             return
         policy = self.snapshot().policy_type
         try:
-            environment = self._environment_checker(policy)
+            environment = self._resolve_environment(policy)
             available = bool(environment.get("available"))
             message = str(environment.get("message") or "")
         except Exception as exc:
@@ -191,9 +193,9 @@ class TrainingCheckpointController:
                 return OperationResult(False, "training_active")
             environment_available = self._snapshot.environment_available
             environment_message = self._snapshot.environment_message
-            if self._environment_checker is not None:
+            if self._environment_checker is not None or self._environment_resolver is not None:
                 try:
-                    environment = self._environment_checker(str(payload["policy"]))
+                    environment = self._resolve_environment(str(payload["policy"]))
                     environment_available = bool(environment.get("available"))
                     environment_message = str(environment.get("message") or "")
                 except Exception as exc:
@@ -261,9 +263,9 @@ class TrainingCheckpointController:
                 {"task": dataset_task} if dataset_task else {}, dataset_path
             ):
                 raise ValueError("vla_task_required")
-            if self._environment_checker is not None:
+            if self._environment_checker is not None or self._environment_resolver is not None:
                 try:
-                    environment = self._environment_checker(policy)
+                    environment = self._resolve_environment(policy)
                 except Exception as exc:
                     return OperationResult(
                         False, "policy_environment_unavailable",
@@ -303,6 +305,9 @@ class TrainingCheckpointController:
         command = self._build_command(
             policy, dataset_wsl, output_dir, batch_size, steps, resume_config,
             output_name, dataset_task=dataset_task,
+            environment_path=str(environment.get("python_environment") or self._venv_path)
+            if (self._environment_checker is not None or self._environment_resolver is not None)
+            else self._venv_path,
         )
         thread = self._thread_factory(
             target=self._run, args=(generation, run_id, command, dataset_path), daemon=True
@@ -435,7 +440,7 @@ class TrainingCheckpointController:
 
     def _build_command(
         self, policy, dataset, output_dir, batch_size, steps, resume_config,
-        output_name, *, dataset_task=None,
+        output_name, *, dataset_task=None, environment_path=None,
     ):
         args = build_lerobot_training_arguments(
             policy, dataset, output_dir, batch_size, steps,
@@ -443,9 +448,16 @@ class TrainingCheckpointController:
         )
         log_dir = f"{self._output_root}/train/logs"
         return self._training_command_builder(
-            self._project_wsl, f"{self._venv_path}/bin/lerobot-train", args,
+            self._project_wsl, f"{(environment_path or self._venv_path).rstrip('/')}/bin/lerobot-train", args,
             log_dir, f"{log_dir}/{output_name}.log",
         )
+
+    def _resolve_environment(self, policy: str) -> Mapping[str, Any]:
+        if self._environment_resolver is not None:
+            return self._environment_resolver(policy)
+        if self._environment_checker is not None:
+            return self._environment_checker(policy)
+        return {"available": True, "python_environment": self._venv_path}
 
     def _run(self, generation: int, run_id: str, command: list[str], dataset_path: str) -> None:
         process = None

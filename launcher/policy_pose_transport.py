@@ -145,6 +145,7 @@ class PolicyPoseTransport:
         terminate_process: Callable[[Any], None] | None = None,
         clock: Callable[[], float] = time.time,
         request_id_factory: Callable[[], str] = lambda: secrets.token_hex(16),
+        environment_resolver: Callable[[str], Mapping[str, Any]] | None = None,
     ) -> None:
         callbacks = (
             event_sink, checkpoint_path, dataset_pose_target, policy_camera_map,
@@ -176,6 +177,7 @@ class PolicyPoseTransport:
         self._terminate_process = terminate_process
         self._clock = clock
         self._request_id_factory = request_id_factory
+        self._environment_resolver = environment_resolver
         self._lock = threading.RLock()
         self._generation = 0
         self._operation = "idle"
@@ -213,12 +215,19 @@ class PolicyPoseTransport:
             for key, value in camera_map.items()
         ):
             raise RuntimeError("policy camera mapping is invalid")
+        environment = (
+            self._environment_resolver(readiness.policy_type)
+            if self._environment_resolver is not None else {}
+        )
+        if self._environment_resolver is not None and not environment.get("available"):
+            raise RuntimeError(str(environment.get("message") or "Policy environment is unavailable"))
+        environment_path = str(environment.get("python_environment") or self._venv).rstrip("/")
         fps = self._normalise_fps(self._dataset_fps())
         generation = self._begin("policy", readiness)
         try:
             secret = self._require_authorization(readiness)
             argv = [
-                *self._command_prefix, f"{self._venv}/bin/python", "-u",
+                *self._command_prefix, f"{environment_path}/bin/python", "-u",
                 self._path_to_wsl(str(self._project_root / "scripts" / "run_policy_rollout.py")),
                 self._path_to_wsl(checkpoint), "--cam-map",
                 json.dumps(dict(camera_map), allow_nan=False, separators=(",", ":")),

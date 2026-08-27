@@ -484,6 +484,19 @@ async function openTrainingOutput() {
   try { await postCommand("/api/v1/training/output/open", {}, () => true); }
   catch (error) { byId("training-progress").textContent = `Could not open output: ${error.message}`; }
 }
+async function togglePolicyEnvironment(event) {
+  const button = event.target.closest("button[data-policy-environment-action]");
+  if (!button || button.disabled) return;
+  const action = button.dataset.policyEnvironmentAction;
+  button.disabled = true;
+  try {
+    await postCommand(`/api/v1/policy-environments/${action}`, { policy: button.dataset.policy }, () => true);
+    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+  } catch (error) {
+    byId("training-progress").textContent = `Policy environment command rejected: ${error.message}`;
+    button.disabled = false;
+  }
+}
 async function togglePolicy() {
   const button = byId("policy-action");
   if (button.disabled || state.policyPending) return;
@@ -699,6 +712,7 @@ byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
 for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
 byId("training-action").addEventListener("click", toggleTraining);
 byId("training-output-open").addEventListener("click", openTrainingOutput);
+byId("policy-environments").addEventListener("click", togglePolicyEnvironment);
 byId("trained-run").addEventListener("change", selectTrainedRun);
 byId("checkpoint-search-open").addEventListener("click", openCheckpointDialog);
 byId("checkpoint-search-cancel").addEventListener("click", closeCheckpointDialog);

@@ -836,6 +836,14 @@ class SupervisorAPIServer:
                     "invalid_payload",
                     "Robot movement notice must be explicitly acknowledged",
                 )
+        elif action in {"policy.environment.install", "policy.environment.uninstall"}:
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"policy"}
+                or not isinstance(payload["policy"], str)
+                or not 1 <= len(payload["policy"].strip()) <= 120
+            ):
+                raise _RequestError("invalid_payload", "Policy environment selection is invalid")
         elif action == "calibration.import":
             if (
                 not isinstance(payload, dict)

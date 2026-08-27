@@ -125,8 +125,7 @@ def camera_config_value(cam):
     if isinstance(value, int):
         return str(value)
 
-    escaped = str(value).replace('"', '"')
-    return f'"{escaped}"'
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 def save_launcher_config(config, config_path):

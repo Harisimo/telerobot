@@ -70,6 +70,17 @@ class WindowsCameraIndexTests(unittest.TestCase):
 
         self.assertEqual(assignments, [])
 
+    def test_duplicate_saved_indexes_require_a_rescan(self):
+        assignments = windows_camera_indices.saved_windows_role_assignments(
+            {
+                "windows-index:1": "overhead",
+                "windows-index:01": "right_wrist",
+            },
+            {"disabled", "overhead", "right_wrist"},
+        )
+
+        self.assertEqual(assignments, [])
+
     def test_probe_output_keeps_only_valid_unique_indexes(self):
         available = windows_camera_indices.parse_available_windows_indices(
             "AVAILABLE\t4\nINVALID\t2\nAVAILABLE\t1\nAVAILABLE\t4\nAVAILABLE\t8\n"

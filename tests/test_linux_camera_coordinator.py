@@ -149,6 +149,21 @@ class LinuxCameraCoordinatorTests(unittest.TestCase):
             self.assertEqual(coordinator.state.scan_status, "failed")
             self.assertEqual(starts, [])
 
+    def test_failed_inventory_scan_releases_pending_start_so_the_user_can_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def fail_inventory():
+                raise OSError("inventory unavailable")
+
+            coordinator, starts, _logs = self._coordinator(
+                directory, LinuxDeviceInventory(serial=(), cameras=())
+            )
+            coordinator.inventory_provider = fail_inventory
+
+            self.assertFalse(coordinator.queue_start({}))
+            self.assertIsNone(coordinator.state.pending_start)
+            self.assertIsNone(coordinator.state.launch_id)
+            self.assertEqual(starts, [])
+
     def test_multiple_serial_devices_require_and_persist_an_explicit_choice(self):
         current = inventory(serial_count=2)
         with tempfile.TemporaryDirectory() as directory:

@@ -128,6 +128,24 @@ class WindowsCameraRuntimeTests(unittest.TestCase):
             )
             self.assertFalse(store.with_suffix(".tmp").exists())
 
+    def test_role_store_removes_stale_key_for_reassigned_enabled_role(self):
+        with tempfile.TemporaryDirectory() as parent:
+            store = Path(parent) / "nested" / "camera_roles.json"
+            runtime = WindowsCameraRuntime(role_store_path=store)
+            role_key = lambda camera: camera["key"]
+            runtime.save_roles(
+                [{"key": "windows-index:0", "role": "right_wrist"}],
+                role_presets=("right_wrist", "workspace", "disabled"),
+                role_key=role_key,
+            )
+            runtime.save_roles(
+                [{"key": "windows-index:1", "role": "right_wrist"}],
+                role_presets=("right_wrist", "workspace", "disabled"),
+                role_key=role_key,
+            )
+
+            self.assertEqual(runtime.load_roles(), {"windows-index:1": "right_wrist"})
+
     def test_enabled_buses_use_role_selection_or_candidate_fallback(self):
         selected = WindowsCameraRuntime.enabled_camera_buses(
             "unused",

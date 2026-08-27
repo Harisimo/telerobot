@@ -1145,7 +1145,8 @@ def main():
                         logger,
                         f"Failed to discard active episode during shutdown: {type(e).__name__}: {e}",
                     )
-            finalize_dataset(dataset, push_to_hub, logger)
+            if not finalized_dataset:
+                finalize_dataset(dataset, push_to_hub, logger)
         finally:
             # The CLI owns these background services, so an ordinary loop
             # exit must release their ports and robot connection as well.

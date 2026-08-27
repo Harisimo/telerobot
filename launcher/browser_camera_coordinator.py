@@ -104,6 +104,8 @@ class BrowserCameraCoordinator:
             return True
         self.state.scan_status = "failed"
         self.state.workflow = "failed"
+        self.state.pending_start = None
+        self.state.launch_id = None
         self.log(
             "Camera identification could not start. No robot, WSL, or USB "
             "setup was attempted. Try scanning cameras again.\n"
@@ -252,6 +254,8 @@ class BrowserCameraCoordinator:
             self.state.scan_status = "failed"
             if self.state.pending_start:
                 self.state.workflow = "failed"
+                self.state.pending_start = None
+                self.state.launch_id = None
             return "failed"
         self.state.scan_status = "succeeded"
         pending = self.state.pending_start
@@ -284,6 +288,8 @@ class BrowserCameraCoordinator:
                 return "scan_started"
             self.state.scan_status = "failed"
             self.state.workflow = "failed"
+            self.state.pending_start = None
+            self.state.launch_id = None
             return "failed"
         roles = {self.require_index(item): item["role"] for item in assignments}
         self.state.candidates = [

@@ -124,12 +124,29 @@ class WindowsCameraRuntime:
         path = self._role_store(role_store_path)
         roles = self.load_roles(role_store_path=path)
         allowed_roles = set(role_presets)
+        assigned_roles = {
+            camera.get("role")
+            for camera in assignments
+            if camera.get("role") in allowed_roles
+            and camera.get("role") != "disabled"
+        }
         for camera in assignments:
             key = role_key(camera)
             role = camera.get("role")
             if key and role in allowed_roles:
                 roles[key] = role
+        # A camera may disappear between launches. Remove its old key when the
+        # same enabled role is assigned to a newly scanned camera; otherwise a
+        # stale identity makes the next saved-role probe ambiguous forever.
+        if assigned_roles:
+            roles = {
+                key: role
+                for key, role in roles.items()
+                if role not in assigned_roles
+                or any(role_key(camera) == key for camera in assignments)
+            }
         temporary = path.with_suffix(".tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(
             json.dumps(roles, indent=2, sort_keys=True), encoding="utf-8"
         )

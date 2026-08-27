@@ -78,6 +78,13 @@ class RecordingConfigTests(unittest.TestCase):
         self.assertNotIn("\\", name)
         self.assertNotIn("..", name)
 
+    def test_camera_url_serialization_escapes_quotes_and_backslashes(self):
+        camera = {"index": 'http://127.0.0.1/video?label="wrist"\\take'}
+
+        value = config_writer.camera_config_value(camera)
+
+        self.assertEqual(value, '"http://127.0.0.1/video?label=\\"wrist\\"\\\\take"')
+
     def test_dataset_name_selects_a_separate_local_root_and_identity(self):
         with tempfile.TemporaryDirectory(dir=PROJECT_ROOT) as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"

@@ -71,6 +71,8 @@ class LinuxCameraCoordinator:
         self.state.launch_id = launch_id
         if not self.start_scan():
             self.state.workflow = "failed"
+            self.state.pending_start = None
+            self.state.launch_id = None
             return False
         if self._roles_complete():
             self.log(
@@ -86,6 +88,7 @@ class LinuxCameraCoordinator:
         return True
 
     def start_scan(self) -> bool:
+        self._scan_completed_at = None
         try:
             inventory = self.inventory_provider()
         except Exception:

@@ -192,6 +192,70 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
         self.assertTrue(process.killed)
         self.assertEqual(process.wait_timeout, 0.25)
 
+    def test_failed_scan_releases_pending_start_so_the_user_can_retry(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, _events, _starts = self._coordinator(
+                root, scan_starter=lambda: False
+            )
+
+            self.assertFalse(coordinator.queue_start({"recording_mode": "new"}))
+            self.assertIsNone(coordinator.state.pending_start)
+            self.assertIsNone(coordinator.state.launch_id)
+
+            self.assertFalse(coordinator.queue_start({"recording_mode": "new"}))
+
+    def test_empty_scan_releases_pending_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, _events, _starts = self._coordinator(root)
+            process = FakeProcess()
+            coordinator.state.preview_process = process
+            coordinator.state.generation = 1
+            coordinator.state.pending_start = {
+                "launch_id": "launch-one",
+                "scan_generation": 1,
+            }
+            coordinator.state.launch_id = "launch-one"
+
+            outcome = coordinator.apply_scan_event(
+                {
+                    "process": process,
+                    "generation": 1,
+                    "preview_dir": Path(root),
+                }
+            )
+
+        self.assertEqual(outcome, "failed")
+        self.assertIsNone(coordinator.state.pending_start)
+        self.assertIsNone(coordinator.state.launch_id)
+
+    def test_changed_saved_probe_releases_pending_start_if_rescan_cannot_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, _events, _starts = self._coordinator(
+                root, scan_starter=lambda: False
+            )
+            process = FakeProcess(output="AVAILABLE\t0\n")
+            coordinator.state.preview_process = process
+            coordinator.state.generation = 1
+            coordinator.state.pending_start = {
+                "launch_id": "launch-one",
+                "scan_generation": 1,
+            }
+            coordinator.state.launch_id = "launch-one"
+
+            outcome = coordinator.apply_probe_event(
+                {
+                    "process": process,
+                    "generation": 1,
+                    "output": "AVAILABLE\t0\n",
+                    "expected": (1,),
+                    "assignments": ({"windows_index": 1, "role": "workspace"},),
+                }
+            )
+
+        self.assertEqual(outcome, "failed")
+        self.assertIsNone(coordinator.state.pending_start)
+        self.assertIsNone(coordinator.state.launch_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,8 @@ def saved_windows_role_assignments(
         assignments.append({"role": role, "windows_index": index})
 
     assignments.sort(key=lambda item: item["windows_index"])
+    if len({item["windows_index"] for item in assignments}) != len(assignments):
+        return []
     enabled = [item for item in assignments if item["role"] != "disabled"]
     if not enabled or len({item["role"] for item in enabled}) != len(enabled):
         return []

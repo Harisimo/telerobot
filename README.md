@@ -385,6 +385,31 @@ Camera capture and WebRTC/WebXR delivery may run at a different rate: recording
 uses the newest distinct camera samples and does not turn a repeated image into
 a fresh frame. Do not infer control timing from camera FPS.
 
+### Controller connection safety
+
+Teleoperation input is owned by the WebSocket connection that supplies the
+active Quest controller frames. Dashboard commands, runtime settings, reset
+requests, dataset-pose requests, policy traffic, and observation probes do not
+claim that ownership, and another connection cannot replace a fresh owner.
+
+Controller freshness uses the server's monotonic clock rather than a client
+timestamp. If no fresh frame arrives for 300 ms, or if the owning WebSocket
+disconnects, the backend clears the retained observation and pauses new
+teleoperation commands without resetting the arm, disconnecting the robot, or
+changing the 30 Hz control-loop setting. It also clears the mapper's pose and
+rotation references, wrist-roll accumulator, button latch, timing state, and
+motion smoothing so stale relative motion cannot resume later.
+
+After a timeout or disconnect, an active controller frame is rejected until
+the new owner first sends a neutral frame: sculpting/grip must be disabled and
+the wrist-roll thumbstick must be inside its deadzone. This neutral rearm avoids
+a pose jump when control returns. A loss detected after a frame was fetched
+also discards that frame before reset, recording, or robot-action handling. The
+mechanism is source-independent groundwork for future controllers; smartphone
+teleoperation itself is researched but is not currently implemented. Powered-
+arm disconnect/reconnect behavior still requires supervised hardware
+validation with the arm unloaded and the emergency stop reachable.
+
 ### Common modification points
 
 Change platform composition in `launcher/*_main.py`, supervisor commands and
@@ -451,8 +476,13 @@ ordering, WebSocket action authorization, policy pose/rollout interlocks,
 training command/resume/checkpoint handling, settings/config writers, and
 release hygiene. `tests/test_policy_pose_controller.py` covers the VLA rollout
 gate; `tests/test_recording_episode_safety.py` covers close-before-reset and
-the opt-out; `tests/test_training_configuration.py` covers registry arguments.
+the opt-out; `tests/test_training_configuration.py` covers registry arguments;
+and `tests/test_controller_input_safety.py` plus
+`tests/test_cli_input_safety.py` cover controller ownership, monotonic timeout,
+disconnect cleanup, neutral rearming, mapper reset, fetched-frame discard, and
+exactly-once loss handling.
 Native Linux robot/camera operation still needs supervised physical acceptance,
-and SmolVLA/Pi0 rollout remains hardware-untested by design. Do not describe
-those paths as validated until the required clean-host and timing tests have
-been run.
+SmolVLA/Pi0 rollout remains hardware-untested by design, and the controller-loss
+layer has hardware-free regression coverage but still needs its deliberate
+powered-arm disconnect/reconnect test. Do not describe those paths as validated
+until the required clean-host and timing tests have been run.

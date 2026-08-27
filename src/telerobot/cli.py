@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import math
 import sys
 import builtins
@@ -1126,21 +1127,49 @@ def main():
     finally:
         teleop_device.clear_controller_input()
         if controller_input_active:
-            controller.release_teleop_input()
+            try:
+                controller.release_teleop_input()
+            except Exception:
+                pass
         for reader in url_camera_readers.values():
             try:
                 reader.release()
             except Exception:
                 pass
-        if recording:
+        try:
+            if recording:
+                try:
+                    discard_active_episode(dataset, logger)
+                except Exception as e:
+                    log_message(
+                        logger,
+                        f"Failed to discard active episode during shutdown: {type(e).__name__}: {e}",
+                    )
+            finalize_dataset(dataset, push_to_hub, logger)
+        finally:
+            # The CLI owns these background services, so an ordinary loop
+            # exit must release their ports and robot connection as well.
             try:
-                discard_active_episode(dataset, logger)
+                asyncio.run(teleop_device.disconnect())
             except Exception as e:
                 log_message(
                     logger,
-                    f"Failed to discard active episode during shutdown: {type(e).__name__}: {e}",
+                    f"Failed to stop WebSocket server during shutdown: {type(e).__name__}: {e}",
                 )
-        finalize_dataset(dataset, push_to_hub, logger)
+            try:
+                camera_server.stop()
+            except Exception as e:
+                log_message(
+                    logger,
+                    f"Failed to stop WebXR server during shutdown: {type(e).__name__}: {e}",
+                )
+            try:
+                duo_robot.disconnect()
+            except Exception as e:
+                log_message(
+                    logger,
+                    f"Failed to disconnect robot during shutdown: {type(e).__name__}: {e}",
+                )
 
 
 if __name__ == "__main__":

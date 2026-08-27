@@ -1,7 +1,9 @@
 import json
 import sys
+import threading
 import unittest
 from importlib import import_module
+from unittest import mock
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -150,6 +152,66 @@ class RecvWebSocket:
 
 
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_closes_server_releases_policy_and_joins_thread(self):
+        server = WebSocketServer(use_ssl=False, action_secret=ACTION_SECRET)
+        websocket = object()
+        server._active_policy_session = {
+            "session_id": "a" * 32,
+            "owner": websocket,
+            "next_sequence": 0,
+            "started_at": 0.0,
+            "last_activity": 0.0,
+        }
+
+        stopped = threading.Event()
+
+        class FakeServer:
+            def __init__(self):
+                self.close_calls = 0
+
+            def close(self):
+                self.close_calls += 1
+                stopped.set()
+
+        class FakeLoop:
+            def is_running(self):
+                return True
+
+            def call_soon_threadsafe(self, callback):
+                callback()
+
+        fake_server = FakeServer()
+        fake_loop = FakeLoop()
+        thread = threading.Thread(target=stopped.wait)
+        thread.start()
+        server._server = fake_server
+        server._loop = fake_loop
+        server._thread = thread
+        server.connected = True
+
+        with mock.patch("builtins.print"):
+            await server.disconnect(timeout=1)
+
+        self.assertEqual(fake_server.close_calls, 1)
+        self.assertFalse(server.is_policy_active())
+        self.assertFalse(server.connected)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(server._thread)
+
+    async def test_connect_reports_background_startup_failure_instead_of_waiting_forever(self):
+        server = WebSocketServer(use_ssl=False)
+
+        def fail_startup():
+            server._startup_error = RuntimeError("bind failed")
+            server._ready_event.set()
+
+        server._run_server_thread = fail_startup
+
+        with mock.patch("builtins.print"), self.assertRaisesRegex(
+            RuntimeError, "failed to start"
+        ):
+            server.connect()
+
     async def test_policy_session_dispatches_native_action_and_stops(self):
         action = {
             key: float(index + 1) for index, key in enumerate(JOINT_ORDER)

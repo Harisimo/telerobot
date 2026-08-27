@@ -133,6 +133,24 @@ class WindowsSupervisorBackendTests(unittest.TestCase):
         self.assertIs(stop_requests[0].process, process)
         self.assertEqual(backend.lifecycle.snapshot()["status"], "stopping")
 
+    def test_stop_admission_race_still_stops_a_process_attached_before_owner_drain(self):
+        stop_requests = []
+        backend = WindowsSupervisorBackend(
+            launch_server=lambda *_args: True,
+            stop_server=stop_requests.append,
+        )
+        self.assertIsNone(backend.accept_start_request())
+        self.assertTrue(backend.request_stop_cancellation())
+        process = object()
+        backend.lifecycle.attach_process(process, "session")
+
+        result = backend.execute_command(self._command("server.stop"))
+
+        self.assertEqual(result, {"status": "succeeded"})
+        self.assertEqual(len(stop_requests), 1)
+        self.assertIs(stop_requests[0].process, process)
+        self.assertEqual(backend.lifecycle.snapshot()["status"], "stopping")
+
     def test_callback_exceptions_fail_closed_and_restore_lifecycle(self):
         backend = WindowsSupervisorBackend(
             launch_server=lambda *_args: (_ for _ in ()).throw(RuntimeError("launch")),

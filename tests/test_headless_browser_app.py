@@ -171,6 +171,19 @@ class HeadlessBrowserApplicationTests(unittest.TestCase):
                 app.supervisor.backend.lifecycle.snapshot()["status"], "idle"
             )
 
+    def test_shutdown_waits_for_owner_to_consume_processless_start_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self._app(directory)
+            app.start()
+            app.supervisor.backend.lifecycle.begin()
+
+            self.assertTrue(app.shutdown(timeout=1))
+            self.assertFalse(app.started)
+            self.assertEqual(
+                app.supervisor.backend.lifecycle.snapshot()["last_error_code"],
+                "start_cancelled",
+            )
+
     def test_snapshot_logs_and_commands_use_shared_supervisor(self):
         with tempfile.TemporaryDirectory() as directory:
             app = self._app(directory)

@@ -153,11 +153,10 @@ class HeadlessBrowserApplication:
                 raise RuntimeError(
                     f"Backend shutdown was rejected: {response.get('reason_code', 'unknown')}"
                 )
-            snapshot = lifecycle.snapshot()
-            if snapshot.get("status") == "starting" and not snapshot.get(
-                "process_attached"
-            ):
-                lifecycle.abort(error_code="start_cancelled")
+            # The queued Stop consumes the cancellation latch on the
+            # supervisor owner thread. Waiting for that transition keeps a
+            # launch callback from attaching a process after shutdown has
+            # already forced the lifecycle back to idle.
             deadline = time.monotonic() + max(0.0, float(timeout))
             while lifecycle.snapshot().get("status") != "idle":
                 if time.monotonic() >= deadline:

@@ -661,17 +661,24 @@ async function runLauncherAction(action) {
 }
 async function refresh() {
   if (state.shutdownRequested) return;
+  const generation = ++state.refreshGeneration;
+  const current = () => !state.shutdownRequested && generation === state.refreshGeneration;
   try {
     const snapshot = await getJson("/api/v1/snapshot");
-    if (state.shutdownRequested) return;
+    if (!current()) return;
     renderSnapshot(snapshot);
     await loadConnectionGuide();
-    renderLogs(await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`));
-    renderLogs(await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`), "ai");
+    if (!current()) return;
+    const logs = await getJson(`/api/v1/logs?after=${encodeURIComponent(state.cursor)}&limit=100`);
+    if (!current()) return;
+    renderLogs(logs);
+    const aiLogs = await getJson(`/api/v1/logs/ai?after=${encodeURIComponent(state.aiCursor)}&limit=100`);
+    if (!current()) return;
+    renderLogs(aiLogs, "ai");
     setConnectionStatus("", "connected");
     state.retryMs = POLL_MS;
   } catch (error) {
-    if (state.shutdownRequested) return;
+    if (!current()) return;
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
@@ -679,7 +686,7 @@ async function refresh() {
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
-    if (!state.shutdownRequested) state.timer = window.setTimeout(refresh, state.retryMs);
+    if (current()) state.timer = window.setTimeout(refresh, state.retryMs);
   }
 }
 byId("server-action").addEventListener("click", () => {

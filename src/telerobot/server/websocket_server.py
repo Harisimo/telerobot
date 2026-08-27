@@ -50,6 +50,7 @@ POLICY_SESSION_TIMEOUT_SECONDS = 35.0
 CONTROLLER_INPUT_NEUTRAL_DEADZONE = 0.15
 MAX_PREPARED_STATE_CHANGE = 1.0
 REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+WEBSOCKET_STARTUP_TIMEOUT_SECONDS = 10.0
 
 
 
@@ -174,6 +175,8 @@ class WebSocketServer:
         self._loop = None
         self._thread = None
         self._ready_event = threading.Event()
+        self._lifecycle_lock = threading.RLock()
+        self._startup_error = None
 
         self.use_ssl = use_ssl
         self.ssl_context = None
@@ -1218,32 +1221,71 @@ class WebSocketServer:
         await self._server.wait_closed()
 
     def _run_server_thread(self):
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
+        loop = asyncio.new_event_loop()
+        with self._lifecycle_lock:
+            self._loop = loop
+        asyncio.set_event_loop(loop)
         try:
-            self._loop.run_until_complete(self.start_websocket_server())
+            loop.run_until_complete(self.start_websocket_server())
+        except BaseException as exc:
+            with self._lifecycle_lock:
+                self._startup_error = exc
         finally:
-            self._loop.close()
+            self._ready_event.set()
+            with self._lifecycle_lock:
+                self.connected = False
+                self._server = None
+                self._loop = None
+            loop.close()
 
     def connect(self):
-        print("🚀 Starting websocket server thread...")
-        self._thread = threading.Thread(target=self._run_server_thread, daemon=True)
-        self._thread.start()
-        self._ready_event.wait()
-        self.connected = True
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._ready_event.clear()
+            self._startup_error = None
+            print("🚀 Starting websocket server thread...")
+            self._thread = threading.Thread(target=self._run_server_thread, daemon=True)
+            thread = self._thread
+            thread.start()
+        if not self._ready_event.wait(WEBSOCKET_STARTUP_TIMEOUT_SECONDS):
+            with self._lifecycle_lock:
+                loop = self._loop
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(loop.stop)
+            thread.join(1.0)
+            raise TimeoutError("WebSocket server did not become ready")
+        with self._lifecycle_lock:
+            error = self._startup_error
+            if error is not None:
+                self._thread = None if not thread.is_alive() else thread
+                raise RuntimeError("WebSocket server failed to start") from error
+            self.connected = True
         protocol = "wss" if self.ssl_context else "ws"
         print(f"✅ WebSocket server is ready and running in background ({protocol}://)")
 
-    async def disconnect(self):
+    async def disconnect(self, timeout: float = 5.0):
         self.clear_controller_input()
-        if self._server and self._loop and self._loop.is_running():
+        with self._robot_action_lock:
+            self._release_policy_session_locked()
+        with self._lifecycle_lock:
+            server, loop, thread = self._server, self._loop, self._thread
+        if loop is not None and loop.is_running():
             print("🛑 Shutting down WebSocket server...")
 
             def _shutdown():
-                self._server.close()
+                if server is None:
+                    loop.stop()
+                else:
+                    server.close()
 
-            self._loop.call_soon_threadsafe(_shutdown)
-        self.connected = False
+            loop.call_soon_threadsafe(_shutdown)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        with self._lifecycle_lock:
+            self.connected = False
+            if self._thread is not None and not self._thread.is_alive():
+                self._thread = None
 
 
 def setup_websocket_server(

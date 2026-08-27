@@ -130,6 +130,26 @@ class SupervisorHostTests(unittest.TestCase):
         host.run_once()
         self.assertEqual(executed, ["server.stop"])
 
+    def test_stop_admission_hook_failure_does_not_lose_accepted_command(self):
+        executed = []
+        recovered = []
+        host = self._host(
+            execute_command=lambda command: (
+                executed.append(command["type"]) or {"status": "succeeded"}
+            ),
+            on_stop_requested=lambda: (_ for _ in ()).throw(RuntimeError("latch")),
+            recover=recovered.append,
+        )
+
+        response = host.dispatch_command(
+            "stop", {"command_id": "stop-hook-error", "payload": {}}
+        )
+
+        self.assertEqual(response["status"], "accepted")
+        host.run_once()
+        self.assertEqual(executed, ["server.stop"])
+        self.assertEqual([type(error).__name__ for error in recovered], ["RuntimeError"])
+
     def test_rejected_stop_does_not_latch_cancellation(self):
         cancelled = threading.Event()
         host = self._host(on_stop_requested=cancelled.set, command_capacity=1)

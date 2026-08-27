@@ -76,6 +76,13 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("supervisor_instance_id", script)
         self.assertIn("snapshot.revision < state.revision", script)
 
+    def test_dashboard_drops_late_refresh_responses(self):
+        script = _dashboard_script()
+        self.assertIn("refreshGeneration", script)
+        self.assertIn("generation === state.refreshGeneration", script)
+        self.assertIn("const logs = await getJson", script)
+        self.assertIn("if (!current()) return;", script)
+
     def test_dashboard_log_rendering_avoids_rewrites_and_coalesces_live_telemetry(self):
         script = _dashboard_script()
         # Polling an unchanged API response must leave the <pre> alone, so a

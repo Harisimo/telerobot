@@ -83,6 +83,11 @@ class SupervisorBackend:
     def request_stop_cancellation(self) -> bool:
         """Synchronously latch cancellation while a process-less start is active."""
         with self._lock:
+            # API admission latches this before the queued Stop reaches the
+            # owner. The owner-side call must consume that latch instead of
+            # treating it as another pre-launch cancellation request.
+            if self._cancelled_start_stop_pending:
+                return False
             snapshot = self.lifecycle.snapshot()
             if snapshot["status"] != "starting" or snapshot["process_attached"]:
                 return False
@@ -204,7 +209,12 @@ class SupervisorBackend:
         with self._lock:
             if self._cancelled_start_stop_pending:
                 self._cancelled_start_stop_pending = False
-                return {"status": "succeeded"}
+                snapshot = self.lifecycle.snapshot()
+                if snapshot["status"] == "starting" and not snapshot["process_attached"]:
+                    self.lifecycle.abort(error_code="start_cancelled")
+                    return {"status": "succeeded"}
+                if snapshot["status"] == "idle":
+                    return {"status": "succeeded"}
             snapshot = self.lifecycle.snapshot()
             if snapshot["status"] == "stopping":
                 return {"status": "succeeded"}

@@ -225,7 +225,12 @@ class SupervisorHost:
                             "reason_code": reason,
                         }
                 if action == "stop" and self._on_stop_requested is not None:
-                    self._on_stop_requested()
+                    try:
+                        self._on_stop_requested()
+                    except Exception as exc:
+                        # Admission already accepted the command. A
+                        # best-effort cancellation hook must not lose it.
+                        self._recover_safely(exc)
             if result.get("status") == "accepted":
                 self._wake_event.set()
         response = {"status": result["status"], "operation_id": command["command_id"]}

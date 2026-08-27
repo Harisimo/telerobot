@@ -280,6 +280,25 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
             self.assertTrue(other.is_dir())
             self.assertIsNotNone(operations.read_state("pi"))
 
+    def test_successful_uninstall_clears_previous_failure_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            should_fail = [False]
+
+            def runner(command, _timeout):
+                if should_fail[0]:
+                    return subprocess.CompletedProcess(command, 1)
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+
+            lifecycle, _operations = service(directory, runner=runner)
+            lifecycle.install("smolvla")
+            should_fail[0] = True
+            lifecycle.install("smolvla")
+            self.assertIn("previous operation failed", lifecycle.status_for("smolvla").message)
+            self.assertTrue(lifecycle.uninstall("smolvla").accepted)
+            self.assertEqual(lifecycle.status_for("smolvla", refresh=False).status, "available")
+
     def test_native_runtime_layout_allows_owned_descendant_and_scopes_uninstall(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source"

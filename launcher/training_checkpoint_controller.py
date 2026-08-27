@@ -294,6 +294,8 @@ class TrainingCheckpointController:
             output_dir = f"{self._output_root}/train/{output_name}"
         run_id = uuid.uuid4().hex
         with self._lock:
+            if self.active:
+                return OperationResult(False, "training_active")
             self._generation += 1
             generation = self._generation
             self._snapshot = replace(

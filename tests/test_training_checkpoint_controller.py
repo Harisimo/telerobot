@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -153,6 +154,37 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             self.assertTrue(controller.stop().accepted)
             self.assertTrue(process.killed)
             self.assertTrue(controller.snapshot().stop_requested)
+
+    def test_concurrent_start_admits_only_one_training_run(self):
+        barrier = threading.Barrier(2)
+
+        def to_wsl_path(value):
+            barrier.wait(timeout=2)
+            return value
+
+        with tempfile.TemporaryDirectory() as root:
+            controller = TrainingCheckpointController(
+                event_sink=lambda _event: None,
+                project_wsl="/project", venv_path="/venv", output_root="/outputs",
+                to_wsl_path=to_wsl_path, registry_path=Path(root) / "links.json",
+                process_factory=lambda *_args, **_kwargs: _Process(),
+            )
+            self.assertTrue(controller.configure(self.config()).accepted)
+            results = []
+            threads = [threading.Thread(
+                target=lambda: results.append(
+                    controller.start(dataset_path="/datasets/demo", dataset_valid=True)
+                )
+            ) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=3)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+            self.assertEqual(sum(result.accepted for result in results), 1)
+            self.assertEqual(
+                sum(result.reason_code == "training_active" for result in results), 1
+            )
 
     def test_injected_training_command_preserves_state_machine(self):
         captured = []

@@ -822,6 +822,7 @@ class OptionalPolicyEnvironmentService:
             self._operations.delete_state(family)
             with self._lock:
                 self._healthy_identity.pop(family, None)
+                self._failures.pop(family, None)
         except Exception as exc:
             return LifecycleResult(False, "optional_environment_uninstall_failed", self._safe_failure(exc))
         finally:

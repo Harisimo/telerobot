@@ -42,6 +42,9 @@ GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 # Quest sends controller frames at roughly 30 Hz. 300 ms tolerates several
 # delayed frames while bounding how long velocity-like input can be retained.
 CONTROLLER_INPUT_TIMEOUT_SECONDS = 0.3
+# Policy clients must keep producing signed actions; an open but silent
+# inference socket must not retain motor ownership indefinitely.
+POLICY_SESSION_TIMEOUT_SECONDS = 1.0
 CONTROLLER_INPUT_NEUTRAL_DEADZONE = 0.15
 MAX_PREPARED_STATE_CHANGE = 1.0
 REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -163,6 +166,7 @@ class WebSocketServer:
         self._dataset_pose_callback = None
         self._dataset_pose_active = False
         self._active_policy_session = None
+        self._last_policy_timeout_session = None
         self._clock = time.time
         self._server = None
         self._loop = None
@@ -199,6 +203,12 @@ class WebSocketServer:
             }
             if auto_return is not None:
                 self._dataset_state["auto_return"] = bool(auto_return)
+        if recording:
+            # Recording and autonomous motor ownership are mutually exclusive.
+            # This sends no motor command and also covers an external recording
+            # transition that did not pass through the UI interlock.
+            with self._robot_action_lock:
+                self._release_policy_session_locked()
 
     def get_dataset_state(self):
         with self._dataset_state_lock:
@@ -377,6 +387,20 @@ class WebSocketServer:
             self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
         return True
 
+    def _expire_policy_session_locked(self, websocket=None):
+        active = self._active_policy_session
+        if active is None or (
+            websocket is not None and active.get("owner") is not websocket
+        ):
+            return None
+        now = self._observation_clock()
+        if now - active["last_activity"] < POLICY_SESSION_TIMEOUT_SECONDS:
+            return None
+        session_id = active["session_id"]
+        self._last_policy_timeout_session = session_id
+        self._release_policy_session_locked(websocket)
+        return session_id
+
     def _start_policy_session(self, data, websocket):
         if not self._action_secret:
             return self._policy_error(
@@ -434,7 +458,9 @@ class WebSocketServer:
                 "owner": websocket,
                 "next_sequence": 0,
                 "started_at": now,
+                "last_activity": self._observation_clock(),
             }
+            self._last_policy_timeout_session = None
             self.local_only = True
             with self._observation_lock:
                 self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
@@ -464,9 +490,21 @@ class WebSocketServer:
                 or active.get("owner") is not websocket
                 or active.get("session_id") != session_id
             ):
+                if session_id == self._last_policy_timeout_session:
+                    return self._policy_error(
+                        "policy_session_timeout",
+                        "Policy session timed out; start a fresh session",
+                        session_id,
+                    )
                 return self._policy_error(
                     "policy_session_mismatch",
                     "No matching active policy session",
+                    session_id,
+                )
+            if self._expire_policy_session_locked(websocket) is not None:
+                return self._policy_error(
+                    "policy_session_timeout",
+                    "Policy session timed out; start a fresh session",
                     session_id,
                 )
             if (
@@ -506,6 +544,7 @@ class WebSocketServer:
             # Consume the sequence before dispatch. A lost acknowledgement must
             # never cause an automatic retry of an action with unknown outcome.
             active["next_sequence"] += 1
+            active["last_activity"] = self._observation_clock()
             try:
                 self.robot.send_action(action)
             except Exception:
@@ -920,7 +959,7 @@ class WebSocketServer:
             )
             return
         try:
-            async for message in websocket:
+            async for message in self._policy_messages(websocket):
                 if not remote_is_allowed():
                     await websocket.close(
                         code=1008, reason="Remote control disabled during inference"
@@ -1110,6 +1149,57 @@ class WebSocketServer:
             with self._robot_action_lock:
                 self._release_policy_session_locked(websocket)
             self._release_controller_input(websocket)
+
+    async def _policy_messages(self, websocket):
+        """Yield messages while bounding silent policy-session ownership."""
+        if not hasattr(websocket, "recv"):
+            async for message in websocket:
+                yield message
+            return
+        while True:
+            timeout = None
+            with self._robot_action_lock:
+                active = self._active_policy_session
+                if active is not None and active.get("owner") is websocket:
+                    timeout = POLICY_SESSION_TIMEOUT_SECONDS - (
+                        self._observation_clock() - active["last_activity"]
+                    )
+                    if timeout <= 0:
+                        session_id = self._expire_policy_session_locked(websocket)
+                        if session_id is not None:
+                            try:
+                                await websocket.send(
+                                    json.dumps(
+                                        self._policy_error(
+                                            "policy_session_timeout",
+                                            "Policy session timed out; start a fresh session",
+                                            session_id,
+                                        )
+                                    )
+                                )
+                            except Exception:
+                                pass
+                        return
+            try:
+                message = await asyncio.wait_for(websocket.recv(), timeout=timeout)
+            except asyncio.TimeoutError:
+                with self._robot_action_lock:
+                    session_id = self._expire_policy_session_locked(websocket)
+                if session_id is not None:
+                    try:
+                        await websocket.send(
+                            json.dumps(
+                                self._policy_error(
+                                    "policy_session_timeout",
+                                    "Policy session timed out; start a fresh session",
+                                    session_id,
+                                )
+                            )
+                        )
+                    except Exception:
+                        pass
+                return
+            yield message
 
     async def start_websocket_server(self):
         if _websockets is None:

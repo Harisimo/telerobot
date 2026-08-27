@@ -10,6 +10,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 websocket_server = import_module("telerobot.server.websocket_server")
 WebSocketServer = websocket_server.WebSocketServer
 JOINT_ORDER = websocket_server.JOINT_ORDER
+POLICY_SESSION_TIMEOUT_SECONDS = websocket_server.POLICY_SESSION_TIMEOUT_SECONDS
 create_reset_signature = websocket_server.create_reset_signature
 create_dataset_pose_signature = websocket_server.create_dataset_pose_signature
 create_policy_signature = websocket_server.create_policy_signature
@@ -125,6 +126,29 @@ class FakeWebSocket:
         self.close_calls.append(kwargs)
 
 
+class FakeClock:
+    def __init__(self, value):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+class RecvWebSocket:
+    def __init__(self):
+        self.remote_address = ("127.0.0.1", 12345)
+        self.responses = []
+
+    async def recv(self):
+        raise AssertionError("expired policy session should not wait for another message")
+
+    async def send(self, message):
+        self.responses.append(json.loads(message))
+
+
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_policy_session_dispatches_native_action_and_stops(self):
         action = {
@@ -229,6 +253,62 @@ class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(robot.actions, [])
         self.assertEqual(websocket.responses[1]["code"], "invalid_policy_action")
+        self.assertFalse(server.is_policy_active())
+
+    async def test_policy_inactivity_timeout_releases_ownership_and_rejects_late_action(self):
+        clock = FakeClock(10.0)
+        robot = FakeRobot(dict(zip(JOINT_ORDER, [0.0] * 6)))
+        websocket = object()
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET,
+            monotonic_clock=clock,
+        )
+        server._clock = lambda: 1000.0
+        start = signed_policy_message(
+            {"type": "start_policy", "session_id": "e" * 32, "issued_at": 1000.0}
+        )
+        self.assertEqual(server._start_policy_session(start, websocket)["type"], "policy_started")
+        clock.advance(POLICY_SESSION_TIMEOUT_SECONDS)
+        action = signed_policy_message(
+            {
+                "type": "policy_action", "session_id": "e" * 32,
+                "sequence": 0,
+                "action": dict(zip(JOINT_ORDER, [1.0] * 6)),
+            }
+        )
+        response = server._execute_policy_action(action, websocket)
+        self.assertEqual(response["code"], "policy_session_timeout")
+        self.assertFalse(server.is_policy_active())
+        self.assertEqual(robot.actions, [])
+
+    async def test_recording_transition_stops_policy_without_a_motor_command(self):
+        clock = FakeClock(10.0)
+        robot = FakeRobot(dict(zip(JOINT_ORDER, [0.0] * 6)))
+        websocket = object()
+        server = WebSocketServer(
+            use_ssl=False, robot=robot, action_secret=ACTION_SECRET,
+            monotonic_clock=clock,
+        )
+        server._clock = lambda: 1000.0
+        start = signed_policy_message(
+            {"type": "start_policy", "session_id": "f" * 32, "issued_at": 1000.0}
+        )
+        self.assertEqual(server._start_policy_session(start, websocket)["type"], "policy_started")
+        server.set_dataset_state(configured=True, recording=True, finalized=False)
+        self.assertFalse(server.is_policy_active())
+        self.assertEqual(robot.actions, [])
+
+    async def test_connected_silent_policy_socket_is_expired_by_receive_timeout(self):
+        clock = FakeClock(10.0 + POLICY_SESSION_TIMEOUT_SECONDS)
+        websocket = RecvWebSocket()
+        server = WebSocketServer(use_ssl=False, monotonic_clock=clock)
+        server._active_policy_session = {
+            "session_id": "1" * 32, "owner": websocket, "next_sequence": 0,
+            "started_at": 10.0, "last_activity": 10.0,
+        }
+        messages = [message async for message in server._policy_messages(websocket)]
+        self.assertEqual(messages, [])
+        self.assertEqual(websocket.responses[0]["code"], "policy_session_timeout")
         self.assertFalse(server.is_policy_active())
 
     async def test_dataset_pose_is_signed_single_use_and_verified(self):

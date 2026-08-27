@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib.util
+import math
 from typing import Callable
 
 from .optional_policy_lifecycle import OptionalPolicyTarget
@@ -55,6 +56,11 @@ class PolicySpec:
     dtype: str
     warning: str
     rollout_supported: bool
+    # Internal execution contract; intentionally omitted from the public catalog.
+    execution_mode: str = "single"
+    execution_queue_capacity: int = 2
+    execution_preload_target: int = 1
+    execution_max_observation_age: float = 0.25
     training_overrides: tuple[tuple[str, TrainingOverrideValue], ...] = ()
     optional_environment: OptionalPolicyTarget | None = None
 
@@ -69,6 +75,14 @@ class PolicySpec:
                 raise ValueError(f"Duplicate training override key: {key}")
             _serialize_training_override(key, value)
             seen_keys.add(key)
+        if self.execution_mode not in {"single", "chunk"}:
+            raise ValueError("Unsupported policy execution mode")
+        if self.execution_queue_capacity < 1:
+            raise ValueError("Policy execution queue capacity must be positive")
+        if not 1 <= self.execution_preload_target <= self.execution_queue_capacity:
+            raise ValueError("Policy execution preload target is outside queue capacity")
+        if not math.isfinite(self.execution_max_observation_age) or self.execution_max_observation_age <= 0:
+            raise ValueError("Policy execution observation age must be positive")
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -119,7 +133,8 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         dependencies=("lerobot", "torch", "transformers", "num2words", "accelerate"),
         requires_task=True, device="cuda", dtype="float32",
         warning="Requires Transformers/num2words/Accelerate, CUDA, images, and a task instruction. Model weights download on first training start.",
-        rollout_supported=False, training_overrides=(("policy.device", "cuda"),),
+        rollout_supported=False, execution_mode="chunk", execution_queue_capacity=64,
+        execution_preload_target=2, training_overrides=(("policy.device", "cuda"),),
         optional_environment=OptionalPolicyTarget(
             family="smolvla", lerobot_extra="smolvla",
             health_modules=(
@@ -136,7 +151,8 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         dependencies=("lerobot", "torch", "transformers", "scipy"),
         requires_task=True, device="cuda", dtype="bfloat16",
         warning="Requires Transformers/SciPy, CUDA, bfloat16 support, images, and a task instruction. Model weights download on first training start.",
-        rollout_supported=False,
+        rollout_supported=False, execution_mode="chunk", execution_queue_capacity=64,
+        execution_preload_target=2,
         training_overrides=(
             ("policy.device", "cuda"), ("policy.dtype", "bfloat16"),
             ("policy.compile_model", True), ("policy.gradient_checkpointing", True),

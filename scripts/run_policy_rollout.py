@@ -10,6 +10,7 @@ import json
 import math
 import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -78,6 +79,7 @@ def _policy_path(checkpoint):
 
 def _load_runtime(checkpoint, cam_map, task=None):
     from launcher.training_configuration import get_policy_spec
+    from launcher.policy_inference import PolicyActionEngine
 
     path = _policy_path(checkpoint)
     with (path / "config.json").open(encoding="utf-8") as file:
@@ -114,7 +116,7 @@ def _load_runtime(checkpoint, cam_map, task=None):
             expected_shapes[key.removeprefix("observation.images.")] = tuple(shape)
     if not expected_shapes:
         raise ValueError("Checkpoint does not define image inputs")
-    return {
+    runtime = {
         "torch": torch,
         "policy": policy,
         "preprocessor": preprocessor,
@@ -125,6 +127,18 @@ def _load_runtime(checkpoint, cam_map, task=None):
         "policy_type": policy_type,
         "task": str(task or "").strip(),
     }
+    runtime["engine"] = PolicyActionEngine(
+        policy=policy,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
+        observation_builder=lambda observation: _policy_observation(runtime, observation),
+        execution_mode=spec.execution_mode,
+        queue_capacity=spec.execution_queue_capacity,
+        preload_target=spec.execution_preload_target,
+        max_observation_age=spec.execution_max_observation_age,
+        inference_context=torch.no_grad,
+    )
+    return runtime
 
 
 def _state_from_observation(observation):
@@ -201,30 +215,50 @@ def _policy_observation(runtime, observation):
     return result
 
 
-def _select_action(runtime, observation):
-    torch = runtime["torch"]
-    policy_observation = _policy_observation(runtime, observation)
-    with torch.no_grad():
-        processed = runtime["preprocessor"](policy_observation)
-        action = runtime["policy"].select_action(processed)
-        if tuple(action.shape) != (1, len(JOINT_ORDER)):
-            raise ValueError(
-                f"LeRobot select_action returned {tuple(action.shape)}, expected (1, 6)"
-            )
-        action = runtime["postprocessor"](action)
-        if tuple(action.shape) != (1, len(JOINT_ORDER)):
-            raise ValueError(
-                f"Saved postprocessor returned {tuple(action.shape)}, expected (1, 6)"
-            )
-        action = action.detach().cpu().squeeze(0)
-    if not bool(torch.isfinite(action).all().item()):
-        raise ValueError("Policy produced a non-finite action")
-    values = [float(value) for value in action.tolist()]
-    return dict(zip(JOINT_ORDER, values))
+async def _get_observation(websocket):
+    await websocket.send(json.dumps({"type": "get_observation"}))
+    response = json.loads(await asyncio.wait_for(websocket.recv(), timeout=5))
+    observation = response.get("data")
+    if not isinstance(observation, dict):
+        raise RuntimeError("Backend observation is unavailable")
+    return observation
+
+
+async def _wait_for_initial_action(engine, timeout):
+    """Wait for one fresh action without spinning or reusing a stale action."""
+    deadline = time.monotonic() + timeout
+    while engine.queue_depth == 0 and engine.failure is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            engine.record_underrun()
+            engine.fail("action_buffer_underrun", "No fresh action became ready before the first cadence deadline")
+            raise engine.failure
+        await asyncio.sleep(min(0.005, remaining))
+    if engine.failure is not None:
+        raise engine.failure
+
+
+def _start_inference_worker(engine):
+    stop_event = threading.Event()
+
+    def run():
+        while not stop_event.is_set() and engine.active:
+            if not engine.needs_inference():
+                stop_event.wait(0.002)
+                continue
+            try:
+                engine.infer_latest()
+            except Exception:
+                return
+
+    worker = threading.Thread(target=run, name="telerobot-policy-inference", daemon=True)
+    worker.start()
+    return stop_event, worker
 
 
 async def _run(args, secret):
     import websockets
+    from launcher.policy_inference import MonotonicDeadlineSchedule
 
     runtime = _load_runtime(args.checkpoint, json.loads(args.cam_map), args.task)
     protocol = await _select_protocol()
@@ -235,6 +269,7 @@ async def _run(args, secret):
     session_id = uuid.uuid4().hex
     sequence = 0
     period = 1.0 / args.fps
+    engine = runtime["engine"]
     async with websockets.connect(
         f"{protocol}://127.0.0.1:8080", **kwargs
     ) as websocket:
@@ -248,30 +283,39 @@ async def _run(args, secret):
         if response.get("type") != "policy_started":
             raise RuntimeError(response.get("message", "Backend rejected policy start"))
 
-        runtime["policy"].reset()
-        print(
-            f"Policy Rollout: RUNNING — {args.fps:g} Hz, {runtime['device'].upper()}, "
-            "native saved processors",
-            flush=True,
-        )
-        print("Use Stop Policy or E-STOP to stop motion.", flush=True)
+        worker_stop = worker = None
         try:
+            engine.start()
+            engine.submit_observation(await _get_observation(websocket))
+            worker_stop, worker = _start_inference_worker(engine)
+            await _wait_for_initial_action(engine, period)
+            print(
+                f"Policy Rollout: RUNNING — cadence target {args.fps:g} Hz, {runtime['device'].upper()}, "
+                "native saved processors",
+                flush=True,
+            )
+            print("Use Stop Policy or E-STOP to stop motion.", flush=True)
+            schedule = MonotonicDeadlineSchedule(period)
+            schedule.start(time.monotonic())
+            last_report = time.monotonic()
             while not STOP_REQUESTED:
-                started = time.perf_counter()
-                await websocket.send(json.dumps({"type": "get_observation"}))
-                observation_response = json.loads(
-                    await asyncio.wait_for(websocket.recv(), timeout=5)
-                )
-                observation = observation_response.get("data")
-                if not isinstance(observation, dict):
-                    raise RuntimeError("Backend observation is unavailable")
-
-                action = _select_action(runtime, observation)
+                await asyncio.sleep(schedule.sleep_seconds(time.monotonic()))
+                _, _, _skipped = schedule.consume(time.monotonic())
+                if engine.failure is not None:
+                    raise engine.failure
+                queued = engine.pop_action()
+                if queued is None:
+                    engine.record_underrun()
+                    engine.fail(
+                        "action_buffer_underrun",
+                        "No fresh action was ready at the cadence deadline; policy stopped",
+                    )
+                    raise engine.failure
                 payload = {
                     "type": "policy_action",
                     "session_id": session_id,
                     "sequence": sequence,
-                    "action": action,
+                    "action": queued.as_dict(),
                 }
                 await websocket.send(json.dumps(_signed(secret, payload)))
                 acknowledgement = json.loads(
@@ -286,13 +330,26 @@ async def _run(args, secret):
                     raise RuntimeError(
                         acknowledgement.get("message", "Backend rejected policy action")
                     )
+                engine.record_delivery(queued)
                 sequence += 1
-                if sequence % max(int(args.fps), 1) == 0:
-                    print(f"Policy Rollout: {sequence} actions sent", flush=True)
-                delay = period - (time.perf_counter() - started)
-                if delay > 0:
-                    await asyncio.sleep(delay)
+                observation = await _get_observation(websocket)
+                engine.submit_observation(observation)
+                now = time.monotonic()
+                if now - last_report >= 1.0:
+                    telemetry = engine.telemetry
+                    print(
+                        "Policy Rollout: delivered "
+                        f"{telemetry.delivered_hz:.1f} Hz | queue {engine.queue_depth} | "
+                        f"inference {telemetry.last_inference_seconds * 1000:.1f} ms | "
+                        f"underruns {telemetry.underrun_count}",
+                        flush=True,
+                    )
+                    last_report = now
         finally:
+            if worker_stop is not None:
+                worker_stop.set()
+            if worker is not None:
+                worker.join(timeout=1)
             stop_payload = {
                 "type": "stop_policy",
                 "session_id": session_id,
@@ -303,7 +360,13 @@ async def _run(args, secret):
                 await asyncio.wait_for(websocket.recv(), timeout=2)
             except Exception:
                 pass
-    print(f"Policy Rollout: STOPPED — {sequence} actions sent", flush=True)
+            engine.stop()
+    telemetry = engine.telemetry
+    print(
+        f"Policy Rollout: STOPPED — {sequence} actions sent; "
+        f"delivered {telemetry.delivered_hz:.1f} Hz",
+        flush=True,
+    )
 
 
 def main():

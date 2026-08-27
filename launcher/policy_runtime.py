@@ -134,7 +134,14 @@ def parse_dataset_pose_output(output):
 
 
 def is_policy_rollout_progress_line(text):
-    return re.fullmatch(r"Policy Rollout: \d+ actions sent", text) is not None
+    return (
+        re.fullmatch(r"Policy Rollout: \d+ actions sent", text) is not None
+        or re.fullmatch(
+            r"Policy Rollout: delivered \d+(?:\.\d+)? Hz \| queue \d+ \| "
+            r"inference \d+(?:\.\d+)? ms \| underruns \d+",
+            text,
+        ) is not None
+    )
 
 
 def policy_rollout_final_status(returncode, requested):

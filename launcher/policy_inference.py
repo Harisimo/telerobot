@@ -151,7 +151,12 @@ class PolicyActionEngine:
         self.max_observation_age = float(max_observation_age)
         self._clock = clock
         self._inference_context = inference_context or nullcontext
-        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._state_changed = threading.Condition(self._state_lock)
+        self._policy_lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
+        self._inflight_inferences = 0
+        self._generation = 0
         self._actions: deque[QueuedAction] = deque()
         self._latest_observation: tuple[Mapping[str, Any], float] | None = None
         self._next_action_index = 0
@@ -160,45 +165,58 @@ class PolicyActionEngine:
         self.telemetry = PolicyTelemetry()
 
     def start(self) -> None:
-        with self._lock:
-            self._clear_local_state()
-            self._reset_components()
-            self._active = True
-            self._failure = None
-            self.telemetry = PolicyTelemetry()
+        with self._lifecycle_lock:
+            with self._state_lock:
+                self._active = False
+                self._generation += 1
+                self._clear_local_state()
+                self._state_changed.notify_all()
+                self._wait_for_inferences_locked()
+            with self._policy_lock:
+                self._reset_components()
+            with self._state_lock:
+                self._active = True
+                self._failure = None
+                self.telemetry = PolicyTelemetry()
+                self._state_changed.notify_all()
 
     def stop(self) -> None:
-        with self._lock:
-            self._active = False
-            self._clear_local_state()
-            self._reset_components()
+        with self._lifecycle_lock:
+            with self._state_lock:
+                self._active = False
+                self._generation += 1
+                self._clear_local_state()
+                self._state_changed.notify_all()
+                self._wait_for_inferences_locked()
+            with self._policy_lock:
+                self._reset_components()
 
     @property
     def active(self) -> bool:
-        with self._lock:
+        with self._state_lock:
             return self._active
 
     @property
     def failure(self) -> PolicyInferenceError | None:
-        with self._lock:
+        with self._state_lock:
             return self._failure
 
     @property
     def queue_depth(self) -> int:
-        with self._lock:
+        with self._state_lock:
             return len(self._actions)
 
     @property
     def has_observation(self) -> bool:
-        with self._lock:
+        with self._state_lock:
             return self._latest_observation is not None
 
     def needs_inference(self) -> bool:
-        with self._lock:
+        with self._state_lock:
             return self._active and self._latest_observation is not None and len(self._actions) < self.preload_target
 
     def submit_observation(self, observation: Mapping[str, Any], *, received_at: float | None = None) -> None:
-        with self._lock:
+        with self._state_lock:
             if not self._active:
                 raise PolicyInferenceError("inactive", "policy action engine is not active")
             if not isinstance(observation, Mapping):
@@ -209,10 +227,11 @@ class PolicyActionEngine:
             # This is intentionally one slot: a slow policy gets the newest frame,
             # never an unbounded backlog of camera images.
             self._latest_observation = (observation, float(timestamp))
+            self._state_changed.notify_all()
 
     def infer_latest(self) -> bool:
         """Infer from the newest observation, atomically replacing no queue on failure."""
-        with self._lock:
+        with self._state_lock:
             if not self._active:
                 return False
             if self._latest_observation is None or len(self._actions) >= self.queue_capacity:
@@ -220,12 +239,24 @@ class PolicyActionEngine:
             observation, received_at = self._latest_observation
             self._latest_observation = None
             age = self._clock() - received_at
-            if age > self.max_observation_age:
-                self._fail("stale_observation", f"observation is {age:.3f}s old")
-                raise self._failure
+            generation = self._generation
+            self._inflight_inferences += 1
 
-            started = self._clock()
+        if age > self.max_observation_age:
+            self._fail("stale_observation", f"observation is {age:.3f}s old")
             try:
+                raise self.failure
+            finally:
+                with self._state_lock:
+                    self._inflight_inferences -= 1
+                    self._state_changed.notify_all()
+
+        started = self._clock()
+        try:
+            with self._policy_lock:
+                with self._state_lock:
+                    if not self._active or generation != self._generation:
+                        return False
                 policy_observation = self.observation_builder(observation)
                 with self._inference_context():
                     processed = self.preprocessor(policy_observation)
@@ -237,37 +268,50 @@ class PolicyActionEngine:
                     raw_values = self._validate_output(raw, stage="preprocessed policy output")
                     postprocessed = self.postprocessor(raw)
                     values = self._validate_output(postprocessed, stage="postprocessed policy output")
-            except PolicyInferenceError:
-                raise
-            except Exception as exc:
-                self._fail("inference_failed", f"policy inference failed: {type(exc).__name__}: {exc}")
-                raise self._failure from exc
 
-            if len(values) != len(raw_values):
-                self._fail("malformed_action", "postprocessor changed action dimensions")
-                raise self._failure
-            items = [QueuedAction(self._next_action_index + offset, row) for offset, row in enumerate(values)]
-            if len(self._actions) + len(items) > self.queue_capacity:
-                self._fail("action_buffer_full", "policy action queue capacity exceeded")
-                raise self._failure
-            self._actions.extend(items)
-            self._next_action_index += len(items)
-            elapsed = self._clock() - started
-            self.telemetry.inference_count += 1
-            self.telemetry.inference_seconds += max(0.0, elapsed)
-            self.telemetry.last_inference_seconds = max(0.0, elapsed)
-            return True
+                if len(values) != len(raw_values):
+                    self._fail("malformed_action", "postprocessor changed action dimensions")
+                    raise self.failure
+                items = [
+                    QueuedAction(self._next_action_index + offset, row)
+                    for offset, row in enumerate(values)
+                ]
+                with self._state_lock:
+                    if not self._active or generation != self._generation:
+                        return False
+                    if len(self._actions) + len(items) > self.queue_capacity:
+                        self._fail("action_buffer_full", "policy action queue capacity exceeded")
+                        raise self.failure
+                    self._actions.extend(items)
+                    self._next_action_index += len(items)
+                    elapsed = self._clock() - started
+                    self.telemetry.inference_count += 1
+                    self.telemetry.inference_seconds += max(0.0, elapsed)
+                    self.telemetry.last_inference_seconds = max(0.0, elapsed)
+                    self._state_changed.notify_all()
+                    return True
+        except PolicyInferenceError:
+            raise
+        except Exception as exc:
+            self._fail("inference_failed", f"policy inference failed: {type(exc).__name__}: {exc}")
+            raise self.failure from exc
+        finally:
+            with self._state_lock:
+                self._inflight_inferences -= 1
+                self._state_changed.notify_all()
 
     def pop_action(self) -> QueuedAction | None:
-        with self._lock:
+        with self._state_lock:
             if not self._active or not self._actions:
                 return None
-            return self._actions.popleft()
+            action = self._actions.popleft()
+            self._state_changed.notify_all()
+            return action
 
     def record_delivery(self, action: QueuedAction, delivered_at: float | None = None) -> None:
         if not isinstance(action, QueuedAction):
             raise TypeError("delivery must record a queued action")
-        with self._lock:
+        with self._state_lock:
             timestamp = self._clock() if delivered_at is None else delivered_at
             if not math.isfinite(timestamp):
                 raise ValueError("delivery timestamp is invalid")
@@ -277,12 +321,28 @@ class PolicyActionEngine:
             self.telemetry.last_delivered_at = float(timestamp)
 
     def record_underrun(self) -> None:
-        with self._lock:
+        with self._state_lock:
             self.telemetry.underrun_count += 1
 
     def fail(self, reason: str, message: str) -> None:
-        with self._lock:
-            self._fail(reason, message)
+        # _fail acquires the state lock before taking the policy lock.  Do not
+        # hold state here: an in-flight policy call may need state to publish
+        # its discarded result before it can release the policy lock.
+        self._fail(reason, message)
+
+    def wake(self) -> None:
+        """Wake a waiting inference worker during shutdown or external stop."""
+        with self._state_lock:
+            self._state_changed.notify_all()
+
+    def wait_for_work(self) -> None:
+        """Wait until observation, queue capacity, failure, or lifecycle changes."""
+        with self._state_changed:
+            if not self._active or self._failure is not None:
+                return
+            if self._latest_observation is not None and len(self._actions) < self.preload_target:
+                return
+            self._state_changed.wait()
 
     def _validate_output(self, value: Any, *, stage: str) -> list[tuple[float, ...]]:
         shape = self._shape(value)
@@ -345,10 +405,18 @@ class PolicyActionEngine:
 
     def _fail(self, reason: str, message: str) -> None:
         failure = PolicyInferenceError(reason, message)
-        self._failure = failure
-        self._active = False
-        self._clear_local_state()
+        with self._state_lock:
+            self._failure = failure
+            self._active = False
+            self._generation += 1
+            self._clear_local_state()
+            self._state_changed.notify_all()
         try:
-            self._reset_components()
+            with self._policy_lock:
+                self._reset_components()
         except Exception:
             pass
+
+    def _wait_for_inferences_locked(self) -> None:
+        while self._inflight_inferences:
+            self._state_changed.wait()

@@ -1,4 +1,5 @@
 import math
+import threading
 import unittest
 
 from launcher.policy_inference import (
@@ -60,6 +61,32 @@ class FakePolicy:
         return self.output
 
 
+class BlockingPolicy(FakePolicy):
+    def __init__(self, output):
+        super().__init__(output)
+        self.block_next = False
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._active_calls = 0
+        self.max_active_calls = 0
+        self._count_lock = threading.Lock()
+
+    def select_action(self, observation):
+        with self._count_lock:
+            self._active_calls += 1
+            self.max_active_calls = max(self.max_active_calls, self._active_calls)
+        try:
+            self.calls.append(("single", observation))
+            if self.block_next:
+                self.block_next = False
+                self.started.set()
+                self.release.wait()
+            return self.output
+        finally:
+            with self._count_lock:
+                self._active_calls -= 1
+
+
 class FakeProcessor:
     def __init__(self):
         self.reset_count = 0
@@ -102,6 +129,24 @@ def make_engine(*, mode="single", output=None, clock=None, capacity=8, preload=1
         clock=clock,
     )
     return engine, policy, preprocessor, postprocessor, clock
+
+
+def make_blocking_engine(*, builder=None):
+    output = FakeTensor([[float(index) for index in range(6)]])
+    policy = BlockingPolicy(output)
+    preprocessor = FakeProcessor()
+    postprocessor = FakeProcessor()
+    engine = PolicyActionEngine(
+        policy=policy,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
+        observation_builder=builder or (lambda observation: observation),
+        execution_mode="single",
+        queue_capacity=4,
+        preload_target=1,
+        max_observation_age=10.0,
+    )
+    return engine, policy
 
 
 class PolicyInferenceTests(unittest.TestCase):
@@ -235,6 +280,103 @@ class PolicyInferenceTests(unittest.TestCase):
         self.assertFalse(engine.active)
         self.assertEqual(engine.queue_depth, 0)
         self.assertEqual(engine.telemetry.underrun_count, 1)
+
+    def test_blocked_inference_does_not_block_buffer_pop_or_newest_observation(self):
+        seen = []
+        engine, policy = make_blocking_engine(
+            builder=lambda observation: seen.append(observation) or observation
+        )
+        engine.start()
+        engine.submit_observation({"id": "ready"})
+        self.assertTrue(engine.infer_latest())
+
+        policy.block_next = True
+        engine.submit_observation({"id": "blocked"})
+        worker = threading.Thread(target=engine.infer_latest)
+        worker.start()
+        self.assertTrue(policy.started.wait(1))
+        buffered = engine.pop_action()
+        self.assertIsNotNone(buffered)
+        self.assertEqual(buffered.index, 0)
+        engine.submit_observation({"id": "newest"})
+        policy.release.set()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+
+        self.assertTrue(engine.infer_latest())
+        self.assertEqual([item["id"] for item in seen], ["ready", "blocked", "newest"])
+        self.assertEqual(policy.max_active_calls, 1)
+
+    def test_stop_discards_late_result_and_resets_after_inference_finishes(self):
+        engine, policy = make_blocking_engine()
+        engine.start()
+        policy.block_next = True
+        engine.submit_observation({"id": 1})
+        inference = threading.Thread(target=engine.infer_latest)
+        inference.start()
+        self.assertTrue(policy.started.wait(1))
+
+        stopped = threading.Event()
+
+        def stop():
+            engine.stop()
+            stopped.set()
+
+        stopper = threading.Thread(target=stop)
+        stopper.start()
+        self.assertFalse(stopped.wait(0.02))
+        policy.release.set()
+        inference.join(1)
+        stopper.join(1)
+        self.assertFalse(inference.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(engine.active)
+        self.assertIsNone(engine.pop_action())
+        self.assertEqual(policy.reset_count, 2)
+
+    def test_policy_calls_are_serialized_while_observations_arrive(self):
+        engine, policy = make_blocking_engine()
+        engine.start()
+        policy.block_next = True
+        engine.submit_observation({"id": 1})
+        first = threading.Thread(target=engine.infer_latest)
+        first.start()
+        self.assertTrue(policy.started.wait(1))
+        engine.submit_observation({"id": 2})
+        second = threading.Thread(target=engine.infer_latest)
+        second.start()
+        policy.release.set()
+        first.join(1)
+        second.join(1)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(policy.max_active_calls, 1)
+
+    def test_external_failure_does_not_deadlock_with_inflight_policy_call(self):
+        engine, policy = make_blocking_engine()
+        engine.start()
+        policy.block_next = True
+        engine.submit_observation({"id": 1})
+        inference = threading.Thread(target=engine.infer_latest)
+        inference.start()
+        self.assertTrue(policy.started.wait(1))
+
+        failed = threading.Event()
+
+        def fail():
+            engine.fail("observation_failed", "observation socket stopped")
+            failed.set()
+
+        failure = threading.Thread(target=fail)
+        failure.start()
+        policy.release.set()
+        inference.join(1)
+        failure.join(1)
+        self.assertFalse(inference.is_alive())
+        self.assertFalse(failure.is_alive())
+        self.assertTrue(failed.is_set())
+        self.assertEqual(engine.failure.reason, "observation_failed")
 
 
 if __name__ == "__main__":

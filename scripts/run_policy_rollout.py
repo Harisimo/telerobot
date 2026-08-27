@@ -32,6 +32,7 @@ JOINT_ORDER = (
     "gripper.pos",
 )
 STOP_REQUESTED = False
+POLICY_WARMUP_TIMEOUT_SECONDS = 30.0
 
 
 def _request_stop(_signum=None, _frame=None):
@@ -224,10 +225,25 @@ async def _get_observation(websocket):
     return observation
 
 
+async def _observation_loop(websocket_factory, uri, kwargs, engine, stop_event):
+    """Keep one request/response observation stream separate from action delivery."""
+    try:
+        async with websocket_factory(uri, **kwargs) as websocket:
+            while not stop_event.is_set():
+                engine.submit_observation(await _get_observation(websocket))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if not stop_event.is_set():
+            engine.fail("observation_failed", f"observation acquisition failed: {exc}")
+            engine.wake()
+
+
 async def _wait_for_initial_action(engine, timeout):
-    """Wait for one fresh action without spinning or reusing a stale action."""
+    """Wait for the configured fresh preload without reusing stale actions."""
     deadline = time.monotonic() + timeout
-    while engine.queue_depth == 0 and engine.failure is None:
+    preload_target = getattr(engine, "preload_target", 1)
+    while engine.queue_depth < preload_target and engine.failure is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             engine.record_underrun()
@@ -244,7 +260,7 @@ def _start_inference_worker(engine):
     def run():
         while not stop_event.is_set() and engine.active:
             if not engine.needs_inference():
-                stop_event.wait(0.002)
+                engine.wait_for_work()
                 continue
             try:
                 engine.infer_latest()
@@ -284,11 +300,21 @@ async def _run(args, secret):
             raise RuntimeError(response.get("message", "Backend rejected policy start"))
 
         worker_stop = worker = None
+        observation_stop = asyncio.Event()
+        observation_task = None
         try:
             engine.start()
-            engine.submit_observation(await _get_observation(websocket))
+            observation_task = asyncio.create_task(
+                _observation_loop(
+                    websockets.connect,
+                    f"{protocol}://127.0.0.1:8080",
+                    kwargs,
+                    engine,
+                    observation_stop,
+                )
+            )
             worker_stop, worker = _start_inference_worker(engine)
-            await _wait_for_initial_action(engine, period)
+            await _wait_for_initial_action(engine, POLICY_WARMUP_TIMEOUT_SECONDS)
             print(
                 f"Policy Rollout: RUNNING — cadence target {args.fps:g} Hz, {runtime['device'].upper()}, "
                 "native saved processors",
@@ -332,8 +358,6 @@ async def _run(args, secret):
                     )
                 engine.record_delivery(queued)
                 sequence += 1
-                observation = await _get_observation(websocket)
-                engine.submit_observation(observation)
                 now = time.monotonic()
                 if now - last_report >= 1.0:
                     telemetry = engine.telemetry
@@ -346,10 +370,16 @@ async def _run(args, secret):
                     )
                     last_report = now
         finally:
+            observation_stop.set()
+            if observation_task is not None:
+                observation_task.cancel()
             if worker_stop is not None:
                 worker_stop.set()
+                engine.wake()
             if worker is not None:
                 worker.join(timeout=1)
+            if observation_task is not None:
+                await asyncio.gather(observation_task, return_exceptions=True)
             stop_payload = {
                 "type": "stop_policy",
                 "session_id": session_id,

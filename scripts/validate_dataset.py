@@ -11,7 +11,9 @@ not touch LeRobot site-packages, and does not depend on the TeLeRobot runtime.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import sys
 
@@ -101,6 +103,11 @@ class ValidationReport:
         # Fail-fast tracking for LeRobot frame validation loop
         self.stopped_early = False
         self.first_failure_frame = None
+        # Populated by the deep frame pass.  This is intentionally separate
+        # from the validator's pass/fail issues: decoded video can provide
+        # useful exact-repeat evidence even when the source camera frame ID
+        # was not persisted in the dataset.
+        self.camera_cadence: Dict[str, Any] = {}
 
     def add(self, issue: Issue) -> None:
         self.issues.append(issue)
@@ -138,6 +145,7 @@ class ValidationReport:
             "state_finite_ok": getattr(self, "state_finite_ok", None),
             "stopped_early": self.stopped_early,
             "first_failure_frame": self.first_failure_frame,
+            "camera_cadence": self.camera_cadence,
         }
 
 
@@ -219,6 +227,223 @@ def _feature_shape(features: Dict[str, Any], key: str) -> Optional[Tuple[int, ..
     if shape is None:
         return None
     return tuple(shape) if isinstance(shape, (list, tuple)) else (int(shape),)
+
+
+def _scalar_float(value: Any) -> Optional[float]:
+    """Convert a scalar tensor/NumPy value to a finite float, if possible."""
+    try:
+        if hasattr(value, "detach"):
+            value = value.detach().cpu()
+        if hasattr(value, "item"):
+            value = value.item()
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _frame_identity(frame: Any) -> Optional[bytes]:
+    """Return an exact decoded-frame identity without retaining the image.
+
+    The validator has already decoded this image for shape/finite checks.  A
+    digest lets the cadence pass compare adjacent decoded frames without a
+    second video read or an unbounded image buffer.  Shape and dtype are part
+    of the digest so equal bytes with different representations do not count
+    as equal frames.
+    """
+    if frame is None:
+        return None
+    try:
+        if hasattr(frame, "detach"):
+            frame = frame.detach().cpu().numpy()
+        array = np.asarray(frame)
+        if array.ndim < 2:
+            return None
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(repr((array.shape, str(array.dtype))).encode("ascii"))
+        digest.update(np.ascontiguousarray(array).tobytes())
+        return digest.digest()
+    except Exception:  # noqa: BLE001 - cadence evidence is best effort
+        return None
+
+
+class CameraCadenceTracker:
+    """Accumulate decoded exact-repeat evidence from the existing frame pass.
+
+    LeRobot stores one row timestamp per recording sample and returns decoded
+    camera images, but does not generally persist the source reader's camera
+    frame ID.  Consequently this tracker reports *decoded* distinct cadence
+    and exact adjacent repeats.  It never treats the metadata/container FPS
+    as freshness and explicitly marks source freshness unavailable.
+    """
+
+    def __init__(self, camera_keys: Sequence[str]) -> None:
+        self._states: Dict[str, Dict[str, Any]] = {
+            key: {
+                "samples": 0,
+                "timestamp_samples": 0,
+                "identity_samples": 0,
+                "invalid_timestamp": False,
+                "invalid_identity": False,
+                "episodes": {},
+            }
+            for key in camera_keys
+        }
+
+    def update(
+        self,
+        camera_key: str,
+        *,
+        episode_index: Any,
+        timestamp: Any,
+        frame: Any,
+        frame_identity: Optional[bytes] = None,
+    ) -> None:
+        state = self._states.get(camera_key)
+        if state is None:
+            return
+        state["samples"] += 1
+        ts = _scalar_float(timestamp)
+        identity = frame_identity if frame_identity is not None else _frame_identity(frame)
+        episode = _scalar_float(episode_index)
+        if episode is None:
+            state["invalid_timestamp"] = True
+            state["invalid_identity"] = True
+            return
+        episode_key = int(episode)
+        episode_state = state["episodes"].setdefault(
+            episode_key,
+            {
+                "samples": 0,
+                "timestamp_samples": 0,
+                "identity_samples": 0,
+                "first_timestamp": None,
+                "last_timestamp": None,
+                "last_identity": None,
+                "distinct_frames": 0,
+                "duplicate_frames": 0,
+            },
+        )
+        episode_state["samples"] += 1
+        if ts is None:
+            state["invalid_timestamp"] = True
+        else:
+            state["timestamp_samples"] += 1
+            episode_state["timestamp_samples"] += 1
+            if episode_state["first_timestamp"] is None:
+                episode_state["first_timestamp"] = ts
+            elif episode_state["last_timestamp"] is not None and ts <= episode_state["last_timestamp"]:
+                state["invalid_timestamp"] = True
+            episode_state["last_timestamp"] = ts
+        if identity is None:
+            state["invalid_identity"] = True
+        else:
+            state["identity_samples"] += 1
+            episode_state["identity_samples"] += 1
+            if episode_state["last_identity"] is None:
+                episode_state["distinct_frames"] = 1
+            elif identity == episode_state["last_identity"]:
+                episode_state["duplicate_frames"] += 1
+            else:
+                episode_state["distinct_frames"] += 1
+            episode_state["last_identity"] = identity
+
+    def report(self, *, complete: bool) -> Dict[str, Any]:
+        cameras: Dict[str, Any] = {}
+        for key, state in self._states.items():
+            samples = int(state["samples"])
+            distinct = sum(int(item["distinct_frames"]) for item in state["episodes"].values())
+            duplicates = sum(int(item["duplicate_frames"]) for item in state["episodes"].values())
+            eligible_transitions = sum(
+                max(int(item["samples"]) - 1, 0)
+                for item in state["episodes"].values()
+            )
+            elapsed = 0.0
+            measurable_episodes = 0
+            for item in state["episodes"].values():
+                first = item["first_timestamp"]
+                last = item["last_timestamp"]
+                if first is not None and last is not None and last > first:
+                    elapsed += last - first
+                    measurable_episodes += 1
+            decoded_fps = (
+                (distinct - len(state["episodes"])) / elapsed
+                if elapsed > 0 and distinct > len(state["episodes"])
+                else None
+            )
+            available = bool(
+                complete
+                and samples > 1
+                and state["episodes"]
+                and not state["invalid_timestamp"]
+                and not state["invalid_identity"]
+                and state["timestamp_samples"] == samples
+                and state["identity_samples"] == samples
+                and measurable_episodes == len(state["episodes"])
+                and decoded_fps is not None
+            )
+            reasons = []
+            if not complete:
+                reasons.append("frame validation stopped before all rows were checked")
+            if samples <= 1:
+                reasons.append("fewer than two camera samples")
+            if state["invalid_timestamp"] or state["timestamp_samples"] != samples:
+                reasons.append("recorded timestamps unavailable or invalid")
+            if state["invalid_identity"] or state["identity_samples"] != samples:
+                reasons.append("decoded frame identity unavailable")
+            if measurable_episodes != len(state["episodes"]):
+                reasons.append("timestamp span is not measurable")
+            if decoded_fps is None and not reasons:
+                reasons.append("fewer than two distinct decoded frames")
+            cameras[_camera_name_from_key(key)] = {
+                "status": "available" if available else "unavailable",
+                "samples": samples,
+                "distinct_decoded_frames": distinct,
+                "eligible_adjacent_transitions": eligible_transitions,
+                "exact_adjacent_duplicate_count": duplicates,
+                "exact_adjacent_duplicate_percentage": (
+                    100.0 * duplicates / eligible_transitions
+                    if eligible_transitions
+                    else None
+                ),
+                "decoded_distinct_fps": decoded_fps,
+                "source_freshness_unavailable_reason": (
+                    "source camera frame identity was not persisted"
+                ),
+                "unavailable_reason": "; ".join(dict.fromkeys(reasons)) or None,
+            }
+
+        available_metrics = [
+            item for item in cameras.values() if item["status"] == "available"
+        ]
+        aggregate_status = (
+            "available"
+            if len(available_metrics) == len(cameras) and available_metrics
+            else ("partial" if available_metrics else "unavailable")
+        )
+        return {
+            "status": aggregate_status,
+            "cameras": cameras,
+            "average_decoded_distinct_fps": (
+                sum(item["decoded_distinct_fps"] for item in available_metrics)
+                / len(available_metrics)
+                if available_metrics
+                else None
+            ),
+            "average_exact_adjacent_duplicate_percentage": (
+                sum(
+                    item["exact_adjacent_duplicate_percentage"]
+                    for item in available_metrics
+                )
+                / len(available_metrics)
+                if available_metrics
+                else None
+            ),
+            "cameras_in_average": len(available_metrics),
+            "source_freshness_unavailable_reason": (
+                "source camera frame identity was not persisted"
+            ),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +641,7 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
         return report
 
     report.episodes_checked = num_episodes or 0
+    camera_cadence = CameraCadenceTracker(lerobot_camera_keys)
 
     print(f"[validate] metadata_validation_complete total={total_episodes}", flush=True)
 
@@ -471,6 +697,16 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             issue_count_before = len(report.issues)
             try:
                 sample = dataset[int(frame_idx)]
+                # The image is already decoded for the checks below.  Feed
+                # that same object into cadence tracking so validation never
+                # opens/decode a video a second time.
+                for ck in lerobot_camera_keys:
+                    camera_cadence.update(
+                        ck,
+                        episode_index=sample.get("episode_index"),
+                        timestamp=sample.get("timestamp"),
+                        frame=sample.get(ck),
+                    )
                 import torch
 
                 # --- Check action exists and is valid ---
@@ -697,6 +933,21 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
             flush=True,
         )
 
+        report.camera_cadence = camera_cadence.report(complete=not stopped_early)
+        for camera_name, metric in report.camera_cadence["cameras"].items():
+            if metric["status"] != "available":
+                report.warning(
+                    "camera_cadence",
+                    f"camera '{camera_name}' cadence evidence unavailable: "
+                    f"{metric['unavailable_reason'] or 'insufficient evidence'}",
+                )
+        print(
+            "[validate] camera_cadence_done "
+            f"status={report.camera_cadence['status']} "
+            f"cameras={len(report.camera_cadence['cameras'])}",
+            flush=True,
+        )
+
     # Camera track completeness across all episodes (only if expected cameras given).
     if expected_cameras is not None and num_episodes:
         present_cameras = {_camera_name_from_key(ck) for ck in camera_keys}
@@ -742,6 +993,30 @@ def render_human(report: ValidationReport, dataset_id: str) -> str:
     lines.append(
         f"State values finite: {'PASS' if getattr(report, 'state_finite_ok', False) else 'FAIL'}"
     )
+    cadence = report.camera_cadence
+    if cadence:
+        lines.append("")
+        lines.append(f"Camera cadence evidence: {cadence.get('status', 'unavailable')}")
+        for camera_name, metric in cadence.get("cameras", {}).items():
+            decoded_fps = metric.get("decoded_distinct_fps")
+            fps_text = f"{decoded_fps:.2f} decoded distinct FPS" if decoded_fps is not None else "decoded distinct FPS unavailable"
+            duplicate_pct = metric.get("exact_adjacent_duplicate_percentage")
+            duplicate_text = (
+                f"{duplicate_pct:.2f}% exact adjacent duplicates"
+                if duplicate_pct is not None
+                else "exact duplicate percentage unavailable"
+            )
+            lines.append(f"  {camera_name}: {fps_text}; {duplicate_text}")
+            lines.append(
+                "    source freshness: unavailable "
+                f"({metric['source_freshness_unavailable_reason']})"
+            )
+        if cadence.get("average_decoded_distinct_fps") is not None:
+            lines.append(
+                "  Camera average: "
+                f"{cadence['average_decoded_distinct_fps']:.2f} decoded distinct FPS; "
+                f"{cadence['average_exact_adjacent_duplicate_percentage']:.2f}% exact adjacent duplicates"
+            )
     lines.append("")
 
     if report.has_errors:

@@ -20,6 +20,94 @@ SPEC.loader.exec_module(MODULE)
 
 
 class ValidateDatasetTests(unittest.TestCase):
+    def _cadence(self, camera_keys, rows, complete=True):
+        tracker = MODULE.CameraCadenceTracker(camera_keys)
+        for camera_key, episode, timestamp, identity in rows:
+            tracker.update(
+                camera_key,
+                episode_index=episode,
+                timestamp=timestamp,
+                frame=None,
+                frame_identity=identity,
+            )
+        return tracker.report(complete=complete)
+
+    def test_camera_cadence_healthy_uses_recorded_timestamps_and_identity(self):
+        report = self._cadence(
+            ["observation.images.wrist"],
+            [
+                ("observation.images.wrist", 0, 0.0, b"a"),
+                ("observation.images.wrist", 0, 0.1, b"b"),
+                ("observation.images.wrist", 0, 0.2, b"c"),
+                ("observation.images.wrist", 0, 0.3, b"d"),
+            ],
+        )
+        camera = report["cameras"]["wrist"]
+        self.assertEqual(camera["status"], "available")
+        self.assertAlmostEqual(camera["decoded_distinct_fps"], 10.0)
+        self.assertEqual(camera["exact_adjacent_duplicate_count"], 0)
+        self.assertEqual(camera["exact_adjacent_duplicate_percentage"], 0.0)
+        self.assertIn("source_freshness_unavailable_reason", camera)
+
+    def test_camera_cadence_reports_exact_repeats_without_claiming_capture_drops(self):
+        report = self._cadence(
+            ["observation.images.wrist"],
+            [
+                ("observation.images.wrist", 0, 0.0, b"a"),
+                ("observation.images.wrist", 0, 0.1, b"a"),
+                ("observation.images.wrist", 0, 0.3, b"b"),
+                ("observation.images.wrist", 0, 0.4, b"c"),
+            ],
+        )
+        camera = report["cameras"]["wrist"]
+        self.assertAlmostEqual(camera["exact_adjacent_duplicate_percentage"], 33.3333333)
+        self.assertEqual(camera["exact_adjacent_duplicate_count"], 1)
+        self.assertAlmostEqual(camera["decoded_distinct_fps"], 5.0)
+        self.assertIn("source_freshness_unavailable_reason", report)
+
+    def test_camera_cadence_excludes_episode_boundaries_and_handles_timestamp_resets(self):
+        report = self._cadence(
+            ["observation.images.wrist"],
+            [
+                ("observation.images.wrist", 0, 0.0, b"a"),
+                ("observation.images.wrist", 0, 0.1, b"b"),
+                ("observation.images.wrist", 1, 0.0, b"b"),
+                ("observation.images.wrist", 1, 0.1, b"b"),
+            ],
+        )
+        camera = report["cameras"]["wrist"]
+        self.assertEqual(camera["exact_adjacent_duplicate_count"], 1)
+        self.assertAlmostEqual(camera["exact_adjacent_duplicate_percentage"], 50.0)
+        self.assertAlmostEqual(camera["decoded_distinct_fps"], 5.0)
+
+    def test_camera_cadence_averages_available_cameras(self):
+        rows = []
+        for timestamp, identity in ((0.0, b"a"), (0.1, b"b"), (0.2, b"c")):
+            rows.append(("observation.images.wrist", 0, timestamp, identity))
+        for timestamp, identity in ((0.0, b"a"), (0.1, b"a"), (0.2, b"b")):
+            rows.append(("observation.images.workspace", 0, timestamp, identity))
+        report = self._cadence(
+            ["observation.images.wrist", "observation.images.workspace"], rows
+        )
+        self.assertEqual(report["status"], "available")
+        self.assertAlmostEqual(report["average_decoded_distinct_fps"], 7.5)
+        self.assertAlmostEqual(report["average_exact_adjacent_duplicate_percentage"], 25.0)
+        self.assertEqual(report["cameras_in_average"], 2)
+
+    def test_camera_cadence_is_explicitly_unavailable_without_timestamp_or_identity(self):
+        report = self._cadence(
+            ["observation.images.wrist"],
+            [
+                ("observation.images.wrist", 0, None, b"a"),
+                ("observation.images.wrist", 0, 0.1, None),
+            ],
+        )
+        camera = report["cameras"]["wrist"]
+        self.assertEqual(camera["status"], "unavailable")
+        self.assertIsNone(camera["decoded_distinct_fps"])
+        self.assertIsNone(report["average_decoded_distinct_fps"])
+        self.assertIn("timestamps", camera["unavailable_reason"])
+
     def test_local_dataset_uses_native_lerobot_loader(self):
         sentinel = object()
         with tempfile.TemporaryDirectory() as dataset_root:

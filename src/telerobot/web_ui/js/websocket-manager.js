@@ -28,6 +28,13 @@ class WebSocketManager {
       left: null,
       right: null
     };
+    // Set while an intentional Disconnect is being sent. This stops motion
+    // while the explicit lifecycle message reaches the backend.
+    this.controllerInputSuppressed = false;
+    // Buttons use the same trigger as gripper control. Keep a set rather
+    // than a boolean so overlapping/cancelled button interactions cannot
+    // accidentally re-enable the trigger while another button is pressed.
+    this._uiButtonInteractions = new Set();
   }
 
   /** @returns {boolean} Whether the connection is currently established */
@@ -116,6 +123,8 @@ class WebSocketManager {
       }
 
       console.log(`🔌 Connecting to WebSocket server at ${this.serverUrl}...`);
+      this.clearUiButtonInteractions();
+      this.controllerInputSuppressed = false;
       this._setConnectionStatus(WebSocketManager.STATUS_CONNECTING);
       
       try {
@@ -165,13 +174,66 @@ class WebSocketManager {
    * Disconnect from the WebSocket server
    */
   disconnect() {
-    if (this.socket) {
+    const socket = this.socket;
+    if (socket) {
       console.log('🔌 Disconnecting WebSocket...');
-      this.socket.close();
+      this.prepareIntentionalDisconnect();
+      // Tell the backend why the lifecycle is ending before closing the
+      // transport.  This is distinct from a timeout or abnormal close.
+      if (socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send(JSON.stringify({ type: 'disconnect' }));
+        } catch (error) {
+          console.warn('⚠️ Could not send intentional disconnect:', error);
+        }
+      }
+      socket.close();
       this.socket = null;
+      this.clearUiButtonInteractions();
       this._stopDatasetStatePolling();
       this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
     }
+  }
+
+  /**
+   * Stop controller motion while sending an intentional Disconnect.
+   * The button's trigger is neutral, so it does not move the gripper.
+   */
+  prepareIntentionalDisconnect() {
+    this.controllerInputSuppressed = true;
+    this.neutralizeControllerData();
+  }
+
+  /**
+   * Temporarily neutralize only gripper input while a VR UI button is held.
+   * Pose, grip, joystick, and A/B inputs continue to be published normally.
+   */
+  beginUiButtonInteraction(button) {
+    if (button) this._uiButtonInteractions.add(button);
+  }
+
+  /** End one UI button interaction; safe to call during cancellation/removal. */
+  endUiButtonInteraction(button) {
+    if (button) this._uiButtonInteractions.delete(button);
+  }
+
+  clearUiButtonInteractions() {
+    this._uiButtonInteractions.clear();
+  }
+
+  neutralizeControllerData() {
+    const neutral = () => ({
+      pos: [0, 0, 0],
+      rot: [0, 0, 0, 1],
+      joystickX: 0,
+      enabled: false,
+      // 0.5 is the neutral gripper command: hold its current position.
+      trigger: 0.5,
+      buttonA: false,
+      buttonB: false
+    });
+    this.controllerData.left = neutral();
+    this.controllerData.right = neutral();
   }
 
   /**
@@ -207,13 +269,32 @@ class WebSocketManager {
    * @param {boolean} enabled - Whether the controller is enabled/grabbing
    */
   updateControllerData(hand, pos, rot, joystickX = 0, enabled = false, extra = {}) {
-    this.controllerData[hand] = {
+    if (this.controllerInputSuppressed) {
+      this.controllerData[hand] = {
+        pos: [0, 0, 0],
+        rot: [0, 0, 0, 1],
+        joystickX: 0,
+        enabled: false,
+        // Keep the gripper at its current position while disconnecting.
+        trigger: 0.5,
+        buttonA: false,
+        buttonB: false
+      };
+      return;
+    }
+    const controllerData = {
       pos: pos,
       rot: rot,
       joystickX: joystickX,
       enabled: enabled,
       ...extra
     };
+    // A normal button click should not become a small gripper movement.
+    // Neutral trigger (0.5) means "hold current position".
+    if (this._uiButtonInteractions.size > 0) {
+      controllerData.trigger = 0.5;
+    }
+    this.controllerData[hand] = controllerData;
   }
 
   /**

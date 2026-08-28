@@ -77,6 +77,34 @@ def format_deep_dataset_summary(data):
     if cameras:
         lines.append(f"Cameras: {', '.join(cameras)}")
 
+    cadence = data.get("camera_cadence") or {}
+    cadence_cameras = cadence.get("cameras") or {}
+    for camera_name, metric in cadence_cameras.items():
+        decoded_fps = metric.get("decoded_distinct_fps")
+        duplicate_pct = metric.get("exact_adjacent_duplicate_percentage")
+        fps_text = (
+            f"{float(decoded_fps):.2f} decoded distinct FPS"
+            if decoded_fps is not None
+            else "decoded distinct FPS unavailable"
+        )
+        duplicate_text = (
+            f"{float(duplicate_pct):.2f}% exact adjacent duplicates"
+            if duplicate_pct is not None
+            else "exact duplicate percentage unavailable"
+        )
+        lines.append(f"{camera_name} camera evidence: {fps_text}; {duplicate_text}")
+    if cadence.get("average_decoded_distinct_fps") is not None:
+        lines.append(
+            "Camera average: "
+            f"{float(cadence['average_decoded_distinct_fps']):.2f} decoded distinct FPS; "
+            f"{float(cadence['average_exact_adjacent_duplicate_percentage']):.2f}% exact adjacent duplicates"
+        )
+    if cadence_cameras:
+        lines.append(
+            "Source freshness: unavailable "
+            f"({cadence.get('source_freshness_unavailable_reason', 'evidence unavailable')})"
+        )
+
     passed = data.get("passed")
     status_text = "PASS" if passed else "FAIL" if passed is False else "N/A"
     lines.append(f"Status: {status_text}")

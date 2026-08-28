@@ -96,8 +96,10 @@ AFRAME.registerComponent('dataset-panel', {
 
     this.autoReturnText = document.createElement('a-text');
     this.autoReturnText.setAttribute('align', 'center');
-    this.autoReturnText.setAttribute('position', `0 ${height * 0.13} 0.015`);
-    this.autoReturnText.setAttribute('width', width * 2.1);
+    // Keep this read-only help text below the action controls.  The old
+    // position sat in the Start/Stop button's hit area on the compact panel.
+    this.autoReturnText.setAttribute('position', `0 ${-height * 0.43} 0.015`);
+    this.autoReturnText.setAttribute('width', width * 1.8);
     this.autoReturnText.setAttribute('color', '#b0bec5');
     this.panel.appendChild(this.autoReturnText);
 

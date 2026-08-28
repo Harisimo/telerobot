@@ -19,6 +19,7 @@ AFRAME.registerComponent('vr-button', {
   init: function() {
     this.isHovered = false;
     this.isPressed = false;
+    this.uiInteractionActive = false;
     this.baseColor = this.data.color;
 
     // Safety: after a button fires once, require the controller ray
@@ -92,10 +93,27 @@ AFRAME.registerComponent('vr-button', {
     }
     this.isHovered = false;
     this.isPressed = false;
+    this._endUiInteraction();
     this.mustRehoverBeforeNextPress = true;
     this._disarmedAt = performance.now();
     this.el.setAttribute('material', 'color', this.baseColor);
     this.el.setAttribute('scale', '1 1 1');
+  },
+
+  _beginUiInteraction: function() {
+    if (this.uiInteractionActive) return;
+    this.uiInteractionActive = true;
+    if (window.webSocketManager && typeof window.webSocketManager.beginUiButtonInteraction === 'function') {
+      window.webSocketManager.beginUiButtonInteraction(this.el);
+    }
+  },
+
+  _endUiInteraction: function() {
+    if (!this.uiInteractionActive) return;
+    this.uiInteractionActive = false;
+    if (window.webSocketManager && typeof window.webSocketManager.endUiButtonInteraction === 'function') {
+      window.webSocketManager.endUiButtonInteraction(this.el);
+    }
   },
 
   onMouseEnter: function(event) {
@@ -149,6 +167,7 @@ AFRAME.registerComponent('vr-button', {
     if (this.isPressed) {
       this.isPressed = false;
     }
+    this._endUiInteraction();
 
     // Do NOT clear mustRehoverBeforeNextPress here — leave and re-enter
     // is handled by onMouseEnter, and this avoids spurious clears from
@@ -178,6 +197,14 @@ AFRAME.registerComponent('vr-button', {
     if (triggerValue > 0.5 && !this.isPressed && !this._triggerWasPressedOnEntry) {
       this.isPressed = true;
 
+      // This button owns the trigger press. Neutralize only the gripper
+      // field until the action is released or cancelled.
+      this._beginUiInteraction();
+
+      // Let safety-sensitive buttons suppress the input that activated them
+      // before the next controller frame is sent.
+      this.el.emit('button-press', { button: this.el }, false);
+
       // Visual feedback - darken the button.
       this.el.setAttribute('material', 'color', this.data.pressedColor);
       this.el.setAttribute('scale', '0.95 0.95 0.95');
@@ -202,6 +229,7 @@ AFRAME.registerComponent('vr-button', {
     }
 
     if (this.data.disabled) {
+      this._endUiInteraction();
       this.el.setAttribute('material', 'color', '#888888');
       this.el.setAttribute('scale', '1 1 1');
     } else if (!this.isHovered && !this.isPressed) {
@@ -229,6 +257,7 @@ AFRAME.registerComponent('vr-button', {
     if (this.hoveringController) {
       this.hoveringController.removeEventListener('triggerchanged', this.onTriggerChanged);
     }
+    this._endUiInteraction();
 
     if (this.buttonText && this.buttonText.parentNode) {
       this.buttonText.parentNode.removeChild(this.buttonText);

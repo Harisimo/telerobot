@@ -104,6 +104,42 @@ class ControllerInputSafetyTests(unittest.TestCase):
         self.assertIsNone(server.get_fresh_observation())
         self.assertTrue(server.consume_input_loss_transition())
 
+    def test_intentional_disconnect_releases_without_loss_transition(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        server._store_controller_observation(controller_frame(enabled=True), owner)
+
+        self.assertTrue(server._release_controller_input(owner, intentional=True))
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertFalse(server.consume_input_loss_transition())
+        # The disconnecting socket cannot re-claim ownership while its close
+        # handshake is in flight.
+        self.assertFalse(server._store_controller_observation(
+            controller_frame(enabled=False), owner
+        ))
+
+    def test_non_owner_intentional_disconnect_cannot_change_owner_or_loss_state(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        other = object()
+        frame = controller_frame(enabled=True)
+        server._store_controller_observation(frame, owner)
+
+        self.assertFalse(server._release_controller_input(other, intentional=True))
+        self.assertIs(server._observation_owner, owner)
+        self.assertIs(server.get_fresh_observation(), frame)
+        self.assertFalse(server.consume_input_loss_transition())
+
+        # A pending timeout transition also belongs to the active owner
+        # lifecycle; a different socket must not consume or clear it.
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertFalse(server._release_controller_input(other, intentional=True))
+        self.assertTrue(server.consume_input_loss_transition())
+        self.assertNotIn(other, server._intentional_disconnects)
+
     def test_other_connection_cannot_replace_fresh_owner(self):
         clock = FakeClock()
         server = self.make_server(clock)

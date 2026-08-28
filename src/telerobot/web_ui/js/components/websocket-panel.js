@@ -30,6 +30,7 @@ AFRAME.registerComponent('websocket-panel', {
     
     // Bind methods
     this.onConnectButtonAction = this.onConnectButtonAction.bind(this);
+    this.onConnectButtonPress = this.onConnectButtonPress.bind(this);
     this.onScaleButtonAction = this.onScaleButtonAction.bind(this);
     this.onTriggerModeButtonAction = this.onTriggerModeButtonAction.bind(this);
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
@@ -117,6 +118,7 @@ AFRAME.registerComponent('websocket-panel', {
     
     // Listen for button action event
     this.connectButton.addEventListener('button-action', this.onConnectButtonAction);
+    this.connectButton.addEventListener('button-press', this.onConnectButtonPress);
     
     this.panel.appendChild(this.connectButton);
 
@@ -334,6 +336,19 @@ AFRAME.registerComponent('websocket-panel', {
     }
   },
 
+  onConnectButtonPress: function() {
+    // Disconnect is activated with the same trigger used for gripper
+    // control. Suppress and neutralize that trigger as soon as the button
+    // press is accepted, before the release fires button-action.
+    if (
+      window.webSocketManager &&
+      window.webSocketManager.isConnected &&
+      typeof window.webSocketManager.prepareIntentionalDisconnect === 'function'
+    ) {
+      window.webSocketManager.prepareIntentionalDisconnect();
+    }
+  },
+
   sendCurrentRuntimeSettings: function() {
     if (!window.webSocketManager) {
       console.warn('⚠️ WebSocket manager not available');
@@ -540,6 +555,7 @@ AFRAME.registerComponent('websocket-panel', {
       window.webSocketManager.removeConnectionChangeListener(this.onConnectionChange);
     }
     this.connectButton.removeEventListener('button-action', this.onConnectButtonAction);
+    this.connectButton.removeEventListener('button-press', this.onConnectButtonPress);
     if (this.scaleButton) {
       this.scaleButton.removeEventListener('button-action', this.onScaleButtonAction);
     }

@@ -137,6 +137,10 @@ class WebSocketServer:
         self._observation_received_at = None
         self._teleop_rearm_required = False
         self._input_loss_pending = False
+        # WebSocket clients can explicitly end a normal UI session. Keep that
+        # lifecycle state separate from a transport failure so intentional
+        # release does not generate the controller-loss transition.
+        self._intentional_disconnects = set()
         self._observation_clock = monotonic_clock or time.monotonic
         self.last_runtime_settings = None
         self._dataset_state_lock = threading.Lock()
@@ -325,6 +329,8 @@ class WebSocketServer:
             return False
         now = self._observation_clock()
         with self._observation_lock:
+            if websocket in self._intentional_disconnects:
+                return False
             if (
                 self._observation_owner is not None
                 and self._observation_received_at is not None
@@ -360,11 +366,16 @@ class WebSocketServer:
                 return None
             return self.last_observation
 
-    def _release_controller_input(self, websocket):
+    def _release_controller_input(self, websocket, *, intentional=False):
         with self._observation_lock:
             if self._observation_owner is not websocket:
                 return False
-            self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
+            if intentional:
+                self._intentional_disconnects.add(websocket)
+                self._input_loss_pending = False
+            self._clear_controller_input_locked(
+                require_rearm=True, notify_loss=not intentional
+            )
             return True
 
     @staticmethod
@@ -972,6 +983,14 @@ class WebSocketServer:
                     return
                 data = json.loads(message)
 
+                # The WebXR Disconnect button sends this marker before it
+                # closes the transport. Release its owner without reporting
+                # an unexpected controller loss; abnormal close/timeout still
+                # use the existing fail-safe path in finally/get_fresh_observation.
+                if isinstance(data, dict) and data.get("type") == "disconnect":
+                    self._release_controller_input(websocket, intentional=True)
+                    return
+
                 # Handle get_observation requests from TeLeRobot inference clients
                 if isinstance(data, dict) and data.get("type") == "get_observation":
                     try:
@@ -1154,6 +1173,8 @@ class WebSocketServer:
             with self._robot_action_lock:
                 self._release_policy_session_locked(websocket)
             self._release_controller_input(websocket)
+            with self._observation_lock:
+                self._intentional_disconnects.discard(websocket)
 
     async def _policy_messages(self, websocket):
         """Yield messages while bounding silent policy-session ownership."""

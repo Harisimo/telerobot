@@ -42,6 +42,51 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("this.requestDatasetState()", websocket)
         self.assertIn("auto_return", websocket)
         self.assertIn("Auto-return", panel)
+        # Auto-return is help/status text and must remain below the action
+        # buttons, not in the Start/Stop button's hit area.
+        self.assertIn("-height * 0.43", panel)
+
+    def test_disconnect_protocol_neutralizes_trigger_before_normal_close(self):
+        manager = (WEB_UI / "js" / "websocket-manager.js").read_text(
+            encoding="utf-8"
+        )
+        panel = (WEB_UI / "js" / "components" / "websocket-panel.js").read_text(
+            encoding="utf-8"
+        )
+        button = (WEB_UI / "js" / "components" / "vr-button.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("prepareIntentionalDisconnect", manager)
+        self.assertIn("type: 'disconnect'", manager)
+        self.assertIn("neutralizeControllerData", manager)
+        # Every UI button, including Disconnect, uses 0.5 to hold the current
+        # gripper position rather than commanding open/close.
+        self.assertGreaterEqual(manager.count("trigger: 0.5"), 2)
+        self.assertNotIn("trigger: 0,", manager)
+        self.assertIn("controllerData.trigger = 0.5", manager)
+        self.assertIn("clearUiButtonInteractions", manager)
+        self.assertIn("button-press", panel)
+        self.assertIn("button-press", button)
+
+    def test_all_vr_buttons_arbitrate_gripper_trigger_until_action_or_cancel(self):
+        manager = (WEB_UI / "js" / "websocket-manager.js").read_text(
+            encoding="utf-8"
+        )
+        button = (WEB_UI / "js" / "components" / "vr-button.js").read_text(
+            encoding="utf-8"
+        )
+        # The reusable button component owns this lifecycle for every button;
+        # individual panels should not need separate trigger workarounds.
+        self.assertIn("this._uiButtonInteractions = new Set()", manager)
+        self.assertIn("beginUiButtonInteraction(button)", manager)
+        self.assertIn("endUiButtonInteraction(button)", manager)
+        self.assertIn("controllerData.trigger = 0.5", manager)
+        self.assertIn("this._beginUiInteraction()", button)
+        self.assertIn("this._endUiInteraction()", button)
+        # Disconnect uses the same neutral trigger policy and adds only its
+        # explicit intentional protocol message.
+        self.assertIn("prepareIntentionalDisconnect", manager)
+        self.assertIn("type: 'disconnect'", manager)
 
     def test_camera_reconnect_and_window_controls_share_settings_panel(self):
         index = (WEB_UI / "index.html").read_text(encoding="utf-8")

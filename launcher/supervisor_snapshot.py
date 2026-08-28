@@ -18,8 +18,8 @@ from .policy_pose_controller import PolicyPoseSnapshot
 from .runtime_telemetry import RuntimeTelemetry
 from .training_checkpoint_controller import TrainingCheckpointSnapshot
 from .training_configuration import (
+    GENERAL_TRAINING_PRESETS,
     TRAINING_BATCH_SIZES,
-    TRAINING_POLICIES,
     TRAINING_PRESETS,
     policy_catalog,
     get_policy_spec,
@@ -132,7 +132,7 @@ def project_supervisor_observation(
 
     if training_snapshot is not None:
         try:
-            policy_label = get_policy_spec(training_snapshot.policy_type).label
+            policy_label = get_policy_spec(training_snapshot.policy_type).type
         except ValueError:
             policy_label = training_snapshot.policy_type
         desired["training_config"] = {
@@ -141,14 +141,14 @@ def project_supervisor_observation(
             "preset": training_snapshot.preset,
             "resume": training_snapshot.resume,
             "output_name": training_snapshot.output_name,
-            "policy_options": list(TRAINING_POLICIES),
+            "policy_options": [str(spec["type"]) for spec in policy_catalog()],
             "batch_size_options": list(TRAINING_BATCH_SIZES),
-            "preset_options": list(TRAINING_PRESETS),
+            "preset_options": list(GENERAL_TRAINING_PRESETS),
             "policy_catalog": policy_catalog(),
         }
         desired["trained_runs"] = dict(trained_runs)
     if policy_environments is not None:
-        desired["policy_environments"] = {
+        desired["policy_addons"] = {
             str(family): dict(status)
             for family, status in policy_environments.items()
         }

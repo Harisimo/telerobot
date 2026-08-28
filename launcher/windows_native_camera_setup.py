@@ -89,7 +89,8 @@ class WindowsNativeCameraSetup:
         if not urls:
             stop_bridges()
             abort(
-                f"❌ Windows-native cameras did not sustain {fps} FPS. "
+                "❌ Windows-native cameras did not provide live frames. "
+                "Check their connection or close other camera apps, then try again. "
                 "Server launch aborted."
             )
             return WindowsNativeCameraSetupResult(False)

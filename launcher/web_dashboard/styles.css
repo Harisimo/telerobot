@@ -81,6 +81,3 @@ summary { padding: 3px 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before { animation: none !important; transition: none !important; }
 }
-.policy-environments { margin-top: 1rem; }
-.policy-environment-row { display: flex; align-items: center; gap: .75rem; justify-content: space-between; margin: .4rem 0; }
-.policy-environment-row progress { flex: 1; max-width: 12rem; }

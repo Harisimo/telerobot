@@ -101,7 +101,7 @@ class PolicySpec:
             "dtype": self.dtype,
             "warning": self.warning,
             "rollout_supported": self.rollout_supported,
-            "environment_family": (
+            "addon_family": (
                 self.optional_environment.family
                 if self.optional_environment is not None else None
             ),
@@ -110,7 +110,7 @@ class PolicySpec:
 
 POLICY_REGISTRY: tuple[PolicySpec, ...] = (
     PolicySpec(
-        label="ACT (Recommended)", type="act", source="type", pretrained_id=None,
+        label="ACT", type="act", source="type", pretrained_id=None,
         default_batch_size=8, reference_steps=100_000,
         reference_preset="ACT Reference: 100,000 steps", dependency_group="lerobot[training]",
         dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
@@ -126,7 +126,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         rollout_supported=True,
     ),
     PolicySpec(
-        label="SmolVLA (Pretrained)", type="smolvla", source="path",
+        label="SmolVLA", type="smolvla", source="path",
         pretrained_id="lerobot/smolvla_base", default_batch_size=64, reference_steps=20_000,
         reference_preset="SmolVLA Reference: 20,000 steps",
         dependency_group="lerobot[smolvla]",
@@ -144,7 +144,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         ),
     ),
     PolicySpec(
-        label="Pi0 (Pretrained)", type="pi0", source="path",
+        label="Pi0", type="pi0", source="path",
         pretrained_id="lerobot/pi0_base", default_batch_size=32, reference_steps=3_000,
         reference_preset="Pi0 Reference: 3,000 steps",
         dependency_group="lerobot[pi]",
@@ -190,11 +190,18 @@ TRAINING_POLICIES = {
 }
 
 TRAINING_BATCH_SIZES = ("1", "2", "4", "8", "16", "32", "64")
-TRAINING_PRESETS = {
+# General presets are policy-independent and always available. The dashboard
+# scopes the preset dropdown to GENERAL_TRAINING_PRESETS plus the reference
+# preset of the currently selected policy; TRAINING_PRESETS remains the full
+# validation set so stored/legacy presets still validate server-side.
+GENERAL_TRAINING_PRESETS = {
     "Quick Test: 200 steps": 200,
     "Short Run: 5,000 steps": 5_000,
     "Full Training: 50,000 steps": 50_000,
     "Extended Training: 100,000 steps": 100_000,
+}
+TRAINING_PRESETS = {
+    **GENERAL_TRAINING_PRESETS,
     **{spec.reference_preset: spec.reference_steps for spec in POLICY_REGISTRY},
 }
 
@@ -203,6 +210,14 @@ def get_policy_spec(policy: str | PolicySpec) -> PolicySpec:
     """Resolve either a catalog label, LeRobot type, or spec instance."""
     if isinstance(policy, PolicySpec):
         return policy
+    # Accept labels emitted by older dashboard versions while keeping the
+    # public presentation free of recommendation/pretrained suffixes.
+    aliases = {
+        "ACT (Recommended)": "ACT",
+        "SmolVLA (Pretrained)": "SmolVLA",
+        "Pi0 (Pretrained)": "Pi0",
+    }
+    policy = aliases.get(policy, policy)
     if policy in POLICY_BY_LABEL:
         return POLICY_BY_LABEL[policy]
     if policy in POLICY_BY_TYPE:
@@ -252,7 +267,11 @@ def policy_environment_status(
     if missing:
         message = f"{spec.label} prerequisites missing: {', '.join(missing)}"
     else:
-        message = f"{spec.label} prerequisites available; pretrained weights are not checked or downloaded."
+        message = (
+            f"{spec.label} prerequisites available; pretrained weights are not "
+            "verified here. They can be pre-downloaded at install time or fetched "
+            "automatically on first training start."
+        )
     return {
         "available": not missing,
         "missing_dependencies": missing,

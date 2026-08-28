@@ -20,7 +20,6 @@ from typing import Any, Callable, Mapping
 
 from .training_configuration import (
     TRAINING_BATCH_SIZES,
-    TRAINING_POLICIES,
     TRAINING_PRESETS,
     build_lerobot_training_arguments,
     get_policy_spec,
@@ -47,7 +46,7 @@ class OperationResult:
 class TrainingCheckpointSnapshot:
     status: str = "idle"
     run_id: str | None = None
-    policy_type: str = "ACT (Recommended)"
+    policy_type: str = "act"
     batch_size: str = "8"
     preset: str = "Quick Test: 200 steps"
     resume: bool = False
@@ -179,9 +178,13 @@ class TrainingCheckpointController:
     def configure(self, payload: Mapping[str, Any]) -> OperationResult:
         expected = {"policy", "batch_size", "preset", "resume", "output_name"}
         output_name = str(payload.get("output_name", "")).strip()
+        try:
+            policy_spec = get_policy_spec(str(payload.get("policy", "")))
+        except (TypeError, ValueError):
+            policy_spec = None
         if (
             set(payload) != expected
-            or payload.get("policy") not in TRAINING_POLICIES
+            or policy_spec is None
             or str(payload.get("batch_size")) not in TRAINING_BATCH_SIZES
             or payload.get("preset") not in TRAINING_PRESETS
             or not isinstance(payload.get("resume"), bool)
@@ -195,7 +198,7 @@ class TrainingCheckpointController:
             environment_message = self._snapshot.environment_message
             if self._environment_checker is not None or self._environment_resolver is not None:
                 try:
-                    environment = self._resolve_environment(str(payload["policy"]))
+                    environment = self._resolve_environment(policy_spec.type)
                     environment_available = bool(environment.get("available"))
                     environment_message = str(environment.get("message") or "")
                 except Exception as exc:
@@ -205,7 +208,7 @@ class TrainingCheckpointController:
                     )
             self._snapshot = replace(
                 self._snapshot,
-                policy_type=str(payload["policy"]), batch_size=str(payload["batch_size"]),
+                policy_type=policy_spec.type, batch_size=str(payload["batch_size"]),
                 preset=str(payload["preset"]), resume=bool(payload["resume"]),
                 output_name=output_name,
                 environment_available=environment_available,

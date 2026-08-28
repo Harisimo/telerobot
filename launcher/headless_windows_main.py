@@ -215,6 +215,23 @@ def build_application(
             orphan_cleanup=cleanup_orphan_camera_bridges,
         )
 
+    def settle_camera_handoff() -> None:
+        # Preview/probe processes can exit before Windows Camera Frame Server
+        # releases their device handle. Preserve the existing bounded handoff
+        # delay before opening the long-lived bridge.
+        coordinator.stop_preview()
+        camera_runtime.settle_preview_handoff(
+            preview_process=None,
+            preview_released_at=coordinator.state.preview_released_at,
+            preview_settle_seconds=1.5,
+            bridge_settle_seconds=1.5,
+            is_process_live=lambda process: bool(
+                process is not None and process.poll() is None
+            ),
+            stop_preview=coordinator.stop_preview,
+            log=log,
+        )
+
     bridge_dependencies = BridgeLaunchDependencies(
         bridge_script=ROOT_DIR / "launcher" / "camera_bridge_windows.py",
         root_dir=ROOT_DIR,
@@ -234,9 +251,10 @@ def build_application(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         max_attempts=2,
         retry_delay_seconds=0.75,
-        # Only release the preview here. Orphan discovery uses CIM and can
-        # block on restricted Windows accounts, so it belongs to shutdown.
-        before_start=coordinator.stop_preview,
+        # Orphan discovery uses CIM and can block on restricted Windows
+        # accounts, so it belongs to shutdown. This path only releases the
+        # preview and gives Windows a bounded handle-settle interval.
+        before_start=settle_camera_handoff,
     )
 
     platform = HeadlessWindowsPlatform(
@@ -308,10 +326,11 @@ def build_application(
     optional_environments = OptionalPolicyEnvironmentService(
         targets=optional_policy_targets(),
         operations=optional_operations,
-        command_builder=lambda target, staging, environment: build_wsl_optional_install_command(
+        command_builder=lambda target, staging, environment, download_weights=False, pretrained_id=None: build_wsl_optional_install_command(
             target, distro=wsl_distro, project_root_wsl=project_root_wsl,
             staging_path=staging, environment_path=environment,
             python_executable="python3",
+            download_weights=download_weights, pretrained_id=pretrained_id,
         ),
         health_command_builder=lambda target, environment: build_wsl_optional_health_command(
             target, distro=wsl_distro, environment_path=environment,
@@ -415,7 +434,6 @@ def build_application(
         terminate_process=terminate_training,
         output_opener=open_wsl_folder,
     )
-    training.refresh_environment()
     calibration = CalibrationService(
         runtime_dir=RUNTIME_DIR, wsl_home=wsl_home, to_wsl_path=to_wsl_path,
     )
@@ -453,6 +471,15 @@ def build_application(
         log=None,
     )
     holder["supervisor"] = supervisor
+    # Environment health is useful for training commands but is not needed to
+    # construct or expose the dashboard.  Keep the initial snapshot truthful
+    # (available=None) and perform the potentially cold WSL check in the
+    # background so launch latency is independent of WSL startup.
+    threading.Thread(
+        target=training.refresh_environment,
+        name="telerobot-training-environment-refresh",
+        daemon=True,
+    ).start()
     optional_environments.refresh_async()
 
     def pose_target() -> list[float]:

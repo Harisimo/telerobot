@@ -148,7 +148,9 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
         self.assertFalse(empty.ready)
         self.stop.assert_called_once_with()
         self.abort.assert_called_once_with(
-            "❌ Windows-native cameras did not sustain 30 FPS. Server launch aborted."
+            "❌ Windows-native cameras did not provide live frames. "
+            "Check their connection or close other camera apps, then try again. "
+            "Server launch aborted."
         )
 
 if __name__ == "__main__":

@@ -837,13 +837,25 @@ class SupervisorAPIServer:
                     "Robot movement notice must be explicitly acknowledged",
                 )
         elif action in {"policy.environment.install", "policy.environment.uninstall"}:
+            if not isinstance(payload, dict):
+                raise _RequestError("invalid_payload", "Policy environment selection is invalid")
+            allowed = (
+                {"policy", "download_weights"}
+                if action == "policy.environment.install"
+                else {"policy"}
+            )
+            if set(payload) - allowed:
+                raise _RequestError("invalid_payload", "Policy environment selection is invalid")
             if (
-                not isinstance(payload, dict)
-                or set(payload) != {"policy"}
-                or not isinstance(payload["policy"], str)
+                not isinstance(payload["policy"], str)
                 or not 1 <= len(payload["policy"].strip()) <= 120
             ):
                 raise _RequestError("invalid_payload", "Policy environment selection is invalid")
+            if "download_weights" in payload and not isinstance(payload["download_weights"], bool):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Policy environment download_weights must be a boolean",
+                )
         elif action == "calibration.import":
             if (
                 not isinstance(payload, dict)

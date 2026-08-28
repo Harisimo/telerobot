@@ -82,6 +82,8 @@ class PolicyEnvironmentStatus:
     message: str
     progress: int = 0
     environment_path: str | None = None
+    weights_status: str | None = None
+    weights_error: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -89,6 +91,7 @@ class PolicyEnvironmentStatus:
             "status": self.status,
             "message": self.message,
             "progress": self.progress,
+            "weights_status": self.weights_status,
         }
 
 
@@ -605,6 +608,8 @@ def _command_script(
     staging_path: str,
     environment_path: str,
     python_executable: str,
+    download_weights: bool = False,
+    pretrained_id: str | None = None,
 ) -> str:
     if not project_root or not staging_path or not environment_path or not python_executable:
         raise ValueError("Optional environment command paths are required")
@@ -613,7 +618,7 @@ def _command_script(
     modules = repr(tuple(target.health_modules))
     check = _IMPORT_CHECK.replace("MODULES", modules)
     q = shlex.quote
-    return "\n".join([
+    lines = [
         "set -eu",
         f"{q(python_executable)} -m venv {q(staging_path)}",
         "# The reviewed lock already carries SmolVLA/Pi0 dependencies; the exact extras install below is intentionally redundant for those families.",
@@ -622,7 +627,28 @@ def _command_script(
         f"{q(stage_python)} -m pip install --no-deps 'lerobot[{target.lerobot_extra}]=={target.lerobot_version}'",
         f"{q(stage_python)} -m pip install --no-deps -e {q(project_root)}",
         f"{q(stage_python)} -c {q(check)}",
-    ])
+    ]
+    if download_weights and pretrained_id:
+        # Best-effort model weights pre-download to the shared Hugging Face
+        # cache. A failure here must NOT mark
+        # the dependency install as failed: the pip steps above already
+        # determined the venv "installed" status. The outcome is reported via
+        # stdout markers that the lifecycle service parses into weights_status.
+        error_path = q(str(PurePosixPath(staging_path) / ".telerobot_weights_err"))
+        weights_code = (
+            "import os; from huggingface_hub import snapshot_download; "
+            "snapshot_download(os.environ['WEIGHTS_ID'])"
+        )
+        lines.extend([
+            f"WEIGHTS_ID={q(pretrained_id)}",
+            "if WEIGHTS_ID=\"$WEIGHTS_ID\" " + q(stage_python) + " -c " + q(weights_code) + " 2>" + error_path + "; then",
+            '  echo "telerobot-weights: complete"',
+            "else",
+            '  echo "telerobot-weights: failed"',
+            '  echo "telerobot-weights-error: "$(tail -n 3 ' + error_path + ' | tr "\\n" " ")',
+            "fi",
+        ])
+    return "\n".join(lines)
 
 
 def build_native_optional_install_command(
@@ -632,6 +658,8 @@ def build_native_optional_install_command(
     staging_path: str | Path,
     environment_path: str | Path,
     python_executable: str | Path,
+    download_weights: bool = False,
+    pretrained_id: str | None = None,
 ) -> list[str]:
     """Build the reviewed native-Linux staging install command."""
     return ["bash", "-lc", _command_script(
@@ -639,6 +667,7 @@ def build_native_optional_install_command(
         staging_path=str(Path(staging_path).resolve()),
         environment_path=str(Path(environment_path).resolve()),
         python_executable=str(Path(python_executable).resolve()),
+        download_weights=download_weights, pretrained_id=pretrained_id,
     )]
 
 
@@ -650,6 +679,8 @@ def build_wsl_optional_install_command(
     staging_path: str,
     environment_path: str,
     python_executable: str,
+    download_weights: bool = False,
+    pretrained_id: str | None = None,
 ) -> list[str]:
     """Build the reviewed Windows+WSL staging install command."""
     if not _DISTRO_RE.fullmatch(distro):
@@ -662,6 +693,7 @@ def build_wsl_optional_install_command(
     return ["wsl.exe", "-d", distro, "--", "bash", "-lc", _command_script(
         target, project_root=project_root_wsl, staging_path=staging_path,
         environment_path=environment_path, python_executable=python_executable,
+        download_weights=download_weights, pretrained_id=pretrained_id,
     )]
 
 
@@ -690,7 +722,7 @@ class OptionalPolicyEnvironmentService:
         *,
         targets: Sequence[OptionalPolicyTarget],
         operations: EnvironmentOperations,
-        command_builder: Callable[[OptionalPolicyTarget, str, str], list[str]],
+        command_builder: Callable[..., list[str]],
         health_command_builder: Callable[[OptionalPolicyTarget, str], list[str]],
         runner: Callable[[list[str], float], object],
         thread_factory: Callable[..., threading.Thread] = threading.Thread,
@@ -730,6 +762,10 @@ class OptionalPolicyEnvironmentService:
             return progress or PolicyEnvironmentStatus(family, "installing", "Installing optional policy environment", 1)
         state = self._operations.read_state(family)
         environment = self._operations.environment_path(family)
+        # Weights outcome is informational and never changes the dependency
+        # install status; it is carried from the stored state for projection.
+        weights_status = state.get("weights_status") if state else None
+        weights_error = state.get("weights_error") if state else None
         if not state:
             if failure:
                 return PolicyEnvironmentStatus(family, "failed", failure, 0, environment)
@@ -763,7 +799,14 @@ class OptionalPolicyEnvironmentService:
         message = "Installed"
         if failure:
             message = f"Installed; previous operation failed: {failure}"
-        return PolicyEnvironmentStatus(family, "installed", message, 100, environment)
+        elif weights_status == "failed":
+            message = "Installed; model weights pre-download failed and will be fetched when training starts"
+        elif weights_status == "complete":
+            message = "Installed; model weights pre-downloaded"
+        return PolicyEnvironmentStatus(
+            family, "installed", message, 100, environment,
+            weights_status=weights_status, weights_error=weights_error,
+        )
 
     def snapshot(self, *, refresh: bool = False) -> dict[str, dict[str, object]]:
         return {family: self.status_for(family, refresh=refresh).as_dict() for family in self._targets}
@@ -792,7 +835,13 @@ class OptionalPolicyEnvironmentService:
         with self._lock:
             self._failures.clear()
 
-    def install(self, family: str) -> LifecycleResult:
+    def install(
+        self,
+        family: str,
+        *,
+        pretrained_id: str | None = None,
+        download_weights: bool = False,
+    ) -> LifecycleResult:
         target = self.target(family)
         with self._lock:
             if self._active:
@@ -802,7 +851,12 @@ class OptionalPolicyEnvironmentService:
             operation_id = uuid.uuid4().hex
             self._active[family] = operation_id
             self._progress[family] = PolicyEnvironmentStatus(family, "installing", "Installing optional policy environment", 5)
-        worker = self._thread_factory(target=self._install_worker, args=(target, operation_id), daemon=True)
+        worker = self._thread_factory(
+            target=self._install_worker,
+            args=(target, operation_id),
+            kwargs={"pretrained_id": pretrained_id, "download_weights": download_weights},
+            daemon=True,
+        )
         worker.start()
         return LifecycleResult(True, message="Optional policy environment installation started")
 
@@ -829,7 +883,13 @@ class OptionalPolicyEnvironmentService:
             self._operation_lock.release()
         return LifecycleResult(True, message="Optional policy environment uninstalled")
 
-    def _install_worker(self, target: OptionalPolicyTarget, operation_id: str) -> None:
+    def _install_worker(
+        self,
+        target: OptionalPolicyTarget,
+        operation_id: str,
+        pretrained_id: str | None = None,
+        download_weights: bool = False,
+    ) -> None:
         family = target.family
         staging = self._operations.staging_path(family, operation_id)
         environment = self._operations.environment_path(family)
@@ -842,11 +902,28 @@ class OptionalPolicyEnvironmentService:
             self._operations.ensure_layout()
             self._operations.cleanup_stale_staging(family)
             self._operations.validate_environment_path(environment)
-            command = self._command_builder(target, staging, environment)
+            command = self._command_builder(
+                target, staging, environment,
+                download_weights=download_weights, pretrained_id=pretrained_id,
+            )
             self._set_progress(family, "Installing optional policy dependencies", 30)
             result = self._runner(command, 900.0)
             if getattr(result, "returncode", 1) != 0:
                 raise RuntimeError("Optional policy dependency installation failed")
+            # Weights outcome is informational and must never override the
+            # dependency install result above. The command echoes a marker so we
+            # can record it; a missing marker means weights were skipped.
+            weights_status = "skipped"
+            weights_error: str | None = None
+            if download_weights and pretrained_id:
+                stdout = getattr(result, "stdout", "") or ""
+                if "telerobot-weights: failed" in stdout:
+                    weights_status = "failed"
+                    marker = "telerobot-weights-error: "
+                    if marker in stdout:
+                        weights_error = stdout.split(marker, 1)[1].splitlines()[0][:240]
+                elif "telerobot-weights: complete" in stdout:
+                    weights_status = "complete"
             self._set_progress(family, "Publishing optional policy environment", 90)
             publish_token = self._operations.publish(staging, environment)
             published = True
@@ -859,6 +936,8 @@ class OptionalPolicyEnvironmentService:
                 "target_lock": target.lock_relative_path,
                 "target_fingerprint": target.target_fingerprint,
                 "status": "complete",
+                "weights_status": weights_status,
+                "weights_error": weights_error,
             })
             try:
                 self._operations.commit_publish(publish_token)

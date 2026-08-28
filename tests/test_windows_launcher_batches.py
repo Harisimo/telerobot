@@ -21,8 +21,22 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("The existing _runtime\\windows-venv is unusable", text)
         self.assertIn("goto :run_py_launcher", text)
         self.assertIn("goto :run_python_launcher", text)
-        self.assertNotIn("where pyw", text)
-        self.assertNotIn("where pythonw", text)
+        self.assertEqual(
+            text.count('"%TELEROBOT_WIN_PY%" -c "import sys; raise SystemExit'),
+            1,
+        )
+        self.assertEqual(
+            text.count('py -3.12 -c "import sys; raise SystemExit'), 1
+        )
+        self.assertEqual(
+            text.count('python -c "import sys; raise SystemExit'), 1
+        )
+        self.assertIn('if not errorlevel 1 if exist "%TELEROBOT_WIN_PYW%" goto :run_project_venv', text)
+        self.assertIn("where pyw.exe", text)
+        self.assertIn("where pythonw.exe", text)
+        self.assertNotIn('"%TELEROBOT_WIN_PYW%" -c', text)
+        self.assertNotIn('pyw -3.12 -c', text)
+        self.assertNotIn('pythonw -c', text)
         self.assertIn("Setup_TeLeRobot.bat", text)
         self.assertIn("windows_preflight.py", text)
         self.assertIn("if errorlevel 1", text)
@@ -43,7 +57,13 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         )
         self.assertLess(text.index("goto :run_py_launcher"), text.index("\n:run_project_venv"))
         self.assertIn(
-            '"%TELEROBOT_WIN_PYW%" -c "import sys; raise SystemExit', text
+            'if not errorlevel 1 if exist "%TELEROBOT_WIN_PYW%" goto :run_project_venv',
+            text,
+        )
+        self.assertNotIn('"%TELEROBOT_WIN_PYW%" -c', text)
+        self.assertLess(
+            text.index('"%TELEROBOT_WIN_PY%" -c'),
+            text.index('if not errorlevel 1 if exist "%TELEROBOT_WIN_PYW%"'),
         )
         self.assertNotIn(
             'if exist "%TELEROBOT_WIN_PY%" (\n    "%TELEROBOT_WIN_PY%" "%~dp0launcher',
@@ -134,6 +154,8 @@ class WindowsLauncherBatchTests(unittest.TestCase):
             "wslconfig_changed",
             "firewall_rules_created",
             "wsl_packages_installed",
+            "certificate_trust_created",
+            "trusted_certificate_thumbprint",
         ):
             self.assertIn(field, setup)
             self.assertIn(field, uninstall)
@@ -150,6 +172,12 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertIn("wsl_packages_installed", uninstall)
         self.assertNotIn("pip uninstall", uninstall)
         self.assertIn("Optional TeLeRobot user-data removal", uninstall)
+        self.assertIn("Install-TrustedCertificate", setup)
+        self.assertIn('"Root"', setup)
+        self.assertIn("StoreLocation]::CurrentUser", setup)
+        self.assertIn("Remove-OwnedTrustedCertificate $state", uninstall)
+        self.assertIn("certificate_trust_created", uninstall)
+        self.assertIn("trusted_certificate_thumbprint", uninstall)
         self.assertIn('rm -rf -- "$HOME/telerobot_outputs"', uninstall)
         self.assertIn(
             'rm -rf -- "$HOME/.cache/huggingface/lerobot/calibration/robots/so_follower"',

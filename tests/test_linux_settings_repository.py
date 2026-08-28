@@ -27,13 +27,13 @@ class LinuxSettingsRepositoryTests(unittest.TestCase):
             root / "config.yaml", root / "runtime" / "desired.yaml"
         )
 
-    def test_first_run_defaults_are_hardware_free_and_non_recording(self):
+    def test_first_run_defaults_are_hardware_free_and_recording_enabled(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = self._repository(directory).load()
 
         self.assertTrue(settings.dummy_mode)
         self.assertTrue(settings.no_cameras_mode)
-        self.assertFalse(settings.recording_enabled)
+        self.assertTrue(settings.recording_enabled)
 
     def test_desired_state_round_trip_does_not_rewrite_backend_config(self):
         with tempfile.TemporaryDirectory() as directory:

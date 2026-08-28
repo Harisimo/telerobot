@@ -105,7 +105,13 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
             if fps in CAMERA_FPS_PRESETS:
                 changes["camera_fps"] = fps
 
-    changes["recording_enabled"] = dataset is not None
+    # A missing dataset section is the fresh-install state, so recording is
+    # enabled by default.  Once the launcher has saved an explicit disabled
+    # choice it writes ``recording_enabled: false`` and we preserve it.
+    if dataset is not None:
+        changes["recording_enabled"] = True
+    else:
+        changes["recording_enabled"] = document.get("recording_enabled", True) is not False
     if dataset is not None:
         repo_id = dataset.get("repo_id")
         task = dataset.get("single_task")

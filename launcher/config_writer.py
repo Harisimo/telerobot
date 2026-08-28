@@ -194,6 +194,11 @@ teleop:
   gripper_speed_mode: "{config.gripper_speed_mode}"
 """
 
+    if not config.dataset_enabled:
+        # Keep an explicit opt-out distinguishable from a fresh config, whose
+        # default is to record datasets.
+        yaml_content += "recording_enabled: false\n"
+
     if config.dataset_enabled:
         configured_repo_id = config.repository_id
         dataset_name = config.dataset_name

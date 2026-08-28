@@ -320,6 +320,49 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(response.code, 400)
         self.assertEqual(body["error"]["code"], "invalid_payload")
 
+    def test_policy_environment_install_payload_accepts_download_weights_bool(self):
+        # Omitted download_weights is accepted (default: dependencies only).
+        response, body = self.post(
+            "/api/v1/policy-environments/install",
+            self.envelope(payload={"policy": "smolvla"}),
+        )
+        self.assertEqual(response.code, 202, body)
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual(self.dispatched[-1][0], "policy.environment.install")
+
+        # Boolean download_weights is accepted.
+        response, body = self.post(
+            "/api/v1/policy-environments/install",
+            self.envelope(payload={"policy": "smolvla", "download_weights": True}),
+        )
+        self.assertEqual(response.code, 202, body)
+        self.assertEqual(body["status"], "accepted")
+        self.assertTrue(self.dispatched[-1][1]["payload"]["download_weights"])
+
+        # Non-bool download_weights is rejected.
+        response, body = self.post(
+            "/api/v1/policy-environments/install",
+            self.envelope(payload={"policy": "smolvla", "download_weights": "yes"}),
+        )
+        self.assertEqual(response.code, 400, body)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
+        # Extra keys are rejected.
+        response, body = self.post(
+            "/api/v1/policy-environments/install",
+            self.envelope(payload={"policy": "smolvla", "extra": True}),
+        )
+        self.assertEqual(response.code, 400, body)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
+        # Uninstall must not accept download_weights.
+        response, body = self.post(
+            "/api/v1/policy-environments/uninstall",
+            self.envelope(payload={"policy": "smolvla", "download_weights": True}),
+        )
+        self.assertEqual(response.code, 400, body)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
     def test_camera_previews_require_authentication_and_are_bounded(self):
         preview_id = "0123456789abcdef"
         self.api._camera_preview_provider = (

@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 
 from launcher.policy_runtime import evaluate_offline_compatibility, extract_dataset_task
+from launcher.supervisor_state import SupervisorStateStore
 from launcher.training_configuration import (
+    GENERAL_TRAINING_PRESETS,
     POLICY_REGISTRY,
     TRAINING_PRESETS,
     PolicySpec,
@@ -24,7 +26,24 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertEqual(entries["smolvla"].optional_environment.family, "smolvla")
         self.assertEqual(entries["pi0"].optional_environment.family, "pi")
         self.assertEqual([target.family for target in optional_policy_targets()], ["smolvla", "pi"])
-        self.assertEqual(policy_catalog()[2]["environment_family"], "smolvla")
+        self.assertEqual(policy_catalog()[2]["addon_family"], "smolvla")
+
+    def test_public_policy_metadata_survives_supervisor_secret_filtering(self):
+        store = SupervisorStateStore(instance_id="policy-test")
+        desired = {
+            "training_config": {"policy_catalog": policy_catalog()},
+            "policy_addons": {
+                "smolvla": {
+                    "family": "smolvla",
+                    "status": "not_installed",
+                    "message": "Available to install",
+                    "progress": 0,
+                }
+            },
+        }
+        store.update_section("settings", {"desired": desired})
+        self.assertEqual(store.snapshot()["settings"]["desired"], desired)
+
     def test_registry_contains_exact_pretrained_vla_entries(self):
         entries = {spec.type: spec for spec in POLICY_REGISTRY}
         self.assertEqual(entries["smolvla"].pretrained_id, "lerobot/smolvla_base")
@@ -56,9 +75,37 @@ class TrainingConfigurationTests(unittest.TestCase):
                 "label", "type", "source", "pretrained_id", "default_batch_size",
                 "reference_steps", "reference_preset", "default_preset", "dependency_group",
                 "dependencies", "requires_task", "device", "dtype", "warning",
-                "rollout_supported", "environment_family",
+                "rollout_supported", "addon_family",
             },
         )
+
+    def test_general_training_presets_are_exactly_the_four_static_entries(self):
+        # The dashboard scopes its dropdown to GENERAL_TRAINING_PRESETS plus the
+        # current policy's reference preset; this must stay exactly the four
+        # policy-independent entries.
+        self.assertEqual(
+            list(GENERAL_TRAINING_PRESETS),
+            [
+                "Quick Test: 200 steps",
+                "Short Run: 5,000 steps",
+                "Full Training: 50,000 steps",
+                "Extended Training: 100,000 steps",
+            ],
+        )
+        # TRAINING_PRESETS still contains the general presets plus every policy
+        # reference preset, so stored/legacy presets keep validating.
+        self.assertTrue(set(GENERAL_TRAINING_PRESETS).issubset(TRAINING_PRESETS))
+        expected = {
+            "Quick Test: 200 steps": 200,
+            "Short Run: 5,000 steps": 5_000,
+            "Full Training: 50,000 steps": 50_000,
+            "Extended Training: 100,000 steps": 100_000,
+            "ACT Reference: 100,000 steps": 100_000,
+            "Diffusion Reference: 50,000 steps": 50_000,
+            "SmolVLA Reference: 20,000 steps": 20_000,
+            "Pi0 Reference: 3,000 steps": 3_000,
+        }
+        self.assertEqual(TRAINING_PRESETS, expected)
 
     def test_training_override_serialization_supports_catalog_types(self):
         spec = PolicySpec(

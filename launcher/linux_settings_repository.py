@@ -48,7 +48,7 @@ class LinuxLauncherSettingsRepository:
         return LauncherSettings(
             dummy_mode=True,
             no_cameras_mode=True,
-            recording_enabled=False,
+            recording_enabled=True,
         )
 
     def save(self, settings: LauncherSettings) -> None:

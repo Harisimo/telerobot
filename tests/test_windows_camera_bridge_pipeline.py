@@ -6,7 +6,10 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-from launcher.windows_camera_bridge_pipeline import WindowsCameraBridgePipeline  # noqa: E402
+from launcher.windows_camera_bridge_pipeline import (  # noqa: E402
+    WindowsCameraBridgePipeline,
+    windows_camera_source_ready,
+)
 from launcher.windows_camera_runtime import WindowsCameraRuntime  # noqa: E402
 from launcher.log_filters import should_hide_log_line  # noqa: E402
 
@@ -29,6 +32,34 @@ class _Process:
 
 
 class WindowsCameraBridgePipelineTests(unittest.TestCase):
+    def test_live_frames_are_accepted_below_requested_fps(self):
+        self.assertTrue(
+            windows_camera_source_ready(
+                {
+                    "ok": True,
+                    "frames": 8,
+                    "stream_active": True,
+                    "last_frame_age_seconds": 0.05,
+                    "capture_fps": 12.0,
+                },
+                required_fps=30,
+            )
+        )
+
+    def test_legacy_health_requires_frames_but_not_target_fps(self):
+        self.assertTrue(
+            windows_camera_source_ready(
+                {"ok": True, "frames": 2, "capture_fps": 4.0},
+                required_fps=30,
+            )
+        )
+        self.assertFalse(
+            windows_camera_source_ready(
+                {"ok": False, "frames": 0, "capture_fps": 30.0},
+                required_fps=30,
+            )
+        )
+
     def test_failed_camera_has_friendly_log_and_debug_only_details(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

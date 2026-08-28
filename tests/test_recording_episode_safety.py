@@ -1,5 +1,6 @@
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -59,6 +60,11 @@ class LegacyFakeDataset:
 
 @skip_unless_modules(*TELEROBOT_RUNTIME_MODULES, purpose="TeLeRobot recording safety runtime tests")
 class RecordingEpisodeSafetyTests(unittest.TestCase):
+    def test_cli_reports_complete_shutdown_only_after_cleanup(self):
+        source = (Path(__file__).resolve().parents[1] / "src" / "telerobot" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn("TeLeRobot shut down correctly. Recording, cameras, servers, and robot resources are released.", source)
+        self.assertIn("if not shutdown_errors:", source)
+
     def test_saved_episode_display_count_starts_at_one(self):
         events = []
         dataset = FakeDataset(events)

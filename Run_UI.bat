@@ -5,26 +5,25 @@ set "TELEROBOT_WIN_PY=%~dp0_runtime\windows-venv\Scripts\python.exe"
 set "TELEROBOT_WIN_PYW=%~dp0_runtime\windows-venv\Scripts\pythonw.exe"
 
 rem A venv executable can remain on disk after its base Python is removed.
-rem Verify both launchers before trusting the project environment.
+rem Validate one real interpreter, then require the matching windowless launcher
+rem file before trusting the project environment.  pythonw shares the venv's
+rem interpreter installation; preflight and start still provide failure diagnostics.
 if exist "%TELEROBOT_WIN_PY%" (
     "%TELEROBOT_WIN_PY%" -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" >nul 2>nul
-    if not errorlevel 1 if exist "%TELEROBOT_WIN_PYW%" (
-        "%TELEROBOT_WIN_PYW%" -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" >nul 2>nul
-        if not errorlevel 1 goto :run_project_venv
-    )
+    if not errorlevel 1 if exist "%TELEROBOT_WIN_PYW%" goto :run_project_venv
     echo [WARN] The existing _runtime\windows-venv is unusable; trying system Python 3.12.
 )
 
 py -3.12 -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" >nul 2>nul
 if not errorlevel 1 (
-    pyw -3.12 -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" >nul 2>nul
+    where pyw.exe >nul 2>nul
     if not errorlevel 1 goto :run_py_launcher
     echo [WARN] py.exe found Python 3.12, but pyw.exe is unavailable; trying python.exe.
 )
 
 python -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" >nul 2>nul
 if not errorlevel 1 (
-    pythonw -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3,12) else 1)" >nul 2>nul
+    where pythonw.exe >nul 2>nul
     if not errorlevel 1 goto :run_python_launcher
     echo [WARN] python.exe found Python 3.12, but pythonw.exe is unavailable.
 )

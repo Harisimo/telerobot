@@ -1125,6 +1125,7 @@ def main():
     except KeyboardInterrupt:
         log_message(logger, "\nStopping teleop...")
     finally:
+        shutdown_errors = []
         teleop_device.clear_controller_input()
         if controller_input_active:
             try:
@@ -1141,18 +1142,24 @@ def main():
                 try:
                     discard_active_episode(dataset, logger)
                 except Exception as e:
+                    shutdown_errors.append(f"active episode: {type(e).__name__}: {e}")
                     log_message(
                         logger,
                         f"Failed to discard active episode during shutdown: {type(e).__name__}: {e}",
                     )
             if not finalized_dataset:
-                finalize_dataset(dataset, push_to_hub, logger)
+                try:
+                    finalize_dataset(dataset, push_to_hub, logger)
+                except Exception as e:
+                    shutdown_errors.append(f"dataset finalization: {type(e).__name__}: {e}")
+                    log_message(logger, f"Failed to finalize dataset during shutdown: {type(e).__name__}: {e}")
         finally:
             # The CLI owns these background services, so an ordinary loop
             # exit must release their ports and robot connection as well.
             try:
                 asyncio.run(teleop_device.disconnect())
             except Exception as e:
+                shutdown_errors.append(f"WebSocket server: {type(e).__name__}: {e}")
                 log_message(
                     logger,
                     f"Failed to stop WebSocket server during shutdown: {type(e).__name__}: {e}",
@@ -1160,17 +1167,22 @@ def main():
             try:
                 camera_server.stop()
             except Exception as e:
+                shutdown_errors.append(f"WebXR server: {type(e).__name__}: {e}")
                 log_message(
                     logger,
                     f"Failed to stop WebXR server during shutdown: {type(e).__name__}: {e}",
                 )
-            try:
-                duo_robot.disconnect()
-            except Exception as e:
-                log_message(
-                    logger,
-                    f"Failed to disconnect robot during shutdown: {type(e).__name__}: {e}",
-                )
+            if not args.dummy:
+                try:
+                    duo_robot.disconnect()
+                except Exception as e:
+                    shutdown_errors.append(f"robot: {type(e).__name__}: {e}")
+                    log_message(
+                        logger,
+                        f"Failed to disconnect robot during shutdown: {type(e).__name__}: {e}",
+                    )
+            if not shutdown_errors:
+                log_message(logger, "✅ TeLeRobot shut down correctly. Recording, cameras, servers, and robot resources are released.")
 
 
 if __name__ == "__main__":

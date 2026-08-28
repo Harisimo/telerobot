@@ -61,6 +61,15 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             controller._snapshot = controller._snapshot.__class__(status="running")
             self.assertEqual(controller.configure(self.config()).reason_code, "training_active")
 
+    def test_config_accepts_stable_policy_type_and_canonicalizes_legacy_label(self):
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root)
+            typed = dict(self.config(), policy="pi0")
+            self.assertTrue(controller.configure(typed).accepted)
+            self.assertEqual(controller.snapshot().policy_type, "pi0")
+            self.assertTrue(controller.configure(self.config()).accepted)
+            self.assertEqual(controller.snapshot().policy_type, "act")
+
     def test_checkpoint_selection_normalises_and_formats_details(self):
         checkpoint = "/runs/demo/checkpoints/000200"
         files = {f"{checkpoint}/pretrained_model/config.json", f"{checkpoint}/pretrained_model/model.safetensors"}

@@ -144,6 +144,8 @@ def build_linux_config_document(
             "reset_after_recording": settings.reset_after_recording,
             "root": str(local_root),
         }
+    else:
+        document["recording_enabled"] = False
     return document
 
 

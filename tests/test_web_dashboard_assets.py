@@ -21,6 +21,18 @@ class WebDashboardAssetTests(unittest.TestCase):
         for name in ("styles.css", *SCRIPT_FILES):
             self.assertTrue((DASHBOARD / name).is_file())
 
+    def test_dashboard_modules_do_not_use_legacy_octal_escapes(self):
+        # JavaScript modules always run in strict mode. Escapes such as \1 are
+        # syntax errors in browsers and prevent the first dashboard refresh.
+        self.assertNotRegex(_dashboard_script(), r"(?<!\\)\\[0-7]")
+
+    def test_dashboard_public_policy_fields_do_not_trigger_secret_filtering(self):
+        script = _dashboard_script()
+        self.assertIn("policy_addons", script)
+        self.assertIn("addon_family", script)
+        self.assertNotIn("policy_environments", script)
+        self.assertNotIn("environment_family", script)
+
     def test_dashboard_has_consistent_product_copy_and_responsive_accessibility(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = _dashboard_script()
@@ -272,15 +284,17 @@ class WebDashboardAssetTests(unittest.TestCase):
             "camera-assignment-continue",
             "camera-assignment-rescan",
             "camera-assignment-cancel",
-            "robot-serial-select",
         ):
             self.assertIn(f'id="{element_id}"', index)
+        self.assertNotIn('id="robot-serial-select"', index)
         self.assertIn("cameraAssignmentWaiting", script)
         self.assertIn("resume_pending", script)
         self.assertIn("workflow_state", script)
         self.assertIn("launch_id", script)
         self.assertIn("/api/v1/cameras/assignment/cancel", script)
-        self.assertIn("serial_key", script)
+        self.assertNotIn("robot-serial-select", script)
+        self.assertNotIn("payload.serial_key", script)
+        self.assertIn("The robot arm is detected automatically", script)
 
     def test_camera_assignment_polling_preserves_active_role_controls(self):
         script = _dashboard_script()
@@ -291,7 +305,19 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("function updateCameraRoleCard", script)
         self.assertIn("const existing = new Map", script)
         self.assertNotIn('list.replaceChildren();\n    for (const camera of assignment.candidates || [])', script)
-        self.assertIn("document.activeElement !== select", script)
+
+    def test_checkbox_polls_do_not_overwrite_the_first_click(self):
+        script = _dashboard_script()
+        # A stale snapshot can arrive after the command is accepted but before
+        # the supervisor applies it. Pending values preserve the click until
+        # a later snapshot confirms the requested state.
+        self.assertIn("launcherTogglesPendingValues", script)
+        self.assertIn("recordingPendingValues", script)
+        self.assertIn("trainingPendingValues", script)
+        self.assertIn("Object.keys(state.launcherTogglesPendingValues)", script)
+        self.assertIn("state.launcherTogglesPendingValues = null", script)
+        self.assertIn('for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) byId(id).disabled = true', script)
+        self.assertNotIn('renderLauncherToggles(payload, state.serverStatus)', script)
 
     def test_camera_assignment_continue_closes_after_command_acceptance(self):
         script = _dashboard_script()
@@ -364,7 +390,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("validation.summary", script)
         self.assertIn("Enable Dataset Recording", index)
         self.assertIn('id="recording-reset-after"', index)
-        self.assertIn("Return robot to start pose after each episode", index)
+        self.assertIn("Reset arm after episode", index)
         self.assertIn("task_instruction", script)
         self.assertIn("Stored task instruction (read-only)", script)
         self.assertIn('id="training-policy-details"', index)
@@ -386,3 +412,74 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("/api/v1/server/reset-pose", script)
         self.assertIn("/api/v1/datasets/import-path", script)
         self.assertIn("/api/v1/checkpoints/select-path", script)
+
+    def test_training_policy_dropdown_uses_install_on_demand_contract(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        self.assertIn('id="training-policy-install-dialog"', index)
+        self.assertNotIn('id="policy-environments"', index)
+        self.assertIn("(Not installed)", script)
+        self.assertIn("policy-environments/install", script)
+        self.assertIn("trainingPolicyPending", script)
+        self.assertIn("trainingPolicyInstallAwaiting", script)
+        self.assertIn("spec.type", script)
+
+    def test_training_policy_install_dialog_offers_weights_choice_and_sends_flag(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        # Two positive actions plus Cancel; the old single "Install" text is gone.
+        self.assertIn('id="training-policy-install-confirm"', index)
+        self.assertIn('id="training-policy-install-confirm-weights"', index)
+        self.assertIn("Install dependencies only", index)
+        self.assertIn("Install dependencies + weights", index)
+        self.assertNotIn("Model weights are not downloaded by this action", index)
+        # Copy explains weights are multi-gigabyte and optional, with a lazy fallback.
+        self.assertIn("multi-gigabyte", index)
+        self.assertIn("shared Hugging Face cache", index)
+        self.assertIn("--policy.path", index)
+        # Both buttons wire to installTrainingPolicy with the right flag.
+        self.assertIn(
+            'byId("training-policy-install-confirm").addEventListener("click", () => { void installTrainingPolicy(false); });',
+            script,
+        )
+        self.assertIn(
+            'byId("training-policy-install-confirm-weights").addEventListener("click", () => { void installTrainingPolicy(true); });',
+            script,
+        )
+        self.assertIn("download_weights: withWeights", script)
+
+    def test_training_policy_install_dialog_cancels_cleanly(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        self.assertIn('id="training-policy-install-dialog"', index)
+        # ESC (cancel) must wire to the same cleanup that the cancel button uses,
+        # otherwise trainingPolicyPending stays set until the 20s stale guard fires.
+        self.assertIn(
+            'addEventListener("cancel", (event) => { event.preventDefault(); closeTrainingPolicyInstallDialog(); })',
+            script,
+        )
+
+    def test_training_preset_dropdown_scopes_to_general_presets_plus_policy_reference(self):
+        script = _dashboard_script()
+        # The dashboard scopes the preset dropdown to the general presets plus
+        # the reference preset of the currently selected policy, and keeps any
+        # legacy stored preset so the selection is never rendered blank.
+        self.assertIn("currentPolicyType", script)
+        self.assertIn("appendPreset(currentSpec.reference_preset)", script)
+        self.assertIn("appendPreset(config.preset)", script)
+        # The reference option must be inserted before training-preset.value is
+        # assigned, so the assignment cannot fail on a not-yet-scoped snapshot.
+        self.assertIn("ensureTrainingPresetOption(selected.reference_preset)", script)
+        self.assertIn('querySelector(`option[value="${CSS.escape(value)}"]`)', script)
+
+    def test_training_changed_lets_latest_selection_win_while_pending(self):
+        script = _dashboard_script()
+        # The old code swallowed a second policy pick while a save was in flight.
+        self.assertNotIn("if (state.trainingPending) return;", script)
+        # Distinguishing new behavior: during an in-flight save the pending policy
+        # is rewritten to the newest selection, and the save follows up with it.
+        self.assertIn(
+            "state.trainingPendingValues = { ...(state.trainingPendingValues || {}), policy: selected.type };",
+            script,
+        )
+        self.assertIn("state.trainingPendingValues.policy !== payload.policy", script)

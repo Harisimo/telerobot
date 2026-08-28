@@ -12,12 +12,11 @@ from .windows_camera_runtime import WindowsCameraRuntime
 
 
 def windows_camera_source_ready(info, required_fps=30):
-    """Accept an active MSMF stream without inventing a content rate.
+    """Accept a live camera stream without enforcing its content rate.
 
-    A full one-second measurement is valuable telemetry, but it is not a
-    startup prerequisite: a bridge with recent camera callbacks is usable;
-    its distinct visual-content FPS is measured at runtime.
-    Older bridge payloads retain the previous conservative rate check.
+    FPS is truthful runtime telemetry, not an admission gate. Startup only
+    requires at least one frame and, when supplied by a current bridge,
+    evidence that camera callbacks are still arriving.
     """
     frames = int(info.get("frames", 0) or 0)
     try:
@@ -30,9 +29,7 @@ def windows_camera_source_ready(info, required_fps=30):
     if "stream_active" in info:
         return bool(info.get("stream_active")) and bool(info.get("ok")) and frames > 0
 
-    source_fps = float(info.get("capture_fps", 0.0) or 0.0)
-    minimum_fps = max(1.0, float(required_fps) - 1.0)
-    return bool(info.get("ok") or frames > 0) and source_fps >= minimum_fps
+    return bool(info.get("ok")) and frames > 0
 
 
 def format_windows_camera_health(info, required_fps):

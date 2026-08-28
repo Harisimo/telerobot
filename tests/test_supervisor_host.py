@@ -370,6 +370,44 @@ class SupervisorHostTests(unittest.TestCase):
         self.assertTrue(host.run_once())
         self.assertEqual(calls, ["good", "server.stop"])
 
+    def test_training_snapshot_scopes_preset_options_to_general_presets(self):
+        from launcher.supervisor_snapshot import project_supervisor_observation
+        from launcher.training_checkpoint_controller import TrainingCheckpointSnapshot
+        from launcher.launcher_settings import LauncherSettings
+        from launcher.browser_recording_target import RecordingTargetDescription
+        from launcher.runtime_telemetry import RuntimeTelemetry
+        from launcher.policy_pose_controller import PolicyPoseSnapshot
+        from launcher.training_configuration import GENERAL_TRAINING_PRESETS
+
+        observation = project_supervisor_observation(
+            lifecycle={},
+            settings=LauncherSettings(),
+            recording=RecordingTargetDescription(enabled=False, decision="new"),
+            runtime_telemetry=RuntimeTelemetry(),
+            assignment=None,
+            supported_commands=set(),
+            supported_reads=set(),
+            profile_requires_new_dataset=False,
+            validation={"status": "succeeded"},
+            selected_dataset=None,
+            dataset_library=[],
+            training_snapshot=TrainingCheckpointSnapshot(
+                policy_type="smolvla", preset="SmolVLA Reference: 20,000 steps"
+            ),
+            trained_runs={},
+            system_health=None,
+            calibration=None,
+            policy_snapshot=PolicyPoseSnapshot(),
+            cameras=[],
+            last_error=None,
+        )
+        preset_options = observation["settings"]["desired"]["training_config"]["preset_options"]
+        # The snapshot emits only the general presets; the dashboard scoping
+        # appends the selected policy's reference preset client-side.
+        self.assertEqual(set(preset_options), set(GENERAL_TRAINING_PRESETS))
+        self.assertNotIn("SmolVLA Reference: 20,000 steps", preset_options)
+        self.assertEqual(len(preset_options), 4)
+
     def test_owner_thread_stops_and_joins_cleanly(self):
         published = threading.Event()
         host = SupervisorHost(

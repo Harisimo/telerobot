@@ -83,6 +83,37 @@ function Remove-FirewallRule([string]$Name) {
     }
 }
 
+function Remove-OwnedTrustedCertificate($State) {
+    if (-not $State -or -not [bool]$State.certificate_trust_created) {
+        Write-Skip "No TeLeRobot-owned trusted certificate recorded"
+        return
+    }
+
+    $thumbprint = [string]$State.trusted_certificate_thumbprint
+    if ([string]::IsNullOrWhiteSpace($thumbprint)) {
+        Write-Skip "No TeLeRobot certificate thumbprint recorded"
+        return
+    }
+
+    $normalized = $thumbprint.Replace(" ", "").ToUpperInvariant()
+    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+        "Root",
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
+    )
+    try {
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        $matches = @($store.Certificates | Where-Object { $_.Thumbprint -eq $normalized })
+        foreach ($certificate in $matches) { $store.Remove($certificate) }
+        if ($matches.Count -gt 0) {
+            Write-Ok "Removed the TeLeRobot HTTPS certificate from Windows trust"
+        } else {
+            Write-Skip "TeLeRobot trusted certificate was already absent"
+        }
+    } finally {
+        $store.Close()
+    }
+}
+
 function Remove-GeneratedProjectState {
     Write-Step "Removing generated application state"
     foreach ($name in @("config.yaml", "runtime_settings.yaml")) {
@@ -136,6 +167,7 @@ if (Test-Path -LiteralPath $InstallStatePath) {
 }
 
 Stop-TeLeRobotProcesses
+Remove-OwnedTrustedCertificate $state
 
 $distros = Get-WslDistros
 $distro = if ($state) {

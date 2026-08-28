@@ -31,34 +31,47 @@ function renderSnapshot(snapshot) {
   const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", progressText(training.progress)]] });
   const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
   const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
+  state.launcherTogglesLastSnapshot = { ...(desired.launcher_toggles || {}) };
   renderLauncherToggles(desired.launcher_toggles || {}, server.status);
   renderCameraProfile(desired.camera_profile || {}, server.status);
   renderCameraRoles(desired.camera_assignment || {}, server.status);
   renderTeleop(desired, desired.teleop_options || {});
   state.recordingTarget = desired.recording_target || {};
+  state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
   renderRecordingConfig(desired.recording_config || {}, server.status);
   renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
-  renderTraining(desired.training_config || {}, training, validation, desired.policy_environments || {});
+  state.trainingLastSnapshot = { ...(desired.training_config || {}) };
+  renderTraining(desired.training_config || {}, training, validation, desired.policy_addons || {});
   renderPolicy(desired.trained_runs || {}, checkpoint, policy, server, dataset);
   renderHealth(desired.system_health || {}, server.status);
   renderCalibration(desired.calibration || {}, server.status);
   renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
 }
 function renderLauncherToggles(toggles, serverStatus) {
+  state.launcherTogglesLastSnapshot = { ...toggles };
+  if (state.launcherTogglesPendingValues && Date.now() - state.launcherTogglesPendingAt > 20000) {
+    state.launcherTogglesPendingValues = null;
+    state.launcherTogglesPendingAt = 0;
+  }
   const stopped = serverIsStopped(serverStatus);
   const fields = [["dummy-mode", "dummy_mode"], ["no-cameras-mode", "no_cameras_mode"], ["debug-logs", "debug_logs"]];
   for (const [id, key] of fields) {
     const input = byId(id);
-    if (!state.launcherTogglesPending) input.checked = Boolean(toggles[key]);
+    if (state.launcherTogglesPendingValues && Boolean(toggles[key]) === state.launcherTogglesPendingValues[key]) delete state.launcherTogglesPendingValues[key];
+    if (state.launcherTogglesPendingValues && key in state.launcherTogglesPendingValues) input.checked = state.launcherTogglesPendingValues[key];
+    else input.checked = Boolean(toggles[key]);
     input.disabled = !stopped || state.launcherTogglesPending;
   }
+  if (state.launcherTogglesPendingValues && !Object.keys(state.launcherTogglesPendingValues).length) state.launcherTogglesPendingValues = null;
   if (!state.launcherTogglesPending) byId("launcher-toggles-status").textContent = stopped ? "" : "Stop the server before changing system toggles.";
 }
 function setOptions(select, values) {
-  const normalized = (values || []).map(String);
-  if (Array.from(select.options).map((option) => option.value).join("\0") === normalized.join("\0")) return;
+  const normalized = (values || []).map((item) => typeof item === "object" ? { value: String(item.value), text: String(item.text) } : { value: String(item), text: String(item) });
+  const key = normalized.map((item) => `${item.value}\u0000${item.text}`).join("\u0001");
+  if (select.dataset.optionsKey === key) return;
+  select.dataset.optionsKey = key;
   select.replaceChildren();
-  for (const value of normalized) { const option = document.createElement("option"); option.value = value; option.textContent = value; select.append(option); }
+  for (const item of normalized) { const option = document.createElement("option"); option.value = item.value; option.textContent = item.text; select.append(option); }
 }
 function renderCameraProfile(profile, serverStatus) {
   const resolution = byId("camera-resolution");
@@ -78,7 +91,6 @@ function renderCameraProfile(profile, serverStatus) {
   fps.disabled = !stable || state.cameraProfilePending;
   apply.disabled = !stable || !state.cameraProfileDirty || state.cameraProfilePending;
   apply.textContent = serverRunning && restartSupported ? "Apply & Restart Server" : "Apply Camera Profile";
-  byId("camera-profile-summary").textContent = profile.resolution && profile.fps ? `Selected: ${profile.resolution} @ ${profile.fps} FPS` : "Camera profile unavailable";
   if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? (restartSupported ? "Select a new profile to perform a controlled restart." : "Stop the server before changing the camera profile.") : "Changes apply on the next server launch.";
 }
 function renderCameraRoles(assignment, serverStatus) {
@@ -92,8 +104,7 @@ function renderCameraRoles(assignment, serverStatus) {
   scan.disabled = !stopped || state.cameraRolesPending || scanning;
   scan.textContent = scanning ? "Capturing previews..." : "Scan Cameras";
   const candidates = assignment.candidates || [];
-  renderSerialSelection(assignment, stopped, scanning);
-  const candidateKey = candidates.map((item) => item.key).join("\0");
+  const candidateKey = candidates.map((item) => item.key).join("\u0000");
   if (state.cameraRoleSelectionKey !== candidateKey) {
     state.cameraRoleSelectionKey = candidateKey;
     state.cameraRoleSelections = Object.fromEntries(candidates.map((camera) => [camera.key, camera.role || "disabled"]));
@@ -110,47 +121,12 @@ function renderCameraRoles(assignment, serverStatus) {
   else if (!state.cameraRolesDirty && !state.cameraRolesPending) byId("camera-roles-status").textContent = candidates.length ? "Camera roles are ready." : "Scan to identify connected cameras.";
   renderCameraAssignmentDialog(assignment, stopped, scanning);
 }
-function renderSerialSelection(assignment, stopped, scanning) {
-  const row = byId("robot-serial-row");
-  const select = byId("robot-serial-select");
-  const candidates = assignment.serial_candidates || [];
-  row.hidden = candidates.length === 0;
-  if (!candidates.length) {
-    state.serialKeySelection = "";
-    select.replaceChildren();
-    return;
-  }
-  const key = candidates.map((item) => `${item.key}\0${item.name}`).join("\1");
-  if (select.dataset.optionsKey !== key) {
-    select.replaceChildren();
-    if (candidates.length > 1) {
-      const placeholder = document.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = "Choose the robot arm port";
-      select.append(placeholder);
-    }
-    for (const candidate of candidates) {
-      const option = document.createElement("option");
-      option.value = candidate.key;
-      option.textContent = candidate.name || candidate.key;
-      select.append(option);
-    }
-    select.dataset.optionsKey = key;
-  }
-  if (!state.cameraRolesDirty && !state.cameraRolesPending) {
-    state.serialKeySelection = assignment.serial_key || (candidates.length === 1 ? candidates[0].key : "");
-  }
-  if (document.activeElement !== select) select.value = state.serialKeySelection;
-  select.disabled = !stopped || scanning || state.cameraRolesPending || state.cameraAssignmentSubmitting;
-}
 function cameraRoleAssignments() {
   return (state.cameraAssignment.candidates || []).map((camera) => ({ key: camera.key, role: state.cameraRoleSelections[camera.key] || "disabled" }));
 }
 function cameraRoleAssignmentsValid() {
   const enabled = cameraRoleAssignments().filter((item) => item.role !== "disabled");
-  const serialCandidates = state.cameraAssignment.serial_candidates || [];
-  const serialReady = serialCandidates.length <= 1 || Boolean(state.serialKeySelection);
-  return serialReady && enabled.length > 0 && new Set(enabled.map((item) => item.role)).size === enabled.length;
+  return enabled.length > 0 && new Set(enabled.map((item) => item.role)).size === enabled.length;
 }
 function createCameraRoleCard(camera) {
   const card = document.createElement("label");
@@ -242,7 +218,9 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning) {
   const message = byId("camera-assignment-message");
   if (workflow === "scanning" || scanning) message.textContent = "Scanning connected cameras and device identities…";
   else if (workflow === "failed" || assignment.scan_status === "failed") message.textContent = "No camera preview was found. Check the camera connections, then scan again.";
-  else if (candidates.length) message.textContent = "Choose the robot port and a role for each connected camera, then continue.";
+  else if (candidates.length) {
+    message.textContent = "Assign a role to each connected camera, then continue. The robot arm is detected automatically.";
+  }
   else message.textContent = "Waiting for camera previews…";
   renderCameraRoleCards(byId("camera-assignment-role-list"), assignment, stopped, scanning);
   const canContinue = stopped && !scanning && !state.cameraRolesPending && !state.cameraAssignmentSubmitting && candidates.length > 0 && cameraRoleAssignmentsValid();
@@ -277,14 +255,19 @@ function renderRecordingConfig(config, serverStatus) {
   byId("recording-task-status").textContent = `Task instruction: ${config.task_instruction || "not selected"}`;
   const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
   if (!state.recordingDirty && !state.recordingPending) {
-    byId("recording-enabled").checked = Boolean(config.enabled);
+    const pending = state.recordingPendingValues;
+    if (pending && Boolean(config.enabled) === pending.enabled) delete pending.enabled;
+    if (pending && Boolean(config.push_to_hub) === pending.push_to_hub) delete pending.push_to_hub;
+    if (pending && Boolean(config.reset_after_recording !== false) === pending.reset_after_recording) delete pending.reset_after_recording;
+    byId("recording-enabled").checked = pending && "enabled" in pending ? pending.enabled : Boolean(config.enabled);
     byId("recording-dataset-name").value = config.dataset_name || "";
-    byId("recording-push-to-hub").checked = Boolean(config.push_to_hub);
-    byId("recording-reset-after").checked = config.reset_after_recording !== false;
+    byId("recording-push-to-hub").checked = pending && "push_to_hub" in pending ? pending.push_to_hub : Boolean(config.push_to_hub);
+    byId("recording-reset-after").checked = pending && "reset_after_recording" in pending ? pending.reset_after_recording : config.reset_after_recording !== false;
     const repository = String(config.repository_id || "");
     const separator = repository.indexOf("/");
     byId("recording-hf-owner").value = separator >= 0 ? repository.slice(0, separator) : "";
     byId("recording-hf-repository").value = separator >= 0 ? repository.slice(separator + 1) : repository;
+    if (pending && !Object.keys(pending).length) state.recordingPendingValues = null;
   }
   const push = byId("recording-push-to-hub").checked;
   byId("recording-hub-fields").hidden = !push;
@@ -324,17 +307,69 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus) {
 }
 function renderTraining(config, training, validation, policyEnvironments) {
   const running = ["running", "starting", "stopping"].includes(training.status);
+  if (state.trainingPolicyPending && Date.now() - state.trainingPolicyPendingAt > 20000) {
+    state.trainingPolicyPending = null;
+    state.trainingPolicyPendingAt = 0;
+    byId("training-policy").value = state.trainingPolicyConfirmed || config.policy || "act";
+  }
   state.trainingPolicyCatalog = config.policy_catalog || [];
-  const fields = [["training-policy", config.policy_options], ["training-batch", config.batch_size_options], ["training-preset", config.preset_options]];
+  state.trainingPolicyEnvironments = policyEnvironments || {};
+  if (state.trainingPendingValues?.policy && Date.now() - state.trainingPendingAt > 20000) {
+    state.trainingPendingValues = null;
+    state.trainingPolicyConfirmed = config.policy || state.trainingPolicyConfirmed;
+  }
+  if (!state.trainingPolicyPending && !(state.trainingPendingValues && "policy" in state.trainingPendingValues)) state.trainingPolicyConfirmed = config.policy || state.trainingPolicyConfirmed;
+  const policyOptions = state.trainingPolicyCatalog.map((spec) => {
+    const addon = spec.addon_family ? policyEnvironments[spec.addon_family] : null;
+    const installed = !spec.addon_family || addon?.status === "installed";
+    return { value: spec.type, text: installed ? spec.label : `${spec.label} (Not installed)` };
+  });
+  const awaiting = state.trainingPolicyInstallAwaiting;
+  if (awaiting) {
+    const addon = state.trainingPolicyCatalog.find((spec) => spec.type === awaiting)?.addon_family;
+    if (addon && policyEnvironments[addon]?.status === "installed" && !state.trainingPending && !state.trainingDirty) {
+      byId("training-policy").value = awaiting;
+      state.trainingPolicyInstallAwaiting = null;
+      state.trainingPolicyConfirmed = awaiting;
+      state.trainingDirty = true;
+      byId("training-policy").dispatchEvent(new Event("change"));
+    }
+  }
+  // The preset dropdown shows the general presets plus the reference preset of
+  // the currently selected policy (pending policy wins so it matches the pick
+  // the user just made). A stored preset that is neither is kept as a fallback
+  // so the selection is never rendered blank; legacy configs still validate.
+  const currentPolicyType = (state.trainingPendingValues && "policy" in state.trainingPendingValues)
+    ? state.trainingPendingValues.policy
+    : (byId("training-policy").value || config.policy || "act");
+  const currentSpec = state.trainingPolicyCatalog.find((spec) => spec.type === currentPolicyType);
+  const presetOptions = (config.preset_options || []).map((item) =>
+    typeof item === "object" ? { value: String(item.value), text: String(item.text) } : { value: String(item), text: String(item) }
+  );
+  const presetValues = new Set(presetOptions.map((item) => item.value));
+  const appendPreset = (value) => {
+    if (value && !presetValues.has(value)) {
+      presetValues.add(value);
+      presetOptions.push({ value, text: value });
+    }
+  };
+  if (currentSpec?.reference_preset) appendPreset(currentSpec.reference_preset);
+  appendPreset(config.preset);
+  const fields = [["training-policy", policyOptions], ["training-batch", config.batch_size_options], ["training-preset", presetOptions]];
   for (const [id, values] of fields) setOptions(byId(id), values);
   if (!state.trainingDirty && !state.trainingPending) {
     byId("training-policy").value = config.policy || "";
     byId("training-batch").value = String(config.batch_size || "");
     byId("training-preset").value = config.preset || "";
-    byId("training-resume").checked = Boolean(config.resume);
+    const pending = state.trainingPendingValues;
+    if (pending && pending.policy === config.policy) delete pending.policy;
+    if (pending && "policy" in pending) byId("training-policy").value = pending.policy;
+    if (pending && Boolean(config.resume) === pending.resume) delete pending.resume;
+    byId("training-resume").checked = pending && "resume" in pending ? pending.resume : Boolean(config.resume);
     byId("training-output-name").value = config.output_name || "";
+    if (pending && !Object.keys(pending).length) state.trainingPendingValues = null;
   }
-  const selectedSpec = state.trainingPolicyCatalog.find((spec) => spec.label === byId("training-policy").value);
+  const selectedSpec = state.trainingPolicyCatalog.find((spec) => spec.type === byId("training-policy").value);
   byId("training-policy-details").textContent = selectedSpec
     ? `${selectedSpec.warning} Reference: ${Number(selectedSpec.reference_steps || 0).toLocaleString()} steps, batch ${selectedSpec.default_batch_size}. Dependencies: ${selectedSpec.dependency_group}.`
     : "Policy metadata unavailable.";
@@ -350,40 +385,6 @@ function renderTraining(config, training, validation, policyEnvironments) {
   byId("training-progress").textContent = environmentBlocked
     ? (environment.message || "Training is disabled until the selected policy environment is available.")
     : (running || (training.progress && Number(training.progress.total) > 0) ? progressText(training.progress) : "");
-  renderPolicyEnvironments(state.trainingPolicyCatalog, policyEnvironments, training.status);
-}
-
-function renderPolicyEnvironments(catalog, environments, trainingStatus) {
-  const container = byId("policy-environments");
-  container.replaceChildren();
-  const optional = catalog.filter((spec) => spec.environment_family);
-  if (!optional.length) return;
-  const heading = document.createElement("p");
-  heading.className = "hint";
-  heading.textContent = "Optional policy environments";
-  container.appendChild(heading);
-  for (const spec of optional) {
-    const status = environments[spec.environment_family] || { status: "available", message: "Available to install", progress: 0 };
-    const row = document.createElement("div");
-    row.className = "policy-environment-row";
-    const label = document.createElement("span");
-    label.textContent = `${spec.label}: ${status.message || status.status}`;
-    row.appendChild(label);
-    if (status.status === "installing") {
-      const progress = document.createElement("progress");
-      progress.max = 100; progress.value = Number(status.progress || 0);
-      row.appendChild(progress);
-    } else {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.dataset.policyEnvironmentAction = status.status === "installed" ? "uninstall" : "install";
-      button.dataset.policy = spec.label;
-      button.textContent = status.status === "installed" ? "Uninstall" : "Install";
-      button.disabled = !supportsCommand(`policy.environment.${button.dataset.policyEnvironmentAction}`) || ["running", "starting", "stopping"].includes(trainingStatus || "");
-      row.appendChild(button);
-    }
-    container.appendChild(row);
-  }
 }
 function renderPolicy(runs, checkpoint, policy, server, dataset) {
   const select = byId("trained-run");

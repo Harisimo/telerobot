@@ -124,6 +124,24 @@ class WindowsLaunchPipelineTests(unittest.TestCase):
         self.assertNotIn("has_cameras", self.calls)
         self.start_backend.assert_not_called()
 
+    def test_dummy_no_camera_mode_skips_robot_usb_stages_but_keeps_camera_stage(self):
+        result = self.pipeline.launch(
+            LauncherSettings(dummy_mode=True, no_cameras_mode=True)
+        )
+
+        self.assertEqual(result.status, LaunchStatus.STARTED)
+        self.assertNotIn("scan", self.calls)
+        self.assertNotIn("keepalive", self.calls)
+        self.assertFalse(any(isinstance(call, tuple) and call[0] == "arm" for call in self.calls))
+        self.assertIn(("cameras", ""), self.calls)
+        self.assertEqual(
+            self.stages,
+            [
+                "begin", "camera_roles", "physical_cameras", "camera_validation",
+                "settings_saved", "calibration", "backend",
+            ],
+        )
+
     def test_rejects_non_settings_value(self):
         with self.assertRaises(TypeError):
             self.pipeline.launch(object())

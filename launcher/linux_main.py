@@ -281,9 +281,10 @@ def build_application(
     optional_environments = OptionalPolicyEnvironmentService(
         targets=optional_policy_targets(),
         operations=optional_operations,
-        command_builder=lambda target, staging, environment: build_native_optional_install_command(
+        command_builder=lambda target, staging, environment, download_weights=False, pretrained_id=None: build_native_optional_install_command(
             target, project_root=root, staging_path=staging,
             environment_path=environment, python_executable=python_executable,
+            download_weights=download_weights, pretrained_id=pretrained_id,
         ),
         health_command_builder=lambda target, environment: build_native_optional_health_command(
             target, environment

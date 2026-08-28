@@ -472,17 +472,24 @@ class HeadlessBrowserSupervisor:
             return {"status": "rejected", "reason_code": "invalid_payload"}
         try:
             from .training_configuration import get_policy_spec
-            family = get_policy_spec(payload["policy"]).optional_environment
+            spec = get_policy_spec(payload["policy"])
+            family = spec.optional_environment
             if family is None:
                 return {"status": "rejected", "reason_code": "policy_environment_not_optional"}
             family_name = family.family
-            result = (
-                self._optional_policy_environments.install(family_name)
-                if command_type.endswith("install")
-                else self._optional_policy_environments.uninstall(
+            if command_type.endswith("install"):
+                # Resolve the pretrained checkpoint id from the same spec that
+                # owns the family, so the supervisor stays the single source of
+                # truth for which weights id to pre-download.
+                download_weights = bool(payload.get("download_weights", False))
+                pretrained_id = spec.pretrained_id if download_weights else None
+                result = self._optional_policy_environments.install(
+                    family_name, pretrained_id=pretrained_id, download_weights=download_weights,
+                )
+            else:
+                result = self._optional_policy_environments.uninstall(
                     family_name, active_use=self._optional_family_active
                 )
-            )
             return self._operation_result(result)
         except ValueError:
             return {"status": "rejected", "reason_code": "unsupported_policy"}

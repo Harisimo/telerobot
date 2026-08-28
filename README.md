@@ -122,6 +122,15 @@ prerequisite setup does not enable automatically; if it is absent, setup gives
 the official `wsl --install` and restart instructions, then continues safely
 when rerun.
 
+Windows setup also trusts TeLeRobot's generated HTTPS certificate for the
+current Windows user, and Windows uninstall removes that exact certificate only
+when setup added it. This avoids repeated certificate warnings in browsers that
+use the Windows certificate store. The Quest has its own certificate store, so
+its browser must still accept the local TeLeRobot certificate once whenever the
+certificate is newly generated. If Firefox was configured not to use Windows
+certificates, enable its setting to automatically trust third-party root
+certificates installed in the operating system.
+
 After setup, the recommended way to start TeLeRobot without a brief console
 flash is:
 
@@ -445,9 +454,14 @@ availability, keeping UI metadata and command construction aligned.
 ACT and Diffusion need the base `lerobot[training]` environment. SmolVLA adds
 Transformers, `num2words`, and Accelerate; Pi0 adds Transformers and SciPy.
 Environment checks only inspect local prerequisites. Pretrained model weights
-are not downloaded by the dashboard or preflight; a selected pretrained
-training run downloads them when LeRobot training actually starts and requires
-the relevant Hugging Face access/cache. SmolVLA and Pi0 require image inputs,
+are not downloaded by the dashboard or preflight unless you explicitly choose
+"Install dependencies + weights" in the policy install dialog; that optional
+pre-download uses the shared Hugging Face cache associated with the runtime.
+When weights are not
+pre-downloaded, a selected pretrained training run fetches them automatically
+the first time LeRobot training starts (lazy download via
+<code>--policy.path=lerobot/smolvla_base</code> and friends), which remains the
+default fallback. SmolVLA and Pi0 require image inputs,
 `observation.state`, and a non-empty natural-language task. The recording path
 writes the configured `dataset.single_task` into each frame and validation/task
 metadata is checked before VLA training. A missing task is a fail-closed VLA

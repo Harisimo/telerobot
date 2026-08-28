@@ -65,6 +65,14 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         self.assertIn("camera_coordinator=coordinator", source)
         self.assertIn("camera_preview_provider=", source)
 
+    def test_camera_bridge_waits_for_preview_handle_release(self):
+        source = (
+            PROJECT_ROOT / "launcher" / "headless_windows_main.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("def settle_camera_handoff()", source)
+        self.assertIn("camera_runtime.settle_preview_handoff(", source)
+        self.assertIn("before_start=settle_camera_handoff", source)
+
     def test_default_composition_exposes_the_complete_dashboard_contract(self):
         app = build_application()
         self.assertEqual(app.supervisor.supported_commands, ALL_COMMANDS)

@@ -32,25 +32,25 @@ PI_TARGET = OptionalPolicyTarget(
 
 
 class ImmediateThread:
-    def __init__(self, target, args=(), **_kwargs):
-        self._target, self._args = target, args
+    def __init__(self, target, args=(), kwargs=None, **_kwargs):
+        self._target, self._args, self._kwargs = target, args, kwargs or {}
 
     def start(self):
-        self._target(*self._args)
+        self._target(*self._args, **self._kwargs)
 
 
 class DeferredThread(ImmediateThread):
     pending = []
 
     def start(self):
-        self.pending.append((self._target, self._args))
+        self.pending.append((self._target, self._args, self._kwargs))
 
 
 def service(root, *, runner, thread_factory=ImmediateThread, command_builder=None, targets=(TARGET,), source_root=None):
     operations = LocalEnvironmentOperations(
         root, source_root=source_root or Path(root).parent / "source"
     )
-    command_builder = command_builder or (lambda _target, staging, _environment: ["fake", staging])
+    command_builder = command_builder or (lambda _target, staging, _environment, **_k: ["fake", staging])
     return OptionalPolicyEnvironmentService(
         targets=targets, operations=operations,
         command_builder=command_builder,
@@ -89,6 +89,83 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
                 build_wsl_optional_health_command(TARGET, distro="Ubuntu-24.04", environment_path="/env" )[0:4],
                 ["wsl.exe", "-d", "Ubuntu-24.04", "--"],
             )
+
+    def test_weights_step_is_included_iff_requested(self):
+        native = build_native_optional_install_command(
+            TARGET, project_root=Path("/project"), staging_path=Path("/stage"),
+            environment_path=Path("/env"), python_executable=Path("/python"),
+            download_weights=True, pretrained_id="lerobot/smolvla_base",
+        )
+        self.assertIn("snapshot_download", native[2])
+        self.assertIn("telerobot-weights: complete", native[2])
+        # The weights id is passed via an environment variable, not interpolated.
+        self.assertIn("WEIGHTS_ID=lerobot/smolvla_base", native[2])
+        # No weights step when download is disabled or id is missing.
+        off = build_native_optional_install_command(
+            TARGET, project_root=Path("/project"), staging_path=Path("/stage"),
+            environment_path=Path("/env"), python_executable=Path("/python"),
+        )
+        self.assertNotIn("snapshot_download", off[2])
+        no_id = build_native_optional_install_command(
+            TARGET, project_root=Path("/project"), staging_path=Path("/stage"),
+            environment_path=Path("/env"), python_executable=Path("/python"),
+            download_weights=True, pretrained_id=None,
+        )
+        self.assertNotIn("snapshot_download", no_id[2])
+
+    def test_install_records_weights_status_and_isolates_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def runner(command, _timeout, *, stdout=""):
+                if command[0] == "fake":
+                    Path(command[1]).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+            # Skipped when not requested.
+            lifecycle, operations = service(
+                directory, runner=lambda command, _timeout: runner(command, _timeout, stdout=""),
+            )
+            lifecycle.install("smolvla")
+            self.assertEqual(operations.read_state("smolvla")["weights_status"], "skipped")
+
+            # Complete when the marker is present.
+            lifecycle, operations = service(
+                directory,
+                runner=lambda command, _timeout: runner(command, _timeout, stdout="...telerobot-weights: complete\n"),
+            )
+            lifecycle.install(
+                "smolvla", download_weights=True, pretrained_id="lerobot/smolvla_base"
+            )
+            state = operations.read_state("smolvla")
+            self.assertEqual(state["weights_status"], "complete")
+            self.assertIsNone(state["weights_error"])
+            # The stored weights outcome is projected through status_for too.
+            self.assertEqual(lifecycle.status_for("smolvla").weights_status, "complete")
+
+            # Failed-but-isolated: install still succeeds, weights_status=failed
+            # and a best-effort error tail is recorded.
+            lifecycle, operations = service(
+                directory,
+                runner=lambda command, _timeout: runner(
+                    command, _timeout,
+                    stdout="...telerobot-weights: failed\ntelerobot-weights-error: ValueError: 401\n",
+                ),
+            )
+            result = lifecycle.install(
+                "smolvla", download_weights=True, pretrained_id="lerobot/smolvla_base"
+            )
+            self.assertTrue(result.accepted)
+            self.assertEqual(lifecycle.status_for("smolvla").status, "installed")
+            state = operations.read_state("smolvla")
+            self.assertEqual(state["weights_status"], "failed")
+            self.assertIn("401", state["weights_error"])
+            self.assertEqual(lifecycle.status_for("smolvla").weights_status, "failed")
+            public = lifecycle.status_for("smolvla").as_dict()
+            self.assertNotIn("environment_path", public)
+            self.assertNotIn("weights_error", public)
+            self.assertIn("will be fetched when training starts", public["message"])
+            # The dependency install status must remain installed for the dashboard
+            # "(Not installed)" suffix logic to work.
+            self.assertEqual(lifecycle.resolve("smolvla")["available"], True)
 
     def test_install_is_transactional_and_status_uses_health(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -210,9 +287,9 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
             self.assertTrue(lifecycle.install("smolvla").accepted)
             self.assertEqual(lifecycle.install("smolvla").reason_code, "optional_environment_operation_active")
             # Complete the deferred worker with a staging directory so the install can publish.
-            target, args = DeferredThread.pending.pop(0)
+            target, args, kwargs = DeferredThread.pending.pop(0)
             lifecycle._runner = lambda command, timeout: (Path(command[1]).mkdir(parents=True), subprocess.CompletedProcess(command, 0))[1]
-            target(*args)
+            target(*args, **kwargs)
             self.assertEqual(lifecycle.uninstall("smolvla").accepted, True)
             self.assertFalse(Path(operations.environment_path("smolvla")).exists())
             self.assertIsNone(operations.read_state("smolvla"))

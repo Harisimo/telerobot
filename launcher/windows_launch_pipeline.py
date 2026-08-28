@@ -129,8 +129,15 @@ class WindowsLaunchPipeline:
         if self._cancelled("begin"):
             return LaunchResult(LaunchStatus.CANCELLED, "begin")
 
-        self._stage("scan_usb")
-        usbipd_out = self._scan_windows_usb_devices()
+        resolved_settings = self._resolve_settings(settings)
+        # Dummy + no-cameras mode has no robot or camera USB devices to
+        # enumerate.  Keep the camera workflow intact for dummy runs that
+        # still use cameras, and leave all normal hardware paths unchanged.
+        skip_robot_usb = resolved_settings.dummy_mode and resolved_settings.no_cameras_mode
+        usbipd_out = ""
+        if not skip_robot_usb:
+            self._stage("scan_usb")
+            usbipd_out = self._scan_windows_usb_devices()
         if self._cancelled("scan_usb"):
             return LaunchResult(LaunchStatus.CANCELLED, "scan_usb")
         self._stage("camera_roles")
@@ -140,18 +147,19 @@ class WindowsLaunchPipeline:
         if self._cancelled("camera_roles"):
             return LaunchResult(LaunchStatus.CANCELLED, "camera_roles")
 
-        self._stage("wsl_keepalive")
-        self._keep_wsl_alive_for_usbipd()
-        if self._cancelled("wsl_keepalive"):
-            return LaunchResult(LaunchStatus.CANCELLED, "wsl_keepalive")
-        self._stage("robot_arm")
-        if not self._setup_robot_arm(usbipd_out):
+        if not skip_robot_usb:
+            self._stage("wsl_keepalive")
+            self._keep_wsl_alive_for_usbipd()
+            if self._cancelled("wsl_keepalive"):
+                return LaunchResult(LaunchStatus.CANCELLED, "wsl_keepalive")
+            self._stage("robot_arm")
+            if not self._setup_robot_arm(usbipd_out):
+                if self._cancelled("robot_arm"):
+                    return LaunchResult(LaunchStatus.CANCELLED, "robot_arm")
+                self._abort_launch(self._ARM_ABORT)
+                return LaunchResult(LaunchStatus.FAILED, "robot_arm")
             if self._cancelled("robot_arm"):
                 return LaunchResult(LaunchStatus.CANCELLED, "robot_arm")
-            self._abort_launch(self._ARM_ABORT)
-            return LaunchResult(LaunchStatus.FAILED, "robot_arm")
-        if self._cancelled("robot_arm"):
-            return LaunchResult(LaunchStatus.CANCELLED, "robot_arm")
 
         self._stage("physical_cameras")
         if not self._setup_physical_cameras(usbipd_out):
@@ -169,7 +177,6 @@ class WindowsLaunchPipeline:
         if self._cancelled("camera_validation"):
             return LaunchResult(LaunchStatus.CANCELLED, "camera_validation")
 
-        resolved_settings = self._resolve_settings(settings)
         if not resolved_settings.no_cameras_mode and not self._has_detected_cameras():
             self._abort_launch(self._NO_CAMERA_ABORT)
             return LaunchResult(LaunchStatus.FAILED, "camera_presence")

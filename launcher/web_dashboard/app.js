@@ -89,13 +89,17 @@ async function saveLauncherToggles() {
     debug_logs: byId("debug-logs").checked
   };
   state.launcherTogglesPending = true;
-  byId("launcher-toggles-status").textContent = "Saving system toggles...";
-  renderLauncherToggles(payload, state.serverStatus);
+  state.launcherTogglesPendingValues = { ...payload };
+  state.launcherTogglesPendingAt = Date.now();
+  byId("launcher-toggles-status").textContent = "";
+  for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) byId(id).disabled = true;
   try {
     await postCommand("/api/v1/launcher/toggles", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
-    byId("launcher-toggles-status").textContent = "System toggles saved.";
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
+    state.launcherTogglesPendingValues = null;
+    state.launcherTogglesPendingAt = 0;
+    renderLauncherToggles(state.launcherTogglesLastSnapshot || {}, state.serverStatus);
     byId("launcher-toggles-status").textContent = `System toggles rejected: ${error.message}`;
   } finally {
     state.launcherTogglesPending = false;
@@ -237,7 +241,6 @@ async function saveCameraRoles({ fromDialog = false } = {}) {
   try {
     const launchId = state.cameraAssignment.launch_id;
     const payload = launchId ? { assignments, launch_id: launchId } : { assignments };
-    if ((state.cameraAssignment.serial_candidates || []).length) payload.serial_key = state.serialKeySelection;
     await postCommand("/api/v1/cameras/roles", payload, (snapshot) => ["idle", "failed", "succeeded", "cancelled", "starting", "running"].includes(snapshot.server?.status));
     accepted = true;
     if (fromDialog) {
@@ -316,6 +319,7 @@ async function saveTeleop() {
 }
 function recordingChanged() {
   if (state.recordingPending) return;
+  state.recordingPendingValues = null;
   const pushToHub = byId("recording-push-to-hub").checked;
   byId("recording-hub-fields").hidden = !pushToHub;
   for (const id of ["recording-hf-owner", "recording-hf-repository"]) {
@@ -323,7 +327,6 @@ function recordingChanged() {
   }
   state.recordingDirty = true;
   byId("server-action").disabled = true;
-  byId("recording-config-status").textContent = "Unsaved recording setup.";
   void saveRecordingConfig();
 }
 async function saveRecordingConfig() {
@@ -349,14 +352,17 @@ async function saveRecordingConfig() {
     reset_after_recording: byId("recording-reset-after").checked
   };
   state.recordingPending = true;
+  state.recordingPendingValues = { enabled: payload.enabled, push_to_hub: payload.push_to_hub, reset_after_recording: payload.reset_after_recording };
+  byId("recording-config-status").textContent = "";
   for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).disabled = true;
-  byId("recording-config-status").textContent = "Saving recording setup...";
   try {
     await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
     state.recordingDirty = false;
-    byId("recording-config-status").textContent = "Recording setup saved for the next server launch.";
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
+    state.recordingPendingValues = null;
+    state.recordingDirty = false;
+    renderRecordingConfig(state.recordingLastSnapshot || {}, state.serverStatus);
     byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;
   } finally { state.recordingPending = false; }
 }
@@ -405,17 +411,58 @@ async function toggleDeepValidation() {
     byId("dataset-library-status").textContent = `Deep validation rejected: ${error.message}`;
   } finally { state.validationPending = false; }
 }
+function ensureTrainingPresetOption(value) {
+  // Insert a preset <option> if it is not already present so that assigning
+  // training-preset.value below never fails on a snapshot that has not yet
+  // scoped the dropdown to the newly selected policy.
+  const select = byId("training-preset");
+  if (!value) return;
+  if (!select.querySelector(`option[value="${CSS.escape(value)}"]`)) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    select.append(option);
+  }
+}
 function trainingChanged(event) {
-  if (state.trainingPending) return;
   if (event?.target?.id === "training-policy") {
-    const selected = (state.trainingPolicyCatalog || []).find((spec) => spec.label === event.target.value);
+    const selected = (state.trainingPolicyCatalog || []).find((spec) => spec.type === event.target.value);
+    const currentPolicy = state.trainingPendingValues?.policy || state.trainingPolicyConfirmed || byId("training-policy").value;
+    // No-op guard: a re-selection of the pending/confirmed policy is ignored.
+    if (selected && selected.type === currentPolicy) return;
+    if (selected?.addon_family && state.trainingPolicyEnvironments[selected.addon_family]?.status !== "installed") {
+      const previous = currentPolicy || state.trainingLastSnapshot?.policy || "act";
+      event.target.value = previous;
+      state.trainingPolicyPending = selected.type;
+      state.trainingPolicyPendingAt = Date.now();
+      const dialog = byId("training-policy-install-dialog");
+      byId("training-policy-install-name").textContent = selected.label;
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      return;
+    }
+  }
+  if (state.trainingPending) {
+    // Save in flight: let the latest selection win. Stash the newest policy on
+    // the pending bookkeeping so the in-flight save can follow up with it.
+    if (event?.target?.id === "training-policy") {
+      const selected = (state.trainingPolicyCatalog || []).find((spec) => spec.type === event.target.value);
+      if (selected) {
+        state.trainingPendingValues = { ...(state.trainingPendingValues || {}), policy: selected.type };
+        state.trainingPendingAt = Date.now();
+      }
+    }
+    return;
+  }
+  state.trainingPendingValues = null;
+  if (event?.target?.id === "training-policy") {
+    const selected = (state.trainingPolicyCatalog || []).find((spec) => spec.type === event.target.value);
     if (selected) {
       byId("training-batch").value = String(selected.default_batch_size);
+      ensureTrainingPresetOption(selected.reference_preset);
       byId("training-preset").value = selected.reference_preset;
     }
   }
   state.trainingDirty = true;
-  byId("training-progress").textContent = "Saving training settings...";
   void saveTrainingConfig();
 }
 async function saveTrainingConfig() {
@@ -428,14 +475,62 @@ async function saveTrainingConfig() {
     output_name: byId("training-output-name").value.trim()
   };
   state.trainingPending = true;
+  state.trainingPendingAt = Date.now();
+  state.trainingPendingValues = { resume: payload.resume, policy: payload.policy };
+  byId("training-progress").textContent = "";
   try {
     await postCommand("/api/v1/training/config", payload, (snapshot) => !["running", "starting", "stopping"].includes(snapshot.training?.status));
+    state.trainingPolicyConfirmed = payload.policy;
     state.trainingDirty = false;
     byId("training-progress").textContent = "";
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
+    state.trainingPendingValues = null;
+    state.trainingDirty = false;
+    byId("training-policy").value = state.trainingPolicyConfirmed || "act";
+    renderTraining(state.trainingLastSnapshot || {}, {}, { status: state.validationStatus }, state.trainingPolicyEnvironments || {});
     byId("training-progress").textContent = `Training settings rejected: ${error.message}`;
-  } finally { state.trainingPending = false; }
+  } finally {
+    state.trainingPending = false;
+    // Last selection wins: if a different policy was picked while this save was
+    // in flight, fire one follow-up save with the latest value. Converges to
+    // the final selection even after rapid changes.
+    if (state.trainingPendingValues && state.trainingPendingValues.policy !== payload.policy) {
+      state.trainingDirty = true;
+      void saveTrainingConfig();
+    }
+  }
+}
+
+function closeTrainingPolicyInstallDialog() {
+  const dialog = byId("training-policy-install-dialog");
+  if (dialog.open) dialog.close();
+  state.trainingPolicyPending = null;
+  state.trainingPolicyPendingAt = 0;
+}
+async function installTrainingPolicy(withWeights = false) {
+  const policy = state.trainingPolicyPending;
+  if (!policy) return;
+  const confirmButton = byId("training-policy-install-confirm");
+  const confirmWeightsButton = byId("training-policy-install-confirm-weights");
+  confirmButton.disabled = true;
+  confirmWeightsButton.disabled = true;
+  byId("training-progress").textContent = withWeights
+    ? "Installing policy dependencies and pre-downloading model weights..."
+    : "Installing policy dependencies...";
+  try {
+    await postCommand("/api/v1/policy-environments/install", { policy, download_weights: withWeights }, () => true);
+    state.trainingPolicyInstallAwaiting = policy;
+    closeTrainingPolicyInstallDialog();
+    byId("training-progress").textContent = withWeights
+      ? "Policy environment is installing (dependencies and weights); this page will update when ready."
+      : "Policy dependencies are installing; this page will update when ready.";
+    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+  } catch (error) { byId("training-progress").textContent = `Policy installation rejected: ${error.message}`; }
+  finally {
+    confirmButton.disabled = false;
+    confirmWeightsButton.disabled = false;
+  }
 }
 async function toggleTraining() {
   const button = byId("training-action");
@@ -483,19 +578,6 @@ async function selectCheckpointPath() {
 async function openTrainingOutput() {
   try { await postCommand("/api/v1/training/output/open", {}, () => true); }
   catch (error) { byId("training-progress").textContent = `Could not open output: ${error.message}`; }
-}
-async function togglePolicyEnvironment(event) {
-  const button = event.target.closest("button[data-policy-environment-action]");
-  if (!button || button.disabled) return;
-  const action = button.dataset.policyEnvironmentAction;
-  button.disabled = true;
-  try {
-    await postCommand(`/api/v1/policy-environments/${action}`, { policy: button.dataset.policy }, () => true);
-    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
-  } catch (error) {
-    byId("training-progress").textContent = `Policy environment command rejected: ${error.message}`;
-    button.disabled = false;
-  }
 }
 async function togglePolicy() {
   const button = byId("policy-action");
@@ -705,7 +787,6 @@ byId("camera-scan").addEventListener("click", scanCameras);
 byId("camera-roles-apply").addEventListener("click", saveCameraRoles);
 byId("camera-assignment-rescan").addEventListener("click", () => scanCameras({ fromDialog: true }));
 byId("camera-assignment-continue").addEventListener("click", () => saveCameraRoles({ fromDialog: true }));
-byId("robot-serial-select").addEventListener("change", (event) => { state.serialKeySelection = event.target.value; state.cameraRolesDirty = true; renderCameraRoles(state.cameraAssignment, state.serverStatus); });
 byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
 byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
 for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);
@@ -719,7 +800,10 @@ byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
 for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
 byId("training-action").addEventListener("click", toggleTraining);
 byId("training-output-open").addEventListener("click", openTrainingOutput);
-byId("policy-environments").addEventListener("click", togglePolicyEnvironment);
+byId("training-policy-install-cancel").addEventListener("click", closeTrainingPolicyInstallDialog);
+byId("training-policy-install-confirm").addEventListener("click", () => { void installTrainingPolicy(false); });
+byId("training-policy-install-confirm-weights").addEventListener("click", () => { void installTrainingPolicy(true); });
+byId("training-policy-install-dialog").addEventListener("cancel", (event) => { event.preventDefault(); closeTrainingPolicyInstallDialog(); });
 byId("trained-run").addEventListener("change", selectTrainedRun);
 byId("checkpoint-search-open").addEventListener("click", openCheckpointDialog);
 byId("checkpoint-search-cancel").addEventListener("click", closeCheckpointDialog);

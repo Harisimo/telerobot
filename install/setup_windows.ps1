@@ -37,6 +37,17 @@ if (Test-Path -LiteralPath $InstallStatePath) {
         wslconfig_changed = $false
         firewall_rules_created = @()
         wsl_packages_installed = @()
+        certificate_trust_created = $false
+        trusted_certificate_thumbprint = $null
+    }
+}
+
+foreach ($property in @{
+    certificate_trust_created = $false
+    trusted_certificate_thumbprint = $null
+}.GetEnumerator()) {
+    if (-not ($script:InstallState.PSObject.Properties.Name -contains $property.Key)) {
+        $script:InstallState | Add-Member -NotePropertyName $property.Key -NotePropertyValue $property.Value
     }
 }
 
@@ -52,6 +63,72 @@ function Add-OwnedListItem([string]$Property, [string]$Value) {
     if ($Value -notin $items) {
         $script:InstallState.$Property = @($items + $Value)
         Save-InstallState
+    }
+}
+
+function Remove-OwnedTrustedCertificate([string]$Thumbprint) {
+    if ([string]::IsNullOrWhiteSpace($Thumbprint)) { return }
+
+    $normalized = $Thumbprint.Replace(" ", "").ToUpperInvariant()
+    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+        "Root",
+        [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
+    )
+    try {
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        foreach ($certificate in @($store.Certificates | Where-Object { $_.Thumbprint -eq $normalized })) {
+            $store.Remove($certificate)
+        }
+    } finally {
+        $store.Close()
+    }
+}
+
+function Install-TrustedCertificate([string]$CertificatePath) {
+    if (-not (Test-Path -LiteralPath $CertificatePath -PathType Leaf)) {
+        throw "Generated HTTPS certificate was not found: $CertificatePath"
+    }
+
+    $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($CertificatePath)
+    try {
+        if ($certificate.Subject -ne "CN=localhost" -or $certificate.Issuer -ne $certificate.Subject) {
+            throw "Refusing to trust an unexpected HTTPS certificate. Rerun setup to regenerate it."
+        }
+
+        $thumbprint = $certificate.Thumbprint.Replace(" ", "").ToUpperInvariant()
+        $previousThumbprint = [string]$script:InstallState.trusted_certificate_thumbprint
+        $previousOwned = [bool]$script:InstallState.certificate_trust_created
+
+        if ($previousOwned -and $previousThumbprint -and $previousThumbprint -ne $thumbprint) {
+            Remove-OwnedTrustedCertificate $previousThumbprint
+        }
+
+        $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+            "Root",
+            [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
+        )
+        try {
+            $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+            $alreadyTrusted = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumbprint }).Count -gt 0
+            if (-not $alreadyTrusted) {
+                $store.Add($certificate)
+                $script:InstallState.certificate_trust_created = $true
+                Write-Ok "Trusted the TeLeRobot HTTPS certificate for this Windows user"
+            } elseif ($previousOwned -and $previousThumbprint -eq $thumbprint) {
+                $script:InstallState.certificate_trust_created = $true
+                Write-Ok "TeLeRobot HTTPS certificate is already trusted"
+            } else {
+                $script:InstallState.certificate_trust_created = $false
+                Write-Ok "HTTPS certificate was already trusted outside TeLeRobot setup"
+            }
+        } finally {
+            $store.Close()
+        }
+
+        $script:InstallState.trusted_certificate_thumbprint = $thumbprint
+        Save-InstallState
+    } finally {
+        $certificate.Dispose()
     }
 }
 
@@ -728,7 +805,7 @@ set -e
 cd '$ProjectRootWsl'
 mkdir -p ssl_cert
 
-if [ ! -f ssl_cert/server.key ] || [ ! -f ssl_cert/server.crt ] || ! openssl x509 -in ssl_cert/server.crt -noout -checkip '$LanIp' >/dev/null 2>&1; then
+if [ ! -f ssl_cert/server.key ] || [ ! -f ssl_cert/server.crt ] || ! openssl x509 -in ssl_cert/server.crt -noout -checkip '$LanIp' >/dev/null 2>&1 || ! openssl verify -CAfile ssl_cert/server.crt ssl_cert/server.crt >/dev/null 2>&1; then
   openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.key.new -out ssl_cert/server.crt.new -days 365 -nodes -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:$LanIp'
   mv ssl_cert/server.key.new ssl_cert/server.key
   mv ssl_cert/server.crt.new ssl_cert/server.crt
@@ -739,6 +816,9 @@ fi
 "@
 
 Invoke-WslScript $SslScript
+
+Write-Step "Trusting the local HTTPS certificate"
+Install-TrustedCertificate (Join-Path $ProjectRootWin "ssl_cert\server.crt")
 
 Write-Step "Creating runtime files if missing"
 
@@ -805,7 +885,7 @@ Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Green
 Write-Host "1. Plug in the robot arm and cameras."
 Write-Host "2. Run Run_UI.vbs for a no-console start; Run_UI.bat remains the visible diagnostic fallback."
-Write-Host "3. Use Copy Remote Link to open the dashboard on a trusted device."
+Write-Host "3. Use Copy Remote Link to open the dashboard. Windows-store browsers trust it automatically; accept the local certificate once on the Quest."
 Write-Host "4. Launch the server, then open the printed https://<PC-IP>:8765 WebXR address."
 Write-Host ""
 

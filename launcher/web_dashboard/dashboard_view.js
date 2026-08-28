@@ -229,7 +229,10 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning) {
   byId("camera-assignment-cancel").disabled = state.cameraAssignmentCancelPending || state.cameraAssignmentSubmitting;
   if (state.cameraAssignmentSubmitting) byId("camera-assignment-status").textContent = "Camera roles saved. Waiting for the server launch to continue...";
   else if (!state.cameraRolesPending && !state.cameraAssignmentCancelPending) byId("camera-assignment-status").textContent = canContinue ? "Roles are ready. Continue to launch the server." : (candidates.length ? "Enable at least one camera and use each active role only once." : "");
-  if (!dialog.open && typeof dialog.showModal === "function") dialog.showModal();
+  // Scanning is intentionally non-modal. The page status and Start/Stop
+  // control remain visible while the background scan runs. Show the dialog
+  // only once the scan needs a role decision or recovery action.
+  if (!dialog.open && typeof dialog.showModal === "function" && workflow !== "scanning" && !scanning) dialog.showModal();
 }
 function renderTeleop(settings, options) {
   const fields = [
@@ -313,6 +316,8 @@ function renderTraining(config, training, validation, policyEnvironments) {
     byId("training-policy").value = state.trainingPolicyConfirmed || config.policy || "act";
   }
   state.trainingPolicyCatalog = config.policy_catalog || [];
+  state.trainingResumeAvailable = Boolean(config.resume_available);
+  if (state.trainingResumeAvailable) state.trainingResumeWarning = false;
   state.trainingPolicyEnvironments = policyEnvironments || {};
   if (state.trainingPendingValues?.policy && Date.now() - state.trainingPendingAt > 20000) {
     state.trainingPendingValues = null;
@@ -335,17 +340,20 @@ function renderTraining(config, training, validation, policyEnvironments) {
       byId("training-policy").dispatchEvent(new Event("change"));
     }
   }
-  // The preset dropdown shows the general presets plus the reference preset of
-  // the currently selected policy (pending policy wins so it matches the pick
-  // the user just made). A stored preset that is neither is kept as a fallback
-  // so the selection is never rendered blank; legacy configs still validate.
+  // The preset dropdown shows the current policy reference first, followed by
+  // general presets.  Reference presets belonging to another policy are
+  // deliberately filtered out: otherwise switching ACT <-> Diffusion leaves
+  // the old reference visible until a later refresh (and can make it look like
+  // it is still the active policy's default).
   const currentPolicyType = (state.trainingPendingValues && "policy" in state.trainingPendingValues)
     ? state.trainingPendingValues.policy
     : (byId("training-policy").value || config.policy || "act");
   const currentSpec = state.trainingPolicyCatalog.find((spec) => spec.type === currentPolicyType);
-  const presetOptions = (config.preset_options || []).map((item) =>
+  const referencePresets = new Set(state.trainingPolicyCatalog.map((spec) => spec.reference_preset).filter(Boolean));
+  const generalPresetOptions = (config.preset_options || []).map((item) =>
     typeof item === "object" ? { value: String(item.value), text: String(item.text) } : { value: String(item), text: String(item) }
-  );
+  ).filter((item) => !referencePresets.has(item.value));
+  const presetOptions = [];
   const presetValues = new Set(presetOptions.map((item) => item.value));
   const appendPreset = (value) => {
     if (value && !presetValues.has(value)) {
@@ -353,21 +361,50 @@ function renderTraining(config, training, validation, policyEnvironments) {
       presetOptions.push({ value, text: value });
     }
   };
+  // Insert the active policy reference before every general option.
   if (currentSpec?.reference_preset) appendPreset(currentSpec.reference_preset);
-  appendPreset(config.preset);
+  for (const item of generalPresetOptions) appendPreset(item.value);
+  // Preserve a legacy stored general value for validation/loading. A legacy
+  // reference from another policy stays hidden rather than becoming a second
+  // visible reference option.
+  if (config.preset && (!referencePresets.has(config.preset) || (currentSpec && config.preset === currentSpec.reference_preset))) appendPreset(config.preset);
   const fields = [["training-policy", policyOptions], ["training-batch", config.batch_size_options], ["training-preset", presetOptions]];
   for (const [id, values] of fields) setOptions(byId(id), values);
   if (!state.trainingDirty && !state.trainingPending) {
-    byId("training-policy").value = config.policy || "";
-    byId("training-batch").value = String(config.batch_size || "");
-    byId("training-preset").value = config.preset || "";
     const pending = state.trainingPendingValues;
-    if (pending && pending.policy === config.policy) delete pending.policy;
-    if (pending && "policy" in pending) byId("training-policy").value = pending.policy;
-    if (pending && Boolean(config.resume) === pending.resume) delete pending.resume;
-    byId("training-resume").checked = pending && "resume" in pending ? pending.resume : Boolean(config.resume);
-    byId("training-output-name").value = config.output_name || "";
-    if (pending && !Object.keys(pending).length) state.trainingPendingValues = null;
+    const valueFor = (key, fallback) => pending && Object.prototype.hasOwnProperty.call(pending, key)
+      ? pending[key] : fallback;
+    byId("training-policy").value = valueFor("policy", config.policy || "");
+    byId("training-batch").value = String(valueFor("batch_size", config.batch_size || ""));
+    // A legacy reference belonging to another policy is intentionally hidden.
+    // Keep rendering side-effect free while selecting the active reference as
+    // the display fallback instead of leaving the native select blank.
+    const renderedPreset = config.preset && presetValues.has(config.preset)
+      ? config.preset
+      : (currentSpec?.reference_preset || "");
+    const pendingPreset = valueFor("preset", null);
+    byId("training-preset").value = pendingPreset && presetValues.has(pendingPreset)
+      ? pendingPreset : renderedPreset;
+    if (state.trainingEditingField !== "training-checkpoint-interval") {
+      byId("training-checkpoint-interval").value = String(valueFor("checkpoint_interval", config.checkpoint_interval || 5000));
+    }
+    byId("training-resume").checked = config.resume_available
+      ? Boolean(valueFor("resume", config.resume))
+      : false;
+    byId("training-output-name").value = valueFor("output_name", config.output_name || "");
+    if (pending) {
+      const authoritative = {
+        policy: config.policy,
+        batch_size: String(config.batch_size || ""),
+        preset: config.preset,
+        checkpoint_interval: Number(config.checkpoint_interval || 5000),
+        resume: Boolean(config.resume),
+        output_name: config.output_name || "",
+      };
+      if (Object.keys(pending).every((key) => String(pending[key]) === String(authoritative[key]))) {
+        state.trainingPendingValues = null;
+      }
+    }
   }
   const selectedSpec = state.trainingPolicyCatalog.find((spec) => spec.type === byId("training-policy").value);
   byId("training-policy-details").textContent = selectedSpec
@@ -376,7 +413,13 @@ function renderTraining(config, training, validation, policyEnvironments) {
   const environment = training.environment || {};
   const environmentBlocked = environment.available === false;
   if (environmentBlocked) byId("training-policy-details").textContent += ` ${environment.message || "This policy cannot run in the current environment."}`;
-  for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).disabled = running || state.trainingPending;
+  for (const id of ["training-policy", "training-batch", "training-preset", "training-checkpoint-interval", "training-output-name"]) byId(id).disabled = running || state.trainingPending;
+  byId("training-resume").disabled = running || state.trainingPending;
+  const resumeWarning = byId("training-resume-warning");
+  const resumeUnavailable = !config.resume_available;
+  // Keep an interaction warning visible while the user still has no
+  // checkpoint; renderSnapshot must not erase it on the next poll.
+  resumeWarning.hidden = !(state.trainingResumeWarning && resumeUnavailable);
   const action = byId("training-action");
   action.dataset.action = running ? "stop" : "start";
   action.textContent = training.status === "stopping" ? "Stopping Training..." : (running ? "Stop Training" : "Train Policy");

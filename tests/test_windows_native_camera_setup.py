@@ -66,7 +66,7 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
         self.assertEqual([camera["name"] for camera in result.detected_cameras], ["overhead", "right_wrist"])
         self.assertEqual(result.detected_cameras[0]["width"], 960)
 
-    def test_positional_assignments_preserve_partial_role_success(self):
+    def test_positional_assignments_abort_when_a_required_role_is_missing(self):
         assignments = [
             {"role": "overhead"},
             {"role": "disabled"},
@@ -78,12 +78,12 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
             urls={"overhead": "ready-url"},
         )
 
-        self.assertTrue(result.ready)
+        self.assertFalse(result.ready)
         start.assert_called_once_with([("overhead", 0), ("right_wrist", 2)])
-        self.assertEqual([camera["name"] for camera in result.detected_cameras], ["overhead"])
-        self.assertIn("skipped failed roles: right_wrist", "".join(self.logs))
-        self.stop.assert_not_called()
-        self.abort.assert_not_called()
+        self.assertEqual(result.detected_cameras, ())
+        self.assertIn("Missing roles: right_wrist", self.abort.call_args.args[0])
+        self.assertIn("Reconnect or reassign", self.abort.call_args.args[0])
+        self.stop.assert_called_once_with()
 
     def test_no_enabled_role_aborts_before_bridge_start(self):
         result, start = self._setup(

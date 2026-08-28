@@ -45,6 +45,33 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("prefers-reduced-motion", styles)
         self.assertIn("max-width: 430px", styles)
 
+    def test_resume_checkbox_is_backend_gated_by_dataset_checkpoint_availability(self):
+        script = _dashboard_script()
+        self.assertIn("!config.resume_available", script)
+        self.assertIn(": false;", script)
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="training-checkpoint-interval"', index)
+        self.assertIn('checkpoint_interval:', script)
+        self.assertIn("trainingResumeWarning", script)
+
+    def test_training_config_pending_state_preserves_interval_and_other_fields(self):
+        script = _dashboard_script()
+        self.assertIn("state.trainingPendingValues = { ...payload }", script)
+        self.assertIn('valueFor("checkpoint_interval"', script)
+        self.assertIn('valueFor("output_name"', script)
+        self.assertIn("Object.keys(pending).every", script)
+        self.assertIn("state.trainingPendingValues = readTrainingValues()", script)
+        self.assertIn("Object.keys(payload).some", script)
+        self.assertIn('state.trainingEditingField = event.target.id', script)
+        self.assertIn('state.trainingEditingField !== "training-checkpoint-interval"', script)
+
+    def test_policy_evaluation_panel_is_semantic_full_width_grid_item(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('class="panel policy-evaluation-panel"', index)
+        self.assertIn(".policy-evaluation-panel { grid-column: 1 / -1; }", styles)
+        self.assertNotIn("nth-child", styles)
+
     def test_dashboard_uses_plain_lan_access_without_browser_storage(self):
         script = _dashboard_script()
         for forbidden in ("innerHTML", "localStorage", "sessionStorage", "http://", "https://"):
@@ -426,12 +453,16 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_training_policy_install_dialog_offers_weights_choice_and_sends_flag(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         script = _dashboard_script()
         # Two positive actions plus Cancel; the old single "Install" text is gone.
         self.assertIn('id="training-policy-install-confirm"', index)
         self.assertIn('id="training-policy-install-confirm-weights"', index)
         self.assertIn("Install dependencies only", index)
         self.assertIn("Install dependencies + weights", index)
+        self.assertIn('class="dialog-actions policy-install-actions"', index)
+        self.assertIn(".policy-install-actions { display: grid; grid-template-columns: 1fr;", styles)
+        self.assertIn(".policy-install-actions button { width: 100%; min-height: 44px;", styles)
         self.assertNotIn("Model weights are not downloaded by this action", index)
         # Copy explains weights are multi-gigabyte and optional, with a lazy fallback.
         self.assertIn("multi-gigabyte", index)
@@ -467,6 +498,11 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("currentPolicyType", script)
         self.assertIn("appendPreset(currentSpec.reference_preset)", script)
         self.assertIn("appendPreset(config.preset)", script)
+        self.assertIn("referencePresets = new Set", script)
+        self.assertIn("filter((item) => !referencePresets.has(item.value))", script)
+        self.assertIn("if (currentSpec?.reference_preset) appendPreset(currentSpec.reference_preset);", script)
+        self.assertIn("const renderedPreset = config.preset && presetValues.has(config.preset)", script)
+        self.assertIn(": (currentSpec?.reference_preset || \"\");", script)
         # The reference option must be inserted before training-preset.value is
         # assigned, so the assignment cannot fail on a not-yet-scoped snapshot.
         self.assertIn("ensureTrainingPresetOption(selected.reference_preset)", script)
@@ -476,10 +512,9 @@ class WebDashboardAssetTests(unittest.TestCase):
         script = _dashboard_script()
         # The old code swallowed a second policy pick while a save was in flight.
         self.assertNotIn("if (state.trainingPending) return;", script)
-        # Distinguishing new behavior: during an in-flight save the pending policy
-        # is rewritten to the newest selection, and the save follows up with it.
-        self.assertIn(
-            "state.trainingPendingValues = { ...(state.trainingPendingValues || {}), policy: selected.type };",
-            script,
-        )
-        self.assertIn("state.trainingPendingValues.policy !== payload.policy", script)
+        # During an in-flight save the complete form is rewritten to the newest
+        # values, and one follow-up save reconciles any changed field.
+        self.assertIn("state.trainingPendingValues = readTrainingValues();", script)
+        self.assertIn("Object.keys(payload).some", script)
+        self.assertIn('byId("training-checkpoint-interval").addEventListener("input"', script)
+        self.assertIn('byId("training-checkpoint-interval").addEventListener("blur"', script)

@@ -467,6 +467,7 @@ def build_application(
             for camera in getattr(holder.get("platform"), "detected_cameras", ())
         ),
         backend_process=platform.backend_process,
+        backend_exit_cleanup=platform.stop_camera_bridges,
         request_exit=exit_event,
         log=None,
     )

@@ -1,4 +1,5 @@
 import sys
+import json
 import tempfile
 import threading
 import time
@@ -9,6 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.training_checkpoint_controller import TrainingCheckpointController  # noqa: E402
+from launcher.training_configuration import POLICY_BY_TYPE
 
 
 class _Process:
@@ -70,6 +72,25 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             self.assertTrue(controller.configure(self.config()).accepted)
             self.assertEqual(controller.snapshot().policy_type, "act")
 
+    def test_policy_switch_atomically_uses_catalog_defaults_and_interval(self):
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root)
+            self.assertEqual(controller.snapshot().preset, POLICY_BY_TYPE["act"].default_preset)
+            self.assertEqual(controller.snapshot().batch_size, str(POLICY_BY_TYPE["act"].default_batch_size))
+            self.assertEqual(controller.snapshot().checkpoint_interval, 5_000)
+            self.assertTrue(controller.configure(dict(self.config(), policy="diffusion", batch_size="8", preset="ACT Reference: 100,000 steps", checkpoint_interval=7_500)).accepted)
+            self.assertEqual(controller.snapshot().preset, POLICY_BY_TYPE["diffusion"].default_preset)
+            self.assertEqual(controller.snapshot().batch_size, str(POLICY_BY_TYPE["diffusion"].default_batch_size))
+            self.assertTrue(controller.configure(dict(self.config(), policy="act", batch_size="2", preset="Diffusion Reference: 50,000 steps", checkpoint_interval=5_000)).accepted)
+            self.assertEqual(controller.snapshot().preset, POLICY_BY_TYPE["act"].default_preset)
+            self.assertEqual(controller.snapshot().batch_size, str(POLICY_BY_TYPE["act"].default_batch_size))
+
+    def test_checkpoint_interval_validation(self):
+        with tempfile.TemporaryDirectory() as root:
+            controller = self.make_controller(root)
+            for value in (0, -1, 10_000_001, "5000"):
+                self.assertEqual(controller.configure(dict(self.config(), checkpoint_interval=value)).reason_code, "invalid_training_config")
+
     def test_checkpoint_selection_normalises_and_formats_details(self):
         checkpoint = "/runs/demo/checkpoints/000200"
         files = {f"{checkpoint}/pretrained_model/config.json", f"{checkpoint}/pretrained_model/model.safetensors"}
@@ -85,6 +106,31 @@ class TrainingCheckpointControllerTests(unittest.TestCase):
             self.assertEqual(snapshot.checkpoint_path, checkpoint)
             self.assertIn("Step: 199", snapshot.checkpoint_details)
             self.assertIn("Cameras: wrist", snapshot.checkpoint_details)
+
+    def test_resume_available_requires_valid_selected_checkpoint_for_dataset(self):
+        checkpoint = "/runs/demo/checkpoints/000200"
+        files = {f"{checkpoint}/pretrained_model/config.json", f"{checkpoint}/pretrained_model/model.safetensors"}
+        def read_json(path):
+            return {"type": "act", "input_features": {}, "output_features": {}} if path.endswith("config.json") else {"step": 200}
+        with tempfile.TemporaryDirectory() as root:
+            registry = Path(root) / "links.json"
+            registry.write_text(json.dumps({checkpoint: {"dataset_path": "/datasets/demo"}}), encoding="utf-8")
+            controller = self.make_controller(root, exists=files.__contains__, read_json=read_json)
+            self.assertFalse(controller.resume_available("/datasets/demo"))
+            self.assertTrue(controller.select_trained_run("demo / 000200", "/datasets/demo").accepted)
+            self.assertTrue(controller.resume_available("/datasets/demo"))
+            self.assertFalse(controller.resume_available("/datasets/other"))
+
+    def test_resume_rejects_checkpoint_registered_to_another_dataset(self):
+        checkpoint = "/runs/demo/checkpoints/000200"
+        with tempfile.TemporaryDirectory() as root:
+            registry = Path(root) / "links.json"
+            registry.write_text(json.dumps({checkpoint: {"dataset_path": "/datasets/other"}}), encoding="utf-8")
+            controller = self.make_controller(root)
+            controller.configure(dict(self.config(), resume=True))
+            controller._snapshot = controller.snapshot().__class__(resume=True, checkpoint_path=checkpoint, checkpoint_valid=True)
+            result = controller.start(dataset_path="/datasets/demo", dataset_valid=True)
+            self.assertEqual(result.reason_code, "resume_checkpoint_not_available_for_dataset")
 
     def test_vla_checkpoint_is_inspectable_but_rollout_is_marked_gated(self):
         checkpoint = "/runs/smol/checkpoints/000200"

@@ -47,8 +47,9 @@ class TrainingCheckpointSnapshot:
     status: str = "idle"
     run_id: str | None = None
     policy_type: str = "act"
-    batch_size: str = "8"
-    preset: str = "Quick Test: 200 steps"
+    batch_size: str = str(get_policy_spec("act").default_batch_size)
+    preset: str = get_policy_spec("act").default_preset
+    checkpoint_interval: int = 5_000
     resume: bool = False
     output_name: str = "telerobot_training_run"
     output_dir: str | None = None
@@ -89,6 +90,7 @@ class TrainingCheckpointSnapshot:
                 "selection": self.checkpoint_path or None,
                 "details": self.checkpoint_details,
             },
+            "checkpoint_interval": self.checkpoint_interval,
         }
 
 
@@ -177,6 +179,9 @@ class TrainingCheckpointController:
 
     def configure(self, payload: Mapping[str, Any]) -> OperationResult:
         expected = {"policy", "batch_size", "preset", "resume", "output_name"}
+        if "checkpoint_interval" in payload:
+            expected = expected | {"checkpoint_interval"}
+        checkpoint_interval = payload.get("checkpoint_interval", 5_000)
         output_name = str(payload.get("output_name", "")).strip()
         try:
             policy_spec = get_policy_spec(str(payload.get("policy", "")))
@@ -188,12 +193,17 @@ class TrainingCheckpointController:
             or str(payload.get("batch_size")) not in TRAINING_BATCH_SIZES
             or payload.get("preset") not in TRAINING_PRESETS
             or not isinstance(payload.get("resume"), bool)
+            or type(checkpoint_interval) is not int
+            or not 1 <= checkpoint_interval <= 10_000_000
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", output_name)
         ):
             return OperationResult(False, "invalid_training_config")
         with self._lock:
             if self.active:
                 return OperationResult(False, "training_active")
+            policy_changed = policy_spec.type != self._snapshot.policy_type
+            configured_preset = policy_spec.default_preset if policy_changed else str(payload["preset"])
+            configured_batch = str(policy_spec.default_batch_size) if policy_changed else str(payload["batch_size"])
             environment_available = self._snapshot.environment_available
             environment_message = self._snapshot.environment_message
             if self._environment_checker is not None or self._environment_resolver is not None:
@@ -208,8 +218,9 @@ class TrainingCheckpointController:
                     )
             self._snapshot = replace(
                 self._snapshot,
-                policy_type=policy_spec.type, batch_size=str(payload["batch_size"]),
-                preset=str(payload["preset"]), resume=bool(payload["resume"]),
+                policy_type=policy_spec.type, batch_size=configured_batch,
+                preset=configured_preset, resume=bool(payload["resume"]),
+                checkpoint_interval=int(checkpoint_interval),
                 output_name=output_name,
                 environment_available=environment_available,
                 environment_message=environment_message,
@@ -231,6 +242,25 @@ class TrainingCheckpointController:
         if not checkpoint:
             return OperationResult(False, "unknown_trained_run")
         return self.select_checkpoint_path(checkpoint)
+
+    def clear_checkpoint_selection(self) -> None:
+        """Drop a checkpoint when the dataset context changes."""
+        with self._lock:
+            self._snapshot = replace(
+                self._snapshot,
+                checkpoint_path="",
+                checkpoint_valid=False,
+                checkpoint_details="Checkpoint Status: Not selected",
+                resume=False,
+            )
+
+    def resume_available(self, dataset_path: str) -> bool:
+        """Whether a registered trained checkpoint belongs to this dataset."""
+        choices = self.trained_run_choices(dataset_path)
+        selected = normalize_checkpoint_path(self.snapshot().checkpoint_path)
+        return bool(self.snapshot().checkpoint_valid) and bool(choices) and bool(selected) and selected in {
+            normalize_checkpoint_path(path) for path in choices.values()
+        }
 
     def trained_run_choices(self, dataset_path: str) -> dict[str, str]:
         choices: dict[str, str] = {}
@@ -286,7 +316,8 @@ class TrainingCheckpointController:
                         message=str(environment.get("message") or "Policy environment is unavailable"),
                     )
             resume_step, resume_config = self._prepare_resume(
-                snapshot, dataset_wsl, policy, steps, batch_size, confirm_batch_change
+                snapshot, dataset_wsl, policy, steps, batch_size, confirm_batch_change,
+                dataset_path,
             )
         except ValueError as exc:
             return OperationResult(False, str(exc))
@@ -422,12 +453,19 @@ class TrainingCheckpointController:
         temporary.write_text(json.dumps(links, indent=2, sort_keys=True), encoding="utf-8")
         temporary.replace(self._registry_path)
 
-    def _prepare_resume(self, snapshot, dataset_wsl, policy, steps, batch_size, confirmed):
+    def _prepare_resume(self, snapshot, dataset_wsl, policy, steps, batch_size, confirmed, dataset_path):
         if not snapshot.resume:
             return 0, None
         checkpoint = snapshot.checkpoint_path
         if not checkpoint:
             raise ValueError("resume_checkpoint_missing")
+        # Registry association is the backend authority for dataset-scoped
+        # resume.  Never trust a stale or forged client checkbox/selection.
+        choices = self.trained_run_choices(dataset_path)
+        if normalize_checkpoint_path(checkpoint) not in {
+            normalize_checkpoint_path(path) for path in choices.values()
+        }:
+            raise ValueError("resume_checkpoint_not_available_for_dataset")
         if self._resume_inspector is None:
             raise ValueError("resume_unavailable")
         report = self._resume_inspector(checkpoint, False)
@@ -450,6 +488,7 @@ class TrainingCheckpointController:
         args = build_lerobot_training_arguments(
             policy, dataset, output_dir, batch_size, steps,
             resume_config_path=resume_config, task_instruction=dataset_task,
+            checkpoint_interval=self.snapshot().checkpoint_interval,
         )
         log_dir = f"{self._output_root}/train/logs"
         return self._training_command_builder(

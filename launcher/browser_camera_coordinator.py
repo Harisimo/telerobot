@@ -93,6 +93,11 @@ class BrowserCameraCoordinator:
         self.state.scan_status = "running"
         self.state.candidates = []
         remembered = self.saved_assignments(self.load_roles(), self.role_presets)
+        self.state.expected_roles = frozenset(
+            str(item.get("role"))
+            for item in remembered
+            if item.get("role") != "disabled"
+        )
         if remembered and self.probe_starter(remembered):
             self.log("Checking saved Windows camera roles before preview capture.\n")
             return True
@@ -260,7 +265,15 @@ class BrowserCameraCoordinator:
         self.state.scan_status = "succeeded"
         pending = self.state.pending_start
         if pending and pending.get("scan_generation") == generation:
-            if self.state.roles_are_complete(self.state.candidates, self.role_presets):
+            candidate_roles = frozenset(
+                str(item.get("role"))
+                for item in self.state.candidates
+                if item.get("role") != "disabled"
+            )
+            if (
+                self.state.roles_are_complete(self.state.candidates, self.role_presets)
+                and self.state.expected_roles.issubset(candidate_roles)
+            ):
                 self.log(
                     "Saved camera roles match the scanned cameras. "
                     "Resuming server launch.\n"

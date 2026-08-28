@@ -80,6 +80,7 @@ class HeadlessBrowserSupervisor:
         camera_profile_restart: Callable[[object], Mapping[str, Any]] | None = None,
         launcher_restart: Callable[[], Mapping[str, Any]] | None = None,
         backend_process: object | None = None,
+        backend_exit_cleanup: Callable[[], object] | None = None,
         settings_repository: object | None = None,
         request_exit: object | None = None,
         profile_requires_new_dataset: bool = False,
@@ -143,6 +144,9 @@ class HeadlessBrowserSupervisor:
             else BackendLifecycle()
         )
         self.backend_process = backend_process
+        if backend_exit_cleanup is not None and not callable(backend_exit_cleanup):
+            raise TypeError("backend_exit_cleanup must be callable")
+        self._backend_exit_cleanup = backend_exit_cleanup
         self.backend = SupervisorBackend(
             launch_server=self._launch_after_preflight,
             stop_server=self._stop_server,
@@ -575,7 +579,12 @@ class HeadlessBrowserSupervisor:
         assert result.path is not None
         if not self._validation.start_quick(result.path):
             return {"status": "failed", "reason_code": "validation_start_failed"}
-        self._log(
+        # Dataset selection is training/policy context, so keep it in the AI
+        # channel.  Runtime teleoperation and recording output remains in the
+        # control/teleop channel.
+        if self._training is not None:
+            self._training.clear_checkpoint_selection()
+        self._ai_log(
             ("Imported and selected" if result.imported else "Selected")
             + f" dataset: {result.path}\n"
         )
@@ -778,7 +787,20 @@ class HeadlessBrowserSupervisor:
         elif event_type == "backend_exited":
             process = event["identity"]
             exit_code = getattr(event.get("process"), "returncode", None)
-            self.backend.lifecycle.backend_exited(process, exit_code)
+            exited = self.backend.lifecycle.backend_exited(process, exit_code)
+            # An explicit stop owns its cleanup worker.  For an unplanned exit,
+            # the backend can no longer request shutdown, so release Windows
+            # camera bridges and handles from this single lifecycle transition.
+            if exited and self._backend_exit_cleanup is not None:
+                try:
+                    self._backend_exit_cleanup()
+                except Exception:
+                    # Keep technical cleanup details out of the user log; the
+                    # existing debug/error routing may retain the exception.
+                    self._last_error = "backend_exit_cleanup_failed"
+                    self._log("Server connection ended; Windows camera cleanup needs attention.\n")
+                else:
+                    self._log("Server connection ended; Windows cameras were released.\n")
             self._runtime_telemetry.end_session()
         elif event_type == "shutdown_finished":
             self.backend.lifecycle.finish_shutdown(
@@ -843,6 +865,11 @@ class HeadlessBrowserSupervisor:
         policy_snapshot = (
             self._policy_pose.snapshot() if self._policy_pose is not None else None
         )
+        trained_runs = (
+            self._training.trained_run_choices(str(selected_dataset))
+            if self._training is not None and selected_dataset
+            else {}
+        )
         return project_supervisor_observation(
             lifecycle=lifecycle,
             settings=self._settings,
@@ -858,10 +885,10 @@ class HeadlessBrowserSupervisor:
                 self._datasets.library() if self._datasets is not None else []
             ),
             training_snapshot=training_snapshot,
-            trained_runs=(
-                self._training.trained_run_choices(str(selected_dataset))
-                if self._training is not None and selected_dataset
-                else {}
+            trained_runs=trained_runs,
+            training_resume_available=(
+                self._training.resume_available(str(selected_dataset))
+                if self._training is not None and selected_dataset else False
             ),
             system_health=(
                 dict(self._health.status) if self._health is not None else None
@@ -888,5 +915,10 @@ class HeadlessBrowserSupervisor:
 
     def _log(self, line: str) -> None:
         self.host.log_buffer.append(line)
+        if self._external_log is not None:
+            self._external_log(line)
+
+    def _ai_log(self, line: str) -> None:
+        self.host.ai_log_buffer.append(line)
         if self._external_log is not None:
             self._external_log(line)

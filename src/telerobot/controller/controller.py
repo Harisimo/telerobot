@@ -3,6 +3,8 @@
 import copy
 import time
 import os
+import math
+from collections.abc import Mapping, Sequence
 from abc import ABC, abstractmethod
 
 from lerobot.processor import RobotAction, RobotObservation
@@ -141,6 +143,65 @@ class Controller(ABC):
             for step in getattr(processor, "steps", []):
                 if isinstance(step, MapVRActionToRobotAction):
                     step.reset_input_state()
+
+    @staticmethod
+    def _finite_controller_number(value) -> bool:
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+        ):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (OverflowError, ValueError):
+            return False
+
+    @staticmethod
+    def _valid_controller_observation(value) -> bool:
+        """Accept only complete, finite controller packets from the transport.
+
+        WebSocket disconnects and malformed browser frames are represented as
+        ``None``/partial mappings.  They must be treated as input loss before
+        reaching the motion mapper, rather than becoming a runtime exception.
+        """
+        if not isinstance(value, Mapping):
+            return False
+        if not isinstance(value.get("enabled"), bool):
+            return False
+        for key, size in (("pos", 3), ("rot", 4)):
+            vector = value.get(key)
+            if isinstance(vector, (str, bytes)) or not isinstance(vector, Sequence):
+                return False
+            if len(vector) != size or any(
+                not Controller._finite_controller_number(item)
+                for item in vector
+            ):
+                return False
+        for key in ("joystickX", "trigger"):
+            if key in value:
+                if not Controller._finite_controller_number(value[key]):
+                    return False
+        return True
+
+    def _controller_observation(self, vr_obs, side: str):
+        """Return a safe packet, or clear mapper latches on malformed input."""
+        if not isinstance(vr_obs, Mapping):
+            self.release_teleop_input()
+            return None
+        packet = vr_obs.get(side)
+        if not self._valid_controller_observation(packet):
+            self.release_teleop_input()
+            return None
+        return copy.deepcopy(packet)
+
+    def _controller_observations(self, vr_obs, sides):
+        """Validate all required sides before any controller action is made."""
+        if not isinstance(vr_obs, Mapping) or any(
+            not self._valid_controller_observation(vr_obs.get(side)) for side in sides
+        ):
+            self.release_teleop_input()
+            return None
+        return {side: copy.deepcopy(vr_obs[side]) for side in sides}
 
 
     def _apply_base_button_control(
@@ -303,7 +364,9 @@ class SingleController(Controller):
         return {self.arm_name: self.robot.get_observation()}
 
     def process_vr_observation(self, vr_obs: dict) -> tuple[RobotObservation, RobotAction] | None:
-        controller_obs = copy.deepcopy(vr_obs[self.arm_name])
+        controller_obs = self._controller_observation(vr_obs, self.arm_name)
+        if controller_obs is None:
+            return None
 
         if controller_obs["enabled"]:
             self.has_initial_position = False
@@ -464,6 +527,10 @@ class BiController(Controller):
         }
 
     def process_vr_observation(self, vr_obs: dict) -> tuple[RobotObservation, RobotAction] | None:
+        controller_observations = self._controller_observations(vr_obs, ("right", "left"))
+        if controller_observations is None:
+            return None
+
         combined_obs: RobotObservation = {}
         combined_action: RobotAction = {}
 
@@ -475,7 +542,7 @@ class BiController(Controller):
             combined_obs.update(full_obs)
 
         for side in ("right", "left"):
-            controller_obs = copy.deepcopy(vr_obs[side])
+            controller_obs = controller_observations[side]
 
             if controller_obs["enabled"]:
                 self.has_initial_position = False

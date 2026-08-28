@@ -2,7 +2,8 @@ import sys
 import unittest
 from importlib import import_module
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,16 @@ try:
 except ModuleNotFoundError:
     vr_processor = None
     MapVRActionToRobotAction = None
+try:
+    controller_module = import_module("telerobot.controller.controller")
+    Controller = controller_module.Controller
+    SingleController = controller_module.SingleController
+    BiController = controller_module.BiController
+except ModuleNotFoundError:
+    controller_module = None
+    Controller = None
+    SingleController = None
+    BiController = None
 
 
 class FakeClock:
@@ -154,6 +165,124 @@ class ControllerInputSafetyTests(unittest.TestCase):
                 controller_frame(enabled=False, joystick_x=0.15), object()
             )
         )
+
+
+@unittest.skipUnless(Controller is not None, "LeRobot controller runtime unavailable")
+class ControllerPacketValidationTests(unittest.TestCase):
+    @staticmethod
+    def packet(*, enabled=False, pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0, 1.0), joystick_x=0.0, trigger=0.5):
+        return {
+            "enabled": enabled,
+            "pos": list(pos),
+            "rot": list(rot),
+            "joystickX": joystick_x,
+            "trigger": trigger,
+        }
+
+    @staticmethod
+    def single_controller():
+        controller = object.__new__(SingleController)
+        controller.arm_name = "right"
+        controller.has_initial_position = True
+        controller.robot = Mock()
+        controller.robot.get_observation.return_value = {"joint": 0.0}
+        controller.processor = Mock(return_value={"joint": 0.0})
+        return controller
+
+    @staticmethod
+    def bi_controller():
+        controller = object.__new__(BiController)
+        controller.has_initial_position = True
+        controller.robot = Mock()
+        controller.robot.get_observation.return_value = {
+            "left_joint": 0.0,
+            "right_joint": 0.0,
+        }
+        controller.processors = {
+            "left": Mock(return_value={"left_joint": 0.0}),
+            "right": Mock(return_value={"right_joint": 0.0}),
+        }
+        return controller
+
+    def test_single_rejects_none_missing_side_and_malformed_packets(self):
+        controller = self.single_controller()
+        malformed = (
+            {"right": self.packet(pos=(0.0, 0.0))},
+            {"right": self.packet(rot=(0.0, 0.0, 0.0, float("nan")))},
+            {"right": self.packet(pos=(0.0, 0.0, 0.0), joystick_x=True)},
+            {"right": self.packet(pos=(10**1000, 0.0, 0.0))},
+        )
+
+        with patch.object(controller, "release_teleop_input") as release:
+            self.assertIsNone(controller.process_vr_observation(None))
+            self.assertIsNone(controller.process_vr_observation({"left": self.packet()}))
+            for observation in malformed:
+                with self.subTest(observation=observation):
+                    self.assertIsNone(controller.process_vr_observation(observation))
+
+        self.assertEqual(release.call_count, 2 + len(malformed))
+        controller.processor.assert_not_called()
+        controller.robot.send_action.assert_not_called()
+
+    def test_single_rearms_after_invalid_packet_with_neutral_then_active(self):
+        controller = self.single_controller()
+        with patch.object(controller, "release_teleop_input") as release:
+            self.assertIsNone(controller.process_vr_observation(None))
+            neutral = controller.process_vr_observation(
+                {"right": self.packet(enabled=False)}
+            )
+            active = controller.process_vr_observation(
+                {"right": self.packet(enabled=True, pos=(0.1, 0.0, 0.0))}
+            )
+
+        self.assertIsNotNone(neutral)
+        self.assertIsNotNone(active)
+        release.assert_called_once_with()
+        self.assertEqual(controller.processor.call_count, 2)
+        self.assertEqual(controller.robot.send_action.call_count, 2)
+        self.assertFalse(controller.has_initial_position)
+
+    def test_bi_rejects_missing_side_before_sending_and_rearms(self):
+        controller = self.bi_controller()
+        with patch.object(controller, "release_teleop_input") as release:
+            self.assertIsNone(
+                controller.process_vr_observation({"right": self.packet()})
+            )
+            neutral = {
+                "right": self.packet(enabled=False),
+                "left": self.packet(enabled=False),
+            }
+            active = {
+                "right": self.packet(enabled=True),
+                "left": self.packet(enabled=True),
+            }
+            self.assertIsNotNone(controller.process_vr_observation(neutral))
+            self.assertIsNotNone(controller.process_vr_observation(active))
+
+        release.assert_called_once_with()
+        self.assertEqual(controller.robot.send_action.call_count, 2)
+        self.assertEqual(controller.processors["right"].call_count, 2)
+        self.assertEqual(controller.processors["left"].call_count, 2)
+
+    def test_legacy_bi_rejects_invalid_side_before_either_arm_sends(self):
+        controller = self.bi_controller()
+        controller.robot = SimpleNamespace(
+            left_arm=Mock(), right_arm=Mock()
+        )
+        controller.robot.left_arm.get_observation.return_value = {"left_joint": 0.0}
+        controller.robot.right_arm.get_observation.return_value = {"right_joint": 0.0}
+        invalid_left = {"right": self.packet(), "left": None}
+
+        with patch.object(controller, "release_teleop_input") as release:
+            self.assertIsNone(controller.process_vr_observation(invalid_left))
+            self.assertEqual(controller.processors["right"].call_count, 0)
+            self.assertEqual(controller.processors["left"].call_count, 0)
+            self.assertFalse(controller.robot.left_arm.send_action.called)
+            self.assertFalse(controller.robot.right_arm.send_action.called)
+
+        release.assert_called_once_with()
+        self.assertFalse(controller.robot.left_arm.send_action.called)
+        self.assertFalse(controller.robot.right_arm.send_action.called)
 
 
 @unittest.skipUnless(MapVRActionToRobotAction is not None, "LeRobot processor runtime unavailable")

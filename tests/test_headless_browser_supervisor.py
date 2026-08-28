@@ -3,6 +3,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from tests.support import module_available, skip_unless_modules
 
@@ -443,6 +444,85 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 )["reason_code"],
                 "camera_assignment_active",
             )
+
+    def test_unplanned_backend_exit_releases_cameras_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cleanup = Mock()
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                backend_exit_cleanup=cleanup,
+            )
+            process = object()
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(process, "session")
+            supervisor.backend.lifecycle.mark_ready(identity)
+
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+
+            cleanup.assert_called_once_with()
+            self.assertEqual(
+                supervisor.backend.lifecycle.snapshot()["status"], "idle"
+            )
+
+    def test_explicit_shutdown_exit_does_not_repeat_camera_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cleanup = Mock()
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                backend_exit_cleanup=cleanup,
+            )
+            process = object()
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(process, "session")
+            supervisor.backend.lifecycle.mark_ready(identity)
+            request = supervisor.backend.lifecycle.request_shutdown()
+            self.assertIsNotNone(request)
+
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+            self.assertEqual(cleanup.call_count, 0)
+
+    def test_backend_exit_reports_success_only_after_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            cleanup = Mock()
+            supervisor._backend_exit_cleanup = cleanup
+            process = object()
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(process, "session")
+            supervisor.backend.lifecycle.mark_ready(identity)
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+            cleanup.assert_called_once_with()
+            lines = supervisor.host.log_buffer.read(after=0, limit=20)["entries"]
+            self.assertTrue(any("Windows cameras were released" in item["line"] for item in lines))
+
+    def test_backend_exit_cleanup_failure_is_not_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            cleanup = Mock(side_effect=RuntimeError("camera stop failed"))
+            supervisor._backend_exit_cleanup = cleanup
+            process = object()
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(process, "session")
+            supervisor.backend.lifecycle.mark_ready(identity)
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+            lines = supervisor.host.log_buffer.read(after=0, limit=20)["entries"]
+            self.assertTrue(any("cleanup needs attention" in item["line"] for item in lines))
+            self.assertFalse(any("Windows cameras were released" in item["line"] for item in lines))
 
 if __name__ == "__main__":
     unittest.main()

@@ -803,11 +803,18 @@ class SupervisorAPIServer:
             if payload != {}:
                 raise _RequestError("invalid_payload", "Validation command payload must be empty")
         elif action == "training.config":
+            training_keys = {"policy", "batch_size", "preset", "resume", "output_name"}
+            if isinstance(payload, dict) and "checkpoint_interval" in payload:
+                training_keys.add("checkpoint_interval")
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"policy", "batch_size", "preset", "resume", "output_name"}
+                or set(payload) != training_keys
                 or not all(isinstance(payload[key], str) for key in ("policy", "batch_size", "preset", "output_name"))
                 or not isinstance(payload["resume"], bool)
+                or ("checkpoint_interval" in payload and (
+                    type(payload["checkpoint_interval"]) is not int
+                    or not 1 <= payload["checkpoint_interval"] <= 10_000_000
+                ))
                 or not 1 <= len(payload["output_name"].strip()) <= 120
             ):
                 raise _RequestError("invalid_payload", "Training configuration is invalid")

@@ -301,9 +301,12 @@ def build_lerobot_training_arguments(
     resume_config_path=None,
     *,
     task_instruction: str | None = None,
+    checkpoint_interval: int = 5_000,
 ):
     """Build fresh or native-resume LeRobot arguments without invoking training."""
     spec = get_policy_spec(policy_type)
+    if type(checkpoint_interval) is not int or not 1 <= checkpoint_interval <= 10_000_000:
+        raise ValueError("checkpoint_interval_invalid")
     if spec.requires_task and not str(task_instruction or "").strip():
         raise ValueError("vla_task_required")
     arguments = []
@@ -328,7 +331,7 @@ def build_lerobot_training_arguments(
         "--wandb.enable=false",
         f"--batch_size={batch_size}",
         f"--steps={steps}",
-        f"--save_freq={min(steps, 5_000)}",
+        f"--save_freq={min(steps, checkpoint_interval)}",
         "--log_freq=100",
         "--env_eval_freq=0",
     ])

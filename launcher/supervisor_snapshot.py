@@ -92,6 +92,7 @@ def project_supervisor_observation(
     cameras: Sequence[Mapping[str, Any]],
     last_error: str | None,
     policy_environments: Mapping[str, Mapping[str, Any]] | None = None,
+    training_resume_available: bool = False,
 ) -> Mapping[str, Any]:
     """Build one dashboard observation without mutating supervisor state."""
     desired = {
@@ -139,14 +140,31 @@ def project_supervisor_observation(
             "policy": policy_label,
             "batch_size": training_snapshot.batch_size,
             "preset": training_snapshot.preset,
+            "checkpoint_interval": getattr(training_snapshot, "checkpoint_interval", 5_000),
             "resume": training_snapshot.resume,
             "output_name": training_snapshot.output_name,
             "policy_options": [str(spec["type"]) for spec in policy_catalog()],
             "batch_size_options": list(TRAINING_BATCH_SIZES),
             "preset_options": list(GENERAL_TRAINING_PRESETS),
             "policy_catalog": policy_catalog(),
+            "resume_available": bool(training_resume_available),
         }
-        desired["trained_runs"] = dict(trained_runs)
+        desired["trained_runs"] = {
+            "choices": [
+                {"label": str(label), "checkpoint": str(path)}
+                for label, path in trained_runs.items()
+            ],
+            "selected": next(
+                (str(label) for label, path in trained_runs.items()
+                 if str(path).replace("\\", "/").rstrip("/") == str(getattr(training_snapshot, "checkpoint_path", "")).replace("\\", "/").rstrip("/")),
+                "",
+            ),
+            "checkpoint_details": getattr(
+                training_snapshot,
+                "checkpoint_details",
+                "Checkpoint Status: Not selected",
+            ),
+        }
     if policy_environments is not None:
         desired["policy_addons"] = {
             str(family): dict(status)

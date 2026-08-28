@@ -442,16 +442,24 @@ function trainingChanged(event) {
     }
   }
   if (state.trainingPending) {
-    // Save in flight: let the latest selection win. Stash the newest policy on
-    // the pending bookkeeping so the in-flight save can follow up with it.
-    if (event?.target?.id === "training-policy") {
-      const selected = (state.trainingPolicyCatalog || []).find((spec) => spec.type === event.target.value);
-      if (selected) {
-        state.trainingPendingValues = { ...(state.trainingPendingValues || {}), policy: selected.type };
-        state.trainingPendingAt = Date.now();
-      }
-    }
+    // Save in flight: let the latest complete form win. This covers rapid
+    // edits to interval, batch, preset, resume, and output as well as policy.
+    state.trainingPendingValues = readTrainingValues();
+    state.trainingPendingAt = Date.now();
+    state.trainingDirty = true;
     return;
+  }
+  if (event?.target?.id === "training-resume" && event.target.checked && !state.trainingResumeAvailable) {
+    event.target.checked = false;
+    const warning = byId("training-resume-warning");
+    warning.textContent = "No checkpoint is selected.";
+    warning.hidden = false;
+    state.trainingResumeWarning = true;
+    return;
+  }
+  if (event?.target?.id === "training-resume") {
+    state.trainingResumeWarning = false;
+    byId("training-resume-warning").hidden = true;
   }
   state.trainingPendingValues = null;
   if (event?.target?.id === "training-policy") {
@@ -465,18 +473,26 @@ function trainingChanged(event) {
   state.trainingDirty = true;
   void saveTrainingConfig();
 }
-async function saveTrainingConfig() {
-  if (!state.trainingDirty || state.trainingPending) return;
-  const payload = {
+function readTrainingValues() {
+  return {
     policy: byId("training-policy").value,
     batch_size: byId("training-batch").value,
     preset: byId("training-preset").value,
+    checkpoint_interval: Number(byId("training-checkpoint-interval").value),
     resume: byId("training-resume").checked,
     output_name: byId("training-output-name").value.trim()
   };
+}
+async function saveTrainingConfig() {
+  if (!state.trainingDirty || state.trainingPending) return;
+  const payload = readTrainingValues();
   state.trainingPending = true;
   state.trainingPendingAt = Date.now();
-  state.trainingPendingValues = { resume: payload.resume, policy: payload.policy };
+  // Keep the complete submitted configuration while the authoritative
+  // snapshot catches up.  A poll can arrive after the POST but still contain
+  // the previous values; retaining every field prevents that stale snapshot
+  // from visibly reverting a user's selection.
+  state.trainingPendingValues = { ...payload };
   byId("training-progress").textContent = "";
   try {
     await postCommand("/api/v1/training/config", payload, (snapshot) => !["running", "starting", "stopping"].includes(snapshot.training?.status));
@@ -495,7 +511,7 @@ async function saveTrainingConfig() {
     // Last selection wins: if a different policy was picked while this save was
     // in flight, fire one follow-up save with the latest value. Converges to
     // the final selection even after rapid changes.
-    if (state.trainingPendingValues && state.trainingPendingValues.policy !== payload.policy) {
+    if (state.trainingPendingValues && Object.keys(payload).some((key) => String(state.trainingPendingValues[key]) !== String(payload[key]))) {
       state.trainingDirty = true;
       void saveTrainingConfig();
     }
@@ -797,7 +813,17 @@ byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); v
 byId("dataset-import-path").addEventListener("click", importDatasetPath);
 byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
 byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
-for (const id of ["training-policy", "training-batch", "training-preset", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
+for (const id of ["training-policy", "training-batch", "training-preset", "training-checkpoint-interval", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
+byId("training-checkpoint-interval").addEventListener("input", (event) => {
+  // Keep an in-progress number edit local while the user types. The normal
+  // change event commits it once the control loses focus.
+  state.trainingEditingField = event.target.id;
+  state.trainingDirty = true;
+});
+byId("training-checkpoint-interval").addEventListener("blur", (event) => {
+  state.trainingEditingField = null;
+  if (state.trainingDirty && !state.trainingPending) trainingChanged(event);
+});
 byId("training-action").addEventListener("click", toggleTraining);
 byId("training-output-open").addEventListener("click", openTrainingOutput);
 byId("training-policy-install-cancel").addEventListener("click", closeTrainingPolicyInstallDialog);

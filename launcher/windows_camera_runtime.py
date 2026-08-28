@@ -30,6 +30,9 @@ class CameraAssignmentState:
         self.pending_start: dict | None = None
         self.workflow = "idle"
         self.launch_id: str | None = None
+        # Roles from the saved assignment that triggered the current probe.
+        # This prevents a partial scan from being treated as a complete match.
+        self.expected_roles: frozenset[str] = frozenset()
 
     def next_generation(self, pending_start: dict | None = None) -> int:
         self.generation += 1

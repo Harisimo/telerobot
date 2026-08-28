@@ -408,6 +408,10 @@ class SupervisorHostTests(unittest.TestCase):
         self.assertNotIn("SmolVLA Reference: 20,000 steps", preset_options)
         self.assertEqual(len(preset_options), 4)
 
+        trained = observation["settings"]["desired"]["trained_runs"]
+        self.assertEqual(trained["choices"], [])
+        self.assertFalse(observation["settings"]["desired"]["training_config"]["resume_available"])
+
     def test_owner_thread_stops_and_joins_cleanly(self):
         published = threading.Event()
         host = SupervisorHost(

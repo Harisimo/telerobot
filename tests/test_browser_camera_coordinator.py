@@ -256,6 +256,80 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
         self.assertIsNone(coordinator.state.pending_start)
         self.assertIsNone(coordinator.state.launch_id)
 
+    def test_saved_two_roles_do_not_auto_resume_after_partial_preview_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            starts = []
+            coordinator, _events, _starts = self._coordinator(
+                root,
+                starts=starts,
+                saved_assignments=lambda _roles, _presets: [
+                    {"windows_index": 0, "role": "workspace"},
+                    {"windows_index": 1, "role": "right_wrist"},
+                ],
+                load_roles=lambda: {
+                    "windows-index:0": "workspace",
+                    "windows-index:1": "right_wrist",
+                },
+                scan_starter=lambda: True,
+                process_factory=lambda *args, **kwargs: FakeProcess(),
+            )
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+            self.assertEqual(
+                coordinator.state.expected_roles, {"workspace", "right_wrist"}
+            )
+            generation = 1
+            coordinator.state.generation = generation
+            coordinator.state.pending_start["scan_generation"] = generation
+            coordinator.state.preview_process = FakeProcess()
+            # Only index 0 produced a preview; the missing role must remain
+            # actionable instead of being treated as a matching saved set.
+            (Path(root) / "preview0.jpg").write_bytes(b"preview")
+
+            outcome = coordinator.apply_scan_event(
+                {
+                    "process": coordinator.state.preview_process,
+                    "generation": generation,
+                    "preview_dir": Path(root),
+                }
+            )
+
+        self.assertEqual(outcome, "awaiting_roles")
+        self.assertEqual(starts, [])
+        self.assertEqual(coordinator.state.workflow, "awaiting_roles")
+
+    def test_single_saved_enabled_camera_can_auto_resume(self):
+        with tempfile.TemporaryDirectory() as root:
+            starts = []
+            coordinator, _events, _starts = self._coordinator(
+                root,
+                starts=starts,
+                saved_assignments=lambda _roles, _presets: [
+                    {"windows_index": 0, "role": "workspace"},
+                ],
+                load_roles=lambda: {"windows-index:0": "workspace"},
+                probe_starter=lambda _assignments: False,
+                scan_starter=lambda: True,
+                process_factory=lambda *args, **kwargs: FakeProcess(),
+            )
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+            generation = 1
+            process = FakeProcess()
+            coordinator.state.generation = generation
+            coordinator.state.pending_start["scan_generation"] = generation
+            coordinator.state.preview_process = process
+            (Path(root) / "preview0.jpg").write_bytes(b"preview")
+
+            outcome = coordinator.apply_scan_event(
+                {
+                    "process": process,
+                    "generation": generation,
+                    "preview_dir": Path(root),
+                }
+            )
+
+        self.assertEqual(outcome, "resumed")
+        self.assertEqual(len(starts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

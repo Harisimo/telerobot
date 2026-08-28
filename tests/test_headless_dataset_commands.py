@@ -57,9 +57,27 @@ class _Validation:
         pass
 
 
+class _Training:
+    def __init__(self):
+        self.cleared = 0
+
+    def clear_checkpoint_selection(self):
+        self.cleared += 1
+
+    def trained_run_choices(self, _path):
+        return {}
+
+    def resume_available(self, _path):
+        return False
+
+    def snapshot(self):
+        from launcher.training_checkpoint_controller import TrainingCheckpointSnapshot
+        return TrainingCheckpointSnapshot()
+
+
 @skip_unless_modules("yaml", purpose="headless dataset command settings tests")
 class HeadlessDatasetCommandTests(unittest.TestCase):
-    def _build(self, directory):
+    def _build(self, directory, training=None):
         workspace = DatasetWorkspaceService(Path(directory) / "datasets")
         validation = _Validation()
         supervisor = HeadlessBrowserSupervisor(
@@ -68,6 +86,7 @@ class HeadlessDatasetCommandTests(unittest.TestCase):
             stop_server=lambda _request: None,
             dataset_workspace=workspace,
             dataset_validation=validation,
+            training=training,
         )
         return supervisor, workspace, validation
 
@@ -97,6 +116,20 @@ class HeadlessDatasetCommandTests(unittest.TestCase):
                 observation["settings"]["desired"]["dataset_library"][0]["name"],
                 "demo",
             )
+
+    def test_dataset_selection_is_ai_log_only_and_clears_training_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            training = _Training()
+            supervisor, workspace, _validation = self._build(directory, training)
+            selected = workspace.root / "recorded" / "demo"
+            selected.mkdir(parents=True)
+            result = self._apply(supervisor, "dataset.select", {"path": str(selected)})
+            self.assertEqual(result["status"], "succeeded")
+            control = supervisor.host.log_buffer.read(after=0, limit=100)["entries"]
+            ai = supervisor.host.ai_log_buffer.read(after=0, limit=100)["entries"]
+            self.assertFalse(any("Selected dataset:" in item["line"] for item in control))
+            self.assertTrue(any("Selected dataset:" in item["line"] for item in ai))
+            self.assertEqual(training.cleared, 1)
 
     def test_invalid_selection_is_rejected_without_starting_validation(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -313,6 +313,14 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(body["status"], "accepted")
         self.assertEqual(self.dispatched[-1][0], "launcher.toggles")
 
+    def test_training_config_accepts_and_validates_checkpoint_interval(self):
+        payload = {"policy": "act", "batch_size": "8", "preset": "ACT Reference: 100,000 steps", "resume": False, "output_name": "run", "checkpoint_interval": 5000}
+        response, _body = self.post("/api/v1/training/config", self.envelope(payload=payload))
+        self.assertEqual(response.code, 202)
+        invalid, body = self.post("/api/v1/training/config", self.envelope(payload={**payload, "checkpoint_interval": 0}))
+        self.assertEqual(invalid.code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
         response, body = self.post(
             "/api/v1/launcher/toggles",
             self.envelope(payload={**payload, "debug_logs": "yes"}),

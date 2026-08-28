@@ -96,11 +96,14 @@ class WindowsNativeCameraSetup:
             return WindowsNativeCameraSetupResult(False)
 
         if missing_roles:
-            log(
-                "WARNING: Windows-native camera startup skipped failed roles: "
-                f"{', '.join(missing_roles)}. Continuing with ready roles: "
-                f"{', '.join(sorted(urls))}.\n"
+            stop_bridges()
+            abort(
+                "❌ Windows-native camera startup could not start all assigned "
+                f"cameras. Missing roles: {', '.join(missing_roles)}. "
+                "Reconnect or reassign the missing camera, then try again. "
+                "Server launch aborted."
             )
+            return WindowsNativeCameraSetupResult(False)
 
         cameras = tuple(
             {

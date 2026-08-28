@@ -13,6 +13,7 @@
 .qr-code[hidden] + div { grid-column: 1 / -1; }
 .connection-url { margin: 0 0 7px; overflow-wrap: anywhere; color: #b7c0ca; font: 11px Consolas, monospace; }
 .warning-hint { color: #e7bd68; }
+.warning-text { margin: 3px 0; color: #ef7777; font-size: 12px; }
 .connection-help { margin: 10px 0 0; color: #abb5bf; font-size: 12px; line-height: 1.45; }
 
 /* Product-level presentation shared by laptop, phone, and headset browsers. */
@@ -57,6 +58,9 @@ summary { padding: 3px 0; }
 #server-action[data-action="stop"] { background: var(--danger); }
 #server-action:disabled { background: #555; color: #bbb; }
 .recording-dialog { background: var(--surface-raised); border-color: var(--border); box-shadow: 0 16px 50px #0008; }
+.policy-install-actions { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.policy-install-actions button { width: 100%; min-height: 44px; }
+.policy-evaluation-panel { grid-column: 1 / -1; }
 @keyframes status-pulse { 50% { opacity: .45; } }
 
 @media (max-width: 700px) {

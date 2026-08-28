@@ -181,6 +181,12 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertFalse(any("pretrained" in arg or "policy.path" in arg for arg in act))
         self.assertFalse(any("pretrained" in arg or "policy.path" in arg for arg in diffusion))
 
+    def test_checkpoint_interval_controls_save_frequency(self):
+        self.assertIn("--save_freq=5000", build_lerobot_training_arguments("act", "/dataset", "/output", 8, 100_000, checkpoint_interval=5_000))
+        self.assertIn("--save_freq=200", build_lerobot_training_arguments("act", "/dataset", "/output", 8, 200, checkpoint_interval=5_000))
+        with self.assertRaisesRegex(ValueError, "checkpoint_interval_invalid"):
+            build_lerobot_training_arguments("act", "/dataset", "/output", 8, 200, checkpoint_interval=0)
+
     def test_vla_arguments_match_the_v06_path_parser_shape(self):
         parser = argparse.ArgumentParser()
         parser.add_argument("--policy.type", dest="policy_type")

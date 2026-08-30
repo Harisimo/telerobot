@@ -63,7 +63,35 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("state.trainingPendingValues = readTrainingValues()", script)
         self.assertIn("Object.keys(payload).some", script)
         self.assertIn('state.trainingEditingField = event.target.id', script)
-        self.assertIn('state.trainingEditingField !== "training-checkpoint-interval"', script)
+        self.assertIn("function setTrainingInputValue(id, value)", script)
+        self.assertIn('setTrainingInputValue("training-output-name"', script)
+        self.assertIn('for (const id of ["training-checkpoint-interval", "training-output-name", "training-custom-steps"])', script)
+
+    def test_deep_validation_text_refresh_preserves_active_selection(self):
+        script = _dashboard_script()
+        self.assertIn("const setText = (target, value)", script)
+        self.assertIn('setText(byId("dataset-summary")', script)
+        self.assertIn('setText(byId("dataset-status")', script)
+
+    def test_dataset_filtering_and_inference_controls_are_capability_driven(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        for control_id in (
+            "dataset-filter", "dataset-sort", "policy-task-instruction",
+            "policy-action-smoothing", "policy-advanced", "ai-live-telemetry",
+        ):
+            self.assertIn(f'id="{control_id}"', index)
+        self.assertIn("renderDatasetOptions", script)
+        self.assertIn("config.requires_task", script)
+        self.assertIn("config.action_smoothing_options", script)
+        self.assertIn('postCommand("/api/v1/policy/config"', script)
+        self.assertNotIn("Inference Device", index)
+        self.assertNotIn("Precision", index)
+
+    def test_policy_start_requires_the_backend_and_a_valid_checkpoint(self):
+        script = _dashboard_script()
+        self.assertIn('!server.ready || checkpoint.status !== "valid"', script)
+        self.assertNotIn('checkpoint.status !== "succeeded"', script)
 
     def test_policy_evaluation_panel_is_semantic_full_width_grid_item(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
@@ -516,5 +544,53 @@ class WebDashboardAssetTests(unittest.TestCase):
         # values, and one follow-up save reconciles any changed field.
         self.assertIn("state.trainingPendingValues = readTrainingValues();", script)
         self.assertIn("Object.keys(payload).some", script)
-        self.assertIn('byId("training-checkpoint-interval").addEventListener("input"', script)
-        self.assertIn('byId("training-checkpoint-interval").addEventListener("blur"', script)
+        self.assertIn('for (const id of ["training-checkpoint-interval", "training-output-name", "training-custom-steps"])', script)
+        self.assertIn('byId(id).addEventListener("input"', script)
+        self.assertIn('byId(id).addEventListener("blur"', script)
+
+    def test_training_and_inference_state_rules_are_latched_and_vla_only(self):
+        script = _dashboard_script()
+        self.assertIn("if (!accepted) state.trainingPending = false", script)
+        self.assertIn("state.trainingPending && (running", script)
+        self.assertIn('taskRow.hidden = !config.requires_task', script)
+        self.assertIn('byId("training-custom-steps-row").hidden = !custom', script)
+
+    def test_all_training_editable_fields_are_protected_while_polling(self):
+        script = _dashboard_script()
+        self.assertIn('for (const id of ["training-checkpoint-interval", "training-output-name", "training-custom-steps"])', script)
+        self.assertIn("function setTrainingInputValue(id, value)", script)
+        self.assertIn("state.trainingEditingField !== id", script)
+        for field in (
+            "training-checkpoint-interval",
+            "training-output-name",
+            "training-custom-steps",
+        ):
+            self.assertIn(f'setTrainingInputValue("{field}"', script)
+
+    def test_hidden_attribute_is_enforced_against_display_rules(self):
+        # The stylesheet sets display on bare element selectors (e.g. label),
+        # which outrank the UA [hidden] rule and would keep hidden rows visible.
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertRegex(styles, r"\[hidden\]\s*\{\s*display\s*:\s*none\s*!important\s*;?\s*\}")
+
+    def test_conditional_rows_are_hidden_by_default_in_markup(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(
+            index,
+            r'<label\s+id="training-custom-steps-row"[^>]*\bhidden\b[^>]*>',
+        )
+        self.assertRegex(
+            index,
+            r'<label\s+id="policy-task-row"[^>]*\bhidden\b[^>]*>',
+        )
+
+    def test_policy_task_row_visibility_uses_inference_config_from_snapshot(self):
+        # requires_task is authored server-side from the checkpoint's policy
+        # type and surfaced as desired.inference_config; the view must bind the
+        # task row visibility to that config, never the training catalog.
+        script = _dashboard_script()
+        self.assertRegex(
+            script,
+            r'renderPolicy\([^)]*desired\.inference_config',
+        )
+        self.assertIn("taskRow.hidden = !config.requires_task", script)

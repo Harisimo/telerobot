@@ -328,6 +328,28 @@ class SupervisorAPITests(unittest.TestCase):
         self.assertEqual(response.code, 400)
         self.assertEqual(body["error"]["code"], "invalid_payload")
 
+    def test_policy_config_accepts_only_task_and_reviewed_smoothing(self):
+        payload = {"task_instruction": "pick up the plush", "action_smoothing": "light"}
+        response, body = self.post("/api/v1/policy/config", self.envelope(payload=payload))
+        self.assertEqual(response.code, 202, body)
+        self.assertEqual(self.dispatched[-1][0], "policy.config")
+        invalid, body = self.post(
+            "/api/v1/policy/config",
+            self.envelope(payload={**payload, "action_smoothing": "invented"}),
+        )
+        self.assertEqual(invalid.code, 400)
+        self.assertEqual(body["error"]["code"], "invalid_payload")
+
+    def test_training_progress_is_compacted_as_one_live_log_line(self):
+        logs = FilteredLogBuffer(capacity=20)
+        logs.append("🚀 Training ACT started — 200 steps.")
+        logs.append("⏳ Training ACT: step 100 / 200 · 50.0% · loss 8")
+        logs.append("⏳ Training ACT: step 200 / 200 · 100.0% · loss 6")
+        logs.append("✅ Training completed — checkpoint 000200 saved.")
+        lines = [entry["line"] for entry in logs.read(after=0, limit=20)["entries"]]
+        self.assertEqual(sum(line.startswith("⏳ Training") for line in lines), 1)
+        self.assertEqual(lines[-1], "✅ Training completed — checkpoint 000200 saved.")
+
     def test_policy_environment_install_payload_accepts_download_weights_bool(self):
         # Omitted download_weights is accepted (default: dependencies only).
         response, body = self.post(

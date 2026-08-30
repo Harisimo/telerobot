@@ -223,6 +223,9 @@ telerobot_calibration_backup/
 /.tmp/
 /config_phone_*.yaml
 
+# Local assistant attachment cache (personal runtime artifact)
+.codex-remote-attachments/
+
 # Generated local HTTPS certificates
 ssl_cert/server.key
 ssl_cert/server.crt

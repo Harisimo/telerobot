@@ -6,7 +6,7 @@ import {
   renderSnapshot, renderLogs, renderServerAction, renderLauncherToggles,
   serverIsStopped, renderCameraProfile, cameraRoleAssignments,
   cameraRoleAssignmentsValid, cameraAssignmentWaiting, renderCameraRoles,
-  renderCalibration
+  renderCalibration, renderDatasetOptions
 } from "./dashboard_view.js";
 
 async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
@@ -478,6 +478,7 @@ function readTrainingValues() {
     policy: byId("training-policy").value,
     batch_size: byId("training-batch").value,
     preset: byId("training-preset").value,
+    custom_steps: Number(byId("training-custom-steps").value),
     checkpoint_interval: Number(byId("training-checkpoint-interval").value),
     resume: byId("training-resume").checked,
     output_name: byId("training-output-name").value.trim()
@@ -557,12 +558,30 @@ async function toggleTraining() {
     : {};
   if (action === "start" && byId("training-resume").checked && !payload.confirm_batch_change) return;
   state.trainingPending = true;
+  button.disabled = true;
+  button.textContent = action === "start" ? "Starting Training…" : "Stopping Training…";
+  byId("training-progress").textContent = action === "start" ? "Starting training…" : "Stopping training…";
+  let accepted = false;
   try {
     await postCommand(`/api/v1/training/${action}`, payload, () => true);
+    accepted = true;
+    if (action === "start") {
+      button.dataset.action = "stop";
+      button.textContent = "Stop Training";
+      byId("training-progress").textContent = "Training started. Waiting for the first progress update…";
+    }
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
     byId("training-progress").textContent = `Training command rejected: ${error.message}`;
-  } finally { state.trainingPending = false; }
+    button.dataset.action = action;
+    button.textContent = action === "start" ? "Train Policy" : "Stop Training";
+  } finally {
+    // Keep the control latched until the next authoritative training snapshot
+    // reports the accepted state.  Clearing it as soon as the HTTP response
+    // arrived allowed a stale idle poll to make Start Training clickable again.
+    if (!accepted) state.trainingPending = false;
+    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+  }
 }
 async function selectTrainedRun() {
   if (state.checkpointPending || !byId("trained-run").value) return;
@@ -590,6 +609,22 @@ async function selectCheckpointPath() {
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) { byId("checkpoint-dialog-status").textContent = `Checkpoint rejected: ${error.message}`; }
   finally { state.checkpointPending = false; }
+}
+async function savePolicyConfig() {
+  if (state.policyConfigPending || !state.policyConfigDirty) return;
+  state.policyConfigPending = true;
+  const payload = {
+    task_instruction: byId("policy-task-instruction").value.trim(),
+    action_smoothing: byId("policy-action-smoothing").value || "off"
+  };
+  try {
+    await postCommand("/api/v1/policy/config", payload, () => true);
+    state.policyConfigDirty = false;
+    byId("policy-browser-status").textContent = "Inference settings saved.";
+    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+  } catch (error) {
+    byId("policy-browser-status").textContent = `Inference settings rejected: ${error.message}`;
+  } finally { state.policyConfigPending = false; }
 }
 async function openTrainingOutput() {
   try { await postCommand("/api/v1/training/output/open", {}, () => true); }
@@ -780,7 +815,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -788,7 +823,7 @@ async function refresh() {
   }
 }
 byId("server-action").addEventListener("click", () => {
-  if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled) openRecordingStartDialog();
+  if (byId("server-action").dataset.action === "start" && state.recordingTarget.enabled && byId("recording-enabled").checked) openRecordingStartDialog();
   else sendServerCommand();
 });
 byId("server-reset-pose").addEventListener("click", resetServerPose);
@@ -812,18 +847,25 @@ byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
 byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
 byId("dataset-import-path").addEventListener("click", importDatasetPath);
 byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
+byId("dataset-filter").addEventListener("input", renderDatasetOptions);
+byId("dataset-sort").addEventListener("change", renderDatasetOptions);
 byId("deep-validation-action").addEventListener("click", toggleDeepValidation);
-for (const id of ["training-policy", "training-batch", "training-preset", "training-checkpoint-interval", "training-resume", "training-output-name"]) byId(id).addEventListener("change", trainingChanged);
-byId("training-checkpoint-interval").addEventListener("input", (event) => {
-  // Keep an in-progress number edit local while the user types. The normal
-  // change event commits it once the control loses focus.
-  state.trainingEditingField = event.target.id;
-  state.trainingDirty = true;
-});
-byId("training-checkpoint-interval").addEventListener("blur", (event) => {
-  state.trainingEditingField = null;
-  if (state.trainingDirty && !state.trainingPending) trainingChanged(event);
-});
+for (const id of ["training-policy", "training-batch", "training-preset", "training-checkpoint-interval", "training-resume", "training-output-name", "training-custom-steps"]) byId(id).addEventListener("change", trainingChanged);
+// These controls are edited as text/number fields.  Keep the active field
+// local while snapshots poll in; selects continue to use normal pending
+// reconciliation in renderTraining.
+for (const id of ["training-checkpoint-interval", "training-output-name", "training-custom-steps"]) {
+  byId(id).addEventListener("input", (event) => {
+    // Keep an in-progress edit local while the user types. The normal change
+    // event commits it once the control loses focus.
+    state.trainingEditingField = event.target.id;
+    state.trainingDirty = true;
+  });
+  byId(id).addEventListener("blur", (event) => {
+    state.trainingEditingField = null;
+    if (state.trainingDirty && !state.trainingPending) trainingChanged(event);
+  });
+}
 byId("training-action").addEventListener("click", toggleTraining);
 byId("training-output-open").addEventListener("click", openTrainingOutput);
 byId("training-policy-install-cancel").addEventListener("click", closeTrainingPolicyInstallDialog);
@@ -834,6 +876,18 @@ byId("trained-run").addEventListener("change", selectTrainedRun);
 byId("checkpoint-search-open").addEventListener("click", openCheckpointDialog);
 byId("checkpoint-search-cancel").addEventListener("click", closeCheckpointDialog);
 byId("checkpoint-select-path").addEventListener("click", selectCheckpointPath);
+byId("policy-task-instruction").addEventListener("input", () => {
+  state.policyConfigEditing = true;
+  state.policyConfigDirty = true;
+});
+byId("policy-task-instruction").addEventListener("blur", () => {
+  state.policyConfigEditing = false;
+  void savePolicyConfig();
+});
+byId("policy-action-smoothing").addEventListener("change", () => {
+  state.policyConfigDirty = true;
+  void savePolicyConfig();
+});
 byId("policy-action").addEventListener("click", togglePolicy);
 byId("policy-pose").addEventListener("click", moveToDatasetPose);
 byId("health-refresh").addEventListener("click", () => runHealthAction("refresh"));

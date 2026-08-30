@@ -20,6 +20,15 @@ from launcher.training_configuration import (
 
 
 class TrainingConfigurationTests(unittest.TestCase):
+    def test_custom_steps_are_positive_and_policy_independent(self):
+        self.assertEqual(
+            resolve_training_configuration("act", "Custom", "8", 1234),
+            ("act", 1234, 8),
+        )
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            resolve_training_configuration("act", "Custom", "8", 0)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            resolve_training_configuration("act", "Custom", "8", None)
     def test_optional_family_metadata_is_typed_and_reviewed(self):
         entries = {spec.type: spec for spec in POLICY_REGISTRY}
         self.assertIsNone(entries["act"].optional_environment)
@@ -75,7 +84,7 @@ class TrainingConfigurationTests(unittest.TestCase):
                 "label", "type", "source", "pretrained_id", "default_batch_size",
                 "reference_steps", "reference_preset", "default_preset", "dependency_group",
                 "dependencies", "requires_task", "device", "dtype", "warning",
-                "rollout_supported", "addon_family",
+                "rollout_supported", "inference_smoothing_supported", "addon_family",
             },
         )
 

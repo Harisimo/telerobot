@@ -3,9 +3,16 @@
 const POLL_MS = 2500;
 const MAX_BACKOFF_MS = 30000;
 const MAX_VISIBLE_LOGS = 250;
-const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, refreshGeneration: 0, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, trainingPolicyCatalog: [], trainingPolicyEnvironments: {}, trainingResumeAvailable: false, trainingResumeWarning: false, launcherTogglesPending: false, launcherTogglesPendingValues: null, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", serialKeySelection: "", cameraAssignment: {}, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, cameraAssignmentClosedLaunchId: null, cameraAssignmentOpenLaunchId: null, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, recordingPendingValues: null, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, trainingPendingValues: null, trainingPendingAt: 0, trainingEditingField: null, trainingPolicyPending: null, trainingPolicyInstallAwaiting: null, trainingPolicyPendingAt: 0, trainingPolicyConfirmed: null, policyPending: false, calibrationPending: false, shutdownRequested: false };
+const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, refreshGeneration: 0, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, datasetLibrary: [], trainingPolicyCatalog: [], trainingPolicyEnvironments: {}, trainingResumeAvailable: false, trainingResumeWarning: false, launcherTogglesPending: false, launcherTogglesPendingValues: null, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", serialKeySelection: "", cameraAssignment: {}, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, cameraAssignmentClosedLaunchId: null, cameraAssignmentOpenLaunchId: null, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, recordingPendingValues: null, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, trainingPendingValues: null, trainingPendingAt: 0, trainingEditingField: null, trainingPolicyPending: null, trainingPolicyInstallAwaiting: null, trainingPolicyPendingAt: 0, trainingPolicyConfirmed: null, policyPending: false, policyConfigPending: false, policyConfigDirty: false, policyConfigEditing: false, calibrationPending: false, shutdownRequested: false };
 const byId = (id) => document.getElementById(id);
 const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
+// Avoid replacing an unchanged text node. Reassigning textContent on every
+// snapshot destroys a user's active text selection and makes copying longer
+// status reports, such as deep-validation evidence, unreliable.
+const setText = (target, value) => {
+  const next = String(value);
+  if (target.textContent !== next) target.textContent = next;
+};
 const FRIENDLY_ERRORS = Object.freeze({
   camera_assignment_active: "Finish or cancel camera role setup first.",
   dataset_not_found: "The selected dataset folder could not be found.",
@@ -120,5 +127,5 @@ const operation = (name, values) => { status(name, values.status); detail(byId(`
 export {
   POLL_MS, MAX_BACKOFF_MS, MAX_VISIBLE_LOGS, state, byId, text,
   setConnectionStatus, responseError, supportsCommand, supportsRead, supportsFeature,
-  applyCapabilities, progressText, detail, status, operation, formatTime
+  applyCapabilities, progressText, detail, status, operation, formatTime, setText
 };

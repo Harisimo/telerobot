@@ -132,6 +132,7 @@ class PolicyActionEngine:
         queue_capacity: int,
         preload_target: int,
         max_observation_age: float,
+        action_smoothing: str = "off",
         clock: Callable[[], float] = time.monotonic,
         inference_context: Callable[[], Any] | None = None,
     ) -> None:
@@ -149,6 +150,14 @@ class PolicyActionEngine:
         self.queue_capacity = queue_capacity
         self.preload_target = preload_target
         self.max_observation_age = float(max_observation_age)
+        smoothing_alpha = {"off": 1.0, "light": 0.75, "balanced": 0.5}.get(
+            action_smoothing
+        )
+        if smoothing_alpha is None:
+            raise ValueError("unsupported action smoothing preset")
+        self.action_smoothing = action_smoothing
+        self._smoothing_alpha = smoothing_alpha
+        self._last_smoothed_action: tuple[float, ...] | None = None
         self._clock = clock
         self._inference_context = inference_context or nullcontext
         self._state_lock = threading.RLock()
@@ -272,6 +281,7 @@ class PolicyActionEngine:
                 if len(values) != len(raw_values):
                     self._fail("malformed_action", "postprocessor changed action dimensions")
                     raise self.failure
+                values = self._smooth_actions(values)
                 items = [
                     QueuedAction(self._next_action_index + offset, row)
                     for offset, row in enumerate(values)
@@ -396,6 +406,27 @@ class PolicyActionEngine:
         self._actions.clear()
         self._latest_observation = None
         self._next_action_index = 0
+        self._last_smoothed_action = None
+
+    def _smooth_actions(
+        self, rows: list[tuple[float, ...]]
+    ) -> list[tuple[float, ...]]:
+        if self._smoothing_alpha >= 1.0:
+            if rows:
+                self._last_smoothed_action = rows[-1]
+            return rows
+        smoothed = []
+        previous = self._last_smoothed_action
+        alpha = self._smoothing_alpha
+        for row in rows:
+            current = row if previous is None else tuple(
+                alpha * value + (1.0 - alpha) * prior
+                for value, prior in zip(row, previous, strict=True)
+            )
+            smoothed.append(current)
+            previous = current
+        self._last_smoothed_action = previous
+        return smoothed
 
     def _reset_components(self) -> None:
         for component in (self.policy, self.preprocessor, self.postprocessor):

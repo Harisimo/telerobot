@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 from .supervisor_state import SupervisorStateStore
 from .supervisor_contract import ACTION_ENDPOINTS
 from .policy_runtime import normalize_task_instruction
+from .training_configuration import TRAINING_PRESETS
 
 from .log_filters import is_live_telemetry_line
 from .qr_code import QRCodeUnavailable, render_qr_svg
@@ -806,16 +807,21 @@ class SupervisorAPIServer:
             training_keys = {"policy", "batch_size", "preset", "resume", "output_name"}
             if isinstance(payload, dict) and "checkpoint_interval" in payload:
                 training_keys.add("checkpoint_interval")
+            if isinstance(payload, dict) and "custom_steps" in payload:
+                training_keys.add("custom_steps")
             if (
                 not isinstance(payload, dict)
                 or set(payload) != training_keys
                 or not all(isinstance(payload[key], str) for key in ("policy", "batch_size", "preset", "output_name"))
                 or not isinstance(payload["resume"], bool)
+                or ("custom_steps" in payload and payload["custom_steps"] is not None and (type(payload["custom_steps"]) is not int or payload["custom_steps"] < 1))
+                or (isinstance(payload, dict) and payload.get("preset") == "Custom" and (type(payload.get("custom_steps")) is not int or payload["custom_steps"] < 1))
                 or ("checkpoint_interval" in payload and (
                     type(payload["checkpoint_interval"]) is not int
                     or not 1 <= payload["checkpoint_interval"] <= 10_000_000
                 ))
                 or not 1 <= len(payload["output_name"].strip()) <= 120
+                or (payload.get("preset") != "Custom" and payload.get("preset") not in TRAINING_PRESETS)
             ):
                 raise _RequestError("invalid_payload", "Training configuration is invalid")
         elif action == "training.start":
@@ -842,6 +848,17 @@ class SupervisorAPIServer:
                 raise _RequestError(
                     "invalid_payload",
                     "Robot movement notice must be explicitly acknowledged",
+                )
+        elif action == "policy.config":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"task_instruction", "action_smoothing"}
+                or not isinstance(payload["task_instruction"], str)
+                or len(payload["task_instruction"].strip()) > 500
+                or payload["action_smoothing"] not in {"off", "light", "balanced"}
+            ):
+                raise _RequestError(
+                    "invalid_payload", "Policy inference configuration is invalid"
                 )
         elif action in {"policy.environment.install", "policy.environment.uninstall"}:
             if not isinstance(payload, dict):

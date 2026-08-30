@@ -27,6 +27,7 @@ ACTION_ENDPOINTS = {
     "/api/v1/policy/start": "policy.start",
     "/api/v1/policy/stop": "policy.stop",
     "/api/v1/policy/pose": "policy.pose",
+    "/api/v1/policy/config": "policy.config",
     "/api/v1/policy-environments/install": "policy.environment.install",
     "/api/v1/policy-environments/uninstall": "policy.environment.uninstall",
     "/api/v1/server/reset-pose": "server.reset_pose",
@@ -57,7 +58,7 @@ PART_2_COMMANDS = frozenset({
 PART_3_COMMANDS = frozenset({
     "training.config", "training.start", "training.stop",
     "training.output.open", "checkpoint.select", "checkpoint.select_path",
-    "policy.start", "policy.stop", "policy.pose", "server.reset_pose",
+    "policy.start", "policy.stop", "policy.pose", "policy.config", "server.reset_pose",
     "policy.environment.install", "policy.environment.uninstall",
     "calibration.import", "calibration.delete", "health.refresh",
     "health.repair", "health.certificates",

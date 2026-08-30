@@ -2,214 +2,136 @@
 
 VR teleoperation for SO-ARM101 arms using a Meta Quest headset.
 
-## Prerequisites
+## Current platform status
 
-- ### A Meta Quest headset 
-I only tested with Quest 3, but it should work with Quest 2 as well. If you have a different model and want to help support it, please open an issue or submit a PR!
-- ### Python 3.12
-- ### [Poetry](https://python-poetry.org/) for dependency management:
-```bash
-curl -sSL https://install.python-poetry.org | python3 -
-``` 
-> and add Poetry's bin directory in to your PATH environment variable (as suggested by the installer) 
+The supported hardware reference is Windows + WSL: Windows owns the cameras and
+USB discovery, while the robot serial device and LeRobot backend run in WSL.
+Native Linux has a working dashboard, lifecycle, device-identity, dataset, and
+training path; dummy/no-camera operation is verified, but the first supervised
+Ubuntu 24.04 robot-and-camera acceptance test is still required. Do not treat
+native Linux hardware or policy timing as validated until that test is run.
 
-## Install
+The tested headset is Meta Quest 3 (Quest 2 is expected to work). All editions
+currently require Python 3.12. Use exactly one platform edition; the Windows
+installer is not a native-Linux installer, and the Linux installer refuses WSL.
 
-Move to the project directory and install dependencies:
-```bash
-poetry install
-```
+## Installation and launch
 
-## Generate SSL certificates (required for HTTPS/WebRTC):
+### Windows + WSL (recommended hardware path)
 
-```bash
-mkdir -p ssl_cert && openssl req -x509 -newkey rsa:4096 -keyout ssl_cert/server.key -out ssl_cert/server.crt -days 365 -nodes -subj '/CN=localhost'
-```
-
-## Configuration
-
-TeLeRobot requires a machine-local `config.yaml` at the project root. The
-Windows launcher generates this ignored file from the selected robot, camera,
-and dataset settings before starting the backend.
-
-### Port and camera index settings(mandatory)
-At minimum, update the `port` field(s) under `arms` to match your robot's serial port, and the `index` field(s) under `cameras` to match your connected cameras.
-
-#### Dataset recording settings (optional)
-To record episodes to a LeRobot dataset, uncomment the `dataset` section and update the fields as follows:
-- `dataset.repo_id` â€” the Hugging Face Hub repo where the dataset will be stored (e.g. `your-username/vr-episodes`)
-- `dataset.single_task` â€” a string describing the task being performed in the recorded episodes (e.g. "Pick and place the cube")
-- `dataset.push_to_hub` â€” set to true to automatically push the dataset to Hugging Face Hub on save. Run the following command to log in to your Hugging Face account before starting telerobot if you want to use this feature:
-``` bash
-huggingface-cli login
-```
-
-When Dataset Recording is enabled, the browser confirms both the dataset name and
-task instruction before creating a new recording dataset. Resuming an existing
-dataset shows its task from LeRobot's canonical task metadata and does not allow
-that task to be changed; use a new dataset name for a different instruction.
-
-#### Other notable settings (optional):
-- `regularization` â€” adjust to increase/decrease the smoothness of the robot's motion (higher = smoother but less responsive) A regularization of 3.0e-3 or 4.0e-3 should allow you to move the controller fast all the way to the edge of it's reach without the arm shaking, but it also means that the arm will be less responsive to small controller movements.
-- `end_effector_step_sizes` â€” adjust to increase/decrease the robot's reach compared to the VR controller's movement (with values of { x: 0.8, y: 0.8, z: 0.8 }, the robot's end effector will move 80cm when you move the controller by 1m)
-
-## Usage
-
-```bash
-poetry run telerobot
-```
-
-To use a custom config file:
-
-```bash
-poetry run telerobot -c path/to/config.yaml
-```
-
-## Calibration
-The first time you run telerobot, the arms will be in calibration mode. Follow the instructions in the terminal and move the arm to the middle of it's range and press enter. Then move each joint to the max and min positions and press enter. Do this for each arm.
-
-For a more detailed explanation of the calibration process, see [this video from LeRobot](https://huggingface.co/docs/lerobot/so101#calibration-video).
-
-## Network Setup
-
-**The Windows laptop and VR headset must be on the same non-guest Wi-Fi
-network.** The installer creates the local firewall rules and HTTPS
-certificate used by the dashboard and WebXR page.
-
-## Connecting the Headset
-
-Start `Run_UI.bat`, expand **Connect a headset or another device**, and scan the
-Dashboard or WebXR QR code. The same panel shows the addresses and whether the
-dashboard, robot server, WebXR page, cameras, and robot are ready. Since the
-server uses a self-signed local certificate, accept the browser warning once on
-each new device. If the address is unreachable, run **Check System** or
-**Rebuild Local Certificates** from the dashboard. **Repair Project Link**
-repairs only the connection between this folder and the existing WSL
-environment; rerun `Setup_TeLeRobot.bat` for missing Windows packages or
-firewall rules.
----
-
-## Updated Launcher Workflow
-
-### Choosing an edition
-
-The top-level entry point is the platform choice. Windows users run the `.bat`
-files; native Linux users run the `_Linux.sh` files. Each setup and uninstaller
-is deliberately limited to its own edition, and each uninstaller reverses only
-resources recorded as created by that edition. The native Linux installer
-refuses WSL because Windows camera and USB integration require the Windows +
-WSL edition.
-
-If only one edition is wanted, its unused top-level setup, run, and uninstall
-entry points may be moved or deleted without affecting the other edition. Keep
-the internal `install/` directory because the visible entry points call it.
-
-For the current Windows + WSL setup, first run the one-time installer:
+Run the one-time installer from the project folder:
 
 ```text
 Setup_TeLeRobot.bat
 ```
 
-It creates a dedicated Windows launcher environment under `_runtime`, selects a
-compatible Ubuntu WSL distribution (installing Ubuntu 24.04 when needed),
-installs Python 3.12 and usbipd-win when absent, creates the locked LeRobot 0.6 environment
-under the current WSL user's home directory, installs TeLeRobot, configures the
-required firewall ports, and generates local HTTPS certificates. Setup records
-which system resources it created and the original Windows/WSL settings so the
-uninstaller can reverse them. It is safe to rerun after moving the project
-folder to another Windows computer. The Windows WSL platform itself is the one
-prerequisite setup does not enable automatically; if it is absent, setup gives
-the official `wsl --install` and restart instructions, then continues safely
-when rerun.
+It creates the dedicated Windows launcher environment under `_runtime`, selects
+or installs Ubuntu 24.04 for WSL, installs Python 3.12 and `usbipd-win` when
+needed, installs the pinned LeRobot 0.6 environment in WSL, configures the
+firewall, and generates the local HTTPS certificate. WSL itself is not enabled
+silently; if it is missing, setup prints the official `wsl --install` and
+restart instructions. Rerun setup after completing them. Setup is safe to rerun
+after moving the checkout to another Windows computer.
 
-Windows setup also trusts TeLeRobot's generated HTTPS certificate for the
-current Windows user, and Windows uninstall removes that exact certificate only
-when setup added it. This avoids repeated certificate warnings in browsers that
-use the Windows certificate store. The Quest has its own certificate store, so
-its browser must still accept the local TeLeRobot certificate once whenever the
-certificate is newly generated. If Firefox was configured not to use Windows
-certificates, enable its setting to automatically trust third-party root
-certificates installed in the operating system.
+Start the supervisor with `Run_UI.vbs` for a windowless launch. Use
+`Run_UI.bat` when you need the full diagnostic console output; it is the
+supported fallback, not a separate runtime. Both run the Tk-free browser
+supervisor and perform a preflight before starting it. Direct
+`python -m launcher.headless_windows_main` is an advanced diagnostic entrypoint
+after the installer has created the environment.
 
-After setup, the recommended way to start TeLeRobot without a brief console
-flash is:
+Windows setup trusts its generated certificate for the current Windows user.
+The Quest has its own certificate store and may still ask you to accept the
+certificate once after it is regenerated. Use **Check System**, **Rebuild Local
+Certificates**, or **Repair Project Link** from the dashboard for the matching
+repair; project-link repair does not install missing packages or firewall rules.
 
-```text
-Run_UI.vbs
-```
+To remove the Windows + WSL installation, run `Uninstall_TeLeRobot.bat`. It
+stops this checkout's processes, removes the dedicated environments and
+generated project settings, and reverses only setup-owned firewall, USB,
+Python, usbipd, WSL, certificate-trust, and `.wslconfig` changes. Datasets,
+checkpoints, calibration, and source files are preserved by default; the
+uninstaller asks separately before deleting data. Unregistering a distro that
+setup created requires an additional exact-name confirmation.
 
-`Run_UI.vbs` is a standard Windows Script Host wrapper around `Run_UI.bat`.
-It starts the Tk-free Windows supervisor without a console window and shows a
-clear repair message if launch fails. `Run_UI.bat` remains the visible
-diagnostic fallback with the full error; a BAT file itself necessarily uses a
-console host. Before the hidden process starts, the launcher checks the dashboard
-files, PyYAML, and the local certificate/key pair; a failed check remains
-repairable instead of silently disappearing. For validation, confirm in
-order: camera
-role scan, server Start, both camera streams, teleoperation at
-30 Hz, one saved episode, server Stop, then dashboard Exit. If the dashboard
-workflow fails, enable technical logs and retain the Activity Log output.
-The complete physical acceptance procedure is in
-[`docs/FINAL_HARDWARE_VALIDATION.md`](docs/FINAL_HARDWARE_VALIDATION.md).
+### Native Linux
 
-or directly:
-
-```powershell
-python -m launcher.headless_windows_main
-```
-
-### Native Linux status
-
-The native Linux dashboard and process lifecycle are implemented. Dummy/no-
-camera lifecycle is verified; native serial and V4L2 hardware launch is enabled
-with stable identity resolution but still requires its first supervised Ubuntu
-hardware acceptance test. Install the environment on Ubuntu 24.04 with:
+On a native Ubuntu 24.04 filesystem (not `/mnt/...` and not WSL), run:
 
 ```bash
 ./Setup_TeLeRobot_Linux.sh
-```
-
-Then run the read-only readiness report:
-
-```bash
 ./Run_UI_Linux.sh --preflight
-```
-
-Or start the Linux dashboard:
-
-```bash
 ./Run_UI_Linux.sh
 ```
 
-To remove the native Linux installation while preserving the program files:
+The installer creates `.venv`, installs the pinned CPU profile unless a working
+NVIDIA driver is detected, generates HTTPS certificates, and adds the current
+user to `dialout`/`video` only when needed. Use `--profile cpu` or
+`--profile nvidia` to override automatic selection. The setup script does not
+change camera, serial, firewall, or udev configuration. Log out and back in if
+it added device-group membership. `./install/setup_linux.sh --dry-run` prints
+the bounded plan without changing the host.
+
+To remove the native installation while preserving project files:
 
 ```bash
 ./Uninstall_TeLeRobot_Linux.sh
 ```
 
-The uninstaller reverses only apt packages and `dialout`/`video` memberships
-recorded as setup-created. It separately asks whether to delete datasets,
-training checkpoints, and robot calibration; all data choices default to No.
+### Configuration and calibration
 
-The Linux checkout must live on a native Linux filesystem and use Python 3.12.
-Inspect the bounded CPU-only setup without changing the machine:
+The launcher writes the machine-local, ignored `config.yaml` from selected
+robot, camera, teleoperation, and dataset settings. The runtime settings file
+`runtime_settings.yaml` is also generated and can be changed live by the
+launcher or WebXR UI. For an advanced direct backend run, provide a valid
+`config.yaml` with the arm serial port, camera roles/indices, and optional
+dataset section; normal users should configure these through the dashboard.
 
-```bash
-./install/setup_linux.sh --dry-run
-```
+The first hardware run may request arm calibration. Follow the terminal
+prompts, or use the browser's calibration JSON import/export/delete maintenance
+actions. Import and delete require the robot server to be stopped; export is
+read-only. Calibration maintenance does not start robot motion. See the
+[LeRobot SO-101 calibration guide](https://huggingface.co/docs/lerobot/so101#calibration-video).
 
-The internal setup script defaults to a read-only `--check`; the friendly
-top-level setup launcher invokes its explicit `--install` mode. It installs a
-pinned NVIDIA profile when a working NVIDIA driver is detected, otherwise the
-CPU-only profile. An explicit `--profile cpu` or `--profile nvidia` can override
-automatic selection. Setup generates the local HTTPS certificate and
-adds the current user to `dialout`/`video` only if needed. It does not change
-camera, serial, robot, firewall, or udev settings. A
-clean Ubuntu 24.04 installation test is still required before calling this a
-supported Linux release.
-Linux robot, camera, recording, and 30 Hz hardware operation remain unclaimed
-until that supervised validation; the Windows edition remains the supported
-hardware reference.
+## Network and browser flow
+
+The host and Quest must be on the same non-guest local network. The supervisor
+opens the local dashboard at `https://127.0.0.1:8770`; its **Connect a headset
+or another device** card shows the LAN dashboard address, QR code, and a WebXR
+address. Use **Copy Dashboard**/the dashboard QR to open the Control Center on
+another device, then start the robot server. Only after the server is ready,
+use **Copy WebXR**/the WebXR QR to open the headset page (normally on port
+8765). The WebXR page sends controller frames to the backend WebSocket on port
+8080. Accept the self-signed certificate once on each device that does not
+already trust it. No passkey or pairing token is required.
+
+The dashboard exposes Control Center and Training & AI workflows: camera-role
+scan and profiles, server start/stop, teleoperation settings, recording,
+dataset selection/import/validation, training and checkpoint inspection,
+policy controls, reset/pose workflows, calibration maintenance, health/repair,
+logs, and restart/exit. A browser tab closing disconnects only that device. Use
+**Exit TeLeRobot** to stop the complete program and all connected devices.
+
+## Launcher and runtime architecture
+
+The top-level entrypoints are platform-specific: Windows uses the `.bat`
+launchers and native Linux uses the `_Linux.sh` launchers. Each setup and
+uninstaller only manages resources recorded as created for its own edition.
+Keep the internal `install/` directory because the visible scripts call it.
+
+### Native Linux runtime notes
+
+The native Linux dashboard and lifecycle are implemented. Dummy/no-camera
+operation is verified; native serial and V4L2 hardware launch still requires
+the first supervised Ubuntu 24.04 acceptance test. See the installation and
+status notes above. The Linux uninstaller reverses only setup-created apt
+packages and `dialout`/`video` memberships, and asks separately before deleting
+datasets, checkpoints, or calibration.
+
+The Linux setup script defaults to a read-only `--check`; the top-level setup
+launcher invokes explicit `--install`. See the installation notes above for
+the bounded `--dry-run` and CPU/NVIDIA profile options. Linux robot, camera,
+recording, and 30 Hz hardware operation still require supervised acceptance.
 
 The Linux dashboard can already enumerate V4L2 identities read-only and save
 camera roles backed by stable `/dev/v4l/by-id` or `/dev/v4l/by-path` links.
@@ -377,7 +299,8 @@ supervisor-authorized actions.
 
 ### Platform boundaries and entry points
 
-- Windows + WSL starts with `Setup_TeLeRobot.bat` and `Run_UI.bat`.
+- Windows + WSL starts with `Setup_TeLeRobot.bat` and normally `Run_UI.vbs`
+  (`Run_UI.bat` is the visible diagnostic fallback).
   `launcher/headless_windows_main.py` composes the Windows camera/USB layer,
   WSL backend and training processes, then
   `launcher/headless_browser_supervisor.py` serves the dashboard contract.
@@ -407,11 +330,21 @@ claim that ownership, and another connection cannot replace a fresh owner.
 
 Controller freshness uses the server's monotonic clock rather than a client
 timestamp. If no fresh frame arrives for 300 ms, or if the owning WebSocket
-disconnects, the backend clears the retained observation and pauses new
+closes unexpectedly, the backend clears the retained observation and pauses new
 teleoperation commands without resetting the arm, disconnecting the robot, or
 changing the 30 Hz control-loop setting. It also clears the mapper's pose and
 rotation references, wrist-roll accumulator, button latch, timing state, and
 motion smoothing so stale relative motion cannot resume later.
+
+The WebXR **Disconnect** button sends an explicit intentional-disconnect marker
+before closing the socket, so a normal user-requested disconnect is not reported
+as controller loss. All reusable WebXR buttons also arbitrate the shared trigger:
+while the controller ray is pressing a UI button, the gripper receives its
+zero-motion value and remains at its current position. Releasing or cancelling
+an ordinary button immediately restores normal trigger control; pressing the
+trigger over empty space continues to control the gripper normally. Disconnect
+ends the connection at the current gripper position and does not automatically
+open or close it.
 
 After a timeout or disconnect, an active controller frame is rejected until
 the new owner first sends a neutral frame: sculpting/grip must be disabled and
@@ -486,6 +419,19 @@ not started; if reset fails after a successful save/discard, the completed
 episode is preserved and the failure is reported.
 
 ### Validation and tests
+
+**Run Deep Validation** checks the complete dataset through LeRobot's normal
+loader. In addition to structure, dimensions, finite values, camera presence,
+and frame readability, it reports each camera's decoded distinct FPS and exact
+adjacent duplicate count/percentage, plus camera averages. Duplicate comparisons
+are kept inside episode boundaries, and elapsed time is summed per episode, so a
+timestamp reset or repeated image between two episodes is not misclassified.
+
+These are truthful decoded-dataset measurements, not invented capture metrics.
+Older/current LeRobot recordings do not persist the Windows camera reader's
+source frame identity or capture timestamp, so Deep Validation explicitly marks
+true source-camera freshness as unavailable. Live recording cadence remains the
+authoritative source-level measurement when those identifiers were not stored.
 
 The repository has broad hardware-free coverage for supervisor/API contracts,
 Windows launch and camera/USB handoff, native-Linux preflight/device paths,

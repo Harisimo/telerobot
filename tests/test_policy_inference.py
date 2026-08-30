@@ -107,7 +107,7 @@ def action_rows(count, start=0.0):
     ]
 
 
-def make_engine(*, mode="single", output=None, clock=None, capacity=8, preload=1, max_age=0.25, builder=None):
+def make_engine(*, mode="single", output=None, clock=None, capacity=8, preload=1, max_age=0.25, builder=None, smoothing="off"):
     clock = clock or FakeClock()
     if output is None:
         output = FakeTensor(
@@ -126,9 +126,30 @@ def make_engine(*, mode="single", output=None, clock=None, capacity=8, preload=1
         queue_capacity=capacity,
         preload_target=preload,
         max_observation_age=max_age,
+        action_smoothing=smoothing,
         clock=clock,
     )
     return engine, policy, preprocessor, postprocessor, clock
+
+
+class PolicyActionSmoothingTests(unittest.TestCase):
+    def test_default_is_unchanged_and_light_smoothing_is_stateful_and_resettable(self):
+        engine, policy, *_ = make_engine(
+            output=FakeTensor([[10.0] * 6]), smoothing="light"
+        )
+        engine.start()
+        engine.submit_observation({"frame": 1})
+        self.assertTrue(engine.infer_latest())
+        self.assertEqual(engine.pop_action().values, (10.0,) * 6)
+        policy.output = FakeTensor([[0.0] * 6])
+        engine.submit_observation({"frame": 2})
+        self.assertTrue(engine.infer_latest())
+        self.assertEqual(engine.pop_action().values, (2.5,) * 6)
+        engine.stop()
+        engine.start()
+        engine.submit_observation({"frame": 3})
+        self.assertTrue(engine.infer_latest())
+        self.assertEqual(engine.pop_action().values, (0.0,) * 6)
 
 
 def make_blocking_engine(*, builder=None):

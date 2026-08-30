@@ -160,6 +160,18 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(launches[0][3], [])
             self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "starting")
 
+    def test_disabled_recording_ignores_stale_dataset_decision_on_first_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            supervisor.recording_target.prepare = Mock(side_effect=AssertionError("must not prepare"))
+            supervisor.backend.execute_command = Mock(return_value={"status": "succeeded"})
+            result = supervisor._start_backend(
+                {"recording_mode": "new", "new_dataset_name": "stale", "task_instruction": "stale"}, []
+            )
+            self.assertEqual(result["status"], "succeeded")
+            payload = supervisor.backend.execute_command.call_args.args[0]
+            self.assertEqual(payload["payload"], {"camera_assignments": []})
+
     def test_camera_start_is_paused_for_existing_coordinator_not_reimplemented(self):
         with tempfile.TemporaryDirectory() as directory:
             camera = _Camera()

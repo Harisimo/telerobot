@@ -56,6 +56,7 @@ class PolicySpec:
     dtype: str
     warning: str
     rollout_supported: bool
+    inference_smoothing_supported: bool = False
     # Internal execution contract; intentionally omitted from the public catalog.
     execution_mode: str = "single"
     execution_queue_capacity: int = 2
@@ -101,6 +102,7 @@ class PolicySpec:
             "dtype": self.dtype,
             "warning": self.warning,
             "rollout_supported": self.rollout_supported,
+            "inference_smoothing_supported": self.inference_smoothing_supported,
             "addon_family": (
                 self.optional_environment.family
                 if self.optional_environment is not None else None
@@ -115,7 +117,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         reference_preset="ACT Reference: 100,000 steps", dependency_group="lerobot[training]",
         dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
         dtype="float32", warning="Standard ACT training; CPU is acceptable for small smoke tests.",
-        rollout_supported=True,
+        rollout_supported=True, inference_smoothing_supported=True,
     ),
     PolicySpec(
         label="Diffusion", type="diffusion", source="type", pretrained_id=None,
@@ -123,7 +125,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         reference_preset="Diffusion Reference: 50,000 steps", dependency_group="lerobot[training]",
         dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
         dtype="float32", warning="Higher memory use than ACT; CPU runs are likely slow.",
-        rollout_supported=True,
+        rollout_supported=True, inference_smoothing_supported=True,
     ),
     PolicySpec(
         label="SmolVLA", type="smolvla", source="path",
@@ -281,15 +283,21 @@ def policy_environment_status(
     }
 
 
-def resolve_training_configuration(policy_label, preset_label, batch_size_text=None):
+def resolve_training_configuration(policy_label, preset_label, batch_size_text=None, custom_steps=None):
     """Resolve reviewed UI choices into safe LeRobot command values."""
     spec = get_policy_spec(policy_label)
-    if preset_label not in TRAINING_PRESETS:
+    if preset_label != "Custom" and preset_label not in TRAINING_PRESETS:
         raise ValueError(f"Unsupported training preset: {preset_label}")
     batch_size_text = str(spec.default_batch_size) if batch_size_text is None else str(batch_size_text)
     if batch_size_text not in TRAINING_BATCH_SIZES:
         raise ValueError(f"Unsupported batch size: {batch_size_text}")
-    return spec.type, TRAINING_PRESETS[preset_label], int(batch_size_text)
+    if preset_label == "Custom":
+        if isinstance(custom_steps, bool) or not isinstance(custom_steps, int) or custom_steps < 1:
+            raise ValueError("Custom training steps must be a positive integer")
+        steps = custom_steps
+    else:
+        steps = TRAINING_PRESETS[preset_label]
+    return spec.type, steps, int(batch_size_text)
 
 
 def build_lerobot_training_arguments(

@@ -235,6 +235,7 @@ class PolicyPoseTransport:
             ]
             if readiness.task_instruction.strip():
                 argv.extend(["--task", readiness.task_instruction])
+            argv.extend(["--action-smoothing", readiness.action_smoothing])
             process = self._process_factory(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",

@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import sys
+import json
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +61,17 @@ class DatasetWorkspaceServiceTests(unittest.TestCase):
                 failing.import_path(source).reason_code,
                 "dataset_import_failed",
             )
+
+    def test_library_exposes_episode_and_recent_sort_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "datasets" / "recorded" / "demo"
+            (dataset / "meta").mkdir(parents=True)
+            (dataset / "meta" / "info.json").write_text(
+                json.dumps({"total_episodes": 7}), encoding="utf-8"
+            )
+            item = DatasetWorkspaceService(Path(directory) / "datasets").library()[0]
+            self.assertEqual(item["episodes"], 7)
+            self.assertGreater(item["modified_at"], 0)
 
 
 if __name__ == "__main__":

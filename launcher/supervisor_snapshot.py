@@ -93,6 +93,7 @@ def project_supervisor_observation(
     last_error: str | None,
     policy_environments: Mapping[str, Mapping[str, Any]] | None = None,
     training_resume_available: bool = False,
+    inference_config: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Build one dashboard observation without mutating supervisor state."""
     desired = {
@@ -141,6 +142,7 @@ def project_supervisor_observation(
             "batch_size": training_snapshot.batch_size,
             "preset": training_snapshot.preset,
             "checkpoint_interval": getattr(training_snapshot, "checkpoint_interval", 5_000),
+            "custom_steps": getattr(training_snapshot, "custom_steps", None),
             "resume": training_snapshot.resume,
             "output_name": training_snapshot.output_name,
             "policy_options": [str(spec["type"]) for spec in policy_catalog()],
@@ -163,6 +165,36 @@ def project_supervisor_observation(
                 training_snapshot,
                 "checkpoint_details",
                 "Checkpoint Status: Not selected",
+            ),
+        }
+        checkpoint_policy = getattr(training_snapshot, "checkpoint_policy_type", "")
+        try:
+            checkpoint_spec = get_policy_spec(checkpoint_policy)
+        except ValueError:
+            checkpoint_spec = None
+        dataset_task = (inference_config or {}).get("dataset_task") or validation.get(
+            "summary", {}
+        ).get("task_instruction", "")
+        configured_task = (inference_config or {}).get("task_instruction")
+        smoothing_supported = bool(
+            checkpoint_spec and checkpoint_spec.inference_smoothing_supported
+        )
+        desired["inference_config"] = {
+            "policy_type": checkpoint_spec.type if checkpoint_spec else "",
+            "requires_task": bool(checkpoint_spec and checkpoint_spec.requires_task),
+            "task_instruction": (
+                configured_task if configured_task is not None else dataset_task
+            ),
+            "action_smoothing": str(
+                (inference_config or {}).get("action_smoothing", "off")
+            ),
+            "action_smoothing_options": (
+                [
+                    {"value": "off", "text": "Off (checkpoint output)"},
+                    {"value": "light", "text": "Light"},
+                    {"value": "balanced", "text": "Balanced"},
+                ]
+                if smoothing_supported else []
             ),
         }
     if policy_environments is not None:

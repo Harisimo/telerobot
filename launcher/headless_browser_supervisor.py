@@ -8,6 +8,7 @@ loop and no Tk objects.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from .config_writer import recording_dataset_dirname
 from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
 from .runtime_telemetry import RuntimeTelemetry
 from .supervisor_snapshot import project_supervisor_observation
+from .policy_runtime import extract_dataset_task, normalize_task_instruction
 
 
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
@@ -120,6 +122,8 @@ class HeadlessBrowserSupervisor:
         self._optional_policy_environments = optional_policy_environments
         self._policy_pose = policy_pose
         self._policy_readiness = policy_readiness
+        self._policy_task_instruction: str | None = None
+        self._policy_action_smoothing = "off"
         self._calibration = calibration
         self._health = health
         self._camera_snapshot = camera_snapshot
@@ -213,7 +217,10 @@ class HeadlessBrowserSupervisor:
         if self._optional_policy_environments is not None:
             commands |= {"policy.environment.install", "policy.environment.uninstall"}
         if self._policy_pose is not None:
-            commands |= {"policy.start", "policy.stop", "policy.pose", "server.reset_pose"}
+            commands |= {
+                "policy.start", "policy.stop", "policy.pose", "policy.config",
+                "server.reset_pose",
+            }
         if self._calibration is not None:
             commands |= {"calibration.import", "calibration.delete"}
         if self._health is not None:
@@ -379,6 +386,8 @@ class HeadlessBrowserSupervisor:
             return self._execute_dataset_command(command_type, command.get("payload"))
         if command_type.startswith("training.") or command_type.startswith("checkpoint."):
             return self._execute_training_command(command_type, command.get("payload"))
+        if command_type == "policy.config":
+            return self._set_policy_config(command.get("payload"))
         if command_type.startswith("policy.environment."):
             return self._execute_optional_environment_command(command_type, command.get("payload"))
         if command_type.startswith("policy.") or command_type == "server.reset_pose":
@@ -436,27 +445,52 @@ class HeadlessBrowserSupervisor:
             validation_snapshot = self._validation.snapshot() if self._validation is not None else None
             summary = validation_snapshot.summary if validation_snapshot is not None else {}
             dataset_task = summary.get("task_instruction") if isinstance(summary, Mapping) else None
-            return self._operation_result(self._training.start(
+            if not dataset_task and path is not None:
+                dataset_task = extract_dataset_task({}, path)
+            result = self._training.start(
                 dataset_path=str(path or ""), dataset_valid=valid,
                 confirm_batch_change=bool(payload.get("confirm_batch_change", False)),
                 dataset_task=str(dataset_task) if dataset_task else None,
-            ))
+            )
+            if result.accepted:
+                snapshot = self._training.snapshot()
+                self._ai_log(
+                    f"🚀 Training {snapshot.policy_type.upper()} started — "
+                    f"{snapshot.total:,} steps.\n"
+                )
+            return self._operation_result(result)
         if command_type == "training.stop":
-            return self._operation_result(self._training.stop())
+            result = self._training.stop()
+            if result.accepted:
+                self._ai_log("⏹️ Stopping training…\n")
+            return self._operation_result(result)
         if command_type == "training.output.open":
             return self._operation_result(self._training.open_output())
         if command_type == "checkpoint.select":
             path = self._datasets.selected_path if self._datasets is not None else None
-            return self._operation_result(
-                self._training.select_trained_run(str(payload.get("label", "")), str(path or ""))
+            result = self._training.select_trained_run(
+                str(payload.get("label", "")), str(path or "")
             )
-        return self._operation_result(
-            self._training.select_checkpoint_path(str(payload.get("path", "")))
-        )
+        else:
+            result = self._training.select_checkpoint_path(
+                str(payload.get("path", ""))
+            )
+        if result.accepted:
+            self._policy_task_instruction = None
+        return self._operation_result(result)
 
     def _execute_policy_command(self, command_type: str, payload: object) -> Mapping[str, Any]:
         assert self._policy_pose is not None and self._policy_readiness is not None
         readiness = self._policy_readiness()
+        readiness = replace(
+            readiness,
+            task_instruction=(
+                self._policy_task_instruction
+                if self._policy_task_instruction is not None
+                else readiness.task_instruction
+            ),
+            action_smoothing=self._policy_action_smoothing,
+        )
         acknowledged = isinstance(payload, Mapping) and payload.get("pose_notice_acknowledged") is True
         if command_type == "policy.start":
             result = self._policy_pose.request_policy_start(readiness, pose_notice_acknowledged=acknowledged)
@@ -467,6 +501,30 @@ class HeadlessBrowserSupervisor:
         else:
             result = self._policy_pose.request_server_reset(readiness, pose_notice_acknowledged=acknowledged)
         return self._operation_result(result)
+
+    def _set_policy_config(self, payload: object) -> Mapping[str, Any]:
+        if self._policy_pose is None:
+            return {"status": "rejected", "reason_code": "unsupported_headless_command"}
+        if self._policy_pose.snapshot().policy_state != "idle":
+            return {"status": "rejected", "reason_code": "policy_active"}
+        if not isinstance(payload, Mapping):
+            return {"status": "rejected", "reason_code": "invalid_payload"}
+        task_text = str(payload.get("task_instruction", "")).strip()
+        task = normalize_task_instruction(task_text) if task_text else None
+        smoothing = payload.get("action_smoothing")
+        if (task_text and task is None) or smoothing not in {"off", "light", "balanced"}:
+            return {"status": "rejected", "reason_code": "invalid_policy_config"}
+        if smoothing != "off":
+            try:
+                from .training_configuration import get_policy_spec
+                policy_type = self._training.snapshot().checkpoint_policy_type
+                if not get_policy_spec(policy_type).inference_smoothing_supported:
+                    raise ValueError("unsupported")
+            except (AttributeError, ValueError):
+                return {"status": "rejected", "reason_code": "unsupported_policy_config"}
+        self._policy_task_instruction = task
+        self._policy_action_smoothing = str(smoothing)
+        return {"status": "succeeded"}
 
     def _execute_optional_environment_command(
         self, command_type: str, payload: object
@@ -584,6 +642,7 @@ class HeadlessBrowserSupervisor:
         # control/teleop channel.
         if self._training is not None:
             self._training.clear_checkpoint_selection()
+        self._policy_task_instruction = None
         self._ai_log(
             ("Imported and selected" if result.imported else "Selected")
             + f" dataset: {result.path}\n"
@@ -739,6 +798,8 @@ class HeadlessBrowserSupervisor:
         decision: Mapping[str, object],
         assignments: Sequence[Mapping[str, object]],
     ) -> Mapping[str, Any]:
+        # A disabled recorder has no dataset target to resolve.  Ignore any
+        # stale browser decision left over from an earlier enabled session.
         if self._settings.recording_enabled:
             prepared = self.recording_target.prepare(
                 self._settings,
@@ -755,6 +816,8 @@ class HeadlessBrowserSupervisor:
             self.settings_repository.save(self._settings)
             if prepared.log_message:
                 self._log(prepared.log_message)
+        else:
+            decision = {}
         self._runtime_telemetry.begin_session(
             recording_enabled=self._settings.recording_enabled
         )
@@ -821,7 +884,26 @@ class HeadlessBrowserSupervisor:
         elif event_type == "dataset_validation_finished" and self._validation is not None:
             self._validation.apply_event(event)
         elif event_type in {"training_progress", "training_finished"} and self._training is not None:
-            self._training.apply_event(event)
+            if self._training.apply_event(event):
+                snapshot = self._training.snapshot()
+                if event_type == "training_progress":
+                    total = max(0, int(snapshot.total))
+                    step = max(0, int(snapshot.step))
+                    percent = (100.0 * step / total) if total else 0.0
+                    loss = "waiting" if snapshot.loss is None else f"{snapshot.loss:.4g}"
+                    speed = f" · {snapshot.steps_per_second}" if snapshot.steps_per_second else ""
+                    self._ai_log(
+                        f"⏳ Training {snapshot.policy_type.upper()}: "
+                        f"step {step:,} / {total:,} · {percent:.1f}% · loss {loss}{speed}\n"
+                    )
+                elif snapshot.status == "succeeded":
+                    checkpoint_name = snapshot.checkpoint_path.rstrip("/").rsplit("/", 1)[-1]
+                    suffix = f" — checkpoint {checkpoint_name} saved" if checkpoint_name else ""
+                    self._ai_log(f"✅ Training completed{suffix}.\n")
+                elif snapshot.status == "stopped":
+                    self._ai_log(f"⏹️ Training stopped at step {snapshot.step:,} / {snapshot.total:,}.\n")
+                else:
+                    self._ai_log(f"❌ {snapshot.message}\n")
         elif event_type == "policy_pose_finished" and self._policy_pose is not None:
             readiness = event["readiness"]
             error = event.get("error")
@@ -907,6 +989,14 @@ class HeadlessBrowserSupervisor:
                 self._optional_policy_environments.snapshot()
                 if self._optional_policy_environments is not None else None
             ),
+            inference_config={
+                "task_instruction": self._policy_task_instruction,
+                "action_smoothing": self._policy_action_smoothing,
+                "dataset_task": (
+                    extract_dataset_task({}, selected_dataset)
+                    if selected_dataset is not None else ""
+                ),
+            },
         )
 
     def _recover(self, exc: Exception) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import threading
 import time
@@ -39,7 +40,7 @@ class DatasetWorkspaceService:
             raise ValueError("max_entries must be positive")
         self._lock = threading.RLock()
         self._selected: Path | None = None
-        self._library_cache: list[dict[str, str]] = []
+        self._library_cache: list[dict[str, object]] = []
         self._library_cache_until = 0.0
 
     @property
@@ -53,21 +54,43 @@ class DatasetWorkspaceService:
             (self.root / category).mkdir(exist_ok=True)
         return self.root
 
-    def library(self) -> list[dict[str, str]]:
+    @staticmethod
+    def _dataset_metadata(path: Path) -> tuple[int, float]:
+        """Return cheap sorting metadata without loading dataset media."""
+        try:
+            modified_at = float(path.stat().st_mtime)
+        except OSError:
+            modified_at = 0.0
+        try:
+            info_path = path / "meta" / "info.json"
+            if info_path.stat().st_size > 1_000_000:
+                raise ValueError("dataset metadata is unexpectedly large")
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            episodes = info.get("total_episodes", 0) if isinstance(info, dict) else 0
+            if isinstance(episodes, bool) or not isinstance(episodes, int) or episodes < 0:
+                episodes = 0
+        except (OSError, ValueError, json.JSONDecodeError):
+            episodes = 0
+        return episodes, modified_at
+
+    def library(self) -> list[dict[str, object]]:
         with self._lock:
             if self._clock() < self._library_cache_until:
                 return [dict(item) for item in self._library_cache]
         self.ensure_folders()
-        items: list[dict[str, str]] = []
+        items: list[dict[str, object]] = []
         try:
             for category in ("recorded", "imported"):
                 category_root = self.root / category
                 for item in sorted(category_root.iterdir(), key=lambda value: value.name.lower()):
                     if item.is_dir():
+                        episodes, modified_at = self._dataset_metadata(item)
                         items.append({
                             "name": item.name,
                             "category": category,
                             "path": str(item.resolve()),
+                            "episodes": episodes,
+                            "modified_at": modified_at,
                         })
                         if len(items) >= self.max_entries:
                             break

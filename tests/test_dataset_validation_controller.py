@@ -38,7 +38,15 @@ class _Process:
 
 
 class DatasetValidationControllerTests(unittest.TestCase):
-    def _dataset(self, root):
+    def test_quick_summary_task_is_normalized_and_limited_to_ten_words(self):
+        from launcher.dataset_validation import format_quick_dataset_summary
+        base = {"episodes_total": 1, "total_frames": 2, "fps": 30, "action_dim": 6, "state_dim": 6, "data_folder": True, "passed": True}
+        short = format_quick_dataset_summary({**base, "task_instruction": "  Pick   up the cube  "})
+        self.assertIn("📝 Task: Pick up the cube", short)
+        long = format_quick_dataset_summary({**base, "task_instruction": "one two three four five six seven eight nine ten eleven"})
+        self.assertIn("📝 Task: one two three four five six seven eight nine ten...", long)
+        self.assertIn("📝 Task: not found", format_quick_dataset_summary(base))
+    def _dataset(self, root, task=None):
         path = Path(root) / "dataset"
         (path / "meta").mkdir(parents=True)
         (path / "data").mkdir()
@@ -50,8 +58,76 @@ class DatasetValidationControllerTests(unittest.TestCase):
                 "observation.images.right_wrist": {},
             },
         }
+        if task is not None:
+            info["single_task"] = task
         (path / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
         return path
+
+    def test_visible_summary_truncates_task_and_keeps_it_last(self):
+        from launcher.dataset_validation import summarize_dataset_validation
+
+        summary = {
+            "passed": True, "episodes_total": 2, "total_frames": 60, "fps": 30,
+            "action_dim": 6, "state_dim": 6, "cameras": [{"key": "workspace"}],
+            "task_instruction": "one\ttwo\nthree   four five six seven\teight nine ten eleven twelve",
+        }
+        audit = {
+            "finite_failures": 0,
+            "inference_start_pose": {
+                "joint_names": ["a.pos", "b.pos", "c.pos", "d.pos", "e.pos", "f.pos"],
+                "target": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            },
+        }
+        lines = summarize_dataset_validation(summary, audit).splitlines()
+        task_lines = [line for line in lines if line.startswith("📝 Task:")]
+        self.assertEqual(
+            task_lines,
+            ["📝 Task: one two three four five six seven eight nine ten..."],
+        )
+        camera_index = next(i for i, line in enumerate(lines) if line.startswith("📷 Cameras:"))
+        pose_index = next(i for i, line in enumerate(lines) if line.startswith("🎯"))
+        task_index = next(i for i, line in enumerate(lines) if line.startswith("📝 Task:"))
+        self.assertGreater(task_index, camera_index)
+        self.assertGreater(task_index, pose_index)
+        self.assertTrue(lines[-1].startswith("📝 Task:"))
+
+    def test_visible_summary_reports_missing_task_as_not_found(self):
+        from launcher.dataset_validation import summarize_dataset_validation
+
+        base = {
+            "passed": True, "episodes_total": 1, "total_frames": 2, "fps": 30,
+            "action_dim": 6, "state_dim": 6, "cameras": [],
+        }
+        for summary in (base, {**base, "task_instruction": None}, {**base, "task_instruction": "   "}):
+            with self.subTest(summary=summary):
+                lines = summarize_dataset_validation(summary, {"finite_failures": 0}).splitlines()
+                self.assertEqual(lines[-1], "📝 Task: not found")
+
+    def test_snapshot_lines_show_truncated_task_while_stored_instruction_stays_full(self):
+        task = "pick    up the red cube and place it gently on the shelf nearby"
+        with tempfile.TemporaryDirectory() as directory:
+            events = []
+            process = _Process(
+                {"finite_failures": 0},
+                ("__MOTION_AUDIT_JSON_START__", "__MOTION_AUDIT_JSON_END__"),
+            )
+            controller = DatasetValidationController(
+                event_sink=events.append, project_root=PROJECT_ROOT,
+                wsl_venv_path="/venv", to_wsl_path=str,
+                process_factory=lambda *_args, **_kwargs: process,
+                thread_factory=_ImmediateThread,
+            )
+            self.assertTrue(controller.start_quick(self._dataset(directory, task=task)))
+            self.assertEqual(events[0]["status"], "succeeded")
+            self.assertTrue(controller.apply_event(events[0]))
+            snapshot = controller.snapshot().as_dict()
+            self.assertEqual(snapshot["status"], "succeeded")
+            lines = snapshot["summary"]["lines"]
+            self.assertEqual(
+                lines[-1],
+                "📝 Task: pick up the red cube and place it gently on...",
+            )
+            self.assertEqual(snapshot["summary"]["task_instruction"], task)
 
     def test_quick_validation_remains_running_until_motion_audit_event_is_applied(self):
         with tempfile.TemporaryDirectory() as directory:

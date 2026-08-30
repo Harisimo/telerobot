@@ -25,13 +25,13 @@ ALWAYS_HIDDEN_KEYWORDS = [
 # display rather than historical output.  Keep the recognizer deliberately
 # narrow: ordinary log lines mentioning FPS must remain in the log history.
 _LIVE_TELEMETRY_LINE = re.compile(
-    r"^(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*",
+    r"^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*|⏳\s*Training\b)",
     re.IGNORECASE,
 )
 
 
 def is_live_telemetry_line(clean_text):
-    """Return whether *clean_text* is the replaceable teleop status line."""
+    """Return whether *clean_text* is a replaceable live status line."""
     return bool(_LIVE_TELEMETRY_LINE.match(clean_text))
 
 

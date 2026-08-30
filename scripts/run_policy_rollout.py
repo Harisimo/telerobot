@@ -78,7 +78,7 @@ def _policy_path(checkpoint):
     raise ValueError("Checkpoint not found")
 
 
-def _load_runtime(checkpoint, cam_map, task=None):
+def _load_runtime(checkpoint, cam_map, task=None, action_smoothing="off"):
     from launcher.training_configuration import get_policy_spec
     from launcher.policy_inference import PolicyActionEngine
 
@@ -137,6 +137,7 @@ def _load_runtime(checkpoint, cam_map, task=None):
         queue_capacity=spec.execution_queue_capacity,
         preload_target=spec.execution_preload_target,
         max_observation_age=spec.execution_max_observation_age,
+        action_smoothing=action_smoothing,
         inference_context=torch.no_grad,
     )
     return runtime
@@ -276,7 +277,9 @@ async def _run(args, secret):
     import websockets
     from launcher.policy_inference import MonotonicDeadlineSchedule
 
-    runtime = _load_runtime(args.checkpoint, json.loads(args.cam_map), args.task)
+    runtime = _load_runtime(
+        args.checkpoint, json.loads(args.cam_map), args.task, args.action_smoothing
+    )
     protocol = await _select_protocol()
     kwargs = {"ping_timeout": 5, "close_timeout": 2}
     if protocol == "wss":
@@ -405,6 +408,9 @@ def main():
     parser.add_argument("--cam-map", default="{}")
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--task", default="")
+    parser.add_argument(
+        "--action-smoothing", choices=("off", "light", "balanced"), default="off"
+    )
     args = parser.parse_args()
     if not math.isfinite(args.fps) or not 1 <= args.fps <= 60:
         raise SystemExit("Rollout FPS must be between 1 and 60")

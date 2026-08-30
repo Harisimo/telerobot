@@ -37,6 +37,7 @@ class PolicyPoseReadiness:
     task_instruction: str = ""
     environment_available: bool = True
     environment_message: str = ""
+    action_smoothing: str = "off"
 
     def context_key(self) -> tuple[str, str, str] | None:
         if (
@@ -276,9 +277,17 @@ class PolicyPoseController:
         if not readiness.dataset_valid:
             return PolicyPoseResult(False, "dataset_not_valid", "idle")
         try:
-            requires_task = get_policy_spec(readiness.policy_type).requires_task
+            policy_spec = get_policy_spec(readiness.policy_type)
+            requires_task = policy_spec.requires_task
         except ValueError:
             return PolicyPoseResult(False, "unsupported_policy", "idle")
+        if readiness.action_smoothing not in {"off", "light", "balanced"}:
+            return PolicyPoseResult(False, "invalid_policy_config", "idle")
+        if (
+            readiness.action_smoothing != "off"
+            and not policy_spec.inference_smoothing_supported
+        ):
+            return PolicyPoseResult(False, "unsupported_policy_config", "idle")
         if requires_task and not str(readiness.task_instruction or "").strip():
             return PolicyPoseResult(False, "vla_task_required", "idle")
         # VLA model loading may be recognized by the registry, but chunk timing

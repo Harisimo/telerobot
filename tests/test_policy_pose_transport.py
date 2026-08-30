@@ -148,6 +148,22 @@ class PolicyPoseTransportTests(unittest.TestCase):
         self.assertEqual(events[-1]["operation"], "policy")
         self.assertTrue(events[-1]["verified"])
 
+    def test_policy_passes_selected_action_smoothing_to_shared_rollout(self):
+        process, commands = _Process(), []
+        selected = PolicyPoseReadiness(
+            **{**readiness().__dict__, "action_smoothing": "balanced"}
+        )
+        transport = PolicyPoseTransport(
+            project_root=PROJECT_ROOT, wsl_venv_path="/venv", backend_process=_Backend(),
+            event_sink=lambda _event: None, checkpoint_path=lambda: "C:/checkpoints/1",
+            dataset_pose_target=lambda: TARGET, policy_camera_map=lambda: {},
+            process_factory=lambda argv, **_kwargs: commands.append(argv) or process,
+            thread_factory=lambda **_kwargs: SimpleNamespace(start=lambda: None),
+        )
+        self.assertTrue(transport.start_policy(selected))
+        self.assertIn("--action-smoothing", commands[0])
+        self.assertEqual(commands[0][commands[0].index("--action-smoothing") + 1], "balanced")
+
     def test_authorization_is_rechecked_against_backend_session(self):
         stale = PolicyPoseReadiness(**{**readiness().__dict__, "backend_session_id": "old"})
         transport = PolicyPoseTransport(

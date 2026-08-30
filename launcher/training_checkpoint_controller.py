@@ -50,6 +50,7 @@ class TrainingCheckpointSnapshot:
     batch_size: str = str(get_policy_spec("act").default_batch_size)
     preset: str = get_policy_spec("act").default_preset
     checkpoint_interval: int = 5_000
+    custom_steps: int | None = None
     resume: bool = False
     output_name: str = "telerobot_training_run"
     output_dir: str | None = None
@@ -61,6 +62,7 @@ class TrainingCheckpointSnapshot:
     message: str = "Training: idle"
     checkpoint_path: str = ""
     checkpoint_valid: bool = False
+    checkpoint_policy_type: str = ""
     checkpoint_details: str = "Checkpoint Status: Not selected"
     environment_available: bool | None = None
     environment_message: str = ""
@@ -88,9 +90,11 @@ class TrainingCheckpointSnapshot:
             "checkpoint": {
                 "status": "valid" if self.checkpoint_valid else "invalid",
                 "selection": self.checkpoint_path or None,
+                "policy_type": self.checkpoint_policy_type or None,
                 "details": self.checkpoint_details,
             },
             "checkpoint_interval": self.checkpoint_interval,
+            "custom_steps": self.custom_steps,
         }
 
 
@@ -179,6 +183,8 @@ class TrainingCheckpointController:
 
     def configure(self, payload: Mapping[str, Any]) -> OperationResult:
         expected = {"policy", "batch_size", "preset", "resume", "output_name"}
+        if "custom_steps" in payload:
+            expected.add("custom_steps")
         if "checkpoint_interval" in payload:
             expected = expected | {"checkpoint_interval"}
         checkpoint_interval = payload.get("checkpoint_interval", 5_000)
@@ -191,7 +197,9 @@ class TrainingCheckpointController:
             set(payload) != expected
             or policy_spec is None
             or str(payload.get("batch_size")) not in TRAINING_BATCH_SIZES
-            or payload.get("preset") not in TRAINING_PRESETS
+            or (payload.get("preset") != "Custom" and payload.get("preset") not in TRAINING_PRESETS)
+            or ("custom_steps" in payload and (payload.get("custom_steps") is not None and (type(payload["custom_steps"]) is not int or payload["custom_steps"] < 1)))
+            or (payload.get("preset") == "Custom" and (type(payload.get("custom_steps")) is not int or payload["custom_steps"] < 1))
             or not isinstance(payload.get("resume"), bool)
             or type(checkpoint_interval) is not int
             or not 1 <= checkpoint_interval <= 10_000_000
@@ -221,6 +229,7 @@ class TrainingCheckpointController:
                 policy_type=policy_spec.type, batch_size=configured_batch,
                 preset=configured_preset, resume=bool(payload["resume"]),
                 checkpoint_interval=int(checkpoint_interval),
+                custom_steps=payload.get("custom_steps") if payload.get("preset") == "Custom" else None,
                 output_name=output_name,
                 environment_available=environment_available,
                 environment_message=environment_message,
@@ -232,8 +241,8 @@ class TrainingCheckpointController:
         if not path:
             self._set_checkpoint("", False, "Checkpoint Status: Not selected")
             return OperationResult(False, "checkpoint_not_valid")
-        valid, details = self.inspect_checkpoint(path)
-        self._set_checkpoint(path, valid, details)
+        valid, details, policy_type = self._inspect_checkpoint_report(path)
+        self._set_checkpoint(path, valid, details, policy_type)
         return OperationResult(valid, None if valid else "checkpoint_not_valid", path)
 
     def select_trained_run(self, label: str, dataset_path: str) -> OperationResult:
@@ -250,6 +259,7 @@ class TrainingCheckpointController:
                 self._snapshot,
                 checkpoint_path="",
                 checkpoint_valid=False,
+                checkpoint_policy_type="",
                 checkpoint_details="Checkpoint Status: Not selected",
                 resume=False,
             )
@@ -289,7 +299,7 @@ class TrainingCheckpointController:
         snapshot = self.snapshot()
         try:
             policy, steps, batch_size = resolve_training_configuration(
-                snapshot.policy_type, snapshot.preset, snapshot.batch_size
+                snapshot.policy_type, snapshot.preset, snapshot.batch_size, snapshot.custom_steps
             )
             spec = get_policy_spec(policy)
             if spec.requires_task and not extract_dataset_task(
@@ -393,9 +403,13 @@ class TrainingCheckpointController:
                 return True
             self._process = None
             checkpoint = str(event.get("checkpoint_path") or "")
-            checkpoint_valid, checkpoint_details = (
-                self.inspect_checkpoint(checkpoint)
-                if checkpoint else (self._snapshot.checkpoint_valid, self._snapshot.checkpoint_details)
+            checkpoint_valid, checkpoint_details, checkpoint_policy_type = (
+                self._inspect_checkpoint_report(checkpoint)
+                if checkpoint else (
+                    self._snapshot.checkpoint_valid,
+                    self._snapshot.checkpoint_details,
+                    self._snapshot.checkpoint_policy_type,
+                )
             )
             self._snapshot = replace(
                 self._snapshot, status=str(event["status"]), run_id=None,
@@ -403,21 +417,26 @@ class TrainingCheckpointController:
                 loss=event.get("loss"), message=str(event["message"]),
                 checkpoint_path=checkpoint or self._snapshot.checkpoint_path,
                 checkpoint_valid=checkpoint_valid,
+                checkpoint_policy_type=checkpoint_policy_type,
                 checkpoint_details=checkpoint_details,
             )
         return True
 
     def inspect_checkpoint(self, path: str) -> tuple[bool, str]:
+        valid, details, _policy_type = self._inspect_checkpoint_report(path)
+        return valid, details
+
+    def _inspect_checkpoint_report(self, path: str) -> tuple[bool, str, str]:
         config_path = f"{path}/pretrained_model/config.json"
         model_path = f"{path}/pretrained_model/model.safetensors"
         if not self._checkpoint_file_exists(config_path):
-            return False, "Checkpoint Status: Not a valid checkpoint"
+            return False, "Checkpoint Status: Not a valid checkpoint", ""
         if not self._checkpoint_file_exists(model_path):
-            return False, "Checkpoint Status: Missing model.safetensors"
+            return False, "Checkpoint Status: Missing model.safetensors", ""
         try:
             config = self._read_json(config_path)
         except Exception:
-            return False, "Checkpoint Status: Failed to read config.json"
+            return False, "Checkpoint Status: Failed to read config.json", ""
         name = path.rsplit("/", 1)[-1]
         step: Any = int(name) if name.isdigit() else "?"
         try:
@@ -428,7 +447,7 @@ class TrainingCheckpointController:
         try:
             policy_spec = get_policy_spec(str(policy))
         except ValueError:
-            return False, f"Checkpoint Status: Unsupported policy type: {policy}"
+            return False, f"Checkpoint Status: Unsupported policy type: {policy}", ""
         input_features = config.get("input_features", {})
         output_features = config.get("output_features", {})
         action_shape = output_features.get("action", {}).get("shape", [])
@@ -440,7 +459,7 @@ class TrainingCheckpointController:
             f"State dim: {state_shape[0] if state_shape else '?'}",
             f"Cameras: {', '.join(cameras) if cameras else '?'}", "Status: Valid",
             f"Rollout: {'available' if policy_spec.rollout_supported else 'gated for this policy'}",
-        ))
+        )), policy_spec.type
 
     def remember_training_run(self, checkpoint_path: str, dataset_path: str, **metadata: Any) -> None:
         key = normalize_checkpoint_path(checkpoint_path)
@@ -575,9 +594,15 @@ class TrainingCheckpointController:
                               "steps_per_second": sps, "message": messages[-1]})
         return step, total, loss, sps
 
-    def _set_checkpoint(self, path: str, valid: bool, details: str) -> None:
+    def _set_checkpoint(
+        self, path: str, valid: bool, details: str, policy_type: str = ""
+    ) -> None:
         with self._lock:
-            self._snapshot = replace(self._snapshot, checkpoint_path=path, checkpoint_valid=valid, checkpoint_details=details)
+            self._snapshot = replace(
+                self._snapshot, checkpoint_path=path, checkpoint_valid=valid,
+                checkpoint_policy_type=policy_type if valid else "",
+                checkpoint_details=details,
+            )
 
     def _normalise_checkpoint(self, requested: str) -> str:
         path = self._to_wsl_path(str(requested).strip()).replace("\\", "/").rstrip("/")

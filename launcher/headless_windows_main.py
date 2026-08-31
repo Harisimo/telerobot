@@ -520,6 +520,10 @@ def build_application(
         daemon=True,
     ).start()
     optional_environments.refresh_async()
+    # Reclaim private staging left by fusion processes that died before this
+    # supervisor started; this runs before the dashboard can submit any
+    # operation so a stale directory can never collide with a new run.
+    dataset_fusion.reclaim_stale_staging()
 
     def pose_target() -> list[float]:
         report = dataset_validation.motion_audit()

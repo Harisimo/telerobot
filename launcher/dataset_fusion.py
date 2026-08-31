@@ -11,11 +11,12 @@ import json
 import inspect
 import os
 import shutil
+import stat
 import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -25,6 +26,68 @@ from .policy_runtime import extract_dataset_tasks
 
 class _ProcessTerminationTimeout(RuntimeError):
     """A helper could not be proven stopped; its private staging is quarantined."""
+
+
+# Unmarked staging directories older than this grace window are treated as
+# abandoned.  The generous threshold avoids racing a run that crashed between
+# creating its operation root and writing its ownership marker.
+STALE_STAGING_GRACE_SECONDS = 24 * 60 * 60
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Conservatively report whether a process id may still be running.
+
+    Uncertainty (permissions, unsupported queries) answers ``True`` so a
+    reclaim can never remove staging belonging to a live fusion run.
+    """
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        # ``os.kill`` would terminate the target on Windows, so query
+        # kernel32 for liveness instead.
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            # Explicit prototypes: the default ``c_int`` restype would
+            # truncate 64-bit HANDLEs, and wintypes.DWORD argtypes keep the
+            # signatures validatable on every Python 3.12 patch release.
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.GetExitCodeProcess.argtypes = (
+                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+            )
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                # ERROR_ACCESS_DENIED proves the process exists.
+                return ctypes.get_last_error() == 5
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                # A failed CloseHandle is a leaked handle, not liveness
+                # uncertainty, so it must not flip the conservative answer.
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
 
 
 def build_fusion_command(
@@ -259,6 +322,60 @@ def _assert_independent(output: Path, sources: Sequence[Path]) -> None:
             raise ValueError(f"fused output shares a source file: {item}")
 
 
+def _path_is_link(path: Path) -> bool:
+    """Symlink or Windows junction; an unreadable entry answers ``True``.
+
+    Either probe can raise ``OSError`` on a flaky or pathological mount, so
+    both are guarded and uncertainty always resolves to ``True`` (treat as a
+    link).  Every caller maps a link to retain-rather-than-delete, so a failed
+    probe can only ever protect an entry, never expose it to ``shutil.rmtree``.
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        return bool(getattr(path, "is_junction", lambda: False)())
+    except OSError:
+        return True
+
+
+def _is_reclaimable_directory(path: Path) -> bool:
+    """A real private staging directory, never a link that redirects deletion.
+
+    ``Path.is_dir`` gained a ``follow_symlinks`` argument only after 3.12, so
+    the lstat directory test plus the :func:`_path_is_link` rule below give the
+    same answer as ``entry.is_dir(follow_symlinks=False)`` and no junction or
+    symlink can ever be handed to ``shutil.rmtree``.
+    """
+    try:
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            return False
+    except OSError:
+        return False
+    return not _path_is_link(path)
+
+
+def _directory_has_links(root: Path) -> bool:
+    """True when a staging subtree contains any symlink/junction.
+
+    Whether ``shutil.rmtree`` follows a nested reparse point varies across
+    CPython patch releases, so a stale candidate whose tree contains a link is
+    retained whole rather than deleted through it.  The top-down scan reports
+    every entry of a directory before anything below it is visited, so a link
+    is always detected without relying on descending through it.
+    """
+    try:
+        for directory, names, filenames in os.walk(root):
+            for name in (*names, *filenames):
+                if _path_is_link(Path(directory) / name):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 class DatasetFusionController:
     """Run one cancellable fusion and atomically publish only validated output."""
 
@@ -273,10 +390,16 @@ class DatasetFusionController:
         thread_factory: Callable[..., Any] = threading.Thread,
         terminate_process: Callable[[Any], None] | None = None,
         event_sink: Callable[[Mapping[str, Any]], None] | None = None,
+        progress_sink: Callable[[Mapping[str, Any]], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Bind configuration.  ``progress_sink`` is a test/extension seam for
+        observing lifecycle progress out-of-band; the UI consumes progress by
+        polling :meth:`snapshot`, never through this callback.
+        """
         self.library_root = Path(library_root).resolve()
         self.staging_root = self.library_root / ".telerobot-fusion-staging"
+        self.session_id = uuid.uuid4().hex
         self.fusion_command = fusion_command
         self.review_command = review_command
         self.validation_command = validation_command
@@ -284,6 +407,7 @@ class DatasetFusionController:
         self.thread_factory = thread_factory
         self.terminate_process = terminate_process or self._kill
         self.event_sink = event_sink or (lambda _event: None)
+        self.progress_sink = progress_sink or (lambda _progress: None)
         self.clock = clock
         self._lock = threading.RLock()
         self._snapshot = FusionSnapshot()
@@ -330,7 +454,14 @@ class DatasetFusionController:
             self._cancel_marker = self.staging_root / f".{operation_id}.cancel"
             self._snapshot = FusionSnapshot(
                 status="running", operation_id=operation_id,
-                request=request, output_path=str(destination)
+                request=request, output_path=str(destination),
+                progress={
+                    "stage": "queued",
+                    "message": (
+                        f"Queued fusion of {len(request.sources)} datasets as "
+                        f"{request.output_name}"
+                    ),
+                },
             )
         thread = self.thread_factory(target=self._run, args=(request, destination, self._cancel), daemon=True)
         thread.start()
@@ -344,6 +475,126 @@ class DatasetFusionController:
             self._snapshot = FusionSnapshot(
                 status="failed", operation_id=uuid.uuid4().hex, error=str(error),
             )
+
+    def reclaim_stale_staging(self, *, now: float | None = None) -> dict[str, list[str]]:
+        """Reclaim startup staging dirs whose owning process is demonstrably dead.
+
+        A private operation directory is removed only when its
+        ``.telerobot-fusion-owned`` marker proves the owner is gone; a missing
+        or unparseable marker must exceed the grace window before it is
+        touched.  Directories owned by this session or by any live process are
+        always retained, so this can never race an active run.  Link-shaped
+        candidates (symlink/junction, anywhere in their subtree) are retained
+        whole so deletion never follows a reparse point into an external
+        target.  Orphaned ``.<operation-id>.cancel`` marker files whose
+        operation directory is gone are reclaimed on the same grace window;
+        markers of this session or of a surviving operation are never touched.
+        Every failure is non-fatal: an unreclaimable entry simply stays
+        private until an operator inspects it.
+        """
+        summary: dict[str, list[str]] = {
+            "reclaimed": [], "retained": [], "reclaimed_markers": [], "retained_markers": [],
+        }
+        reference_time = time.time() if now is None else float(now)
+        try:
+            entries = list(self.staging_root.iterdir())
+        except OSError:
+            return summary
+        candidates = []
+        for item in entries:
+            try:
+                if _is_reclaimable_directory(item):
+                    candidates.append(item)
+            except OSError:
+                # A per-entry predicate failure (an OSError probing a
+                # pathological entry on a flaky mount) is uncertainty, and
+                # uncertainty resolves to retain: record the entry and keep
+                # sweeping so one bad child can never abort the whole startup.
+                summary["retained"].append(str(item))
+        for directory in candidates:
+            try:
+                stale = self._staging_directory_is_stale(directory, reference_time)
+                # Never let rmtree descend through a link: an unreadable or
+                # link-containing tree is retained instead of partially deleted.
+                if stale and _directory_has_links(directory):
+                    stale = False
+                if stale:
+                    shutil.rmtree(directory)
+                summary["reclaimed" if stale else "retained"].append(str(directory))
+            except Exception:
+                summary["retained"].append(str(directory))
+        # Reclaim orphaned cancellation marker files.  The operation root is
+        # named "<dataset>-<operation-id>", so a surviving entry with that
+        # suffix proves some operation (live or quarantined) still owns it.
+        try:
+            surviving = {item.name for item in self.staging_root.iterdir()}
+            markers = [
+                item for item in entries
+                if item.name.startswith(".") and item.name.endswith(".cancel")
+                and item.is_file() and not _path_is_link(item)
+            ]
+        except OSError:
+            surviving, markers = set(), []
+        active_marker = self._cancel_marker
+        for marker in markers:
+            try:
+                operation_id = marker.name[1:-len(".cancel")]
+                if active_marker == marker or any(
+                    name.endswith(f"-{operation_id}") for name in surviving
+                ):
+                    summary["retained_markers"].append(str(marker))
+                    continue
+                stamp = marker.lstat().st_mtime
+                # Age is measured against wall-clock file mtimes, so a clock
+                # jump can only stretch the 24h grace window in one direction;
+                # both live-owner and surviving-operation checks above short-
+                # circuit first, keeping every uncertain case on the retain side.
+                if reference_time - stamp > STALE_STAGING_GRACE_SECONDS:
+                    marker.unlink()
+                    summary["reclaimed_markers"].append(str(marker))
+                else:
+                    summary["retained_markers"].append(str(marker))
+            except Exception:
+                summary["retained_markers"].append(str(marker))
+        reclaimed_all = summary["reclaimed"] + summary["reclaimed_markers"]
+        if reclaimed_all:
+            try:
+                self.event_sink({
+                    "type": "dataset_fusion_staging_reclaimed",
+                    "reclaimed": list(reclaimed_all),
+                    "retained": list(summary["retained"]),
+                    "reclaimed_markers": list(summary["reclaimed_markers"]),
+                })
+            except Exception:
+                pass
+        return summary
+
+    def _staging_directory_is_stale(self, directory: Path, now: float) -> bool:
+        marker = directory / ".telerobot-fusion-owned"
+        owned: Mapping[str, Any] | None = None
+        stamp: float | None = None
+        try:
+            stamp = marker.stat().st_mtime
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping):
+                owned = payload
+        except (OSError, ValueError):
+            owned = None
+        if owned is not None:
+            if owned.get("session") == self.session_id:
+                return False
+            pid = owned.get("pid")
+            if type(pid) is int and pid > 0:
+                return not _pid_is_alive(pid)
+            # A marker that parses but names no owner falls back to age only.
+        elif stamp is None:
+            try:
+                stamp = directory.stat().st_mtime
+            except OSError:
+                return False
+        # Wall-clock time.time() versus file mtimes: an NTP or manual clock
+        # jump only skews the 24h grace, never the live-owner answers above.
+        return now - stamp > STALE_STAGING_GRACE_SECONDS
 
     def start_review(self, sources: Sequence[str | Path]) -> bool:
         """Start compatibility review asynchronously so the owner stays responsive."""
@@ -372,7 +623,15 @@ class DatasetFusionController:
             self._cancel = threading.Event()
             self.staging_root.mkdir(parents=True, exist_ok=True)
             self._cancel_marker = self.staging_root / f".{operation_id}.cancel"
-            self._snapshot = FusionSnapshot(status="reviewing", operation_id=operation_id)
+            self._snapshot = FusionSnapshot(
+                status="reviewing", operation_id=operation_id,
+                progress={
+                    "stage": "reviewing",
+                    "message": (
+                        f"Reviewing source metadata for {len(paths)} datasets"
+                    ),
+                },
+            )
         thread = self.thread_factory(target=self._run_review, args=(paths, self._cancel, operation_id), daemon=True)
         thread.start()
         return True
@@ -409,7 +668,9 @@ class DatasetFusionController:
     def _finish_review(self, status: str, result: Mapping[str, Any], error: str | None, operation_id: str) -> None:
         with self._lock:
             self._snapshot = FusionSnapshot(
-                status=status, operation_id=operation_id, result=dict(result), error=error,
+                status=status, operation_id=operation_id,
+                progress=dict(self._snapshot.progress),
+                result=dict(result), error=error,
             )
             event = {"type": "dataset_fusion_review_finished", **self._snapshot.as_dict()}
         self.event_sink(event)
@@ -432,20 +693,45 @@ class DatasetFusionController:
 
     def _run(self, request: FusionRequest, destination: Path, cancel: threading.Event) -> None:
         operation_cancel_marker = self._cancel_marker
-        operation_root = self.staging_root / f"{request.output_name}-{uuid.uuid4().hex}"
+        with self._lock:
+            operation_id = self._snapshot.operation_id
+        # Naming the private operation root with the same operation id as the
+        # ".<operation-id>.cancel" marker lets the startup sweep prove which
+        # cancel files still belong to an existing operation directory.
+        operation_root = self.staging_root / f"{request.output_name}-{operation_id}"
         staged_output = operation_root / "dataset"
         source_fingerprints: tuple[tuple[tuple[str, int, int, int], ...], ...] = ()
         preserve_staging = False
         try:
             operation_root.mkdir(parents=True, exist_ok=False)
-            (operation_root / ".telerobot-fusion-owned").write_text("owned\n", encoding="ascii")
+            (operation_root / ".telerobot-fusion-owned").write_text(
+                json.dumps({"pid": os.getpid(), "session": self.session_id}) + "\n",
+                encoding="ascii",
+            )
+            self._report_progress(
+                operation_id, "inspecting_sources",
+                f"Fingerprinting {len(request.sources)} source datasets",
+            )
             source_fingerprints = tuple(_tree_fingerprint(path) for path in request.sources)
             marker = self._cancel_marker
+            if request.mode == "equalized":
+                self._report_progress(
+                    operation_id, "merging",
+                    f"Building equalized episode subsets and merging {len(request.sources)} datasets",
+                )
+            else:
+                self._report_progress(
+                    operation_id, "merging",
+                    f"Merging all episodes from {len(request.sources)} datasets",
+                )
             fusion_output = self._run_process(
                 self._build_command(self.fusion_command, (request, staged_output), marker), cancel
             )
             if cancel.is_set():
                 raise RuntimeError("fusion cancelled")
+            self._report_progress(
+                operation_id, "validating", "Deep-validating every frame of the staged dataset"
+            )
             validation_output = self._run_process(
                 self._build_command(self.validation_command, (staged_output,), marker), cancel
             )
@@ -461,6 +747,10 @@ class DatasetFusionController:
             if any(_tree_fingerprint(path) != before for path, before in zip(request.sources, source_fingerprints, strict=True)):
                 raise RuntimeError("source dataset changed during fusion")
             _assert_independent(staged_output, request.sources)
+            self._report_progress(
+                operation_id, "publishing",
+                f"Publishing validated dataset as {request.output_name}",
+            )
             with self._lock:
                 if cancel.is_set():
                     raise RuntimeError("fusion cancelled")
@@ -616,11 +906,26 @@ class DatasetFusionController:
                 operation_id=self._snapshot.operation_id,
                 request=self._snapshot.request,
                 output_path=self._snapshot.output_path,
+                progress=dict(self._snapshot.progress),
                 result=dict(result),
                 error=error,
             )
             event = {"type": "dataset_fusion_finished", **self._snapshot.as_dict()}
         self.event_sink(event)
+
+    def _report_progress(self, operation_id: str, stage: str, message: str) -> None:
+        """Record one lifecycle progress step without ever failing the run."""
+        progress = {"stage": stage, "message": message}
+        with self._lock:
+            if self._snapshot.operation_id != operation_id or self._snapshot.status not in {
+                "reviewing", "running"
+            }:
+                return
+            self._snapshot = replace(self._snapshot, progress=progress)
+        try:
+            self.progress_sink(dict(progress))
+        except Exception:
+            pass
 
     @staticmethod
     def _kill(process: Any) -> None:

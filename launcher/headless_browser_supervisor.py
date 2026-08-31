@@ -995,6 +995,12 @@ class HeadlessBrowserSupervisor:
                 self._ai_log("⏹️ Dataset compatibility review cancelled.\n")
             else:
                 self._ai_log(f"❌ Dataset compatibility review failed: {event.get('error') or 'unknown error'}\n")
+        elif event_type == "dataset_fusion_staging_reclaimed" and self._fusion is not None:
+            reclaimed = event.get("reclaimed", ())
+            self._ai_log(
+                f"🧹 Reclaimed {len(reclaimed)} stale dataset-fusion staging "
+                f"{'item' if len(reclaimed) == 1 else 'items'} left by dead runs.\n"
+            )
         elif event_type in {"training_progress", "training_finished"} and self._training is not None:
             if self._training.apply_event(event):
                 snapshot = self._training.snapshot()

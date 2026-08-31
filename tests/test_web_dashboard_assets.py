@@ -34,6 +34,144 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('snapshot.result?.compatible === true', script)
         self.assertIn('byId("dataset-library").closest("label").hidden = !choosing', script)
 
+    def test_fusion_review_key_resets_with_sources_and_fuse_requires_a_fresh_match(self):
+        # U1: every path that mutates the chosen sources must also drop the
+        # stale reviewKey, and the fuse trigger re-checks the key computed
+        # from the CURRENT sources so an unreviewed set can never be fused.
+        script = _dashboard_script()
+        self.assertIn(
+            'state.fusion.slot = index; state.fusion.stage = "selection"; '
+            'state.fusion.review = null; state.fusion.reviewKey = "";',
+            script,
+        )
+        self.assertIn(
+            'state.fusion.sources = []; state.fusion.review = null; state.fusion.reviewKey = "";',
+            script,
+        )
+        self.assertIn(
+            'state.fusion.review = null; state.fusion.reviewKey = ""; state.fusion.stage = "selection";',
+            script,
+        )
+        self.assertIn(
+            'state.fusion.reviewKey !== fusionSourcesKey(sources)',
+            script,
+        )
+        self.assertIn(
+            'state.fusion.reviewKey !== fusionSourcesKey(selected)',
+            script,
+        )
+
+    def test_fusion_wizard_only_transitions_for_its_own_operation_id(self):
+        # U2 (round 2 corrected): the client MINTS one operation id per
+        # submission (crypto.randomUUID) and threads it both as the command id
+        # -- so the host's queue-admission response the browser reads carries it
+        # -- and inside the payload, so the fusion controller uses it as the
+        # snapshot identity. Stage transitions, the fuse trigger, and Cancel all
+        # key off that owned id, so a foreign in-flight operation can never
+        # hijack the tab. FIX 2 (review round 2): a foreign op now gates only
+        # Fuse; Check stays retryable and the poll restores the stage with a
+        # visible busy line and auto-recovers, so a rejected Check is never a
+        # silent dead-end and a mismatched review adoption is surfaced.
+        script = _dashboard_script()
+        # Client-minted id threaded end to end on the submission side.
+        self.assertIn("const operationId = crypto.randomUUID();", script)
+        self.assertIn("operation_id: operationId", script)
+        self.assertIn("command_id: operationId || crypto.randomUUID()", script)
+        self.assertIn('state.fusion.ownedOperation = String(response?.operation_id || "");', script)
+        self.assertIn(
+            'if (!snapshot || !state.fusion.ownedOperation || snapshot.operation_id !== state.fusion.ownedOperation) {',
+            script,
+        )
+        self.assertIn(
+            '["reviewing", "running"].includes(state.fusion.stage)',
+            script,
+        )
+        self.assertNotIn(
+            '["reviewing", "running"].includes(state.fusion.stage) || ["reviewing", "running"].includes(snapshot?.status)',
+            script,
+        )
+        self.assertIn("snapshot?.operation_id !== state.fusion.ownedOperation", script)
+        self.assertIn("const snapshot = state.fusionSnapshot;", script)
+        # FIX 2(a): Check stays retryable while a foreign op runs -- the busy
+        # gate is removed from the review button, and the foreign branch
+        # recovers the stage with a visible busy line and auto-clears.
+        self.assertIn(
+            'byId("fusion-review").disabled = selected.length !== count || state.fusion.stage === "reviewing";',
+            script,
+        )
+        self.assertIn('state.fusion.stage = state.fusion.review ? "review" : "selection";', script)
+        self.assertIn("another fusion operation is running", script)
+        self.assertIn("state.fusion.busyNotice && !controllerLive", script)
+        # FIX 2(b): a compatible review for a different source set is surfaced,
+        # never swallowed by a silent return.
+        self.assertIn("Review was for a different source set", script)
+        # Fuse keeps the busy gate and Cancel is scoped by the owned id.
+        self.assertIn(
+            'byId("fusion-start").disabled = !review || state.fusion.reviewKey !== fusionSourcesKey(selected) || fusionControllerBusy();',
+            script,
+        )
+        self.assertIn(
+            'postCommand("/api/v1/datasets/fusion/cancel", { operation_id: expected }',
+            script,
+        )
+
+    def test_fusion_terminal_failures_map_known_reason_codes_to_friendly_text(self):
+        # NIT (review round 3): conflict rejections land in the terminal fusion
+        # snapshot as raw reason codes (validation_active,
+        # server_must_be_stopped). The wizard now renders them through the
+        # shared friendlyError/FRIENDLY_ERRORS table, and because friendlyError
+        # returns "" for unknown codes the raw string still falls back through
+        # unchanged — unexpected failures are never hidden.
+        script = _dashboard_script()
+        self.assertIn(
+            "const failureText = friendlyError(snapshot.error) || snapshot.error",
+            script,
+        )
+        self.assertIn('byId("fusion-review-status").textContent = failureText;', script)
+        self.assertIn('byId("dataset-dialog-status").textContent = failureText;', script)
+        # The codes a polled rejection can carry must exist in the table.
+        for reason_code in ("validation_active", "server_must_be_stopped"):
+            self.assertIn(f'{reason_code}: "', script)
+
+    def test_training_and_deep_validation_reflect_an_active_fusion(self):
+        # FIX 3 (reviewer F3): while a fusion owns the shared volumes the queue
+        # would 202-admit a training / deep-validation start and the owner loop
+        # would reject it with dataset_fusion_active while the status stays
+        # "idle", latching the controls until a reload. The view now derives a
+        # fusionBusy signal from the polled fusion snapshot, gates the *start*
+        # actions on it (never a live cancel), mirrors the honest refusal on the
+        # submit path, and expires the training pending latch on a bounded
+        # window instead of a new timer.
+        script = _dashboard_script()
+        # The fusion-busy signal is derived from the polled desired.dataset_fusion
+        # and threaded into both the library and training renderers.
+        self.assertIn(
+            'const fusionBusy = ["reviewing", "running"].includes((desired.dataset_fusion || {}).status);',
+            script,
+        )
+        self.assertIn(
+            "renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status, fusionBusy)",
+            script,
+        )
+        self.assertIn(
+            "renderTraining(desired.training_config || {}, training, validation, desired.policy_addons || {}, fusionBusy)",
+            script,
+        )
+        # Deep-validation start is gated while a live deep validation stays
+        # cancellable; the Train start is gated only when not already running.
+        self.assertIn("const deepStartBlocked = fusionBusy && !deepActive;", script)
+        self.assertIn("const trainStartBlockedByFusion = fusionBusy && !running;", script)
+        # The submit path pre-checks the polled snapshot so the refusal is
+        # honest instead of a silently no-op 202.
+        self.assertIn(
+            '["reviewing", "running"].includes(state.fusionSnapshot?.status)',
+            script,
+        )
+        # The training pending latch is stamped and expires on the existing
+        # bounded 20s render-poll pattern (no new timer).
+        self.assertIn("state.trainingPendingAt = Date.now();", script)
+        self.assertIn("Date.now() - state.trainingPendingAt > 20000", script)
+
     def test_dashboard_assets_are_present_and_locally_linked(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         self.assertIn('href="styles.css"', index)

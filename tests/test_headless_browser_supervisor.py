@@ -50,6 +50,81 @@ class _Camera:
         return "failed"
 
 
+class _RecordingFusionController:
+    """Fusion controller double for the browser-visible id-contract tests.
+
+    It honors the same identity contract as the real controller: an id supplied
+    by the submitting client becomes the snapshot identity on every path (and is
+    recorded so a test can assert the handler actually forwarded it), while an
+    omitted id mints a fresh hex.  A handler that dropped the client id would
+    therefore make the browser's admission response and the polled snapshot
+    disagree -- exactly the U2 gap this double is built to catch.  Cancellation
+    is scoped to the expected id and the guarded failure never clobbers a live
+    operation, mirroring the real B1/ownership semantics.
+    """
+
+    def __init__(self):
+        import uuid
+
+        from launcher.dataset_fusion import FusionSnapshot
+
+        self._uuid = uuid
+        self._fusion_snapshot = FusionSnapshot
+        self._snapshot = FusionSnapshot()
+        self.calls: list[tuple[str, str | None]] = []
+
+    @property
+    def active(self):
+        return self._snapshot.status in {"reviewing", "running"}
+
+    def snapshot(self):
+        return self._snapshot
+
+    def preload(self, status, operation_id):
+        """Seed a live operation with a foreign id (another tab's run)."""
+        self._snapshot = self._fusion_snapshot(status=status, operation_id=operation_id)
+
+    def _resolve(self, operation_id):
+        return str(operation_id) if operation_id else self._uuid.uuid4().hex
+
+    def start(self, request, operation_id=None):
+        self.calls.append(("start", operation_id))
+        if self.active:
+            return False
+        self._snapshot = self._fusion_snapshot(
+            status="running", operation_id=self._resolve(operation_id)
+        )
+        return True
+
+    def start_review(self, sources, operation_id=None):
+        self.calls.append(("start_review", operation_id))
+        if self.active:
+            return False
+        self._snapshot = self._fusion_snapshot(
+            status="reviewing", operation_id=self._resolve(operation_id)
+        )
+        return True
+
+    def fail(self, error, operation_id=None):
+        self.calls.append(("fail", operation_id))
+        if self._snapshot.status in {"reviewing", "running"}:
+            return  # B1 guard: never clobber a live (possibly foreign) operation
+        self._snapshot = self._fusion_snapshot(
+            status="failed", operation_id=self._resolve(operation_id), error=str(error)
+        )
+
+    def cancel(self, operation_id=None):
+        self.calls.append(("cancel", operation_id))
+        if self._snapshot.status not in {"reviewing", "running"}:
+            return False
+        if operation_id is not None and self._snapshot.operation_id != str(operation_id):
+            return False
+        self._snapshot = self._fusion_snapshot(
+            status="cancelled", operation_id=self._snapshot.operation_id
+        )
+        return True
+
+
 @skip_unless_modules("yaml", purpose="headless supervisor settings tests")
 class HeadlessBrowserSupervisorTests(unittest.TestCase):
     def test_fusion_commands_reach_controller_through_real_owner_queue(self):
@@ -81,6 +156,270 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 self.assertEqual(response["status"], "accepted")
                 supervisor.run_once()
                 getattr(fusion, method).assert_called_once()
+
+    def _fusion_supervisor(self, directory, fusion, training=None):
+        from launcher.dataset_validation_controller import DatasetValidationController
+        from launcher.dataset_workspace import DatasetWorkspaceService
+        return HeadlessBrowserSupervisor(
+            config_path=Path(directory) / "config.yaml",
+            launch_server=lambda *_args: True, stop_server=lambda _request: None,
+            dataset_workspace=DatasetWorkspaceService(Path(directory) / "datasets"),
+            dataset_validation=DatasetValidationController(
+                event_sink=lambda _event: None, project_root=directory,
+                command_builder=lambda *_args: [],
+            ),
+            dataset_fusion=fusion, training=training,
+        )
+
+    def test_training_and_deep_validation_wait_for_an_active_fusion(self):
+        # B5: the conflict gate must be symmetric — fusion already refuses to
+        # start while training/validation run, so training and the deep
+        # validator must refuse to start while a multi-minute fusion owns the
+        # same volumes.
+        training = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            fusion = Mock()
+            fusion.active = True
+            supervisor = self._fusion_supervisor(directory, fusion, training=training)
+            training_result = self._apply(
+                supervisor, "training.start", {}, "training-fusion-gate"
+            )
+            self.assertEqual(training_result["status"], "rejected")
+            self.assertEqual(training_result["reason_code"], "dataset_fusion_active")
+            training.start.assert_not_called()
+            validation_result = self._apply(
+                supervisor, "validation.deep.start", {}, "deep-fusion-gate"
+            )
+            self.assertEqual(validation_result["status"], "rejected")
+            self.assertEqual(validation_result["reason_code"], "dataset_fusion_active")
+
+    def test_review_rejected_during_running_fusion_uses_fusion_active(self):
+        # B6: a review rejected because a fusion is running must surface the
+        # accurate "fusion_active" message, not the running snapshot's stale
+        # (often None) error under fusion_review_unavailable.
+        from launcher.dataset_fusion import FusionSnapshot
+        with tempfile.TemporaryDirectory() as directory:
+            fusion = Mock()
+            fusion.active = True
+            fusion.start_review.return_value = False
+            fusion.snapshot.return_value = FusionSnapshot(
+                status="running", operation_id="live-op", error=None,
+            )
+            supervisor = self._fusion_supervisor(directory, fusion)
+            result = self._apply(
+                supervisor, "dataset.fusion.review",
+                {"sources": ["source-a", "source-b"]}, "review-during-fusion",
+            )
+            self.assertEqual(result["status"], "rejected")
+            self.assertEqual(result["reason_code"], "fusion_active")
+
+    def test_handler_execution_result_reports_the_controller_operation_id(self):
+        # Handler-layer unit test -- NOT browser-visible evidence. ``_apply``
+        # executes the queued command and reads the queue's internal ``_results``
+        # cache; the browser never fetches that. So this only proves the handler's
+        # executed result carries the controller's committed operation id and that
+        # the handler threads the client's minted id into the controller call. The
+        # browser-visible equality (admission response body vs polled snapshot) is
+        # asserted by test_browser_sees_the_operation_id_the_fusion_snapshot_reports.
+        from launcher.dataset_fusion import FusionSnapshot
+        for action, method, status in (
+            ("review", "start_review", "reviewing"),
+            ("start", "start", "running"),
+        ):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                fusion = Mock()
+                fusion.active = False
+                getattr(fusion, method).return_value = True
+                fusion.snapshot.return_value = FusionSnapshot(
+                    status=status, operation_id="client-op-77",
+                )
+                supervisor = self._fusion_supervisor(directory, fusion)
+                client_id = "client-op-77"
+                payload = (
+                    {"sources": ["source-a", "source-b"], "operation_id": client_id}
+                    if action == "review"
+                    else {"sources": ["source-a", "source-b"], "name": "combined",
+                          "mode": "all", "seed": 0, "operation_id": client_id}
+                )
+                result = self._apply(supervisor, f"dataset.fusion.{action}", payload, client_id)
+                self.assertEqual(result["status"], "succeeded")
+                self.assertEqual(result["operation_id"], "client-op-77")
+                # The client's minted id is forwarded to the controller call, so
+                # the snapshot the browser later polls can name the same operation.
+                forwarded = getattr(fusion, method).call_args.args[1]
+                self.assertEqual(forwarded, client_id)
+
+    def _fusion_api_harness(self, directory, fusion):
+        """Wire a real SupervisorApi to a real host/queue around a stub fusion.
+
+        Returns ``(supervisor, api, post)`` where ``post`` performs a genuine
+        authenticated HTTP POST exactly as the browser does and returns
+        ``(status_code, decoded_body)``.  The API shares the host's state store so
+        the expected-revision check passes, and ``supervisor.run_once`` stands in
+        for the owner loop that executes the queued command.
+        """
+        import json
+        from datetime import datetime, timedelta, timezone
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        from launcher.supervisor_api import FilteredLogBuffer, SupervisorAPIServer
+
+        supervisor = self._fusion_supervisor(directory, fusion)
+        api = SupervisorAPIServer(
+            supervisor.host.state_store,
+            log_buffer=FilteredLogBuffer(capacity=8),
+            command_token="test-token",
+            command_dispatch=supervisor.dispatch_command,
+        )
+        host, port = api.start()
+
+        def post(path, payload, command_id):
+            now = datetime.now(timezone.utc)
+            envelope = {
+                # The API requires command_id to be a UUID (app.js uses
+                # crypto.randomUUID).  For review/start the browser reuses its
+                # minted operation id here so the host's admission response
+                # (operation_id = command_id) matches the snapshot; for cancel it
+                # is a fresh id and the target operation rides in the payload.
+                "command_id": command_id,
+                "expected_revision": supervisor.host.state_store.revision,
+                "issued_at": now.isoformat().replace("+00:00", "Z"),
+                "expires_at": (now + timedelta(seconds=20)).isoformat().replace("+00:00", "Z"),
+                "payload": payload,
+            }
+            request = Request(
+                f"http://{host}:{port}{path}",
+                data=json.dumps(envelope).encode(),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Telerobot-Supervisor-Token": "test-token",
+                },
+            )
+            try:
+                with urlopen(request, timeout=5) as response:
+                    return response.code, json.loads(response.read())
+            except HTTPError as response:
+                return response.code, json.loads(response.read())
+
+        return supervisor, api, post
+
+    def test_browser_sees_the_operation_id_the_fusion_snapshot_reports(self):
+        # FIX 1f (mandatory integration, right layer): drive the real SupervisorApi
+        # + the real host/queue + a fusion controller double, and assert the
+        # browser-visible POST body operation_id equals the id the fusion snapshot
+        # reports after the queued command executes -- the exact equality the
+        # dashed-UUID admission id vs uuid4().hex snapshot id gap broke.
+        import uuid
+        for action, path, extra, method, status in (
+            ("review", "/api/v1/datasets/fusion/review", {}, "start_review", "reviewing"),
+            ("start", "/api/v1/datasets/fusion/start",
+             {"name": "combined", "mode": "all", "seed": 0}, "start", "running"),
+        ):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                fusion = _RecordingFusionController()
+                supervisor, api, post = self._fusion_api_harness(directory, fusion)
+                try:
+                    operation_id = str(uuid.uuid4())
+                    code, body = post(
+                        path,
+                        {"sources": ["source-a", "source-b"], **extra, "operation_id": operation_id},
+                        operation_id,
+                    )
+                    self.assertEqual(code, 202)
+                    self.assertEqual(body["status"], "accepted")
+                    # The body the browser reads names the client's minted id.
+                    self.assertEqual(body["operation_id"], operation_id)
+                    supervisor.run_once()
+                    # The handler forwarded that exact id to the controller...
+                    forwarded = [op for name, op in fusion.calls if name == method]
+                    self.assertEqual(forwarded, [operation_id])
+                    # ...so the snapshot the browser later polls agrees.
+                    self.assertEqual(fusion.snapshot().status, status)
+                    self.assertEqual(fusion.snapshot().operation_id, body["operation_id"])
+                    self.assertEqual(fusion.snapshot().operation_id, operation_id)
+                finally:
+                    api.stop()
+
+    def test_scoped_cancel_cannot_kill_another_clients_operation(self):
+        # FIX 1e/1f: cancellation is scoped to the expected operation id. A tab
+        # that submits a cancel whose payload names an id that is not the live
+        # operation must leave that foreign operation untouched -- the ownership
+        # bug that let one tab kill another's run -- while the owning id still
+        # cancels it. As in the browser, each cancel is a fresh command_id UUID
+        # and the target operation id is carried in the payload.
+        import uuid
+        with tempfile.TemporaryDirectory() as directory:
+            fusion = _RecordingFusionController()
+            supervisor, api, post = self._fusion_api_harness(directory, fusion)
+            try:
+                foreign_id = str(uuid.uuid4())  # another tab's live operation
+                fusion.preload(status="running", operation_id=foreign_id)
+                mine = str(uuid.uuid4())  # this tab believes it owns a different op
+                code, body = post(
+                    "/api/v1/datasets/fusion/cancel",
+                    {"operation_id": mine},
+                    str(uuid.uuid4()),
+                )
+                self.assertEqual(code, 202)
+                # The body names the cancel command's own id, not the target op.
+                self.assertNotEqual(body["operation_id"], foreign_id)
+                supervisor.run_once()
+                # A mismatched id is refused: the foreign run survives intact.
+                self.assertEqual(
+                    [op for name, op in fusion.calls if name == "cancel"], [mine]
+                )
+                self.assertTrue(fusion.active)
+                self.assertEqual(fusion.snapshot().operation_id, foreign_id)
+                self.assertEqual(fusion.snapshot().status, "running")
+                # The owning id cancels the operation it names.
+                code2, _body2 = post(
+                    "/api/v1/datasets/fusion/cancel",
+                    {"operation_id": foreign_id},
+                    str(uuid.uuid4()),
+                )
+                self.assertEqual(code2, 202)
+                supervisor.run_once()
+                self.assertFalse(fusion.active)
+                self.assertEqual(fusion.snapshot().status, "cancelled")
+            finally:
+                api.stop()
+
+    def test_admission_rejection_names_the_same_operation_id_the_browser_received(self):
+        # FIX 2/FIX 1f: a review rejected by the owner-loop conflict gate only
+        # reaches the browser as a 202 admission, so the client recovers by
+        # matching its minted id in the polled snapshot. The guarded failure must
+        # therefore land under that same id so the client can resolve its own
+        # operation instead of stranding on a foreign panel.
+        import uuid
+        with tempfile.TemporaryDirectory() as directory:
+            fusion = _RecordingFusionController()
+            supervisor, api, post = self._fusion_api_harness(directory, fusion)
+            try:
+                # Force a conflict that is not a live fusion, so the handler calls
+                # fail(conflict, client_id) while the controller is idle.
+                supervisor._runtime_telemetry.recording_status = "recording"
+                operation_id = str(uuid.uuid4())
+                code, body = post(
+                    "/api/v1/datasets/fusion/review",
+                    {"sources": ["source-a", "source-b"], "operation_id": operation_id},
+                    operation_id,
+                )
+                self.assertEqual(code, 202)
+                self.assertEqual(body["status"], "accepted")
+                self.assertEqual(body["operation_id"], operation_id)
+                supervisor.run_once()
+                # The client id reached fail() and the resulting snapshot agrees
+                # with the id the browser already holds.
+                self.assertEqual(
+                    [op for name, op in fusion.calls if name == "fail"], [operation_id]
+                )
+                self.assertEqual(fusion.snapshot().status, "failed")
+                self.assertEqual(fusion.snapshot().operation_id, body["operation_id"])
+                self.assertEqual(fusion.snapshot().operation_id, operation_id)
+            finally:
+                api.stop()
 
     def test_fresh_session_resets_only_startup_switches(self):
         from launcher.launcher_settings import LauncherSettings

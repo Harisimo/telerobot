@@ -423,8 +423,31 @@ class DatasetFusionController:
         with self._lock:
             return self._snapshot
 
-    def start(self, request: FusionRequest) -> bool:
-        operation_id = uuid.uuid4().hex
+    def start(
+        self, request: FusionRequest, operation_id: str | None = None
+    ) -> bool:
+        """Admit cheaply and validate heavily inside the background worker.
+
+        The owner/command loop must return promptly (the 'Command accepted'
+        stall class), so only path/whitespace/normalization checks (already
+        covered by :meth:`FusionRequest.normalized`), the library-membership,
+        overlap, and name-existence rules run synchronously.  Reading every
+        source's metadata and reserving disk space walk whole trees and move
+        into ``_run``'s ``inspecting_sources`` phase; a failure there flips
+        this operation to ``failed`` through the same guarded terminal write.
+
+        ``operation_id`` threads the submitting client's minted identity
+        end-to-end: when provided it becomes the snapshot id on every path
+        (accepted, background-failed, and admission-rejected), so the queued
+        command's browser-visible admission response and later snapshots name
+        the same operation.  When absent a fresh ``uuid4().hex`` is minted as
+        before (CLI and legacy callers unchanged).  While any operation is
+        active no second worker starts — including a duplicate submission that
+        repeats the in-flight id, which is a consistent no-op rejection.
+        """
+        operation_id = (
+            str(operation_id) if operation_id is not None else uuid.uuid4().hex
+        )
         with self._lock:
             if self.active:
                 return False
@@ -433,18 +456,12 @@ class DatasetFusionController:
             for source in request.sources:
                 if not _is_library_source(source, self.library_root):
                     raise ValueError("source dataset is not in the local library")
-                summarize_fusion_source(source)
             destination = (self.library_root / "recorded" / request.output_name).resolve()
             _assert_no_overlap(request.sources, destination)
             if destination.exists():
                 raise ValueError("fused dataset name already exists")
-            _assert_disk_space(request.sources, destination, request.mode)
         except (OSError, TypeError, ValueError) as exc:
-            with self._lock:
-                self._snapshot = FusionSnapshot(
-                    status="failed", operation_id=operation_id,
-                    error=f"{type(exc).__name__}: {exc}"
-                )
+            self._reject_admission(operation_id, f"{type(exc).__name__}: {exc}")
             return False
         with self._lock:
             if self.active:
@@ -463,18 +480,45 @@ class DatasetFusionController:
                     ),
                 },
             )
-        thread = self.thread_factory(target=self._run, args=(request, destination, self._cancel), daemon=True)
+        thread = self.thread_factory(
+            target=self._run,
+            args=(request, destination, self._cancel, operation_id),
+            daemon=True,
+        )
         thread.start()
         return True
 
-    def fail(self, error: str) -> None:
-        """Publish a fresh failed operation for an admission-time rejection."""
+    def _reject_admission(self, operation_id: str, error: str) -> None:
+        """Publish an admission failure without ever clobbering a live operation.
+
+        The caller supplies the per-attempt ``operation_id`` (its own minted
+        id, or the submitting client's so the browser can match the terminal
+        snapshot) and a rejected request can never be mistaken for a later
+        accepted one.  The write is guarded exactly like
+        :meth:`_report_progress`: once any operation owns the panel (committed
+        while this admission was being validated), this stale failure is
+        dropped rather than freeing the controller for a second concurrent
+        worker.
+        """
         with self._lock:
-            if self.active:
+            if self._snapshot.status in {"reviewing", "running"}:
                 return
             self._snapshot = FusionSnapshot(
-                status="failed", operation_id=uuid.uuid4().hex, error=str(error),
+                status="failed", operation_id=operation_id, error=error,
             )
+
+    def fail(self, error: str, operation_id: str | None = None) -> None:
+        """Publish a fresh failed operation for an admission-time rejection.
+
+        A submitting browser passes the id it minted so the rejection lands
+        in its own operation's terminal snapshot; :meth:`_reject_admission`
+        still refuses to clobber any live operation (B1), so a foreign
+        in-flight op simply keeps its panel.
+        """
+        self._reject_admission(
+            str(operation_id) if operation_id is not None else uuid.uuid4().hex,
+            str(error),
+        )
 
     def reclaim_stale_staging(self, *, now: float | None = None) -> dict[str, list[str]]:
         """Reclaim startup staging dirs whose owning process is demonstrably dead.
@@ -596,9 +640,25 @@ class DatasetFusionController:
         # jump only skews the 24h grace, never the live-owner answers above.
         return now - stamp > STALE_STAGING_GRACE_SECONDS
 
-    def start_review(self, sources: Sequence[str | Path]) -> bool:
-        """Start compatibility review asynchronously so the owner stays responsive."""
-        operation_id = uuid.uuid4().hex
+    def start_review(
+        self, sources: Sequence[str | Path], operation_id: str | None = None
+    ) -> bool:
+        """Start compatibility review asynchronously so the owner stays responsive.
+
+        Only cheap admission checks run here; reading every source's canonical
+        task metadata moves into ``_run_review`` so a large library or a
+        ``/mnt/c`` mount cannot stall the command/owner loop.
+
+        Like :meth:`start`, an ``operation_id`` supplied by the submitting
+        client becomes the snapshot identity on every path (accepted,
+        background-failed, and admission-rejected); without it a fresh
+        ``uuid4().hex`` is minted.  A duplicate submission that repeats the
+        in-flight id cannot start a second worker while the operation is
+        active.
+        """
+        operation_id = (
+            str(operation_id) if operation_id is not None else uuid.uuid4().hex
+        )
         with self._lock:
             if self.active:
                 return False
@@ -609,13 +669,8 @@ class DatasetFusionController:
             for path in paths:
                 if not _is_library_source(path, self.library_root):
                     raise ValueError("source dataset is not in the local library")
-                summarize_fusion_source(path)
         except (OSError, TypeError, ValueError) as exc:
-            with self._lock:
-                self._snapshot = FusionSnapshot(
-                    status="failed", operation_id=operation_id,
-                    error=f"{type(exc).__name__}: {exc}",
-                )
+            self._reject_admission(operation_id, f"{type(exc).__name__}: {exc}")
             return False
         with self._lock:
             if self.active:
@@ -642,6 +697,10 @@ class DatasetFusionController:
         try:
             if self.review_command is None:
                 raise RuntimeError("fusion review is unavailable")
+            for path in paths:
+                summarize_fusion_source(path)
+            if cancel.is_set():
+                raise RuntimeError("fusion review cancelled")
             output = self._run_process(
                 self._build_command(self.review_command, (paths,), self._cancel_marker), cancel
             )
@@ -666,7 +725,14 @@ class DatasetFusionController:
                 self._clear_cancel_marker(operation_cancel_marker)
 
     def _finish_review(self, status: str, result: Mapping[str, Any], error: str | None, operation_id: str) -> None:
+        # Terminal writes follow the same guard as ``_report_progress``: only
+        # the operation still recorded in the snapshot may finish, so a stale
+        # review can never overwrite a newer committed operation.
         with self._lock:
+            if self._snapshot.operation_id != operation_id or self._snapshot.status not in {
+                "reviewing", "running"
+            }:
+                return
             self._snapshot = FusionSnapshot(
                 status=status, operation_id=operation_id,
                 progress=dict(self._snapshot.progress),
@@ -675,26 +741,46 @@ class DatasetFusionController:
             event = {"type": "dataset_fusion_review_finished", **self._snapshot.as_dict()}
         self.event_sink(event)
 
-    def cancel(self) -> bool:
+    def cancel(self, operation_id: str | None = None) -> bool:
+        """Request cancellation, optionally scoped to one operation id.
+
+        A browser submission carries the id it minted; the cancel then lands
+        only when the active snapshot still belongs to exactly that
+        operation, so one tab can never kill another tab's live run
+        (mismatched ids return ``False`` with no side effects).  Callers
+        without an id (CLI/shutdown paths) keep the previous unscoped
+        behavior.
+        """
         with self._lock:
+            # The status check, the event, and the marker write share one
+            # critical section: a worker whose ``finally`` already cleared the
+            # marker has also moved the snapshot to a terminal status under
+            # this lock, so cancelling a finished operation can never
+            # re-create an orphan ``.<operation-id>.cancel`` file.
             if self._snapshot.status not in {"reviewing", "running"}:
+                return False
+            if (
+                operation_id is not None
+                and self._snapshot.operation_id != str(operation_id)
+            ):
                 return False
             self._cancel.set()
             marker = self._cancel_marker
-        if marker is not None:
-            try:
-                marker.write_text("cancelled\n", encoding="ascii")
-            except OSError:
-                pass
+            if marker is not None:
+                try:
+                    marker.write_text("cancelled\n", encoding="ascii")
+                except OSError:
+                    pass
         # Never wait on the command/owner loop.  The worker observes the event,
         # terminates its owned process tree, and proves exit before removing
         # staging (or quarantines it when proof is unavailable).
         return True
 
-    def _run(self, request: FusionRequest, destination: Path, cancel: threading.Event) -> None:
+    def _run(
+        self, request: FusionRequest, destination: Path, cancel: threading.Event,
+        operation_id: str,
+    ) -> None:
         operation_cancel_marker = self._cancel_marker
-        with self._lock:
-            operation_id = self._snapshot.operation_id
         # Naming the private operation root with the same operation id as the
         # ".<operation-id>.cancel" marker lets the startup sweep prove which
         # cancel files still belong to an existing operation directory.
@@ -710,8 +796,17 @@ class DatasetFusionController:
             )
             self._report_progress(
                 operation_id, "inspecting_sources",
-                f"Fingerprinting {len(request.sources)} source datasets",
+                f"Validating and fingerprinting {len(request.sources)} source datasets",
             )
+            # Heavy admission validation (the tree-walking disk reservation and
+            # every source's canonical task metadata) runs in this background
+            # phase so the admission command returned promptly; a failure here
+            # finishes through the guarded terminal write below.
+            for source in request.sources:
+                summarize_fusion_source(source)
+            _assert_disk_space(request.sources, destination, request.mode)
+            if cancel.is_set():
+                raise RuntimeError("fusion cancelled")
             source_fingerprints = tuple(_tree_fingerprint(path) for path in request.sources)
             marker = self._cancel_marker
             if request.mode == "equalized":
@@ -775,12 +870,12 @@ class DatasetFusionController:
                         result["output_path"] = str(destination)
             except (ValueError, TypeError, json.JSONDecodeError):
                 pass
-            self._finish("succeeded", result, None)
+            self._finish("succeeded", result, None, operation_id)
         except _ProcessTerminationTimeout as exc:
             preserve_staging = True
-            self._finish("cancelled" if cancel.is_set() else "failed", {}, f"{type(exc).__name__}: {exc}")
+            self._finish("cancelled" if cancel.is_set() else "failed", {}, f"{type(exc).__name__}: {exc}", operation_id)
         except Exception as exc:
-            self._finish("cancelled" if cancel.is_set() else "failed", {}, f"{type(exc).__name__}: {exc}")
+            self._finish("cancelled" if cancel.is_set() else "failed", {}, f"{type(exc).__name__}: {exc}", operation_id)
         finally:
             # This path is operation-owned and is always private to this run.
             if not preserve_staging:
@@ -899,11 +994,19 @@ class DatasetFusionController:
             with self._lock:
                 self._process = None
 
-    def _finish(self, status: str, result: Mapping[str, Any], error: str | None) -> None:
+    def _finish(self, status: str, result: Mapping[str, Any], error: str | None, operation_id: str) -> None:
+        # Terminal writes carry the finishing operation's captured id and are
+        # guarded exactly like :meth:`_report_progress`: identity is never
+        # re-derived from the current snapshot, so a stale worker cannot
+        # finalize (or clobber) an operation that no longer owns the panel.
         with self._lock:
+            if self._snapshot.operation_id != operation_id or self._snapshot.status not in {
+                "reviewing", "running"
+            }:
+                return
             self._snapshot = FusionSnapshot(
                 status=status,
-                operation_id=self._snapshot.operation_id,
+                operation_id=operation_id,
                 request=self._snapshot.request,
                 output_path=self._snapshot.output_path,
                 progress=dict(self._snapshot.progress),

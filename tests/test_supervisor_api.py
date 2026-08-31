@@ -689,6 +689,58 @@ class SupervisorAPITests(unittest.TestCase):
                 self.assertEqual(response.code, 400)
                 self.assertEqual(body["error"]["code"], "invalid_payload")
 
+    def test_fusion_commands_accept_an_optional_client_operation_id(self):
+        # FIX 1b: the three dataset.fusion commands accept an optional
+        # client-minted operation id, so the queue's browser-visible admission
+        # response (operation_id = command_id) and the fusion snapshot can be
+        # made to name the same operation.  Its shape is validated exactly like
+        # sibling fields and the legacy no-id payloads keep working.
+        review = {"sources": ["source-a", "source-b"]}
+        start = {"sources": ["source-a", "source-b"], "name": "combined", "mode": "all", "seed": 0}
+        for path, payload, action in (
+            ("/api/v1/datasets/fusion/review", review, "dataset.fusion.review"),
+            ("/api/v1/datasets/fusion/start", start, "dataset.fusion.start"),
+            ("/api/v1/datasets/fusion/cancel", {}, "dataset.fusion.cancel"),
+        ):
+            with self.subTest(action=action, when="no-id"):
+                response, body = self.post(path, self.envelope(payload=payload))
+                self.assertEqual(response.code, 202)
+                self.assertEqual(body["status"], "accepted")
+                self.assertEqual(self.dispatched[-1][0], action)
+        # A well-formed dashed UUID (as crypto.randomUUID emits) and other
+        # [A-Za-z0-9-] tokens up to 64 chars are accepted and forwarded intact.
+        for token in ("d4e0f1a2-3b4c-4d5e-8f90-1a2b3c4d5e6f", "operation-1", "A" * 64):
+            for path, payload, action in (
+                ("/api/v1/datasets/fusion/review", {**review, "operation_id": token}, "dataset.fusion.review"),
+                ("/api/v1/datasets/fusion/start", {**start, "operation_id": token}, "dataset.fusion.start"),
+                ("/api/v1/datasets/fusion/cancel", {"operation_id": token}, "dataset.fusion.cancel"),
+            ):
+                with self.subTest(action=action, token=token):
+                    response, body = self.post(path, self.envelope(payload=payload))
+                    self.assertEqual(response.code, 202)
+                    self.assertEqual(body["status"], "accepted")
+                    self.assertEqual(self.dispatched[-1][0], action)
+                    self.assertEqual(self.dispatched[-1][1]["payload"]["operation_id"], token)
+        # Malformed ids and unknown extra keys are rejected with invalid_payload,
+        # matching the sibling validators.
+        invalid = (
+            ("/api/v1/datasets/fusion/review", {**review, "operation_id": ""}),
+            ("/api/v1/datasets/fusion/review", {**review, "operation_id": "bad_id"}),
+            ("/api/v1/datasets/fusion/review", {**review, "operation_id": "a.b"}),
+            ("/api/v1/datasets/fusion/review", {**review, "operation_id": "A" * 65}),
+            ("/api/v1/datasets/fusion/review", {**review, "operation_id": 5}),
+            ("/api/v1/datasets/fusion/review", {**review, "operation_id": None}),
+            ("/api/v1/datasets/fusion/start", {**start, "operation_id": "bad_id"}),
+            ("/api/v1/datasets/fusion/cancel", {"operation_id": "bad_id"}),
+            ("/api/v1/datasets/fusion/cancel", {"operation_id": "ok-id", "extra": 1}),
+            ("/api/v1/datasets/fusion/cancel", {"anything": True}),
+        )
+        for path, payload in invalid:
+            with self.subTest(path=path, payload=payload):
+                response, body = self.post(path, self.envelope(payload=payload))
+                self.assertEqual(response.code, 400)
+                self.assertEqual(body["error"]["code"], "invalid_payload")
+
     def test_policy_motion_routes_require_explicit_notice_acknowledgement(self):
         for path, action in (
             ("/api/v1/policy/start", "policy.start"),

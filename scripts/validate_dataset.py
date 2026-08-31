@@ -20,6 +20,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# Enforced before any LeRobot/huggingface import, mirroring
+# scripts/fuse_datasets.py: this deep validator backs publication decisions, so
+# missing local metadata must fail instead of silently falling back to a Hub or
+# cache download of non-local data.
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["HF_DATASETS_OFFLINE"] = "1"
+
 # Ensure stdout can emit Unicode (emoji checkmarks) on Windows cp1252 consoles.
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]

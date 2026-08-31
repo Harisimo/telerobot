@@ -3,7 +3,7 @@
 const POLL_MS = 2500;
 const MAX_BACKOFF_MS = 30000;
 const MAX_VISIBLE_LOGS = 250;
-const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, refreshGeneration: 0, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, datasetLibrary: [], trainingPolicyCatalog: [], trainingPolicyEnvironments: {}, trainingResumeAvailable: false, trainingResumeWarning: false, launcherTogglesPending: false, launcherTogglesPendingValues: null, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", serialKeySelection: "", cameraAssignment: {}, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, cameraAssignmentClosedLaunchId: null, cameraAssignmentOpenLaunchId: null, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, recordingPendingValues: null, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, trainingPendingValues: null, trainingPendingAt: 0, trainingEditingField: null, trainingPolicyPending: null, trainingPolicyInstallAwaiting: null, trainingPolicyPendingAt: 0, trainingPolicyConfirmed: null, policyPending: false, policyConfigPending: false, policyConfigDirty: false, policyConfigEditing: false, calibrationPending: false, shutdownRequested: false, fusion: { active: false, stage: "idle", count: 2, slot: 0, sources: [], review: null } };
+const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, refreshGeneration: 0, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, datasetLibrary: [], trainingPolicyCatalog: [], trainingPolicyEnvironments: {}, trainingResumeAvailable: false, trainingResumeWarning: false, launcherTogglesPending: false, launcherTogglesPendingValues: null, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", serialKeySelection: "", cameraAssignment: {}, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, cameraAssignmentClosedLaunchId: null, cameraAssignmentOpenLaunchId: null, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, recordingPendingValues: null, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, trainingPendingValues: null, trainingPendingAt: 0, trainingEditingField: null, trainingPolicyPending: null, trainingPolicyInstallAwaiting: null, trainingPolicyPendingAt: 0, trainingPolicyConfirmed: null, policyPending: false, policyConfigPending: false, policyConfigDirty: false, policyConfigEditing: false, calibrationPending: false, shutdownRequested: false, fusion: { active: false, stage: "idle", count: 2, slot: 0, sources: [], review: null, reviewKey: "", ownedOperation: "", busyNotice: false } };
 const byId = (id) => document.getElementById(id);
 const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
 // Avoid replacing an unchanged text node. Reassigning textContent on every
@@ -27,12 +27,28 @@ const FRIENDLY_ERRORS = Object.freeze({
   optional_environment_in_use: "Stop training or policy use before uninstalling this environment.",
   policy_environment_unavailable: "Install or repair the selected policy environment before using it.",
   training_active: "Stop training before fusing datasets.",
+  // Reachability note (review round 2): the fusion_* codes below come from
+  // the executed result of a queued dataset.fusion.* command. The
+  // browser only ever sees the queue-admission response (202) plus polled
+  // snapshots, so they are currently unreachable through the dashboard error
+  // path; they stay for direct/synchronous API consumers and for the queue's
+  // internal results. The reachable sibling is dataset_fusion_active below:
+  // the training/deep-validation gates emit it, the client's own-fusion
+  // rejection path already carries a terminal snapshot with a matching id,
+  // and dashboard_view renders it from the polled fusion snapshot.
   fusion_review_unavailable: "Dataset compatibility review could not start.",
   fusion_conflict: "Stop the active TeLeRobot operation before fusing datasets.",
   fusion_start_failed: "Dataset fusion could not start.",
   fusion_active: "Wait for the current dataset fusion operation to finish.",
-  fusion_not_active: "No dataset fusion operation is running."
+  fusion_not_active: "No dataset fusion operation is running.",
+  dataset_fusion_active: "A dataset fusion is running. Wait for it to finish before starting this operation.",
+  launcher_busy: "Wait for the current launcher operation (such as a dataset fusion) to finish, then try again.",
+  body_too_large: "The dashboard sent a request that was too large. Refresh the dashboard and try again."
 });
+// Resolve a reason code to its operator-facing sentence ("" when unknown).
+// Fusion conflicts surface through polled snapshots rather than command
+// rejections, so dashboard_view needs the same table responseError uses.
+const friendlyError = (reason) => FRIENDLY_ERRORS[reason] || "";
 function setConnectionStatus(message, status = "connected") {
   const node = byId("connection-status");
   node.textContent = message;
@@ -132,6 +148,6 @@ const operation = (name, values) => { status(name, values.status); detail(byId(`
 
 export {
   POLL_MS, MAX_BACKOFF_MS, MAX_VISIBLE_LOGS, state, byId, text,
-  setConnectionStatus, responseError, supportsCommand, supportsRead, supportsFeature,
+  setConnectionStatus, responseError, friendlyError, supportsCommand, supportsRead, supportsFeature,
   applyCapabilities, progressText, detail, status, operation, formatTime, setText
 };

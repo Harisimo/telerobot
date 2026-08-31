@@ -200,6 +200,21 @@ class ValidateDatasetTests(unittest.TestCase):
         ]
         self.assertEqual(len(frame_errors), 2)
 
+    def test_validator_forces_offline_before_any_lerobot_import(self):
+        # B9: fusion publishes only on this validator's verdict, and it runs
+        # as a separate subprocess, so the same Hub-offline enforcement the
+        # fuse helper applies must be set before any LeRobot/huggingface
+        # import could silently fetch non-local data.
+        source = (PROJECT_ROOT / "scripts" / "validate_dataset.py").read_text(
+            encoding="utf-8"
+        )
+        for variable in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE"):
+            self.assertLess(
+                source.index(f'os.environ["{variable}"]'),
+                source.index("from lerobot"),
+                f"{variable} must be enforced before the LeRobot import",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

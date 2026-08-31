@@ -121,6 +121,23 @@ def _fingerprint(path: Path) -> tuple[tuple[str, int, int], ...]:
     )
 
 
+def _task_union(*task_groups) -> list[str]:
+    """Order-preserving deduplicated union of source task lists."""
+    return list(dict.fromkeys(task for tasks in task_groups for task in tasks))
+
+
+def _assert_task_union_preserved(source_tasks, output_tasks) -> None:
+    """Fail unless the merged task table still covers every source's tasks.
+
+    A merge defect that collapses or deduplicates the task table while
+    reindexing ``task_index`` would otherwise pass every count-based check and
+    silently turn a multi-source fusion single-task.
+    """
+    dropped = sorted(set(_task_union(*source_tasks)) - set(output_tasks))
+    if dropped:
+        raise RuntimeError("fused dataset lost source tasks: " + ", ".join(dropped))
+
+
 def fuse(sources: list[Path], output: Path, repo_id: str, mode: str, seed: int) -> dict:
     if len(sources) < 2:
         raise RuntimeError("at least two datasets are required")
@@ -179,6 +196,9 @@ def fuse(sources: list[Path], output: Path, repo_id: str, mode: str, seed: int) 
         # an aggregate that accidentally dropped or remapped an association
         # cannot be published.
         output_tasks = _tasks(output)
+        # Core requirement: a fused dataset must never silently become
+        # single-task, so the merged task table must cover the sources' union.
+        _assert_task_union_preserved(source_tasks, output_tasks)
         manifest = {
             "schema_version": 1,
             "version": "1",
@@ -187,7 +207,11 @@ def fuse(sources: list[Path], output: Path, repo_id: str, mode: str, seed: int) 
             "created_at": datetime.now(timezone.utc).isoformat(),
             "sources": [
                 {
-                    "name": path.name,
+                    # Qualify with the library category folder: two sources may
+                    # share a basename (recorded/alpha vs imported/alpha), and
+                    # "alpha, alpha" is ambiguous provenance.  ``path`` keeps
+                    # the exact location; ordering remains source-positional.
+                    "name": f"{path.parent.name}/{path.name}",
                     "path": str(path),
                     "source_episodes": count,
                     "included_episodes": len(indices),
@@ -231,7 +255,9 @@ def review(sources: list[Path]) -> dict:
         "compatible": True,
         "sources": [
             {
-                "name": path.name,
+                # Same category qualification as the fusion manifest so two
+                # sources sharing a basename are never rendered identically.
+                "name": f"{path.parent.name}/{path.name}",
                 "path": str(path),
                 "episodes": int(meta.total_episodes),
                 "tasks": list(tasks),
@@ -240,7 +266,7 @@ def review(sources: list[Path]) -> dict:
             }
             for path, meta, tasks in zip(sources, metadata, source_tasks, strict=True)
         ],
-        "tasks": list(dict.fromkeys(task for tasks in source_tasks for task in tasks)),
+        "tasks": _task_union(*source_tasks),
     }
 
 

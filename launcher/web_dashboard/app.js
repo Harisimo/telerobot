@@ -1,6 +1,6 @@
 import {
   POLL_MS, MAX_BACKOFF_MS, state, byId, text, setConnectionStatus,
-  responseError, supportsCommand, supportsRead, status
+  responseError, supportsCommand, supportsRead, status, friendlyError
 } from "./dashboard_core.js";
 import {
   renderSnapshot, renderLogs, renderServerAction, renderLauncherToggles,
@@ -10,11 +10,15 @@ import {
 } from "./dashboard_view.js";
 
 async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
-async function postCommand(path, payload, stillApplicable) {
+async function postCommand(path, payload, stillApplicable, operationId = "") {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const issued = new Date(Date.now() + state.serverClockOffsetMs);
     const envelope = {
-      command_id: crypto.randomUUID(),
+      // A fusion submission mints its operation id up front and passes it
+      // here, so the host's admission response (operation_id = command_id)
+      // and the fusion snapshot carry the exact same identity. A stale
+      // revision retry reuses the id: the first attempt was never queued.
+      command_id: operationId || crypto.randomUUID(),
       expected_revision: state.revision,
       issued_at: issued.toISOString(),
       expires_at: new Date(issued.valueOf() + 20000).toISOString(),
@@ -401,7 +405,7 @@ function closeDatasetDialog() {
   if (dialog.open) dialog.close();
 }
 function resetFusionUi() {
-  state.fusion = { active: false, stage: "idle", count: 2, slot: 0, sources: [], review: null, reviewKey: "" };
+  state.fusion = { active: false, stage: "idle", count: 2, slot: 0, sources: [], review: null, reviewKey: "", ownedOperation: "", busyNotice: false };
   const wizard = byId("fusion-wizard");
   if (wizard) wizard.hidden = true;
   setFusionNormalControls(false);
@@ -446,6 +450,14 @@ function openFusionDialog() {
   renderFusionUi(null);
 }
 function fusionSourcesKey(sources) { return (sources || []).map((source) => String(source.path || source)).join("\u0001"); }
+function fusionControllerBusy() {
+  // Another tab/client may own the live operation.  This wizard reflects it
+  // (Round 2: only Fuse is gated while the controller is busy; Check stays
+  // retryable and the poll surfaces a visible busy line) but never adopts or
+  // cancels an operation whose id this client did not submit.
+  const snapshot = state.fusionSnapshot;
+  return ["reviewing", "running"].includes(snapshot?.status) && snapshot?.operation_id !== state.fusion.ownedOperation;
+}
 function renderFusionUi(snapshot) {
   if (!state.fusion.active) return;
   const wizard = byId("fusion-wizard");
@@ -476,13 +488,16 @@ function renderFusionUi(snapshot) {
     button.textContent = `${index + 1}. ${source.name || source.path} (${source.episodes || 0} episodes)`;
     button.title = "Select this slot to replace it";
     button.disabled = state.fusion.stage === "reviewing";
-    button.addEventListener("click", () => { state.fusion.slot = index; state.fusion.stage = "selection"; state.fusion.review = null; renderFusionUi(null); });
+    button.addEventListener("click", () => { state.fusion.slot = index; state.fusion.stage = "selection"; state.fusion.review = null; state.fusion.reviewKey = ""; renderFusionUi(null); });
     item.append(button); list.append(item);
   });
   const select = byId("dataset-library");
   byId("fusion-use-slot").disabled = !choosing || !select.value || selected.length >= count && state.fusion.slot >= selected.length;
+  // Check stays retryable while a foreign operation runs (reviewer F2): the
+  // poll restores the stage with a visible busy line instead of a silent
+  // dead-end, and recovery is automatic.  Only Fuse keeps the busy gate.
   byId("fusion-review").disabled = selected.length !== count || state.fusion.stage === "reviewing";
-  const review = snapshot?.result?.compatible === true ? snapshot.result : state.fusion.review;
+  const review = snapshot?.result?.compatible === true && snapshot?.operation_id === state.fusion.ownedOperation ? snapshot.result : state.fusion.review;
   if (["summary", "review"].includes(state.fusion.stage)) {
     const sources = review?.sources || selected;
     byId("fusion-summary").textContent = sources.map((source, i) => `${i + 1}. ${source.name || source.path} — ${source.episodes || 0} episodes\n   Tasks: ${(source.tasks || []).join("; ") || "Unavailable"}`).join("\n") + `\nTotal source episodes: ${sources.reduce((sum, source) => sum + Number(source.episodes || 0), 0)}\nDistinct tasks: ${review?.tasks?.length || 0}`;
@@ -490,7 +505,10 @@ function renderFusionUi(snapshot) {
     const included = byId("fusion-mode").value === "equalized" ? counts.map(() => Math.min(...counts)) : counts;
     byId("fusion-contribution-summary").textContent = `Includes ${included.join(" + ")} = ${included.reduce((sum, count) => sum + count, 0)} episodes. Equalized sampling is reproducible; exact choices are saved with the dataset.`;
     byId("fusion-review-status").textContent = review ? `Compatible: ${review.tasks?.length || 0} canonical task${review?.tasks?.length === 1 ? "" : "s"}. Review the contribution mode and name.` : "Compatibility checks passed.";
-    byId("fusion-name").disabled = false; byId("fusion-mode").disabled = false; byId("fusion-start").disabled = false;
+    // Fuse only for the exact source set that passed review: the adopted
+    // reviewKey must equal the key recomputed from the CURRENT sources.
+    byId("fusion-name").disabled = false; byId("fusion-mode").disabled = false;
+    byId("fusion-start").disabled = !review || state.fusion.reviewKey !== fusionSourcesKey(selected) || fusionControllerBusy();
   } else if (state.fusion.stage === "running") {
     byId("fusion-review-status").textContent = snapshot?.progress?.message || "Fusing and validating datasets…";
     byId("fusion-name").disabled = true; byId("fusion-mode").disabled = true; byId("fusion-start").disabled = true;
@@ -500,7 +518,7 @@ async function continueFusionCount() {
   const count = Number(byId("fusion-count").value);
   if (!Number.isSafeInteger(count) || count < 2) { byId("dataset-dialog-status").textContent = "Choose at least two datasets."; return; }
   if (count > state.datasetLibrary.length) { byId("dataset-dialog-status").textContent = `Only ${state.datasetLibrary.length} datasets are available. Import more datasets or choose a smaller count.`; return; }
-  state.fusion.count = count; state.fusion.slot = 0; state.fusion.sources = []; state.fusion.review = null; state.fusion.stage = "selection";
+  state.fusion.count = count; state.fusion.slot = 0; state.fusion.sources = []; state.fusion.review = null; state.fusion.reviewKey = ""; state.fusion.stage = "selection";
   byId("dataset-dialog-status").textContent = "";
   renderFusionUi(null);
 }
@@ -521,33 +539,60 @@ async function reviewFusion() {
   if (state.fusion.sources.length !== state.fusion.count || state.fusion.stage === "reviewing") return;
   byId("dataset-dialog-status").textContent = "";
   const sources = state.fusion.sources.map((item) => item.path);
+  // The client mints the operation id: the command queue executes handlers
+  // after the admission response, so this is the only way the id the browser
+  // adopts can be the id the fusion snapshot later reports.
+  const operationId = crypto.randomUUID();
   state.fusion.stage = "reviewing"; state.fusion.review = null; state.fusion.reviewKey = fusionSourcesKey(sources); renderFusionUi(null);
   state.fusion.awaitingOperation = true;
+  state.fusion.ownedOperation = operationId;
   state.fusion.previousOperation = state.fusionSnapshot?.operation_id;
+  state.fusion.busyNotice = false;
   try {
-    await postCommand("/api/v1/datasets/fusion/review", { sources }, () => state.fusion.active && fusionSourcesKey(state.fusion.sources) === fusionSourcesKey(sources));
+    const response = await postCommand("/api/v1/datasets/fusion/review", { sources, operation_id: operationId }, () => state.fusion.active && fusionSourcesKey(state.fusion.sources) === fusionSourcesKey(sources), operationId);
+    // Re-affirm the minted id from the admission response; the two values
+    // are equal by construction, and only this id may drive the wizard.
+    state.fusion.ownedOperation = String(response?.operation_id || "");
+    state.fusion.awaitingOperation = false;
     byId("fusion-review-status").textContent = "Compatibility review is running…";
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
-  } catch (error) { state.fusion.stage = "selection"; byId("dataset-dialog-status").textContent = `Compatibility review rejected: ${error.message}`; renderFusionUi(null); }
+  } catch (error) { state.fusion.awaitingOperation = false; state.fusion.ownedOperation = ""; state.fusion.stage = "selection"; byId("dataset-dialog-status").textContent = `Compatibility review rejected: ${error.message}`; renderFusionUi(null); }
 }
 async function startFusion() {
   const name = byId("fusion-name").value.trim();
   if (!name || state.fusion.stage !== "review") { byId("fusion-review-status").textContent = "Enter a valid dataset name after compatibility review."; return; }
   byId("dataset-dialog-status").textContent = "";
   const sources = state.fusion.sources.map((item) => item.path);
+  // Correctness at the fuse trigger: never fuse a set that was not reviewed.
+  if (!state.fusion.review || state.fusion.reviewKey !== fusionSourcesKey(sources)) {
+    byId("fusion-review-status").textContent = "Sources changed since the compatibility review; run Check Compatibility again.";
+    return;
+  }
+  // Fuse stays gated on a foreign operation: unlike Check, a silently
+  // rejected fuse would discard the review state the summary screen shows.
+  if (fusionControllerBusy()) { byId("fusion-review-status").textContent = "Another dataset fusion operation is still running."; return; }
+  const operationId = crypto.randomUUID();
   state.fusion.stage = "running"; renderFusionUi(null);
   state.fusion.awaitingOperation = true;
+  state.fusion.ownedOperation = operationId;
   state.fusion.previousOperation = state.fusionSnapshot?.operation_id;
+  state.fusion.busyNotice = false;
   try {
-    await postCommand("/api/v1/datasets/fusion/start", { sources, name, mode: byId("fusion-mode").value, seed: 0 }, () => state.fusion.active && fusionSourcesKey(state.fusion.sources) === fusionSourcesKey(sources));
+    const response = await postCommand("/api/v1/datasets/fusion/start", { sources, name, mode: byId("fusion-mode").value, seed: 0, operation_id: operationId }, () => state.fusion.active && fusionSourcesKey(state.fusion.sources) === fusionSourcesKey(sources), operationId);
+    state.fusion.ownedOperation = String(response?.operation_id || "");
+    state.fusion.awaitingOperation = false;
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
-  } catch (error) { state.fusion.stage = "review"; byId("fusion-review-status").textContent = `Fusion rejected: ${error.message}`; renderFusionUi(null); }
+  } catch (error) { state.fusion.awaitingOperation = false; state.fusion.ownedOperation = ""; state.fusion.stage = "review"; byId("fusion-review-status").textContent = `Fusion rejected: ${error.message}`; renderFusionUi(null); }
 }
 async function cancelFusionOrClose() {
   if (!state.fusion.active) { closeDatasetDialog(); return; }
-  const snapshot = state.fusionSnapshot;
-  if (["reviewing", "running"].includes(state.fusion.stage) || ["reviewing", "running"].includes(snapshot?.status)) {
-    try { await postCommand("/api/v1/datasets/fusion/cancel", {}, () => true); } catch (error) { byId("dataset-dialog-status").textContent = `Cancel rejected: ${error.message}`; return; }
+  // Only ever cancel an operation this tab started, and scope the command by
+  // the minted id so the controller itself refuses to touch a foreign
+  // operation even if two tabs race.
+  if (["reviewing", "running"].includes(state.fusion.stage)) {
+    const expected = state.fusion.ownedOperation;
+    if (!expected) { resetFusionUi(); closeDatasetDialog(); return; }
+    try { await postCommand("/api/v1/datasets/fusion/cancel", { operation_id: expected }, () => true); } catch (error) { byId("dataset-dialog-status").textContent = `Cancel rejected: ${error.message}`; return; }
   }
   resetFusionUi(); closeDatasetDialog();
 }
@@ -555,30 +600,83 @@ window.renderDatasetFusion = (snapshot) => {
   state.fusionSnapshot = snapshot || null;
   if (!state.fusion.active) return;
   if (state.fusion.awaitingOperation) {
+    // Command in flight: the minted operation id is already adopted, so the
+    // poll only holds off while the snapshot still shows the previous
+    // operation (and the catch path resets).
     if (!snapshot || snapshot.operation_id === state.fusion.previousOperation) return;
-    state.fusion.awaitingOperation = false;
   }
-  if (snapshot?.status === "reviewing") { state.fusion.stage = "reviewing"; renderFusionUi(snapshot); return; }
-  if (snapshot?.status === "succeeded" && snapshot.result?.compatible === true && state.fusion.stage === "reviewing") {
-    if (fusionSourcesKey(state.fusion.sources) === state.fusion.reviewKey) { state.fusion.review = snapshot.result; state.fusion.stage = "summary"; renderFusionUi(snapshot); }
+  if (!snapshot || !state.fusion.ownedOperation || snapshot.operation_id !== state.fusion.ownedOperation) {
+    // Controller idle or busy with another client's operation: keep this
+    // wizard usable and only reflect the busy state on Fuse.
+    state.fusion.awaitingOperation = false;
+    if (snapshot) {
+      const controllerLive = ["reviewing", "running"].includes(snapshot.status);
+      if (["reviewing", "running"].includes(state.fusion.stage)) {
+        // The submission was queued and admitted (202) but the owner loop
+        // could never commit the minted id: a foreign operation holds the
+        // controller, and per B1 the guarded rejection may not clobber it,
+        // so nothing carrying our id will ever appear. Restore the wizard
+        // stage locally instead of stranding it mid-submission: Check
+        // re-enables with the stage, Fuse stays gated by
+        // fusionControllerBusy(), and the busy line below recovers once the
+        // foreign operation clears.
+        state.fusion.stage = state.fusion.review ? "review" : "selection";
+        state.fusion.busyNotice = controllerLive;
+        byId("dataset-dialog-status").textContent = controllerLive
+          ? "Busy — another fusion operation is running."
+          : "The fusion controller moved on without this tab's operation; try again.";
+      } else if (state.fusion.busyNotice && !controllerLive) {
+        // Automatic recovery: the foreign operation reached a terminal state.
+        state.fusion.busyNotice = false;
+        byId("dataset-dialog-status").textContent = "";
+      }
+    }
+    renderFusionUi(snapshot);
     return;
   }
-  if (snapshot?.status === "running") { state.fusion.stage = "running"; renderFusionUi(snapshot); return; }
-  if (snapshot?.status === "succeeded" && snapshot.result?.output_path && state.fusion.stage === "running") {
+  if (snapshot.status === "reviewing") { state.fusion.stage = "reviewing"; renderFusionUi(snapshot); return; }
+  if (snapshot.status === "succeeded" && snapshot.result?.compatible === true && state.fusion.stage === "reviewing") {
+    if (fusionSourcesKey(state.fusion.sources) === state.fusion.reviewKey) {
+      state.fusion.review = snapshot.result; state.fusion.stage = "summary"; renderFusionUi(snapshot);
+    } else {
+      // The compatible review describes a different source set than the one
+      // still selected: never swallow the adoption silently.  Back to a
+      // usable stage with a visible explanation.
+      state.fusion.stage = "selection";
+      state.fusion.reviewKey = "";
+      byId("dataset-dialog-status").textContent = "Review was for a different source set; select the sources again and check compatibility.";
+      renderFusionUi(snapshot);
+    }
+    return;
+  }
+  if (snapshot.status === "running") { state.fusion.stage = "running"; renderFusionUi(snapshot); return; }
+  if (snapshot.status === "succeeded" && snapshot.result?.output_path && state.fusion.stage === "running") {
     byId("dataset-dialog-status").textContent = "Fusion completed; the validated dataset is now selected.";
     resetFusionUi(); closeDatasetDialog();
     return;
   }
   if (["failed", "cancelled"].includes(snapshot?.status) && ["reviewing", "running"].includes(state.fusion.stage)) {
     state.fusion.stage = snapshot.status === "failed" && state.fusion.review ? "review" : "selection";
-    byId("fusion-review-status").textContent = snapshot.error || `Fusion ${snapshot.status}.`;
-    byId("dataset-dialog-status").textContent = snapshot.error || `Fusion ${snapshot.status}.`;
+    // Admission conflicts land in the terminal snapshot as raw reason codes
+    // (validation_active, server_must_be_stopped, …): map them through the
+    // shared FRIENDLY_ERRORS table. friendlyError returns "" for anything it
+    // does not know, so unexpected strings keep their raw display.
+    const failureText = friendlyError(snapshot.error) || snapshot.error || `Fusion ${snapshot.status}.`;
+    byId("fusion-review-status").textContent = failureText;
+    byId("dataset-dialog-status").textContent = failureText;
     renderFusionUi(snapshot);
   }
 };
 async function toggleDeepValidation() {
   const cancel = state.validationStatus === "running" && state.validationMode === "deep";
   if (byId("deep-validation-action").disabled) return;
+  if (!cancel && ["reviewing", "running"].includes(state.fusionSnapshot?.status)) {
+    // The queue would accept this POST and the owner loop would reject it
+    // (dataset_fusion_active) while validation stays idle: pre-check the
+    // polled fusion snapshot so the refusal is honest and visible.
+    byId("dataset-library-status").textContent = friendlyError("dataset_fusion_active");
+    return;
+  }
   state.validationPending = true;
   byId("dataset-library-status").textContent = cancel ? "Cancelling deep validation..." : "Starting deep validation...";
   try {
@@ -730,11 +828,21 @@ async function toggleTraining() {
   const button = byId("training-action");
   if (button.disabled || state.trainingPending) return;
   const action = button.dataset.action;
+  if (action === "start" && ["reviewing", "running"].includes(state.fusionSnapshot?.status)) {
+    // B5 owner-loop gate mirror: a queued training.start would be rejected
+    // with dataset_fusion_active while the status stays "idle"; surface that
+    // from the polled fusion snapshot instead of silently latching pending.
+    byId("training-progress").textContent = friendlyError("dataset_fusion_active");
+    return;
+  }
   const payload = action === "start" && byId("training-resume").checked
     ? { confirm_batch_change: window.confirm("Resume the selected checkpoint with these settings? If the batch size changed, the run will not be sample-for-sample identical.") }
     : {};
   if (action === "start" && byId("training-resume").checked && !payload.confirm_batch_change) return;
   state.trainingPending = true;
+  // Stamp the latch so renderTraining can expire it if an owner-loop
+  // rejection keeps training.status at "idle" (reviewer F3).
+  state.trainingPendingAt = Date.now();
   button.disabled = true;
   button.textContent = action === "start" ? "Starting Training…" : "Stopping Training…";
   byId("training-progress").textContent = action === "start" ? "Starting training…" : "Stopping training…";

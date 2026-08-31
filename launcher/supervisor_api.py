@@ -53,6 +53,24 @@ _COMMAND_FIELDS = {
     "payload",
 }
 
+# The three dataset.fusion commands accept an optional client-minted
+# operation id.  The browser generates it (crypto.randomUUID) *before*
+# submission because the command queue executes handlers after the admission
+# response, so no dispatcher-provided admission-time id is possible.  The
+# bounded [A-Za-z0-9-] shape keeps fusion staging names filesystem-safe.
+_FUSION_OPERATION_ID_PATTERN = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def _validate_optional_operation_id(payload: dict) -> None:
+    if "operation_id" in payload and (
+        not isinstance(payload["operation_id"], str)
+        or _FUSION_OPERATION_ID_PATTERN.fullmatch(payload["operation_id"]) is None
+    ):
+        raise _RequestError(
+            "invalid_payload",
+            "Fusion operation id must be 1-64 letters, digits, or dashes",
+        )
+
 
 class FilteredLogBuffer:
     """Bounded, thread-safe log storage with process-local monotonic cursors."""
@@ -808,17 +826,20 @@ class SupervisorAPIServer:
             sources = payload.get("sources") if isinstance(payload, dict) else None
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"sources"}
+                or not set(payload) <= {"sources", "operation_id"}
+                or "sources" not in payload
                 or not isinstance(sources, list)
                 or len(sources) < 2
                 or any(not isinstance(value, str) or not 1 <= len(value) <= 1024 for value in sources)
             ):
                 raise _RequestError("invalid_payload", "Fusion review requires at least two dataset paths")
+            _validate_optional_operation_id(payload)
         elif action == "dataset.fusion.start":
             sources = payload.get("sources") if isinstance(payload, dict) else None
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {"sources", "name", "mode", "seed"}
+                or not set(payload) <= {"sources", "name", "mode", "seed", "operation_id"}
+                or not {"sources", "name", "mode", "seed"} <= set(payload)
                 or not isinstance(sources, list)
                 or len(sources) < 2
                 or any(not isinstance(value, str) or not 1 <= len(value) <= 1024 for value in sources)
@@ -829,9 +850,17 @@ class SupervisorAPIServer:
                 or type(payload.get("seed")) is not int
             ):
                 raise _RequestError("invalid_payload", "Fusion start payload is invalid")
+            _validate_optional_operation_id(payload)
         elif action == "dataset.fusion.cancel":
-            if payload != {}:
-                raise _RequestError("invalid_payload", "Fusion cancel payload must be empty")
+            if (
+                not isinstance(payload, dict)
+                or set(payload) not in (set(), {"operation_id"})
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Fusion cancel payload must be empty or name an operation id",
+                )
+            _validate_optional_operation_id(payload)
         elif action == "training.config":
             training_keys = {"policy", "batch_size", "preset", "resume", "output_name"}
             if isinstance(payload, dict) and "checkpoint_interval" in payload:

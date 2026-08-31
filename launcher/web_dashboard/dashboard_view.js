@@ -1,6 +1,7 @@
 import {
   MAX_VISIBLE_LOGS, state, byId, text, supportsCommand, supportsFeature,
-  applyCapabilities, progressText, detail, status, operation, formatTime, setText
+  applyCapabilities, progressText, detail, status, operation, formatTime, setText,
+  friendlyError
 } from "./dashboard_core.js";
 
 function renderSnapshot(snapshot) {
@@ -20,6 +21,11 @@ function renderSnapshot(snapshot) {
   operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
   const interlocks = snapshot.interlocks || [];
   const desired = snapshot.settings?.desired || {};
+  // A live dataset fusion owns the same volumes training and deep validation
+  // write to (the server enforces this symmetric gate with the
+  // dataset_fusion_active reason).  The polled fusion snapshot is the only
+  // browser-visible signal for that async rejection, so reflect it honestly.
+  const fusionBusy = ["reviewing", "running"].includes((desired.dataset_fusion || {}).status);
   applyCapabilities(desired.capabilities);
   state.cameraAssignment = desired.camera_assignment || {};
   state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
@@ -39,12 +45,12 @@ function renderSnapshot(snapshot) {
   state.recordingTarget = desired.recording_target || {};
   state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
   renderRecordingConfig(desired.recording_config || {}, server.status);
-  renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
+  renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status, fusionBusy);
   if (typeof window.renderDatasetFusion === "function") {
     window.renderDatasetFusion(desired.dataset_fusion || null, validation, server.status);
   }
   state.trainingLastSnapshot = { ...(desired.training_config || {}) };
-  renderTraining(desired.training_config || {}, training, validation, desired.policy_addons || {});
+  renderTraining(desired.training_config || {}, training, validation, desired.policy_addons || {}, fusionBusy);
   renderPolicy(desired.trained_runs || {}, desired.inference_config || {}, checkpoint, policy, server, dataset);
   renderHealth(desired.system_health || {}, server.status);
   renderCalibration(desired.calibration || {}, server.status);
@@ -280,7 +286,7 @@ function renderRecordingConfig(config, serverStatus) {
   for (const id of fields) byId(id).disabled = !stopped || state.recordingPending || ((id === "recording-hf-owner" || id === "recording-hf-repository") && !push);
   if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next server launch." : "Stop the server before changing recording setup.";
 }
-function renderDatasetLibrary(library, dataset, validation, serverStatus) {
+function renderDatasetLibrary(library, dataset, validation, serverStatus, fusionBusy = false) {
   const select = byId("dataset-library");
   const path = byId("dataset-path");
   state.datasetLibrary = library;
@@ -297,9 +303,16 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus) {
   byId("dataset-import-path").disabled = validationActive || state.datasetPending;
   const deep = byId("deep-validation-action");
   const deepActive = validation.status === "running" && validation.mode === "deep";
-  deep.disabled = state.validationPending || (!deepActive && (!dataset.path || validation.status === "running"));
+  // A queued deep-validation start would be owner-loop-rejected with
+  // dataset_fusion_active while a fusion owns the volumes; only the start is
+  // gated, so a live deep validation can still be cancelled.
+  const deepStartBlocked = fusionBusy && !deepActive;
+  deep.disabled = state.validationPending || deepStartBlocked || (!deepActive && (!dataset.path || validation.status === "running"));
   deep.textContent = deepActive ? "Cancel Deep Validation" : "Run Deep Validation";
+  if (deepStartBlocked) deep.title = friendlyError("dataset_fusion_active");
+  else deep.removeAttribute("title");
   if (validationActive) byId("dataset-library-status").textContent = deepActive ? "Deep validation is running." : "Quick validation is running.";
+  else if (deepStartBlocked) byId("dataset-library-status").textContent = friendlyError("dataset_fusion_active");
   else if (dataset.path) byId("dataset-library-status").textContent = "Dataset selection is validated automatically.";
   else byId("dataset-library-status").textContent = "Choose a project dataset to validate it.";
   const presentation = validation.summary || {};
@@ -307,10 +320,23 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus) {
   setText(byId("dataset-summary"), lines.length ? lines.join("\n") : "None selected");
   setText(byId("dataset-status"), presentation.status_text || "Dataset Status: Not selected");
 }
-function renderTraining(config, training, validation, policyEnvironments) {
+function renderTraining(config, training, validation, policyEnvironments, fusionBusy = false) {
   const running = ["running", "starting", "stopping"].includes(training.status);
   if (state.trainingPending && (running || ["failed", "succeeded", "cancelled"].includes(training.status))) {
     state.trainingPending = false;
+  } else if (state.trainingPending && Date.now() - state.trainingPendingAt > 20000) {
+    // Bounded latch (reviewer F3): the command queue answers 202 on admission
+    // and an owner-loop rejection (e.g. dataset_fusion_active behind the B5
+    // gate) never moves training.status off "idle", so the original clear
+    // condition above could strand the Train button and every training field
+    // disabled until a page reload.  Expire the latch the same 20s way the
+    // other pending guards do — no new timer, just the render-poll cadence —
+    // and surface why.  A legitimate start moves the status off "idle" well
+    // before the window closes, so it is never blocked by this.
+    state.trainingPending = false;
+    byId("training-progress").textContent = fusionBusy
+      ? friendlyError("dataset_fusion_active")
+      : "Training did not start. Check the Activity Log and try again.";
   }
   if (state.trainingPolicyPending && Date.now() - state.trainingPolicyPendingAt > 20000) {
     state.trainingPolicyPending = null;
@@ -428,7 +454,13 @@ function renderTraining(config, training, validation, policyEnvironments) {
   const action = byId("training-action");
   action.dataset.action = running ? "stop" : "start";
   action.textContent = training.status === "stopping" ? "Stopping Training..." : (running ? "Stop Training" : "Train Policy");
-  action.disabled = state.trainingPending || (!running && (validation.status !== "succeeded" || state.trainingDirty || environmentBlocked));
+  // The B5 owner-loop gate rejects a queued training.start with
+  // dataset_fusion_active while the status stays "idle"; reflect that from
+  // the polled fusion snapshot so the button never promises a silent no-op.
+  const trainStartBlockedByFusion = fusionBusy && !running;
+  action.disabled = state.trainingPending || (!running && (trainStartBlockedByFusion || validation.status !== "succeeded" || state.trainingDirty || environmentBlocked));
+  if (trainStartBlockedByFusion) action.title = friendlyError("dataset_fusion_active");
+  else action.removeAttribute("title");
   byId("training-output-open").disabled = running || !config.output_available;
   byId("training-progress").textContent = environmentBlocked
     ? (environment.message || "Training is disabled until the selected policy environment is available.")

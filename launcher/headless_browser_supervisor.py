@@ -455,6 +455,11 @@ class HeadlessBrowserSupervisor:
         if command_type == "training.config":
             return self._operation_result(self._training.configure(payload))
         if command_type == "training.start":
+            # Symmetric with ``_fusion_conflict_reason``: a multi-minute fusion
+            # (heavy Parquet/video copies plus its disk-space reservation) must
+            # not run while training writes checkpoints to the same volume.
+            if self._fusion is not None and self._fusion.active:
+                return {"status": "rejected", "reason_code": "dataset_fusion_active"}
             path = self._datasets.selected_path if self._datasets is not None else None
             valid = self._validation is not None and self._validation.snapshot().status == "succeeded"
             validation_snapshot = self._validation.snapshot() if self._validation is not None else None
@@ -641,27 +646,50 @@ class HeadlessBrowserSupervisor:
             if self._fusion is None:
                 return {"status": "rejected", "reason_code": "unsupported_headless_command"}
             payload = payload if isinstance(payload, Mapping) else {}
+            # The browser mints one operation id per submission and sends it
+            # here as well as in its envelope's command_id, so the queued
+            # command's admission response, this handler's result, and every
+            # controller snapshot for the attempt name the same operation
+            # (supervisor_api validates the shape).  Non-browser callers leave
+            # it None and the controller keeps minting its own ids.
+            client_operation = payload.get("operation_id")
+            client_operation = (
+                client_operation
+                if isinstance(client_operation, str) and client_operation
+                else None
+            )
             if command_type == "dataset.fusion.cancel":
+                # Cancellation is scoped: with an expected id the controller
+                # refuses to touch any other operation, so a stale tab can
+                # never kill another tab's live fusion.
                 return (
                     {"status": "succeeded"}
-                    if self._fusion.cancel()
+                    if self._fusion.cancel(client_operation)
                     else {"status": "rejected", "reason_code": "fusion_not_active"}
                 )
             sources = payload.get("sources", [])
             if command_type == "dataset.fusion.review":
                 conflict = self._fusion_conflict_reason()
                 if conflict is not None:
-                    self._fusion.fail(conflict)
+                    self._fusion.fail(conflict, client_operation)
                     return {"status": "rejected", "reason_code": conflict}
-                if self._fusion.start_review(sources):
-                    return {"status": "succeeded"}
+                if self._fusion.start_review(sources, client_operation):
+                    return {
+                        "status": "succeeded",
+                        "operation_id": client_operation or self._fusion.snapshot().operation_id,
+                    }
+                # ``start_review`` returned False either because a fusion op is
+                # live (its snapshot carries no error worth showing here) or
+                # because cheap admission validation rejected this review.
+                if self._fusion.active:
+                    return {"status": "rejected", "reason_code": "fusion_active"}
                 return {
                     "status": "rejected", "reason_code": "fusion_review_unavailable",
                     "message": self._fusion.snapshot().error or "fusion review unavailable",
                 }
             conflict = self._fusion_conflict_reason()
             if conflict is not None:
-                self._fusion.fail(conflict)
+                self._fusion.fail(conflict, client_operation)
                 return {"status": "rejected", "reason_code": conflict}
             if self._fusion.active:
                 return {"status": "rejected", "reason_code": "fusion_active"}
@@ -674,14 +702,19 @@ class HeadlessBrowserSupervisor:
                 )
             except (TypeError, ValueError):
                 return {"status": "rejected", "reason_code": "invalid_payload"}
-            if not self._fusion.start(request):
+            if not self._fusion.start(request, client_operation):
+                if self._fusion.active:
+                    return {"status": "rejected", "reason_code": "fusion_active"}
                 error = self._fusion.snapshot().error or "fusion_start_failed"
                 return {
                     "status": "rejected",
                     "reason_code": "fusion_start_failed",
                     "message": error,
                 }
-            return {"status": "succeeded"}
+            return {
+                "status": "succeeded",
+                "operation_id": client_operation or self._fusion.snapshot().operation_id,
+            }
         if command_type == "validation.deep.cancel":
             return (
                 {"status": "succeeded"}
@@ -691,6 +724,11 @@ class HeadlessBrowserSupervisor:
         if self._validation.active:
             return {"status": "rejected", "reason_code": "validation_active"}
         if command_type == "validation.deep.start":
+            # Symmetric with ``_fusion_conflict_reason``: a deep validation
+            # loads the same volumes a running fusion is copying and
+            # space-reserving, so it must wait for the fusion to finish.
+            if self._fusion is not None and self._fusion.active:
+                return {"status": "rejected", "reason_code": "dataset_fusion_active"}
             path = self._datasets.selected_path
             if path is None or not path.is_dir():
                 return {"status": "rejected", "reason_code": "dataset_not_found"}

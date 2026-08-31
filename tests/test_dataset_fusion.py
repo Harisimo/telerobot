@@ -10,10 +10,12 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+import launcher.dataset_fusion as dataset_fusion_module
 from launcher.dataset_fusion import (
     STALE_STAGING_GRACE_SECONDS,
     DatasetFusionController,
     FusionRequest,
+    FusionSnapshot,
     _directory_has_links,
     _is_reclaimable_directory,
     _path_is_link,
@@ -29,6 +31,21 @@ class _ImmediateThread:
 
     def start(self):
         self.target(*self.args)
+
+
+class _DeferredThread:
+    """Captures the worker so a test can interleave with its lifecycle."""
+
+    started: list["_DeferredThread"] = []
+
+    def __init__(self, *, target, args, daemon):
+        self._invoke = lambda: target(*args)
+
+    def start(self):
+        _DeferredThread.started.append(self)
+
+    def run(self):
+        self._invoke()
 
 
 class _Process:
@@ -196,7 +213,10 @@ class DatasetFusionTests(unittest.TestCase):
             self.assertFalse(controller.start(FusionRequest((one, external), "new")))
             self.assertIn("local library", controller.snapshot().error)
 
-    def test_start_rejects_insufficient_staging_space_before_worker(self):
+    def test_staging_space_failure_flips_background_operation_to_failed(self):
+        # B4 moved the tree-walking disk reservation off the admission path,
+        # so start() returns promptly and the worker fails the operation it
+        # committed through the guarded terminal write.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             one, two = self._source(root, "one"), self._source(root, "two")
@@ -206,8 +226,306 @@ class DatasetFusionTests(unittest.TestCase):
             )
             with patch("launcher.dataset_fusion.shutil.disk_usage") as usage:
                 usage.return_value.free = 1
-                self.assertFalse(controller.start(FusionRequest((one, two), "space")))
-            self.assertIn("insufficient disk space", controller.snapshot().error)
+                self.assertTrue(controller.start(FusionRequest((one, two), "space")))
+            snapshot = controller.snapshot()
+            self.assertEqual(snapshot.status, "failed")
+            self.assertIn("insufficient disk space", snapshot.error)
+            self.assertFalse((root / "recorded" / "space").exists())
+            self.assertEqual([item for item in controller.staging_root.iterdir()], [])
+
+    def test_stale_admission_failure_cannot_clobber_a_live_operation(self):
+        # B1: if another caller commits an operation while this attempt is
+        # still validating (the slow pre-lock window), the stale failure must
+        # be dropped: it may neither overwrite the live snapshot nor set
+        # active=False and admit a second concurrent worker.
+        for review in (False, True):
+            with self.subTest(review=review), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                one = self._source(root, "one")
+                external = root / "external"
+                external.mkdir()
+                controller = DatasetFusionController(
+                    library_root=root, fusion_command=lambda *_args: [],
+                    validation_command=lambda *_args: [],
+                    review_command=lambda *_args: [], thread_factory=_ImmediateThread,
+                )
+
+                def clobbered_probe(_path, _library_root):
+                    # A newer operation commits while this admission runs.
+                    with controller._lock:
+                        controller._snapshot = FusionSnapshot(
+                            status="running", operation_id="newer-op",
+                            progress={"stage": "queued", "message": "live"},
+                        )
+                    return False
+
+                with patch.object(dataset_fusion_module, "_is_library_source", side_effect=clobbered_probe):
+                    if review:
+                        self.assertFalse(controller.start_review([one, external]))
+                    else:
+                        self.assertFalse(controller.start(FusionRequest((one, external), "x")))
+                snapshot = controller.snapshot()
+                self.assertEqual((snapshot.status, snapshot.operation_id), ("running", "newer-op"))
+                self.assertIsNone(snapshot.error)
+                self.assertTrue(controller.active)
+
+    def test_admission_failure_keeps_the_controller_reusable(self):
+        # B1: the synchronous rejection still surfaces its error, with a fresh
+        # per-attempt operation id, and never blocks a later accepted request.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self._source(root, "one"), self._source(root, "two")
+            external = root / "external"
+            external.mkdir()
+            controller = DatasetFusionController(
+                library_root=root,
+                fusion_command=lambda _request, output: ["fusion", "--output", str(output)],
+                validation_command=lambda output: ["validate", str(output)],
+                process_factory=lambda argv, **_kwargs: _Process(argv),
+                thread_factory=_ImmediateThread,
+            )
+            self.assertFalse(controller.start(FusionRequest((one, external), "x")))
+            rejected = controller.snapshot()
+            self.assertEqual(rejected.status, "failed")
+            self.assertIn("local library", rejected.error)
+            self.assertTrue(rejected.operation_id)
+            self.assertFalse(controller.active)
+            self.assertTrue(controller.start(FusionRequest((one, two), "combined")))
+            self.assertEqual(controller.snapshot().status, "succeeded")
+
+    def test_terminal_writes_require_the_captured_operation_id(self):
+        # B2: _finish/_finish_review identity comes from the finishing
+        # operation's captured id, never from the current snapshot; a stale
+        # worker's terminal write must not touch a newer operation's panel.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events: list = []
+            controller = DatasetFusionController(
+                library_root=root, fusion_command=lambda *_args: [],
+                validation_command=lambda *_args: [], thread_factory=_ImmediateThread,
+                event_sink=events.append,
+            )
+            with controller._lock:
+                controller._snapshot = FusionSnapshot(
+                    status="running", operation_id="live-op",
+                    progress={"stage": "merging", "message": "live"},
+                )
+            controller._finish("failed", {}, "stale", "gone-op")
+            controller._finish_review("failed", {}, "stale", "gone-op")
+            snapshot = controller.snapshot()
+            self.assertEqual((snapshot.status, snapshot.operation_id), ("running", "live-op"))
+            self.assertEqual(events, [])
+            controller._finish("succeeded", {"episodes": 4}, None, "live-op")
+            snapshot = controller.snapshot()
+            self.assertEqual((snapshot.status, snapshot.operation_id), ("succeeded", "live-op"))
+            self.assertEqual(snapshot.result, {"episodes": 4})
+            self.assertEqual([event["type"] for event in events], ["dataset_fusion_finished"])
+            with controller._lock:
+                controller._snapshot = FusionSnapshot(
+                    status="reviewing", operation_id="review-op",
+                    progress={"stage": "reviewing", "message": "live"},
+                )
+            controller._finish_review("failed", {}, "stale", "gone-op")
+            self.assertEqual(controller.snapshot().status, "reviewing")
+            controller._finish_review("succeeded", {"compatible": True}, None, "review-op")
+            snapshot = controller.snapshot()
+            self.assertEqual((snapshot.status, snapshot.operation_id), ("succeeded", "review-op"))
+            self.assertEqual(
+                [event["type"] for event in events],
+                ["dataset_fusion_finished", "dataset_fusion_review_finished"],
+            )
+
+    def test_client_minted_operation_id_threads_through_every_snapshot_path(self):
+        # FIX 1d: a submitting client's operation id becomes the snapshot
+        # identity on every path so the browser-visible admission response and
+        # every later snapshot name the same operation -- accepted, guarded
+        # admission-rejected, and background-failed -- for both start and review.
+        # With no id supplied a fresh non-empty hex is minted (CLI unchanged).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self._source(root, "one"), self._source(root, "two")
+            external = root / "external"
+            external.mkdir()
+            controller = DatasetFusionController(
+                library_root=root,
+                fusion_command=lambda _request, output: ["fusion", "--output", str(output)],
+                validation_command=lambda output: ["validate", str(output)],
+                review_command=lambda _sources: ["review"],
+                process_factory=lambda argv, **_kwargs: _Process(argv),
+                thread_factory=_ImmediateThread,
+            )
+            # Accepted terminal keeps the client id.
+            self.assertTrue(
+                controller.start(FusionRequest((one, two), "combined"), operation_id="client-ok")
+            )
+            self.assertEqual(
+                (controller.snapshot().status, controller.snapshot().operation_id),
+                ("succeeded", "client-ok"),
+            )
+            # Guarded admission rejection (external source) keeps the client id.
+            self.assertFalse(
+                controller.start(FusionRequest((one, external), "x"), operation_id="client-rej")
+            )
+            self.assertEqual(
+                (controller.snapshot().status, controller.snapshot().operation_id),
+                ("failed", "client-rej"),
+            )
+            # Background failure: the worker commits under the client id, then
+            # the guarded terminal write keeps naming the same operation.
+            with patch("launcher.dataset_fusion.shutil.disk_usage") as usage:
+                usage.return_value.free = 1
+                self.assertTrue(
+                    controller.start(FusionRequest((one, two), "space"), operation_id="client-bg")
+                )
+            snapshot = controller.snapshot()
+            self.assertEqual((snapshot.status, snapshot.operation_id), ("failed", "client-bg"))
+            self.assertIn("insufficient disk space", snapshot.error)
+            # An explicit admission failure (no live op) honors the client id.
+            controller.fail("boom", "manual-id")
+            self.assertEqual(
+                (controller.snapshot().status, controller.snapshot().operation_id),
+                ("failed", "manual-id"),
+            )
+            # No id supplied -> a fresh, distinct, non-empty hex id is minted.
+            self.assertTrue(
+                controller.start(FusionRequest((one, two), "combined2"), operation_id=None)
+            )
+            minted = controller.snapshot().operation_id
+            self.assertEqual(controller.snapshot().status, "succeeded")
+            self.assertTrue(minted and minted != "client-ok")
+
+    def test_client_operation_id_threads_review_accept_and_rejection(self):
+        # FIX 1d (review half): start_review commits the reviewing snapshot under
+        # the client id before its background worker runs, and a rejection while
+        # a live review owns the panel is a guarded no-op: the live review keeps
+        # its own identity and the rejected client id never lands.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self._source(root, "one"), self._source(root, "two")
+            external = root / "external"
+            external.mkdir()
+            _DeferredThread.started = []
+            review = DatasetFusionController(
+                library_root=root,
+                fusion_command=lambda *_args: [],
+                validation_command=lambda *_args: [],
+                review_command=lambda _sources: ["review"],
+                thread_factory=_DeferredThread,
+            )
+            self.assertTrue(review.start_review([one, two], operation_id="rev-ok"))
+            self.assertEqual(
+                (review.snapshot().status, review.snapshot().operation_id),
+                ("reviewing", "rev-ok"),
+            )
+            self.assertEqual(len(_DeferredThread.started), 1)
+            # Rejected while rev-ok owns the panel: per B1 the guarded
+            # rejection never clobbers the live review, so the live snapshot
+            # keeps its own id/status, the rejected id never appears, and no
+            # second worker starts.
+            self.assertFalse(review.start_review([one, external], operation_id="rev-rej"))
+            snapshot = review.snapshot()
+            self.assertEqual(
+                (snapshot.status, snapshot.operation_id), ("reviewing", "rev-ok")
+            )
+            self.assertNotEqual(snapshot.operation_id, "rev-rej")
+            self.assertIsNone(snapshot.error)
+            self.assertEqual(len(_DeferredThread.started), 1)
+
+    def test_duplicate_in_flight_id_and_cancel_scoping(self):
+        # FIX 1d/1e: while an operation is active no second worker starts -- even
+        # for a duplicate submission repeating the in-flight id -- and a cancel
+        # carries the expected id so a mismatched client can never kill another
+        # client's live run (returns False with no side effect).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self._source(root, "one"), self._source(root, "two")
+            _DeferredThread.started = []
+            controller = DatasetFusionController(
+                library_root=root,
+                fusion_command=lambda _request, output: ["fusion", "--output", str(output)],
+                validation_command=lambda output: ["validate", str(output)],
+                process_factory=lambda argv, **_kwargs: _Process(argv),
+                thread_factory=_DeferredThread,
+            )
+            self.assertTrue(
+                controller.start(FusionRequest((one, two), "late"), operation_id="op-A")
+            )
+            self.assertEqual(len(_DeferredThread.started), 1)
+            self.assertTrue(controller.active)
+            self.assertEqual(controller.snapshot().operation_id, "op-A")
+            # Repeating the in-flight id, or a foreign id, starts no second worker.
+            self.assertFalse(
+                controller.start(FusionRequest((one, two), "late"), operation_id="op-A")
+            )
+            self.assertFalse(
+                controller.start(FusionRequest((one, two), "late"), operation_id="op-B")
+            )
+            self.assertEqual(len(_DeferredThread.started), 1)
+            # Cancel scoped to a mismatched id is refused without touching state.
+            self.assertFalse(controller.cancel("op-B"))
+            self.assertTrue(controller.active)
+            self.assertFalse(controller._cancel.is_set())
+            # Cancel scoped to the owning id succeeds; the worker then finishes.
+            self.assertTrue(controller.cancel("op-A"))
+            _DeferredThread.started[0].run()
+            self.assertEqual(controller.snapshot().status, "cancelled")
+            self.assertFalse(controller.active)
+            # A terminal operation is no longer cancellable, matched id or not.
+            self.assertFalse(controller.cancel("op-A"))
+
+    def test_cancel_marker_lifecycle_and_post_completion_cancel(self):
+        # B3: the marker write happens inside the same lock critical section
+        # as the status check and event set, the worker's finally removes it,
+        # and a cancel arriving after completion returns False without ever
+        # re-creating an orphan marker file.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self._source(root, "one"), self._source(root, "two")
+            _DeferredThread.started = []
+            controller = DatasetFusionController(
+                library_root=root,
+                fusion_command=lambda _request, output: ["fusion", "--output", str(output)],
+                validation_command=lambda output: ["validate", str(output)],
+                process_factory=lambda argv, **_kwargs: _Process(argv),
+                thread_factory=_DeferredThread,
+            )
+            self.assertTrue(controller.start(FusionRequest((one, two), "late")))
+            self.assertEqual(len(_DeferredThread.started), 1)
+
+            def markers():
+                return [
+                    item.name for item in controller.staging_root.iterdir()
+                    if item.name.endswith(".cancel")
+                ]
+
+            self.assertTrue(controller.cancel())
+            self.assertEqual(len(markers()), 1)
+            _DeferredThread.started[0].run()
+            self.assertEqual(controller.snapshot().status, "cancelled")
+            self.assertEqual(markers(), [])
+            self.assertFalse(controller.cancel())
+            self.assertEqual(markers(), [])
+
+    def test_background_source_validation_failure_is_guarded(self):
+        # B1/B4: a summarize_fusion_source failure raised inside the worker
+        # after commit finishes exactly that operation and nothing else.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self._source(root, "one"), self._source(root, "two")
+            controller = DatasetFusionController(
+                library_root=root, fusion_command=lambda *_args: [],
+                validation_command=lambda *_args: [], thread_factory=_ImmediateThread,
+            )
+            with patch.object(
+                dataset_fusion_module, "summarize_fusion_source",
+                side_effect=ValueError("dataset has no valid episodes: one"),
+            ):
+                self.assertTrue(controller.start(FusionRequest((one, two), "deep")))
+            snapshot = controller.snapshot()
+            self.assertEqual(snapshot.status, "failed")
+            self.assertIn("no valid episodes", snapshot.error)
+            self.assertFalse(controller.active)
+            self.assertFalse((root / "recorded" / "deep").exists())
 
     def test_failed_helper_does_not_publish_or_leave_visible_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -733,6 +1051,16 @@ class DatasetFusionTests(unittest.TestCase):
             time.sleep(2.1)
             self.assertFalse(late_file.exists())
 
+    def test_task_union_invariant_rejects_task_loss(self):
+        # B8: a LeRobot merge that collapses/dedups the task table while
+        # reindexing task_index must fail instead of publishing single-task.
+        from scripts.fuse_datasets import _assert_task_union_preserved, _task_union
+
+        self.assertEqual(_task_union(("pick", "place"), ("place", "stow")), ["pick", "place", "stow"])
+        _assert_task_union_preserved([("pick", "place"), ("place",)], ["place", "pick"])
+        with self.assertRaisesRegex(RuntimeError, "lost source tasks"):
+            _assert_task_union_preserved([("pick", "place"), ("stow",)], ["pick"])
+
     def test_real_lerobot_all_and_equalized_fusion_round_trip(self):
         try:
             import numpy as np
@@ -894,6 +1222,123 @@ class DatasetFusionTests(unittest.TestCase):
                 )
                 self.assertEqual(validation.returncode, 0, validation.stdout + validation.stderr)
             self.assertEqual((digest(one), digest(two)), source_digests)
+
+    def test_real_lerobot_video_equalized_fusion_decodes_selected_frames(self):
+        # T1: the equalized VIDEO path must prove CONTENT correspondence, not
+        # just counts.  Every source frame carries a distinct gray level, so a
+        # wrong mp4 from/to segment offset in LeRobot's split_dataset decodes
+        # to a different level and fails here; varying seeds exercise a genuine
+        # multi-episode subset, and the per-episode task check proves the merge
+        # never silently collapses back to a single task.
+        try:
+            import numpy as np
+            from lerobot.datasets.lerobot_dataset import LeRobotDataset
+            import pyarrow.parquet as pq
+        except ImportError:
+            self.skipTest("LeRobot/pyarrow runtime unavailable")
+        from scripts.fuse_datasets import fuse
+
+        features = {
+            "action": {"dtype": "float32", "shape": [6], "names": [f"joint_{i}" for i in range(6)]},
+            "observation.state": {"dtype": "float32", "shape": [6], "names": [f"joint_{i}" for i in range(6)]},
+            "observation.images.workspace": {"dtype": "video", "shape": [96, 64, 3], "names": ["height", "width", "channels"]},
+        }
+        frames_per_episode = 3
+
+        def fill_value(source_id, episode, frame):
+            return source_id * 100 + episode * 30 + frame * 10
+
+        def make_dataset(root, name, task, episode_count, source_id):
+            path = Path(root) / name
+            dataset = LeRobotDataset.create(
+                repo_id=name, root=path, fps=30, robot_type="test-arm",
+                features=features, use_videos=True,
+            )
+            for episode in range(episode_count):
+                for frame in range(frames_per_episode):
+                    value = fill_value(source_id, episode, frame)
+                    image = np.full((96, 64, 3), value, dtype=np.uint8)
+                    vector = np.full((6,), value, dtype=np.float32)
+                    dataset.add_frame({
+                        "action": vector, "observation.state": vector,
+                        "observation.images.workspace": image,
+                        "task": task,
+                    })
+                dataset.save_episode()
+            dataset.finalize()
+            return path
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            one = make_dataset(base / "src", "one", "pick cube", 3, 1)
+            two = make_dataset(base / "src", "two", "place cube", 2, 2)
+
+            # Fingerprint each source episode's decoded frame CONTENT through
+            # the same video path the merged output will use.
+            fingerprints: dict[tuple[int, int, int], float] = {}
+            for dataset_path, source_id, episodes in ((one, 1, 3), (two, 2, 2)):
+                dataset = LeRobotDataset(repo_id=dataset_path.name, root=dataset_path)
+                for episode in range(episodes):
+                    for frame in range(frames_per_episode):
+                        decoded = dataset[episode * frames_per_episode + frame]["observation.images.workspace"]
+                        fingerprints[(source_id, episode, frame)] = float(decoded.float().mean()) * 255.0
+            self.assertEqual(len(set(fingerprints.values())), len(fingerprints))
+
+            selections = []
+            for seed in (0, 1):
+                with self.subTest(seed=seed):
+                    output = base / f"equal-{seed}"
+                    manifest = fuse([one, two], output, f"combined-{seed}", "equalized", seed)
+                    first, second = manifest["sources"]
+                    first_selected = list(first["selected_episode_indices"])
+                    second_selected = list(second["selected_episode_indices"])
+                    self.assertEqual(len(set(first_selected)), 2)
+                    self.assertEqual(len(set(second_selected)), 2)
+                    selections.append((tuple(first_selected), tuple(second_selected)))
+                    info = json.loads((output / "meta" / "info.json").read_text(encoding="utf-8"))
+                    self.assertEqual(info["total_episodes"], 4)
+                    self.assertEqual(
+                        info["features"]["observation.images.workspace"]["dtype"], "video",
+                    )
+                    task_rows = pq.read_table(
+                        output / "meta" / "tasks.parquet", columns=["task_index", "task"]
+                    ).to_pydict()
+                    tasks_by_index = dict(zip(task_rows["task_index"], task_rows["task"]))
+                    merged = LeRobotDataset(repo_id=output.name, root=output)
+                    layout = (
+                        [(1, episode) for episode in first_selected]
+                        + [(2, episode) for episode in second_selected]
+                    )
+                    seen_tasks: set[str] = set()
+                    for position, (source_id, episode) in enumerate(layout):
+                        expected_task = "pick cube" if source_id == 1 else "place cube"
+                        for frame in range(frames_per_episode):
+                            sample = merged[position * frames_per_episode + frame]
+                            decoded = sample["observation.images.workspace"]
+                            self.assertEqual(tuple(decoded.shape), (3, 96, 64))
+                            observed = float(decoded.float().mean()) * 255.0
+                            expected = fingerprints[(source_id, episode, frame)]
+                            nearest = min(
+                                fingerprints,
+                                key=lambda key: abs(observed - fingerprints[key]),
+                            )
+                            self.assertEqual(
+                                nearest, (source_id, episode, frame),
+                                f"merged frame ({position}, {frame}) decoded to "
+                                f"{observed:.2f}, nearest source frame {nearest}",
+                            )
+                            self.assertLess(abs(observed - expected), 4.0)
+                            self.assertEqual(
+                                tasks_by_index[int(sample["task_index"])], expected_task,
+                            )
+                            seen_tasks.add(expected_task)
+                    # No silent single-task collapse: both source tasks survive
+                    # into merged episodes, and the manifest records them.
+                    self.assertEqual(seen_tasks, {"pick cube", "place cube"})
+                    self.assertEqual(
+                        sorted(manifest["tasks"]), ["pick cube", "place cube"],
+                    )
+            self.assertGreater(len(set(selections)), 1, "seeds must vary the subset")
 
 
 if __name__ == "__main__":

@@ -166,9 +166,12 @@ class BrowserCameraCoordinator:
         self.state.preview_process = process
 
         def wait_for_scan():
+            timed_out = False
+            exit_code = None
             try:
-                process.wait(timeout=45)
+                exit_code = process.wait(timeout=45)
             except Exception:
+                timed_out = True
                 try:
                     process.kill()
                 except Exception:
@@ -178,6 +181,8 @@ class BrowserCameraCoordinator:
                 "process": process,
                 "generation": generation,
                 "preview_dir": preview_dir,
+                "timed_out": timed_out,
+                "exit_code": exit_code,
             })
 
         self.thread_factory(target=wait_for_scan, daemon=True).start()
@@ -214,9 +219,13 @@ class BrowserCameraCoordinator:
 
         def wait_for_probe():
             output = ""
+            timed_out = False
+            exit_code = None
             try:
                 output, _stderr = process.communicate(timeout=20)
+                exit_code = getattr(process, "returncode", None)
             except Exception:
+                timed_out = True
                 try:
                     process.kill()
                     output, _stderr = process.communicate(timeout=2)
@@ -229,6 +238,8 @@ class BrowserCameraCoordinator:
                 "output": output,
                 "expected": tuple(expected),
                 "assignments": tuple(dict(item) for item in assignments),
+                "timed_out": timed_out,
+                "exit_code": exit_code,
             })
 
         self.thread_factory(target=wait_for_probe, daemon=True).start()
@@ -240,6 +251,20 @@ class BrowserCameraCoordinator:
             return "stale"
         self.state.complete_scan(generation, self.clock())
         preview_dir = Path(event["preview_dir"])
+        if event.get("timed_out") or event.get("exit_code") not in (None, 0):
+            self.state.candidates = []
+            self.state.scan_status = "failed"
+            pending = self.state.pending_start
+            if pending and pending.get("scan_generation") == generation:
+                self.state.workflow = "failed"
+                self.state.pending_start = None
+                self.state.launch_id = None
+            for path in preview_dir.glob("*.jpg"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            return "failed"
         available = [
             index for index in range(self.max_indices)
             if (preview_dir / f"{self.preview_id(index)}.jpg").is_file()
@@ -290,6 +315,14 @@ class BrowserCameraCoordinator:
         self.state.preview_process = None
         self.state.preview_released_at = self.clock()
         available = self.parse_indices(str(event.get("output", "")))
+        if event.get("timed_out") or event.get("exit_code") not in (None, 0):
+            pending = self.state.pending_start
+            self.state.scan_status = "failed"
+            self.state.workflow = "failed" if pending and pending.get("scan_generation") == generation else self.state.workflow
+            if pending and pending.get("scan_generation") == generation:
+                self.state.pending_start = None
+                self.state.launch_id = None
+            return "failed"
         expected = list(event["expected"])
         assignments = [dict(item) for item in event["assignments"]]
         if available != expected:

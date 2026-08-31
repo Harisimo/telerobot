@@ -39,9 +39,104 @@ class _Camera:
     def start_scan(self):
         return True
 
+    def apply_scan_event(self, _event):
+        self.state.pending_start = None
+        self.state.launch_id = None
+        return "failed"
+
+    def apply_probe_event(self, _event):
+        self.state.pending_start = None
+        self.state.launch_id = None
+        return "failed"
+
 
 @skip_unless_modules("yaml", purpose="headless supervisor settings tests")
 class HeadlessBrowserSupervisorTests(unittest.TestCase):
+    def test_fusion_commands_reach_controller_through_real_owner_queue(self):
+        from launcher.dataset_fusion import FusionSnapshot
+        from launcher.dataset_validation_controller import DatasetValidationController
+        from launcher.dataset_workspace import DatasetWorkspaceService
+        with tempfile.TemporaryDirectory() as directory:
+            fusion = Mock()
+            fusion.active = False
+            fusion.snapshot.return_value = FusionSnapshot()
+            validation = DatasetValidationController(
+                event_sink=lambda _event: None, project_root=directory,
+                command_builder=lambda *_args: [],
+            )
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=lambda *_args: False, stop_server=lambda *_args: None,
+                dataset_workspace=DatasetWorkspaceService(Path(directory) / "datasets"),
+                dataset_validation=validation, dataset_fusion=fusion,
+            )
+            for action, payload, method in (
+                ("review", {"sources": ["source-a", "source-b"]}, "start_review"),
+                ("start", {"sources": ["source-a", "source-b"], "name": "combined", "mode": "all", "seed": 0}, "start"),
+                ("cancel", {}, "cancel"),
+            ):
+                response = supervisor.dispatch_command(
+                    f"dataset.fusion.{action}", {"command_id": action, "payload": payload}
+                )
+                self.assertEqual(response["status"], "accepted")
+                supervisor.run_once()
+                getattr(fusion, method).assert_called_once()
+
+    def test_fresh_session_resets_only_startup_switches(self):
+        from launcher.launcher_settings import LauncherSettings
+
+        saved = LauncherSettings(
+            dummy_mode=True, no_cameras_mode=True, recording_enabled=False,
+            dataset_name="keep_dataset", task="Keep the task", debug_logs=True,
+            camera_resolution="960x720", reset_after_recording=False,
+        )
+        repository = Mock()
+        repository.load.return_value = saved
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                settings_repository=repository,
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+            )
+            self.assertEqual(supervisor.settings, saved.updated(
+                dummy_mode=False, no_cameras_mode=False, recording_enabled=True,
+            ))
+            repository.save.assert_not_called()
+
+    def test_server_restart_keeps_current_session_switches(self):
+        from types import SimpleNamespace
+
+        launches = []
+        with tempfile.TemporaryDirectory() as directory:
+            def launch(settings, *_args):
+                launches.append(settings)
+                lifecycle = supervisor.backend.lifecycle
+                identity = lifecycle.attach_process(
+                    SimpleNamespace(poll=lambda: None, returncode=None), "test",
+                )
+                lifecycle.mark_ready(identity)
+                return True
+
+            def stop(request):
+                supervisor.backend.lifecycle.finish_shutdown(request.generation, exit_code=0)
+
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=launch, stop_server=stop,
+            )
+            supervisor.update_settings(
+                dummy_mode=True, no_cameras_mode=True, recording_enabled=False,
+            )
+            chosen = supervisor.settings
+            for cycle in range(2):
+                for action in ("start", "stop"):
+                    supervisor.dispatch_command(action, self._command(action, f"{action}-{cycle}"))
+                    supervisor.run_once()
+                self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "idle")
+            self.assertEqual(launches, [chosen, chosen])
+            self.assertEqual(supervisor.settings, chosen)
+
     def _supervisor(
         self, directory, *, no_cameras=True, camera=None, request_exit=None
     ):
@@ -184,6 +279,31 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "starting")
             self.assertIs(camera.start_callback.__self__, supervisor)
             self.assertIs(camera.event_sink.__self__, supervisor)
+
+    def test_failed_admitted_camera_event_aborts_lifecycle_and_allows_retry(self):
+        for event_type in ("camera_scan_finished", "camera_probe_finished"):
+            with self.subTest(event_type=event_type), tempfile.TemporaryDirectory() as directory:
+                camera = _Camera()
+                supervisor, _launches = self._supervisor(directory, no_cameras=False, camera=camera)
+                self.assertIsNone(supervisor.backend.accept_start_request())
+                camera.state.pending_start = {"launch_id": "launch-1"}
+                supervisor._apply_event({"type": event_type, "process": object(), "generation": 1})
+                self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "idle")
+                self.assertEqual(supervisor.backend.accept_start_request(), None)
+
+    def test_stale_or_standalone_camera_failure_does_not_abort_start(self):
+        for event_type, method in (("camera_scan_finished", "apply_scan_event"), ("camera_probe_finished", "apply_probe_event")):
+            for result, pending in (("stale", {"launch_id": "new-launch"}), ("failed", None)):
+                with self.subTest(event_type=event_type, result=result), tempfile.TemporaryDirectory() as directory:
+                    camera = _Camera()
+                    supervisor, _launches = self._supervisor(directory, no_cameras=False, camera=camera)
+                    self.assertIsNone(supervisor.backend.accept_start_request())
+                    camera.state.pending_start = pending
+                    setattr(camera, method, Mock(return_value=result))
+                    supervisor.backend.reject_admitted_start = Mock()
+                    supervisor._apply_event({"type": event_type})
+                    supervisor.backend.reject_admitted_start.assert_not_called()
+                    self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "starting")
 
     def test_rejected_recording_preflight_restores_idle_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:

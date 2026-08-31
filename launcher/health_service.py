@@ -11,6 +11,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .usb import is_usbipd_busid
+
+
+def _connected_robot_arm_present(output: str) -> bool:
+    """Match the arm only in usbipd's connected, attachable device rows."""
+    connected = False
+    for line in str(output or "").splitlines():
+        heading = line.strip().lower().rstrip(":")
+        if heading == "connected":
+            connected = True
+            continue
+        if heading == "persisted":
+            connected = False
+            continue
+        if not connected:
+            continue
+        parts = line.split()
+        if (
+            len(parts) >= 2
+            and is_usbipd_busid(parts[0])
+            and parts[1].lower() == "1a86:55d3"
+        ):
+            return True
+    return False
+
 
 @dataclass(frozen=True)
 class HealthOperationResult:
@@ -158,7 +183,7 @@ class SystemHealthService:
         else:
             output = getattr(usbipd, "stdout", "") or ""
             result["usbipd"] = "Ready"
-            result["Robot arm USB"] = "Found" if any("1a86:55d3" in line or "CH34" in line for line in output.splitlines()) else "Not found"
+            result["Robot arm USB"] = "Found" if _connected_robot_arm_present(output) else "Not found"
         try:
             serial = self._call(["wsl.exe", "--", "bash", "-lc", "ls /dev/ttyACM* /dev/ttyUSB* 2>/dev/null | head -n 1"], 8)
         except Exception:

@@ -37,6 +37,21 @@ class HealthServiceTests(unittest.TestCase):
         self.assertEqual(health["Firewall 8770"], "Missing")
         self.assertEqual(health["Robot arm USB"], "Not found")
 
+    def test_robot_arm_requires_connected_valid_busid_and_exact_vidpid(self):
+        outputs = [
+            "Connected:\nBUSID  VID:PID DEVICE STATE\n1-4 1a86:55d3 USB-Enhanced-SERIAL CH343 Shared\nPersisted:\nGUID  USB-Enhanced-SERIAL CH343 (COM7)",
+            "Connected:\nBUSID  VID:PID DEVICE STATE\nPersisted:\nGUID  1a86:55d3 USB-Enhanced-SERIAL CH343",
+            "Connected:\nBUSID  VID:PID DEVICE STATE\nnot-a-busid 1a86:55d3 USB-Enhanced-SERIAL\n1-4 1a86:55d30 malformed",
+        ]
+        for output, expected in zip(outputs, ("Found", "Not found", "Not found")):
+            def runner(argv, **kwargs):
+                if argv[:2] == ["usbipd", "list"]:
+                    return _Result(stdout=output)
+                return _Result(code=1)
+            with tempfile.TemporaryDirectory() as directory:
+                health = self._service(directory, runner).refresh()
+            self.assertEqual(health["Robot arm USB"], expected)
+
     def test_repair_uses_current_project_and_refreshes_only_after_success(self):
         commands = []
 

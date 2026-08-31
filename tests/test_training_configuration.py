@@ -20,6 +20,16 @@ from launcher.training_configuration import (
 
 
 class TrainingConfigurationTests(unittest.TestCase):
+    def test_multitask_dataset_uses_normal_arguments_for_all_policies(self):
+        for policy in ("act", "diffusion", "smolvla", "pi0"):
+            with self.subTest(policy=policy):
+                args = build_lerobot_training_arguments(
+                    policy, "/datasets/fused", "/outputs/run", 1, 2,
+                    tasks_present=True,
+                )
+                self.assertIn("--dataset.root=/datasets/fused", args)
+                self.assertFalse(any("single_task" in arg or "task_instruction" in arg for arg in args))
+
     def test_custom_steps_are_positive_and_policy_independent(self):
         self.assertEqual(
             resolve_training_configuration("act", "Custom", "8", 1234),
@@ -287,6 +297,9 @@ class TrainingConfigurationTests(unittest.TestCase):
         compatible, message, _mapping = evaluate_offline_compatibility(config, dataset)
         self.assertFalse(compatible)
         self.assertIn("Task instruction", message)
+        dataset["tasks"] = ["pick cube", "place cube"]
+        compatible, message, _mapping = evaluate_offline_compatibility(config, dataset)
+        self.assertTrue(compatible, message)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from .supervisor_state import SupervisorStateStore
+from .supervisor_contract import ALL_COMMANDS
 
 
 @dataclass(frozen=True)
@@ -311,41 +312,7 @@ class SupervisorOwnerCycle:
 class SupervisorCommandQueue:
     """Bounded exact-once handoff for supported supervisor write commands."""
 
-    ALLOWED_TYPES = frozenset(
-        {
-            "server.start",
-            "server.stop",
-            "camera.profile",
-            "camera.profile.restart",
-            "camera.scan",
-            "camera.roles",
-            "camera.assignment.cancel",
-            "launcher.toggles",
-            "teleop.settings",
-            "recording.config",
-            "dataset.select",
-            "dataset.import_path",
-            "validation.deep.start",
-            "validation.deep.cancel",
-            "training.config",
-            "training.start",
-            "training.stop",
-            "training.output.open",
-            "checkpoint.select",
-            "checkpoint.select_path",
-            "policy.start",
-            "policy.stop",
-            "policy.pose",
-            "server.reset_pose",
-            "calibration.import",
-            "calibration.delete",
-            "health.refresh",
-            "health.repair",
-            "health.certificates",
-            "launcher.restart",
-            "launcher.exit",
-        }
-    )
+    ALLOWED_TYPES = ALL_COMMANDS
 
     def __init__(self, instance_id: str, *, capacity: int = 32, result_capacity: int = 128):
         if capacity < 1 or result_capacity < 1:

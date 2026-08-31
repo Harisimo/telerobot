@@ -392,6 +392,7 @@ async function importDatasetPath() {
   finally { state.datasetPending = false; }
 }
 function openDatasetDialog() {
+  resetFusionUi();
   const dialog = byId("dataset-choose-dialog");
   if (typeof dialog.showModal === "function") dialog.showModal();
 }
@@ -399,6 +400,182 @@ function closeDatasetDialog() {
   const dialog = byId("dataset-choose-dialog");
   if (dialog.open) dialog.close();
 }
+function resetFusionUi() {
+  state.fusion = { active: false, stage: "idle", count: 2, slot: 0, sources: [], review: null, reviewKey: "" };
+  const wizard = byId("fusion-wizard");
+  if (wizard) wizard.hidden = true;
+  setFusionNormalControls(false);
+  byId("dataset-choose-title").textContent = "Choose Dataset";
+  for (const id of ["dataset-filter", "dataset-sort", "dataset-library", "dataset-select", "dataset-manual-path", "dataset-import-path"]) {
+    const element = byId(id);
+    if (element) element.closest("label, .dataset-filter-row, .dialog-actions, h3, hr")?.removeAttribute("hidden");
+  }
+  byId("fusion-selection").hidden = true;
+  byId("fusion-review-stage").hidden = true;
+}
+function setFusionNormalControls(hidden) {
+  const filter = byId("dataset-filter").closest(".dataset-filter-row");
+  if (filter) filter.hidden = hidden;
+  const library = byId("dataset-library").closest("label");
+  if (library) library.hidden = hidden;
+  byId("dataset-select").closest(".dialog-actions").hidden = hidden;
+  byId("dataset-manual-path").closest("label").hidden = hidden;
+  byId("dataset-manual-path").closest("label").nextElementSibling.hidden = hidden;
+  byId("dataset-import-path").closest(".dialog-actions").hidden = hidden;
+  const heading = byId("dataset-manual-path").closest("label").previousElementSibling;
+  if (heading?.tagName === "H3") {
+    heading.hidden = hidden;
+    if (heading.previousElementSibling?.tagName === "HR") heading.previousElementSibling.hidden = hidden;
+  }
+}
+function openFusionDialog() {
+  if (!supportsCommand("dataset.fusion.review") || state.datasetPending) return;
+  resetFusionUi();
+  state.fusion.active = true;
+  state.fusion.stage = "disclaimer";
+  byId("dataset-dialog-status").textContent = "";
+  byId("dataset-choose-title").textContent = "Combine datasets for training";
+  setFusionNormalControls(true);
+  byId("fusion-wizard").hidden = false;
+  byId("fusion-count").value = "2";
+  byId("fusion-name").value = "";
+  byId("fusion-mode").value = "all";
+  byId("fusion-count").focus();
+  const dialog = byId("dataset-choose-dialog");
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  renderFusionUi(null);
+}
+function fusionSourcesKey(sources) { return (sources || []).map((source) => String(source.path || source)).join("\u0001"); }
+function renderFusionUi(snapshot) {
+  if (!state.fusion.active) return;
+  const wizard = byId("fusion-wizard");
+  wizard.hidden = false;
+  setFusionNormalControls(true);
+  const count = Number(state.fusion.count);
+  const choosing = state.fusion.stage === "selection";
+  byId("dataset-filter").closest(".dataset-filter-row").hidden = !choosing;
+  byId("dataset-library").closest("label").hidden = !choosing;
+  byId("fusion-intro").hidden = state.fusion.stage !== "disclaimer";
+  byId("fusion-back").hidden = ["disclaimer", "reviewing", "running"].includes(state.fusion.stage);
+  const selection = byId("fusion-selection");
+  const reviewStage = byId("fusion-review-stage");
+  selection.hidden = !["selection", "reviewing"].includes(state.fusion.stage);
+  reviewStage.hidden = !["summary", "review", "running"].includes(state.fusion.stage);
+  byId("fusion-proceed").hidden = state.fusion.stage !== "summary";
+  byId("fusion-output-settings").hidden = !["review", "running"].includes(state.fusion.stage);
+  const selected = state.fusion.sources;
+  byId("fusion-slot-status").textContent = state.fusion.stage === "disclaimer"
+    ? "Read the notice above, then choose the number of source datasets."
+    : (state.fusion.stage === "reviewing" ? "Checking dataset compatibility…" : (state.fusion.slot < selected.length ? `Replacing source ${state.fusion.slot + 1} of ${count}.` : selected.length < count ? `Choose source ${selected.length + 1} of ${count}. You can replace a choice below.` : "All sources selected. Check compatibility before naming the result."));
+  const list = byId("fusion-selected-list");
+  list.replaceChildren();
+  selected.forEach((source, index) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button"; button.className = "text-button";
+    button.textContent = `${index + 1}. ${source.name || source.path} (${source.episodes || 0} episodes)`;
+    button.title = "Select this slot to replace it";
+    button.disabled = state.fusion.stage === "reviewing";
+    button.addEventListener("click", () => { state.fusion.slot = index; state.fusion.stage = "selection"; state.fusion.review = null; renderFusionUi(null); });
+    item.append(button); list.append(item);
+  });
+  const select = byId("dataset-library");
+  byId("fusion-use-slot").disabled = !choosing || !select.value || selected.length >= count && state.fusion.slot >= selected.length;
+  byId("fusion-review").disabled = selected.length !== count || state.fusion.stage === "reviewing";
+  const review = snapshot?.result?.compatible === true ? snapshot.result : state.fusion.review;
+  if (["summary", "review"].includes(state.fusion.stage)) {
+    const sources = review?.sources || selected;
+    byId("fusion-summary").textContent = sources.map((source, i) => `${i + 1}. ${source.name || source.path} — ${source.episodes || 0} episodes\n   Tasks: ${(source.tasks || []).join("; ") || "Unavailable"}`).join("\n") + `\nTotal source episodes: ${sources.reduce((sum, source) => sum + Number(source.episodes || 0), 0)}\nDistinct tasks: ${review?.tasks?.length || 0}`;
+    const counts = sources.map((source) => Number(source.episodes || 0));
+    const included = byId("fusion-mode").value === "equalized" ? counts.map(() => Math.min(...counts)) : counts;
+    byId("fusion-contribution-summary").textContent = `Includes ${included.join(" + ")} = ${included.reduce((sum, count) => sum + count, 0)} episodes. Equalized sampling is reproducible; exact choices are saved with the dataset.`;
+    byId("fusion-review-status").textContent = review ? `Compatible: ${review.tasks?.length || 0} canonical task${review?.tasks?.length === 1 ? "" : "s"}. Review the contribution mode and name.` : "Compatibility checks passed.";
+    byId("fusion-name").disabled = false; byId("fusion-mode").disabled = false; byId("fusion-start").disabled = false;
+  } else if (state.fusion.stage === "running") {
+    byId("fusion-review-status").textContent = snapshot?.progress?.message || "Fusing and validating datasets…";
+    byId("fusion-name").disabled = true; byId("fusion-mode").disabled = true; byId("fusion-start").disabled = true;
+  }
+}
+async function continueFusionCount() {
+  const count = Number(byId("fusion-count").value);
+  if (!Number.isSafeInteger(count) || count < 2) { byId("dataset-dialog-status").textContent = "Choose at least two datasets."; return; }
+  if (count > state.datasetLibrary.length) { byId("dataset-dialog-status").textContent = `Only ${state.datasetLibrary.length} datasets are available. Import more datasets or choose a smaller count.`; return; }
+  state.fusion.count = count; state.fusion.slot = 0; state.fusion.sources = []; state.fusion.review = null; state.fusion.stage = "selection";
+  byId("dataset-dialog-status").textContent = "";
+  renderFusionUi(null);
+}
+function useFusionSlot() {
+  const path = byId("dataset-library").value;
+  if (!path) return;
+  const source = state.datasetLibrary.find((item) => item.path === path);
+  if (!source) return;
+  const existing = state.fusion.sources.findIndex((item) => item.path === path);
+  if (existing >= 0 && existing !== state.fusion.slot) { byId("dataset-dialog-status").textContent = "Choose each source only once."; return; }
+  state.fusion.sources[state.fusion.slot] = source;
+  state.fusion.slot = state.fusion.sources.length;
+  state.fusion.review = null; state.fusion.reviewKey = ""; state.fusion.stage = "selection";
+  byId("dataset-dialog-status").textContent = "";
+  renderFusionUi(null);
+}
+async function reviewFusion() {
+  if (state.fusion.sources.length !== state.fusion.count || state.fusion.stage === "reviewing") return;
+  byId("dataset-dialog-status").textContent = "";
+  const sources = state.fusion.sources.map((item) => item.path);
+  state.fusion.stage = "reviewing"; state.fusion.review = null; state.fusion.reviewKey = fusionSourcesKey(sources); renderFusionUi(null);
+  state.fusion.awaitingOperation = true;
+  state.fusion.previousOperation = state.fusionSnapshot?.operation_id;
+  try {
+    await postCommand("/api/v1/datasets/fusion/review", { sources }, () => state.fusion.active && fusionSourcesKey(state.fusion.sources) === fusionSourcesKey(sources));
+    byId("fusion-review-status").textContent = "Compatibility review is running…";
+    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+  } catch (error) { state.fusion.stage = "selection"; byId("dataset-dialog-status").textContent = `Compatibility review rejected: ${error.message}`; renderFusionUi(null); }
+}
+async function startFusion() {
+  const name = byId("fusion-name").value.trim();
+  if (!name || state.fusion.stage !== "review") { byId("fusion-review-status").textContent = "Enter a valid dataset name after compatibility review."; return; }
+  byId("dataset-dialog-status").textContent = "";
+  const sources = state.fusion.sources.map((item) => item.path);
+  state.fusion.stage = "running"; renderFusionUi(null);
+  state.fusion.awaitingOperation = true;
+  state.fusion.previousOperation = state.fusionSnapshot?.operation_id;
+  try {
+    await postCommand("/api/v1/datasets/fusion/start", { sources, name, mode: byId("fusion-mode").value, seed: 0 }, () => state.fusion.active && fusionSourcesKey(state.fusion.sources) === fusionSourcesKey(sources));
+    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
+  } catch (error) { state.fusion.stage = "review"; byId("fusion-review-status").textContent = `Fusion rejected: ${error.message}`; renderFusionUi(null); }
+}
+async function cancelFusionOrClose() {
+  if (!state.fusion.active) { closeDatasetDialog(); return; }
+  const snapshot = state.fusionSnapshot;
+  if (["reviewing", "running"].includes(state.fusion.stage) || ["reviewing", "running"].includes(snapshot?.status)) {
+    try { await postCommand("/api/v1/datasets/fusion/cancel", {}, () => true); } catch (error) { byId("dataset-dialog-status").textContent = `Cancel rejected: ${error.message}`; return; }
+  }
+  resetFusionUi(); closeDatasetDialog();
+}
+window.renderDatasetFusion = (snapshot) => {
+  state.fusionSnapshot = snapshot || null;
+  if (!state.fusion.active) return;
+  if (state.fusion.awaitingOperation) {
+    if (!snapshot || snapshot.operation_id === state.fusion.previousOperation) return;
+    state.fusion.awaitingOperation = false;
+  }
+  if (snapshot?.status === "reviewing") { state.fusion.stage = "reviewing"; renderFusionUi(snapshot); return; }
+  if (snapshot?.status === "succeeded" && snapshot.result?.compatible === true && state.fusion.stage === "reviewing") {
+    if (fusionSourcesKey(state.fusion.sources) === state.fusion.reviewKey) { state.fusion.review = snapshot.result; state.fusion.stage = "summary"; renderFusionUi(snapshot); }
+    return;
+  }
+  if (snapshot?.status === "running") { state.fusion.stage = "running"; renderFusionUi(snapshot); return; }
+  if (snapshot?.status === "succeeded" && snapshot.result?.output_path && state.fusion.stage === "running") {
+    byId("dataset-dialog-status").textContent = "Fusion completed; the validated dataset is now selected.";
+    resetFusionUi(); closeDatasetDialog();
+    return;
+  }
+  if (["failed", "cancelled"].includes(snapshot?.status) && ["reviewing", "running"].includes(state.fusion.stage)) {
+    state.fusion.stage = snapshot.status === "failed" && state.fusion.review ? "review" : "selection";
+    byId("fusion-review-status").textContent = snapshot.error || `Fusion ${snapshot.status}.`;
+    byId("dataset-dialog-status").textContent = snapshot.error || `Fusion ${snapshot.status}.`;
+    renderFusionUi(snapshot);
+  }
+};
 async function toggleDeepValidation() {
   const cancel = state.validationStatus === "running" && state.validationMode === "deep";
   if (byId("deep-validation-action").disabled) return;
@@ -843,10 +1020,27 @@ byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.p
 for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);
 for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
 byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
-byId("dataset-choose-cancel").addEventListener("click", closeDatasetDialog);
+byId("dataset-fusion-open").addEventListener("click", openFusionDialog);
+byId("dataset-choose-cancel").addEventListener("click", cancelFusionOrClose);
+byId("dataset-choose-dialog").addEventListener("cancel", (event) => {
+  if (state.fusion.active) { event.preventDefault(); void cancelFusionOrClose(); }
+});
+byId("fusion-count-continue").addEventListener("click", continueFusionCount);
+byId("fusion-use-slot").addEventListener("click", useFusionSlot);
+byId("fusion-review").addEventListener("click", () => { void reviewFusion(); });
+byId("fusion-start").addEventListener("click", () => { void startFusion(); });
+byId("fusion-mode").addEventListener("change", () => renderFusionUi(null));
+byId("fusion-proceed").addEventListener("click", () => { state.fusion.stage = "review"; renderFusionUi(null); });
+byId("fusion-back").addEventListener("click", () => {
+  state.fusion.stage = state.fusion.stage === "review" ? "summary" : state.fusion.stage === "summary" ? "selection" : "disclaimer";
+  renderFusionUi(null);
+});
+byId("fusion-count").addEventListener("input", () => {
+  if (state.fusion.active && state.fusion.stage === "disclaimer") byId("dataset-dialog-status").textContent = "";
+});
 byId("dataset-select").addEventListener("click", () => { closeDatasetDialog(); void selectDataset(); });
 byId("dataset-import-path").addEventListener("click", importDatasetPath);
-byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; });
+byId("dataset-library").addEventListener("change", () => { byId("dataset-select").disabled = !byId("dataset-library").value; if (state.fusion.active) renderFusionUi(null); });
 byId("dataset-filter").addEventListener("input", renderDatasetOptions);
 byId("dataset-sort").addEventListener("change", renderDatasetOptions);
 byId("deep-validation-action").addEventListener("click", toggleDeepValidation);

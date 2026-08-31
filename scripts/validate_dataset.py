@@ -596,6 +596,38 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     num_frames = getattr(dataset, "num_frames", None)
     report.dataset_info["num_episodes"] = num_episodes
     report.dataset_info["num_frames"] = num_frames
+    # Carry authoritative canonical tasks through the WSL validator result so
+    # Windows hosts without pyarrow can still make training decisions after a
+    # deep validation.  Missing task metadata is valid for legacy recordings;
+    # references are strict when a task table exists.
+    tasks: List[str] = []
+    task_associations_valid = True
+    try:
+        task_file = Path(dataset.root) / "meta" / "tasks.parquet"
+        if task_file.is_file():
+            import pyarrow.parquet as pq
+            task_table = pq.read_table(task_file, columns=["task_index", "task"]).to_pydict()
+            pairs = list(zip(task_table.get("task_index", []), task_table.get("task", []), strict=True))
+            if not pairs or sorted(index for index, _task in pairs) != list(range(len(pairs))):
+                raise ValueError("task metadata indices are invalid")
+            tasks = [task for _index, task in sorted(pairs)]
+            if any(not isinstance(task, str) or not task.strip() for task in tasks):
+                raise ValueError("task metadata contains a blank task")
+            for data_file in sorted((Path(dataset.root) / "data").glob("chunk-*/file-*.parquet")):
+                for task_index in pq.read_table(data_file, columns=["task_index"]).column("task_index").to_pylist():
+                    if type(task_index) is not int or not 0 <= task_index < len(tasks):
+                        task_associations_valid = False
+                        break
+                if not task_associations_valid:
+                    break
+    except (ImportError, OSError, ValueError, KeyError) as exc:
+        task_associations_valid = False
+        report.error("tasks", f"canonical task metadata is invalid: {exc}")
+    report.dataset_info["tasks"] = tasks
+    report.dataset_info["tasks_present"] = bool(tasks)
+    report.dataset_info["task_associations_valid"] = task_associations_valid
+    if not task_associations_valid and not report.has_errors:
+        report.error("tasks", "frame task references are invalid")
     total_episodes = num_episodes or 0
     print(
         f"[validate] Found {total_episodes} episodes, {num_frames or 0} frames",

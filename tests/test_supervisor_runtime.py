@@ -18,6 +18,15 @@ from launcher.supervisor_state import SupervisorStateStore  # noqa: E402
 
 
 class SupervisorRuntimeTests(unittest.TestCase):
+    def test_queue_accepts_every_catalogued_command_type(self):
+        from launcher.supervisor_contract import ALL_COMMANDS
+        for command_type in ALL_COMMANDS:
+            with self.subTest(command=command_type):
+                queue = SupervisorCommandQueue("test-instance")
+                result = queue.submit({"command_id": "test", "type": command_type,
+                                       "supervisor_instance_id": "test-instance", "payload": {}})
+                self.assertEqual(result["status"], "accepted")
+
     def _lifecycle(self):
         timestamps = iter(
             [

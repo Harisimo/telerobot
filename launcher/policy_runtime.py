@@ -63,39 +63,81 @@ def _task_values(value):
     return []
 
 
-def extract_dataset_task(dataset_info, dataset_path=None):
-    """Read one task from canonical LeRobot metadata without loading frames."""
+def extract_dataset_tasks(dataset_info, dataset_path=None):
+    """Return canonical task instructions in stable task-index order.
+
+    LeRobot 0.6 stores its task table in ``meta/tasks.parquet``.  Older local
+    recordings used JSONL/JSON files (and the recorder's ``single_task`` field),
+    so those forms remain supported.  This helper deliberately does not read
+    TeLeRobot fusion provenance: provenance describes how a dataset was made,
+    while the canonical task table is the source of truth for training.
+    """
+    candidates = []
+    canonical_present = False
     if dataset_path:
         root = Path(dataset_path)
-        for relative in ("meta/tasks.jsonl", "meta/tasks.json"):
-            candidate = root / relative
-            tasks = []
+        parquet_path = root / "meta" / "tasks.parquet"
+        if parquet_path.is_file():
+            canonical_present = True
             try:
-                if candidate.suffix == ".json":
-                    tasks.extend(
-                        _task_values(json.loads(candidate.read_text(encoding="utf-8")))
-                    )
-                else:
-                    for line in candidate.read_text(encoding="utf-8").splitlines():
-                        if line.strip():
-                            tasks.extend(_task_values(json.loads(line)))
-            except (OSError, ValueError, TypeError):
-                continue
-            unique_tasks = list(dict.fromkeys(tasks))
-            if len(unique_tasks) == 1:
-                return unique_tasks[0]
-            if len(unique_tasks) > 1:
-                return None
-    if isinstance(dataset_info, Mapping):
-        for key in ("single_task", "task", "instruction", "language", "tasks"):
-            if key == "tasks":
-                unique_tasks = list(dict.fromkeys(_task_values(dataset_info.get(key))))
-                if len(unique_tasks) == 1:
-                    return unique_tasks[0]
-                continue
-            task = normalize_task_instruction(_first_task(dataset_info.get(key)))
-            if task:
-                return task
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(parquet_path)
+                columns = table.to_pydict()
+                values = columns.get("task", [])
+                indices = columns.get("task_index", list(range(len(values))))
+                if len(values) != len(indices) or not values:
+                    return ()
+                ordered = sorted(zip(indices, values), key=lambda pair: int(pair[0]))
+                for _idx, value in ordered:
+                    normalized = normalize_task_instruction(value)
+                    if normalized is None:
+                        return ()
+                    candidates.append(normalized)
+            except (OSError, ImportError, ValueError, TypeError):
+                return ()
+        else:
+            for relative in ("meta/tasks.jsonl", "meta/tasks.json"):
+                candidate = root / relative
+                if not candidate.is_file():
+                    continue
+                canonical_present = True
+                parsed = []
+                try:
+                    if candidate.suffix == ".json":
+                        parsed.extend(_task_values(json.loads(candidate.read_text(encoding="utf-8"))))
+                    else:
+                        for line in candidate.read_text(encoding="utf-8").splitlines():
+                            if line.strip():
+                                parsed.extend(_task_values(json.loads(line)))
+                except (OSError, ValueError, TypeError):
+                    return ()
+                # A present canonical table with malformed/blank entries is
+                # invalid; do not silently replace it with info.single_task.
+                if not parsed:
+                    return ()
+                candidates.extend(parsed)
+                break
+    if not candidates and canonical_present:
+        return ()
+    if not candidates and isinstance(dataset_info, Mapping):
+        # ``tasks`` is a canonical field in some older snapshots; single_task
+        # is retained for recorder compatibility and legacy datasets.
+        candidates.extend(_task_values(dataset_info.get("tasks")))
+        if not candidates:
+            for key in ("single_task", "task", "instruction", "language"):
+                task = normalize_task_instruction(_first_task(dataset_info.get(key)))
+                if task:
+                    candidates.append(task)
+                    break
+    return tuple(dict.fromkeys(task for task in candidates if task))
+
+
+def extract_dataset_task(dataset_info, dataset_path=None):
+    """Read one task from canonical LeRobot metadata without loading frames."""
+    canonical_tasks = extract_dataset_tasks(dataset_info, dataset_path)
+    if len(canonical_tasks) == 1:
+        return canonical_tasks[0]
     return None
 
 
@@ -165,7 +207,7 @@ def evaluate_offline_compatibility(config, dataset_info, dataset_path=None):
         spec = get_policy_spec(policy_type)
     except ValueError:
         return False, f"Unsupported policy type: {policy_type}", None
-    if spec.requires_task and not extract_dataset_task(dataset_info, dataset_path):
+    if spec.requires_task and not extract_dataset_tasks(dataset_info, dataset_path):
         return False, "Task instruction missing from dataset metadata", None
     checkpoint_cameras = {
         key.replace("observation.images.", "")

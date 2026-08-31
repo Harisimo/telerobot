@@ -18,6 +18,9 @@ ACTION_ENDPOINTS = {
     "/api/v1/datasets/import-path": "dataset.import_path",
     "/api/v1/validation/deep/start": "validation.deep.start",
     "/api/v1/validation/deep/cancel": "validation.deep.cancel",
+    "/api/v1/datasets/fusion/review": "dataset.fusion.review",
+    "/api/v1/datasets/fusion/start": "dataset.fusion.start",
+    "/api/v1/datasets/fusion/cancel": "dataset.fusion.cancel",
     "/api/v1/training/config": "training.config",
     "/api/v1/training/start": "training.start",
     "/api/v1/training/stop": "training.stop",
@@ -53,7 +56,8 @@ HEADLESS_CORE_COMMANDS = frozenset({
 })
 PART_2_COMMANDS = frozenset({
     "dataset.select", "dataset.import_path", "validation.deep.start",
-    "validation.deep.cancel",
+    "validation.deep.cancel", "dataset.fusion.review", "dataset.fusion.start",
+    "dataset.fusion.cancel",
 })
 PART_3_COMMANDS = frozenset({
     "training.config", "training.start", "training.stop",

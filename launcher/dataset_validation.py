@@ -40,6 +40,16 @@ def summarize_dataset_validation(quick_summary, audit_report):
         ),
         f"📷 Cameras: {camera_names or 'none'}",
     ]
+    tasks = quick_summary.get("tasks") or []
+    if len(tasks) > 1:
+        lines.append("📝 Tasks: " + "; ".join(str(task) for task in tasks))
+        lines.append("⚠️ ACT/Diffusion advisory: mixed tasks may be ambiguous without language conditioning.")
+    fusion = quick_summary.get("fusion") or {}
+    if isinstance(fusion, dict) and fusion.get("type") == "telerobot_dataset_fusion":
+        lines.append("🔗 Type: Fused Dataset")
+        sources = fusion.get("sources") or []
+        if sources:
+            lines.append("   Fused from: " + ", ".join(str(item.get("name", "?")) for item in sources if isinstance(item, dict)))
     start_pose = audit_report.get("inference_start_pose") or {}
     names = start_pose.get("joint_names") or []
     target = start_pose.get("target") or []
@@ -49,7 +59,8 @@ def summarize_dataset_validation(quick_summary, audit_report):
             for name, value in zip(names, target)
         )
         lines.append(f"🎯 Dataset-Derived Starting Pose: {pose}")
-    lines.append(format_task_instruction_display(quick_summary.get("task_instruction")))
+    if len(tasks) <= 1:
+        lines.append(format_task_instruction_display(quick_summary.get("task_instruction")))
     return "\n".join(lines) + "\n"
 
 
@@ -89,6 +100,17 @@ def format_deep_dataset_summary(data):
     ]
     if cameras:
         lines.append(f"📷 Cameras: {', '.join(cameras)}")
+
+    tasks = data.get("tasks") or ds_info.get("tasks") or []
+    if len(tasks) > 1:
+        lines.append("📝 Tasks: " + "; ".join(str(task) for task in tasks))
+        lines.append("⚠️ ACT/Diffusion advisory: mixed tasks may be ambiguous without language conditioning.")
+    fusion = data.get("fusion") or {}
+    if isinstance(fusion, dict) and fusion.get("type") == "telerobot_dataset_fusion":
+        lines.append("🔗 Type: Fused Dataset")
+        sources = fusion.get("sources") or []
+        if sources:
+            lines.append("   Fused from: " + ", ".join(str(item.get("name", "?")) for item in sources if isinstance(item, dict)))
 
     cadence = data.get("camera_cadence") or {}
     cadence_cameras = cadence.get("cameras") or {}
@@ -136,7 +158,11 @@ def format_quick_dataset_summary(summary):
     if cameras:
         cam_names = ", ".join(camera["key"] for camera in cameras)
         lines.append(f"📷 Cameras: {cam_names}")
-    lines.append(format_task_instruction_display(summary.get("task_instruction")))
+    tasks = summary.get("tasks") or []
+    if len(tasks) > 1:
+        lines.append("📝 Tasks: " + "; ".join(str(task) for task in tasks))
+    else:
+        lines.append(format_task_instruction_display(summary.get("task_instruction")))
     lines.append(f"💾 Data: {'OK' if summary.get('data_folder') else 'MISSING'}")
     lines.append(f"{'✅' if summary.get('passed') else '❌'} Status: {'PASS' if summary.get('passed') else 'FAIL'}")
     return "\n".join(lines)

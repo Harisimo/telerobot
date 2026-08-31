@@ -94,6 +94,7 @@ def project_supervisor_observation(
     policy_environments: Mapping[str, Mapping[str, Any]] | None = None,
     training_resume_available: bool = False,
     inference_config: Mapping[str, Any] | None = None,
+    dataset_fusion: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Build one dashboard observation without mutating supervisor state."""
     desired = {
@@ -130,6 +131,7 @@ def project_supervisor_observation(
         "recording_target": recording.as_dict(),
         "runtime_telemetry": runtime_telemetry.as_dict(),
         "dataset_library": [dict(item) for item in dataset_library],
+        "dataset_fusion": dict(dataset_fusion or {"status": "idle"}),
     }
 
     if training_snapshot is not None:
@@ -232,6 +234,7 @@ def project_supervisor_observation(
             "fresh_target_required": profile_requires_new_dataset,
         },
         "validation": dict(validation),
+        "dataset_fusion": dict(dataset_fusion or {"status": "idle"}),
         "training": advanced["training"],
         "checkpoint": advanced["checkpoint"],
         "policy": {

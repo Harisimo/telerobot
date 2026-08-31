@@ -256,6 +256,25 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
         self.assertIsNone(coordinator.state.pending_start)
         self.assertIsNone(coordinator.state.launch_id)
 
+    def test_failed_scan_discards_partial_previews_and_never_resumes(self):
+        with tempfile.TemporaryDirectory() as root:
+            starts = []
+            coordinator, _events, _starts = self._coordinator(root, starts=starts)
+            process = FakeProcess()
+            coordinator.state.preview_process = process
+            coordinator.state.generation = 1
+            coordinator.state.pending_start = {"launch_id": "launch-one", "scan_generation": 1}
+            coordinator.state.launch_id = "launch-one"
+            (Path(root) / "preview0.jpg").write_bytes(b"partial")
+            outcome = coordinator.apply_scan_event({
+                "process": process, "generation": 1, "preview_dir": Path(root),
+                "timed_out": True, "exit_code": None,
+            })
+            self.assertEqual(outcome, "failed")
+            self.assertFalse((Path(root) / "preview0.jpg").exists())
+            self.assertEqual(starts, [])
+            self.assertIsNone(coordinator.state.pending_start)
+
     def test_saved_two_roles_do_not_auto_resume_after_partial_preview_scan(self):
         with tempfile.TemporaryDirectory() as root:
             starts = []

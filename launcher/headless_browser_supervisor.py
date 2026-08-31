@@ -16,6 +16,7 @@ from .browser_camera_coordinator import BrowserCameraCoordinator
 from .browser_recording_target import BrowserRecordingTargetService
 from .dataset_validation_controller import DatasetValidationController
 from .dataset_workspace import DatasetWorkspaceService
+from .dataset_fusion import DatasetFusionController, FusionRequest
 from .training_checkpoint_controller import TrainingCheckpointController
 from .optional_policy_lifecycle import OptionalPolicyEnvironmentService
 from .policy_pose_controller import PolicyPoseController, PolicyPoseReadiness
@@ -72,6 +73,7 @@ class HeadlessBrowserSupervisor:
         camera_coordinator: BrowserCameraCoordinator | None = None,
         dataset_workspace: DatasetWorkspaceService | None = None,
         dataset_validation: DatasetValidationController | None = None,
+        dataset_fusion: DatasetFusionController | None = None,
         training: TrainingCheckpointController | None = None,
         optional_policy_environments: OptionalPolicyEnvironmentService | None = None,
         policy_pose: PolicyPoseController | None = None,
@@ -109,7 +111,11 @@ class HeadlessBrowserSupervisor:
         ):
             raise TypeError("settings_repository must provide load and save")
         self.recording_target = BrowserRecordingTargetService(Path(config_path))
-        self._settings = self.settings_repository.load()
+        # These switches belong to a running dashboard session, not the saved
+        # preferences. Server restarts reuse this instance and keep user choices.
+        self._settings = self.settings_repository.load().updated(
+            dummy_mode=False, no_cameras_mode=False, recording_enabled=True,
+        )
         self._profile_requires_new_dataset = bool(profile_requires_new_dataset)
         self._launch_server = launch_server
         self._stop_server = stop_server
@@ -118,6 +124,7 @@ class HeadlessBrowserSupervisor:
             raise ValueError("dataset workspace and validation must be configured together")
         self._datasets = dataset_workspace
         self._validation = dataset_validation
+        self._fusion = dataset_fusion
         self._training = training
         self._optional_policy_environments = optional_policy_environments
         self._policy_pose = policy_pose
@@ -209,6 +216,10 @@ class HeadlessBrowserSupervisor:
         commands = HEADLESS_CORE_COMMANDS
         if self._datasets is not None:
             commands |= PART_2_COMMANDS
+            if self._fusion is None:
+                commands -= {
+                    "dataset.fusion.review", "dataset.fusion.start", "dataset.fusion.cancel"
+                }
         if self._training is not None:
             commands |= {
                 "training.config", "training.start", "training.stop", "training.output.open",
@@ -264,6 +275,8 @@ class HeadlessBrowserSupervisor:
         """Stop the owner thread and release only the assignment preview."""
         if self._validation is not None:
             self._validation.shutdown()
+        if self._fusion is not None and self._fusion.active:
+            self._fusion.cancel()
         if self._training is not None:
             self._training.shutdown()
         if self._optional_policy_environments is not None:
@@ -332,6 +345,8 @@ class HeadlessBrowserSupervisor:
         self._persist_settings(camera_resolution=resolution, camera_fps=str(fps))
 
     def _busy_reason(self) -> str | None:
+        if self._fusion is not None and self._fusion.active:
+            return "dataset_fusion_active"
         if self._camera is not None and self._camera.state.pending_start is not None:
             return "camera_assignment_active"
         return None
@@ -451,6 +466,7 @@ class HeadlessBrowserSupervisor:
                 dataset_path=str(path or ""), dataset_valid=valid,
                 confirm_batch_change=bool(payload.get("confirm_batch_change", False)),
                 dataset_task=str(dataset_task) if dataset_task else None,
+                tasks_present=bool(summary.get("tasks_present", False)) if isinstance(summary, Mapping) else False,
             )
             if result.accepted:
                 snapshot = self._training.snapshot()
@@ -605,10 +621,67 @@ class HeadlessBrowserSupervisor:
         result = self._health.repair_install() if command_type == "health.repair" else self._health.ensure_certificates()
         return {"status": "succeeded" if result.succeeded else "failed", **({} if result.succeeded else {"reason_code": "health_operation_failed"})}
 
+    def _fusion_conflict_reason(self) -> str | None:
+        """Return an existing lifecycle conflict before starting any fusion helper."""
+        if self.backend.lifecycle.snapshot()["status"] != "idle":
+            return "server_must_be_stopped"
+        if self._validation is not None and self._validation.active:
+            return "validation_active"
+        if self._training is not None and self._training.active:
+            return "training_active"
+        if self.recording_active:
+            return "recording_active"
+        return None
+
     def _execute_dataset_command(
         self, command_type: str, payload: object
     ) -> Mapping[str, Any]:
         assert self._datasets is not None and self._validation is not None
+        if command_type.startswith("dataset.fusion."):
+            if self._fusion is None:
+                return {"status": "rejected", "reason_code": "unsupported_headless_command"}
+            payload = payload if isinstance(payload, Mapping) else {}
+            if command_type == "dataset.fusion.cancel":
+                return (
+                    {"status": "succeeded"}
+                    if self._fusion.cancel()
+                    else {"status": "rejected", "reason_code": "fusion_not_active"}
+                )
+            sources = payload.get("sources", [])
+            if command_type == "dataset.fusion.review":
+                conflict = self._fusion_conflict_reason()
+                if conflict is not None:
+                    self._fusion.fail(conflict)
+                    return {"status": "rejected", "reason_code": conflict}
+                if self._fusion.start_review(sources):
+                    return {"status": "succeeded"}
+                return {
+                    "status": "rejected", "reason_code": "fusion_review_unavailable",
+                    "message": self._fusion.snapshot().error or "fusion review unavailable",
+                }
+            conflict = self._fusion_conflict_reason()
+            if conflict is not None:
+                self._fusion.fail(conflict)
+                return {"status": "rejected", "reason_code": conflict}
+            if self._fusion.active:
+                return {"status": "rejected", "reason_code": "fusion_active"}
+            try:
+                request = FusionRequest(
+                    tuple(Path(value) for value in sources),
+                    str(payload.get("name", "")),
+                    str(payload.get("mode", "all")),
+                    int(payload.get("seed", 0)),
+                )
+            except (TypeError, ValueError):
+                return {"status": "rejected", "reason_code": "invalid_payload"}
+            if not self._fusion.start(request):
+                error = self._fusion.snapshot().error or "fusion_start_failed"
+                return {
+                    "status": "rejected",
+                    "reason_code": "fusion_start_failed",
+                    "message": error,
+                }
+            return {"status": "succeeded"}
         if command_type == "validation.deep.cancel":
             return (
                 {"status": "succeeded"}
@@ -838,9 +911,24 @@ class HeadlessBrowserSupervisor:
     def _apply_event(self, event: Mapping[str, Any]) -> None:
         event_type = event.get("type")
         if event_type == "camera_scan_finished" and self._camera is not None:
-            self._camera.apply_scan_event(event)
+            pending = self._camera.state.pending_start
+            result = self._camera.apply_scan_event(event)
+            if result == "failed" and pending is not None:
+                self.backend.reject_admitted_start("camera_scan_failed")
+                if event.get("timed_out") or event.get("exit_code") not in (None, 0):
+                    message = "Windows camera scan failed."
+                else:
+                    message = "No connected Windows cameras were found."
+                self._log(message + " Server launch was cancelled; scan again to retry.\n")
         elif event_type == "camera_probe_finished" and self._camera is not None:
-            self._camera.apply_probe_event(event)
+            pending = self._camera.state.pending_start
+            result = self._camera.apply_probe_event(event)
+            if result == "failed" and pending is not None:
+                self.backend.reject_admitted_start("camera_probe_failed")
+                self._log(
+                    "Windows camera identification failed. Server launch was "
+                    "cancelled; scan again to retry.\n"
+                )
         elif event_type == "backend_output":
             line = str(event.get("line", ""))
             self._runtime_telemetry.consume(line)
@@ -883,6 +971,30 @@ class HeadlessBrowserSupervisor:
                         restart.finish_camera_relaunch(launched)
         elif event_type == "dataset_validation_finished" and self._validation is not None:
             self._validation.apply_event(event)
+        elif event_type == "dataset_fusion_finished" and self._fusion is not None:
+            status = str(event.get("status", "failed"))
+            if status == "succeeded":
+                result = event.get("result", {})
+                output_path = str(event.get("output_path") or (result.get("output_path", "") if isinstance(result, Mapping) else ""))
+                if output_path and self._datasets is not None:
+                    self._datasets.invalidate_cache()
+                    selected = self._datasets.select(output_path)
+                    if selected.accepted and self._validation is not None:
+                        self._validation.start_quick(output_path)
+                        if self._training is not None:
+                            self._training.clear_checkpoint_selection()
+                self._ai_log("✅ Dataset fusion completed and was added to the library.\n")
+            elif status == "cancelled":
+                self._ai_log("⏹️ Dataset fusion cancelled; no dataset was published.\n")
+            else:
+                self._ai_log(f"❌ Dataset fusion failed: {event.get('error') or 'unknown error'}\n")
+        elif event_type == "dataset_fusion_review_finished" and self._fusion is not None:
+            if event.get("status") == "succeeded":
+                self._ai_log("✅ Dataset compatibility review completed.\n")
+            elif event.get("status") == "cancelled":
+                self._ai_log("⏹️ Dataset compatibility review cancelled.\n")
+            else:
+                self._ai_log(f"❌ Dataset compatibility review failed: {event.get('error') or 'unknown error'}\n")
         elif event_type in {"training_progress", "training_finished"} and self._training is not None:
             if self._training.apply_event(event):
                 snapshot = self._training.snapshot()
@@ -962,6 +1074,9 @@ class HeadlessBrowserSupervisor:
             supported_reads=self.supported_reads,
             profile_requires_new_dataset=self._profile_requires_new_dataset,
             validation=validation,
+            dataset_fusion=(
+                self._fusion.snapshot().as_dict() if self._fusion is not None else None
+            ),
             selected_dataset=selected_dataset,
             dataset_library=(
                 self._datasets.library() if self._datasets is not None else []
@@ -995,6 +1110,14 @@ class HeadlessBrowserSupervisor:
                 "dataset_task": (
                     extract_dataset_task({}, selected_dataset)
                     if selected_dataset is not None else ""
+                ),
+                "tasks": (
+                    validation.get("summary", {}).get("tasks", [])
+                    if isinstance(validation.get("summary", {}), Mapping) else []
+                ),
+                "tasks_present": bool(
+                    validation.get("summary", {}).get("tasks_present", False)
+                    if isinstance(validation.get("summary", {}), Mapping) else False
                 ),
             },
         )

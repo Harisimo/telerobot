@@ -92,6 +92,14 @@ class DatasetWorkspaceService:
                             "episodes": episodes,
                             "modified_at": modified_at,
                         })
+                        manifest_path = item / "meta" / "telerobot_fusion.json"
+                        try:
+                            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                            if isinstance(manifest, dict) and manifest.get("type") == "telerobot_dataset_fusion":
+                                items[-1]["fused"] = True
+                                items[-1]["fusion"] = manifest
+                        except (OSError, ValueError, json.JSONDecodeError):
+                            pass
                         if len(items) >= self.max_entries:
                             break
                 if len(items) >= self.max_entries:
@@ -102,6 +110,10 @@ class DatasetWorkspaceService:
             self._library_cache = [dict(item) for item in items]
             self._library_cache_until = self._clock() + 2.0
         return items
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._library_cache_until = 0.0
 
     def select(self, requested: str | Path) -> DatasetWorkspaceResult:
         try:

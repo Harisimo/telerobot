@@ -25,7 +25,7 @@ from .training_configuration import (
     get_policy_spec,
     resolve_training_configuration,
 )
-from .policy_runtime import extract_dataset_task
+from .policy_runtime import extract_dataset_tasks
 from .training_runtime import build_training_wsl_command, parse_training_progress_line
 from .training_runs import (
     load_training_run_links,
@@ -288,6 +288,7 @@ class TrainingCheckpointController:
     def start(
         self, *, dataset_path: str, dataset_valid: bool,
         confirm_batch_change: bool = False, dataset_task: str | None = None,
+        tasks_present: bool = False,
     ) -> OperationResult:
         if self.active:
             return OperationResult(False, "training_active")
@@ -302,7 +303,7 @@ class TrainingCheckpointController:
                 snapshot.policy_type, snapshot.preset, snapshot.batch_size, snapshot.custom_steps
             )
             spec = get_policy_spec(policy)
-            if spec.requires_task and not extract_dataset_task(
+            if spec.requires_task and not tasks_present and not extract_dataset_tasks(
                 {"task": dataset_task} if dataset_task else {}, dataset_path
             ):
                 raise ValueError("vla_task_required")
@@ -351,6 +352,7 @@ class TrainingCheckpointController:
         command = self._build_command(
             policy, dataset_wsl, output_dir, batch_size, steps, resume_config,
             output_name, dataset_task=dataset_task,
+            tasks_present=tasks_present,
             environment_path=str(environment.get("python_environment") or self._venv_path)
             if (self._environment_checker is not None or self._environment_resolver is not None)
             else self._venv_path,
@@ -502,11 +504,12 @@ class TrainingCheckpointController:
 
     def _build_command(
         self, policy, dataset, output_dir, batch_size, steps, resume_config,
-        output_name, *, dataset_task=None, environment_path=None,
+        output_name, *, dataset_task=None, tasks_present=False, environment_path=None,
     ):
         args = build_lerobot_training_arguments(
             policy, dataset, output_dir, batch_size, steps,
             resume_config_path=resume_config, task_instruction=dataset_task,
+            tasks_present=tasks_present,
             checkpoint_interval=self.snapshot().checkpoint_interval,
         )
         log_dir = f"{self._output_root}/train/logs"

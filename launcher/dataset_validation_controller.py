@@ -15,7 +15,7 @@ from .dataset_validation import (
     format_quick_dataset_summary,
     summarize_dataset_validation,
 )
-from .policy_runtime import extract_dataset_task
+from .policy_runtime import extract_dataset_task, extract_dataset_tasks
 
 
 @dataclass(frozen=True)
@@ -184,8 +184,19 @@ class DatasetValidationController:
             )
             combined = dict(summary)
             combined["motion_audit"] = audit
-            combined["display"] = summarize_dataset_validation(summary, audit)
-            combined["passed"] = bool(summary["passed"] and audit.get("finite_failures", 0) == 0)
+            runtime_tasks = audit.get("tasks") if isinstance(audit, Mapping) else None
+            if isinstance(runtime_tasks, list) and runtime_tasks:
+                combined["tasks"] = list(runtime_tasks)
+                combined["tasks_present"] = True
+                combined["task_instruction"] = runtime_tasks[0] if len(runtime_tasks) == 1 else None
+            if isinstance(audit, Mapping) and audit.get("task_associations_valid") is False:
+                combined["task_associations_valid"] = False
+            combined["display"] = summarize_dataset_validation(combined, audit)
+            combined["passed"] = bool(
+                summary["passed"]
+                and audit.get("finite_failures", 0) == 0
+                and combined.get("task_associations_valid", True)
+            )
             self._finish(generation, "quick", path, combined, cancelled=cancel.is_set())
         except Exception as exc:
             self._finish(
@@ -204,6 +215,21 @@ class DatasetValidationController:
                 cancel,
             )
             report = dict(report)
+            dataset_info = report.get("dataset_info")
+            if isinstance(dataset_info, Mapping):
+                tasks = dataset_info.get("tasks")
+                if isinstance(tasks, list):
+                    report["tasks"] = list(tasks)
+                    report["tasks_present"] = bool(tasks)
+                    report["task_instruction"] = tasks[0] if len(tasks) == 1 else None
+                if "task_associations_valid" in dataset_info:
+                    report["task_associations_valid"] = bool(dataset_info["task_associations_valid"])
+            try:
+                manifest = json.loads((path / "meta" / "telerobot_fusion.json").read_text(encoding="utf-8"))
+                if isinstance(manifest, Mapping) and manifest.get("type") == "telerobot_dataset_fusion":
+                    report["fusion"] = dict(manifest)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
             report["display"] = format_deep_dataset_summary(report)
             self._finish(generation, "deep", path, report, cancelled=cancel.is_set())
         except Exception as exc:
@@ -292,7 +318,16 @@ class DatasetValidationController:
             "action_dim": action_dim or 0, "state_dim": state_dim or 0,
             "cameras": cameras, "data_folder": data_exists, "issues": issues,
             "task_instruction": extract_dataset_task(info, path),
+            "tasks": list(extract_dataset_tasks(info, path)),
+            "tasks_present": bool(extract_dataset_tasks(info, path)),
         }
+        manifest_path = path / "meta" / "telerobot_fusion.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, Mapping) and manifest.get("type") == "telerobot_dataset_fusion":
+                summary["fusion"] = dict(manifest)
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
         summary["display"] = format_quick_dataset_summary(summary)
         return summary
 

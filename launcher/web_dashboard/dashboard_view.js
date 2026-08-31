@@ -40,6 +40,9 @@ function renderSnapshot(snapshot) {
   state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
   renderRecordingConfig(desired.recording_config || {}, server.status);
   renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status);
+  if (typeof window.renderDatasetFusion === "function") {
+    window.renderDatasetFusion(desired.dataset_fusion || null, validation, server.status);
+  }
   state.trainingLastSnapshot = { ...(desired.training_config || {}) };
   renderTraining(desired.training_config || {}, training, validation, desired.policy_addons || {});
   renderPolicy(desired.trained_runs || {}, desired.inference_config || {}, checkpoint, policy, server, dataset);
@@ -282,11 +285,13 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus) {
   const path = byId("dataset-path");
   state.datasetLibrary = library;
   renderDatasetOptions();
-  if (!state.datasetPending && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
+  if (!state.datasetPending && !state.fusion.active && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
   path.value = dataset.path || "";
   const validationActive = validation.status === "running" || state.validationPending;
   select.disabled = !library.length || validationActive || state.datasetPending;
   byId("dataset-choose-open").disabled = !library.length || validationActive || state.datasetPending;
+  const fusionOpen = byId("dataset-fusion-open");
+  fusionOpen.disabled = library.length < 2 || validationActive || state.datasetPending || !supportsCommand("dataset.fusion.review");
   byId("dataset-select").disabled = !select.value || validationActive || state.datasetPending;
   byId("dataset-manual-path").disabled = validationActive || state.datasetPending;
   byId("dataset-import-path").disabled = validationActive || state.datasetPending;

@@ -309,13 +309,14 @@ def build_lerobot_training_arguments(
     resume_config_path=None,
     *,
     task_instruction: str | None = None,
+    tasks_present: bool = False,
     checkpoint_interval: int = 5_000,
 ):
     """Build fresh or native-resume LeRobot arguments without invoking training."""
     spec = get_policy_spec(policy_type)
     if type(checkpoint_interval) is not int or not 1 <= checkpoint_interval <= 10_000_000:
         raise ValueError("checkpoint_interval_invalid")
-    if spec.requires_task and not str(task_instruction or "").strip():
+    if spec.requires_task and not str(task_instruction or "").strip() and not tasks_present:
         raise ValueError("vla_task_required")
     arguments = []
     if resume_config_path:

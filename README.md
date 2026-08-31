@@ -372,7 +372,40 @@ checkpoint compatibility and policy safety belong in `launcher/policy_runtime.py
 The signed WebSocket policy protocol and its session interlocks are an
 extension point; a new policy must not bypass them or call the robot directly.
 
-### Training and policy choices
+### Dataset Fusion
+
+In **Training & AI**, use **Dataset Fusion** to combine two or more local
+datasets. Read the task/compatibility notice, choose the source count, then
+choose each source using the existing searchable Dataset Explorer. Check
+compatibility, review the sources and tasks, press **Proceed**, and name the
+new dataset. Existing names are rejected, not overwritten.
+
+- **Keep all episodes** is the default: every source episode is included once.
+- **Equalize source contribution** samples the same number of episodes from
+  each source, limited by the smallest source. Sampling is reproducible; exact
+  episode choices are recorded. Custom contribution counts are not exposed.
+- LeRobot's own merge/split tools create an independent local dataset. Originals
+  stay unchanged. Private staging is published only after full Deep Validation;
+  failed or interrupted output is not a usable library entry.
+- `meta/telerobot_fusion.json` records the source names, episode counts,
+  selections, tasks, creation time, and contribution mode. Quick and Deep
+  Validation show the fused dataset's task list and provenance.
+- Canonical LeRobot task associations are preserved, including sources that
+  already contain multiple tasks. The result uses the ordinary training path;
+  there is no separate fused-dataset training engine.
+
+Same-task fusion is recommended for ACT/Diffusion. Mixed tasks are permitted,
+but those policies do not use language to distinguish requested behavior.
+Language-conditioned VLAs can use the preserved task instructions. Structural
+compatibility does not prove that physical camera placement, calibration, or
+joint meaning remained identical between recording sessions.
+
+Implementation: `launcher/dataset_fusion.py` owns the operation lifecycle;
+`scripts/fuse_datasets.py` runs the installed LeRobot dataset tools. Both platform
+launchers use the same controller. Fusion does not change robot control,
+teleoperation timing, model availability, or rollout safety gates.
+
+### Policy choices
 
 The training dashboard exposes the registry-backed choices below. ACT and
 Diffusion are trained from the selected dataset with `--policy.type=act` or
@@ -408,6 +441,10 @@ dataset compatibility, task presence, server session, signed authorization,
 and the dataset-derived pose interlock all still apply before any policy action.
 
 ### Recording and automatic reset
+
+Each fresh program launch enables dataset recording and disables both test
+modes (dummy robot and no cameras). Other preferences remain saved. Stopping
+and restarting the server within the same dashboard session keeps your choices.
 
 Recording is an optional dataset configuration. `reset_after_recording` defaults
 to enabled and is shown read-only to the WebXR client as auto-return state. On

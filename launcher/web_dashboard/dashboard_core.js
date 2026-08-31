@@ -3,7 +3,7 @@
 const POLL_MS = 2500;
 const MAX_BACKOFF_MS = 30000;
 const MAX_VISIBLE_LOGS = 250;
-const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, refreshGeneration: 0, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, datasetLibrary: [], trainingPolicyCatalog: [], trainingPolicyEnvironments: {}, trainingResumeAvailable: false, trainingResumeWarning: false, launcherTogglesPending: false, launcherTogglesPendingValues: null, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", serialKeySelection: "", cameraAssignment: {}, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, cameraAssignmentClosedLaunchId: null, cameraAssignmentOpenLaunchId: null, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, recordingPendingValues: null, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, trainingPendingValues: null, trainingPendingAt: 0, trainingEditingField: null, trainingPolicyPending: null, trainingPolicyInstallAwaiting: null, trainingPolicyPendingAt: 0, trainingPolicyConfirmed: null, policyPending: false, policyConfigPending: false, policyConfigDirty: false, policyConfigEditing: false, calibrationPending: false, shutdownRequested: false };
+const state = { instanceId: null, revision: -1, cursor: 0, aiCursor: 0, logs: [], aiLogs: [], logTelemetry: "", aiLogTelemetry: "", retryMs: POLL_MS, timer: null, refreshGeneration: 0, serverClockOffsetMs: 0, capabilities: null, connectionLinksLoaded: false, pendingAction: null, pendingStartErrorCode: null, pendingStartRevision: -1, serverStartBlocked: false, serverStatus: "unknown", serverLastErrorCode: null, validationStatus: "unknown", validationMode: "", recordingTarget: {}, datasetLibrary: [], trainingPolicyCatalog: [], trainingPolicyEnvironments: {}, trainingResumeAvailable: false, trainingResumeWarning: false, launcherTogglesPending: false, launcherTogglesPendingValues: null, cameraProfileDirty: false, cameraProfilePending: false, cameraRolesDirty: false, cameraRolesPending: false, cameraRoleSelections: {}, cameraRoleSelectionKey: "", serialKeySelection: "", cameraAssignment: {}, cameraAssignmentSubmitting: false, cameraAssignmentCancelPending: false, cameraAssignmentClosedLaunchId: null, cameraAssignmentOpenLaunchId: null, teleopDirty: false, teleopPending: false, recordingDirty: false, recordingPending: false, recordingPendingValues: null, datasetPending: false, validationPending: false, trainingDirty: false, trainingPending: false, trainingPendingValues: null, trainingPendingAt: 0, trainingEditingField: null, trainingPolicyPending: null, trainingPolicyInstallAwaiting: null, trainingPolicyPendingAt: 0, trainingPolicyConfirmed: null, policyPending: false, policyConfigPending: false, policyConfigDirty: false, policyConfigEditing: false, calibrationPending: false, shutdownRequested: false, fusion: { active: false, stage: "idle", count: 2, slot: 0, sources: [], review: null } };
 const byId = (id) => document.getElementById(id);
 const text = (value) => value === null || value === undefined || value === "" ? "—" : String(value);
 // Avoid replacing an unchanged text node. Reassigning textContent on every
@@ -25,7 +25,13 @@ const FRIENDLY_ERRORS = Object.freeze({
   validation_active: "Wait for the current dataset validation to finish.",
   optional_environment_operation_active: "Wait for the current optional policy environment operation to finish.",
   optional_environment_in_use: "Stop training or policy use before uninstalling this environment.",
-  policy_environment_unavailable: "Install or repair the selected policy environment before using it."
+  policy_environment_unavailable: "Install or repair the selected policy environment before using it.",
+  training_active: "Stop training before fusing datasets.",
+  fusion_review_unavailable: "Dataset compatibility review could not start.",
+  fusion_conflict: "Stop the active TeLeRobot operation before fusing datasets.",
+  fusion_start_failed: "Dataset fusion could not start.",
+  fusion_active: "Wait for the current dataset fusion operation to finish.",
+  fusion_not_active: "No dataset fusion operation is running."
 });
 function setConnectionStatus(message, status = "connected") {
   const node = byId("connection-status");
@@ -88,7 +94,7 @@ function applyCapabilities(manifest) {
   setCapabilityPanel("camera-scan", supportsCommand("camera.scan") && supportsCommand("camera.roles"));
   setCapabilityPanel("teleop-workspace-scale", supportsCommand("teleop.settings"));
   setCapabilityPanel("recording-enabled", supportsCommand("recording.config"));
-  const datasetVisible = supportsCommand("dataset.select") || supportsCommand("dataset.import_path") || supportsCommand("validation.deep.start") || supportsCommand("validation.deep.cancel");
+  const datasetVisible = supportsCommand("dataset.select") || supportsCommand("dataset.import_path") || supportsCommand("dataset.fusion.review") || supportsCommand("dataset.fusion.start") || supportsCommand("validation.deep.start") || supportsCommand("validation.deep.cancel");
   setCapabilityPanel("dataset-choose-open", datasetVisible);
   const trainingVisible = supportsCommand("training.config") || supportsCommand("training.start") || supportsCommand("training.stop") || supportsCommand("training.output.open");
   setCapabilityPanel("training-action", trainingVisible);

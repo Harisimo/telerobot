@@ -28,6 +28,7 @@ if str(SOURCE_DIR) not in sys.path:
 from .dashboard_presence import DashboardPresenceMonitor
 from .dataset_validation_controller import DatasetValidationController
 from .dataset_workspace import DatasetWorkspaceService
+from .dataset_fusion import DatasetFusionController, build_fusion_command, build_fusion_review_command
 from .headless_browser_app import HeadlessBrowserApplication
 from .headless_browser_supervisor import HeadlessBrowserSupervisor
 from .launcher_options import (
@@ -350,6 +351,20 @@ def build_application(
         output_opener=_open_linux_directory,
     )
     training.refresh_environment()
+    dataset_fusion = DatasetFusionController(
+        library_root=dataset_workspace.root,
+        fusion_command=lambda request, output: build_fusion_command(
+            root, python_executable, request, output
+        ),
+        review_command=lambda sources: build_fusion_review_command(
+            root, python_executable, sources
+        ),
+        validation_command=lambda output: build_linux_dataset_validation_command(
+            root, python_executable, "deep", output
+        ),
+        terminate_process=_terminate_linux_training_process,
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+    )
     supervisor = HeadlessBrowserSupervisor(
         config_path=config_path,
         launch_server=platform.launch_server,
@@ -357,6 +372,7 @@ def build_application(
         camera_coordinator=camera_coordinator,
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
+        dataset_fusion=dataset_fusion,
         training=training,
         optional_policy_environments=optional_environments,
         calibration=calibration,

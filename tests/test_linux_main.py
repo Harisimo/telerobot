@@ -65,12 +65,12 @@ class LinuxMainTests(unittest.TestCase):
                 self.assertEqual(
                     toggles,
                     {
-                        "dummy_mode": True,
-                        "no_cameras_mode": True,
+                        "dummy_mode": False,
+                        "no_cameras_mode": False,
                         "debug_logs": False,
                     },
                 )
-                self.assertFalse(
+                self.assertTrue(
                     snapshot["settings"]["desired"]["recording_config"]["enabled"]
                 )
                 self.assertEqual(snapshot["settings"]["desired"]["dataset_library"], [])

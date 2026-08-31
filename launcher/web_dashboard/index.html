@@ -125,7 +125,7 @@
           </section>
           <section class="panel">
             <h2>Dataset Selection &amp; Validation</h2>
-            <div class="dataset-path-row"><input id="dataset-path" readonly placeholder="Choose a dataset folder..."><button id="dataset-choose-open" type="button" disabled>Choose Dataset</button></div>
+            <div class="dataset-path-row"><input id="dataset-path" readonly placeholder="Choose a dataset folder..."><button id="dataset-choose-open" type="button" disabled>Choose Dataset</button><button id="dataset-fusion-open" type="button" disabled>Dataset Fusion</button></div>
             <button id="deep-validation-action" type="button" disabled>Run Deep Validation</button>
             <h3>Dataset Summary</h3>
             <pre id="dataset-summary" class="dataset-summary">None selected</pre>
@@ -174,7 +174,84 @@
     <span id="supervisor-status"></span><dl id="supervisor-details"></dl><span id="server-status"></span><dl id="server-details"></dl><span id="robot-status"></span><dl id="robot-details"></dl><span id="recording-status"></span><dl id="recording-details"></dl><span id="dataset-status"></span><dl id="dataset-details"></dl><span id="validation-status"></span><dl id="validation-details"></dl><span id="training-status"></span><dl id="training-details"></dl><span id="checkpoint-status"></span><dl id="checkpoint-details"></dl><span id="policy-status"></span><dl id="policy-details"></dl><span id="cameras-status"></span><table><tbody id="camera-list"></tbody></table><span id="interlocks-status"></span><ul id="interlock-list"></ul>
   </div>
   <dialog id="recording-start-dialog" class="recording-dialog" aria-labelledby="recording-start-title"><form method="dialog"><h2 id="recording-start-title">Confirm recording dataset</h2><p id="recording-start-message"></p><p id="recording-existing-task" class="hint" hidden></p><label id="recording-new-name-row" hidden>New dataset name <input id="recording-new-dataset-name" maxlength="120" autocomplete="off"></label><label id="recording-new-task-row" hidden>Task instruction for the new dataset <textarea id="recording-new-task" maxlength="500" rows="3"></textarea></label><label id="recording-task-confirm-row" class="check" hidden><input id="recording-task-confirm" type="checkbox"> I confirm this task instruction for the new dataset</label><div class="dialog-actions"><button id="recording-start-cancel" type="button" class="secondary-button">Cancel</button><button id="recording-start-new" type="button">Use New Dataset</button><button id="recording-start-resume" type="button">Resume Recording</button></div></form></dialog>
-  <dialog id="dataset-choose-dialog" class="recording-dialog" aria-labelledby="dataset-choose-title"><form method="dialog"><h2 id="dataset-choose-title">Choose Dataset</h2><div class="dataset-filter-row"><label>Search<input id="dataset-filter" type="search" maxlength="120" placeholder="Dataset name or category"></label><label>Sort<select id="dataset-sort"><option value="recent">Most recent</option><option value="episodes-desc">Most episodes</option><option value="episodes-asc">Least episodes</option><option value="name">Name</option></select></label></div><label>Project Dataset<select id="dataset-library" disabled></select></label><div class="dialog-actions"><button id="dataset-select" type="button" disabled>Use Selected Dataset</button></div><hr><h3>Import Dataset from Host PC</h3><label>Folder path on the computer running TeLeRobot<input id="dataset-manual-path" type="text" maxlength="1024" placeholder="C:\Users\...\dataset"></label><p class="hint">The dataset is copied into TeLeRobot's datasets/imported folder and selected automatically.</p><div class="dialog-actions"><button id="dataset-import-path" type="button">Import and Select Dataset</button><button id="dataset-choose-cancel" type="button" class="secondary-button">Cancel</button></div><p id="dataset-dialog-status" class="status-line" role="status" aria-live="polite"></p></form></dialog>
+<dialog id="dataset-choose-dialog" class="recording-dialog" aria-labelledby="dataset-choose-title">
+<form method="dialog">
+<h2 id="dataset-choose-title">Choose Dataset</h2>
+<div class="dataset-filter-row">
+<label>Search<input id="dataset-filter" type="search" maxlength="120" placeholder="Dataset name or category">
+</label>
+<label>Sort<select id="dataset-sort">
+<option value="recent">Most recent</option>
+<option value="episodes-desc">Most episodes</option>
+<option value="episodes-asc">Least episodes</option>
+<option value="name">Name</option>
+</select>
+</label>
+</div>
+<label>Project Dataset<select id="dataset-library" disabled>
+</select>
+</label>
+<div class="dialog-actions">
+<button id="dataset-select" type="button" disabled>Use Selected Dataset</button>
+</div>
+<hr>
+<h3>Import Dataset from Host PC</h3>
+<label>Folder path on the computer running TeLeRobot<input id="dataset-manual-path" type="text" maxlength="1024" placeholder="C:\Users\...\dataset">
+</label>
+<p class="hint">The dataset is copied into TeLeRobot's datasets/imported folder and selected automatically.</p>
+<div class="dialog-actions">
+<button id="dataset-import-path" type="button">Import and Select Dataset</button>
+</div>
+<section id="fusion-wizard" hidden>
+<div id="fusion-intro">
+<h3>Before fusing datasets</h3>
+<p class="hint">ACT / Diffusion work best when demonstrations show the same task. Different tasks can be ambiguous because these policies do not receive language instructions. VLAs can use different task instructions, and TeLeRobot preserves each canonical task association. Structural checks cannot prove cameras, calibration, robot setup, or environment stayed identical.</p>
+<label>How many datasets would you like to fuse?<input id="fusion-count" type="number" min="2" step="1" value="2">
+</label>
+<div class="dialog-actions">
+<button id="fusion-count-continue" type="button">Continue</button>
+</div>
+</div>
+<div id="fusion-selection" hidden>
+<p id="fusion-slot-status" class="hint">
+</p>
+<div class="dialog-actions">
+<button id="fusion-use-slot" type="button">Use Selected Dataset</button>
+</div>
+<ul id="fusion-selected-list">
+</ul>
+<div class="dialog-actions">
+<button id="fusion-review" type="button" disabled>Check Compatibility</button>
+</div>
+</div>
+<div id="fusion-review-stage" hidden>
+<p id="fusion-review-status" class="status-line" role="status">
+</p>
+<pre id="fusion-summary" style="white-space: pre-wrap; overflow-wrap: anywhere"></pre>
+<button id="fusion-proceed" type="button">Proceed</button>
+<div id="fusion-output-settings" hidden>
+<label>Name your fused dataset<input id="fusion-name" maxlength="120" autocomplete="off">
+</label>
+<label>Dataset contribution<select id="fusion-mode">
+<option value="all">Keep all episodes (recommended)</option>
+<option value="equalized">Equalize source contribution</option>
+</select>
+</label>
+<p id="fusion-contribution-summary" class="hint"></p>
+<div class="dialog-actions">
+<button id="fusion-start" type="button">Fuse and Validate</button>
+</div>
+</div>
+</div>
+<button id="fusion-back" type="button" class="secondary-button">Back</button>
+</section>
+<div class="dialog-actions">
+<button id="dataset-choose-cancel" type="button" class="secondary-button">Cancel</button>
+</div>
+<p id="dataset-dialog-status" class="status-line" role="status" aria-live="polite">
+</p>
+</form>
+</dialog>
   <dialog id="checkpoint-search-dialog" class="recording-dialog" aria-labelledby="checkpoint-search-title"><form method="dialog"><h2 id="checkpoint-search-title">Manually Search Run</h2><label>Checkpoint folder on this PC or WSL host<input id="checkpoint-manual-path" type="text" maxlength="1024" placeholder="/home/.../checkpoints/050000"></label><div class="dialog-actions"><button id="checkpoint-search-cancel" type="button" class="secondary-button">Cancel</button><button id="checkpoint-select-path" type="button">Use Checkpoint</button></div><p id="checkpoint-dialog-status" class="status-line" role="status" aria-live="polite"></p></form></dialog>
   <dialog id="training-policy-install-dialog" class="recording-dialog" aria-labelledby="training-policy-install-title"><form method="dialog"><h2 id="training-policy-install-title">Install policy environment?</h2><p> <strong id="training-policy-install-name"></strong> is not installed. Install its required Python dependencies now?</p><p class="hint">Model weights are multi-gigabyte and optional. They can be pre-downloaded to the shared Hugging Face cache now, or fetched automatically the first time training starts with this policy (LeRobot <code>--policy.path</code>). Choose <em>Install dependencies + weights</em> only if you have disk space and network bandwidth; the dependency install succeeds either way.</p><div class="dialog-actions policy-install-actions"><button id="training-policy-install-confirm" type="button">Install dependencies only</button><button id="training-policy-install-confirm-weights" type="button">Install dependencies + weights</button><button id="training-policy-install-cancel" type="button" class="secondary-button">Cancel</button></div></form></dialog>
   <dialog id="camera-assignment-dialog" class="recording-dialog camera-assignment-dialog" aria-labelledby="camera-assignment-title" aria-describedby="camera-assignment-message"><form method="dialog"><h2 id="camera-assignment-title">Assign Cameras</h2><p id="camera-assignment-message">Scanning connected cameras…</p><p class="hint">TeLeRobot detects the robot arm automatically. Assign roles only for cameras that are connected.</p><div id="camera-assignment-role-list" class="assignment-grid" aria-live="polite"></div><p id="camera-assignment-status" class="status-line" role="status" aria-live="polite"></p><div class="dialog-actions"><button id="camera-assignment-cancel" type="button" class="secondary-button">Cancel Server Start</button><button id="camera-assignment-rescan" type="button" class="secondary-button">Scan Again</button><button id="camera-assignment-continue" type="button">Continue</button></div></form></dialog>

@@ -31,6 +31,12 @@ from .headless_browser_supervisor import HeadlessBrowserSupervisor
 from .headless_windows_platform import BridgeLaunchDependencies, HeadlessWindowsPlatform
 from .dataset_validation_controller import DatasetValidationController
 from .dataset_workspace import DatasetWorkspaceService
+from .dataset_fusion import (
+    DatasetFusionController,
+    build_wsl_fusion_command,
+    build_wsl_fusion_review_command,
+    build_wsl_validation_command,
+)
 from .training_checkpoint_controller import TrainingCheckpointController
 from .optional_policy_lifecycle import (
     OptionalPolicyEnvironmentService,
@@ -402,6 +408,22 @@ def build_application(
             except Exception:
                 pass
 
+    def terminate_fusion(process: object) -> None:
+        try:
+            # Fire the scoped Windows process-tree termination without waiting
+            # on the owner/command loop.  The fusion worker waits on its own
+            # wrapper and quarantines staging if exit cannot be proven.
+            subprocess.Popen(
+                taskkill_argv(process), stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
     def open_wsl_folder(path: str) -> bool:
         result = subprocess.run(
             ["wsl.exe", "wslpath", "-w", path], capture_output=True, text=True,
@@ -451,6 +473,21 @@ def build_application(
         firewall_rule_exists=firewall_exists, local_lan_ip=_local_lan_ip,
     )
 
+    dataset_fusion = DatasetFusionController(
+        library_root=ROOT_DIR / "datasets",
+        fusion_command=lambda request, output, **kwargs: build_wsl_fusion_command(
+            project_root_wsl, wsl_venv_path, request, output, to_wsl_path, **kwargs
+        ),
+        review_command=lambda sources, **kwargs: build_wsl_fusion_review_command(
+            project_root_wsl, wsl_venv_path, sources, to_wsl_path, **kwargs
+        ),
+        validation_command=lambda output, **kwargs: build_wsl_validation_command(
+            project_root_wsl, wsl_venv_path, output, to_wsl_path, **kwargs
+        ),
+        terminate_process=terminate_fusion,
+        event_sink=lambda event: holder["supervisor"].queue_event(event),
+    )
+
     supervisor = HeadlessBrowserSupervisor(
         config_path=CONFIG_PATH,
         launch_server=platform.launch_server,
@@ -458,6 +495,7 @@ def build_application(
         camera_coordinator=coordinator,
         dataset_workspace=dataset_workspace,
         dataset_validation=dataset_validation,
+        dataset_fusion=dataset_fusion,
         training=training,
         optional_policy_environments=optional_environments,
         calibration=calibration,
@@ -672,6 +710,9 @@ def run_smoke_test() -> int:
             config_path=config_path,
             launch_server=launch,
             stop_server=stop,
+        )
+        supervisor.update_settings(
+            dummy_mode=True, no_cameras_mode=True, recording_enabled=False,
         )
         holder["supervisor"] = supervisor
         app = HeadlessBrowserApplication(

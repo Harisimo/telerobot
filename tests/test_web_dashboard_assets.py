@@ -14,6 +14,26 @@ def _dashboard_script() -> str:
 
 
 class WebDashboardAssetTests(unittest.TestCase):
+    def test_fusion_dialog_element_ids_are_unique(self):
+        from html.parser import HTMLParser
+        identifiers = []
+        class Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                identifiers.extend(value for name, value in attrs if name == "id")
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        Parser().feed(html[html.index('<dialog id="dataset-choose-dialog"'):].split('</dialog>', 1)[0])
+        self.assertEqual(len(identifiers), len(set(identifiers)))
+
+    def test_fusion_reuses_explorer_and_reconciles_operation_identity(self):
+        script = _dashboard_script()
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        for control in ("dataset-fusion-open", "fusion-proceed", "fusion-back", "fusion-mode"):
+            self.assertIn(f'id="{control}"', index)
+        self.assertIn('snapshot.operation_id === state.fusion.previousOperation', script)
+        self.assertIn('snapshot.result?.output_path', script)
+        self.assertIn('snapshot.result?.compatible === true', script)
+        self.assertIn('byId("dataset-library").closest("label").hidden = !choosing', script)
+
     def test_dashboard_assets_are_present_and_locally_linked(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         self.assertIn('href="styles.css"', index)

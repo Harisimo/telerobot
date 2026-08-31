@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 from .supervisor_state import SupervisorStateStore
 from .supervisor_contract import ACTION_ENDPOINTS
 from .policy_runtime import normalize_task_instruction
+from .config_writer import recording_dataset_dirname
 from .training_configuration import TRAINING_PRESETS
 
 from .log_filters import is_live_telemetry_line
@@ -803,6 +804,34 @@ class SupervisorAPIServer:
         elif action in {"validation.deep.start", "validation.deep.cancel"}:
             if payload != {}:
                 raise _RequestError("invalid_payload", "Validation command payload must be empty")
+        elif action == "dataset.fusion.review":
+            sources = payload.get("sources") if isinstance(payload, dict) else None
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"sources"}
+                or not isinstance(sources, list)
+                or len(sources) < 2
+                or any(not isinstance(value, str) or not 1 <= len(value) <= 1024 for value in sources)
+            ):
+                raise _RequestError("invalid_payload", "Fusion review requires at least two dataset paths")
+        elif action == "dataset.fusion.start":
+            sources = payload.get("sources") if isinstance(payload, dict) else None
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"sources", "name", "mode", "seed"}
+                or not isinstance(sources, list)
+                or len(sources) < 2
+                or any(not isinstance(value, str) or not 1 <= len(value) <= 1024 for value in sources)
+                or not isinstance(payload.get("name"), str)
+                or not 1 <= len(payload["name"].strip()) <= 120
+                or recording_dataset_dirname(payload["name"].strip()) != payload["name"].strip()
+                or payload.get("mode") not in {"all", "equalized"}
+                or type(payload.get("seed")) is not int
+            ):
+                raise _RequestError("invalid_payload", "Fusion start payload is invalid")
+        elif action == "dataset.fusion.cancel":
+            if payload != {}:
+                raise _RequestError("invalid_payload", "Fusion cancel payload must be empty")
         elif action == "training.config":
             training_keys = {"policy", "batch_size", "preset", "resume", "output_name"}
             if isinstance(payload, dict) and "checkpoint_interval" in payload:

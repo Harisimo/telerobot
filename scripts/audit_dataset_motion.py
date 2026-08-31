@@ -41,12 +41,26 @@ def _load_rows(dataset_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]
     if not parquet_files:
         raise RuntimeError(f"No Parquet data files found below {dataset_path / 'data'}")
 
-    columns = ["action", "observation.state", "frame_index", "episode_index"]
+    task_path = dataset_path / "meta" / "tasks.parquet"
+    tasks: list[str] = []
+    if task_path.is_file():
+        task_table = pq.read_table(task_path, columns=["task_index", "task"]).to_pydict()
+        pairs = list(zip(task_table.get("task_index", []), task_table.get("task", []), strict=True))
+        if not pairs or sorted(index for index, _task in pairs) != list(range(len(pairs))):
+            raise RuntimeError("Task metadata is missing or has invalid indices")
+        tasks = [task for _index, task in sorted(pairs)]
+        if any(not isinstance(task, str) or not task.strip() for task in tasks):
+            raise RuntimeError("Task metadata contains a blank task")
+
+    columns = ["action", "observation.state", "frame_index", "episode_index", "task_index"]
     rows: list[dict[str, Any]] = []
     for parquet_path in parquet_files:
-        table = pq.read_table(parquet_path, columns=columns).to_pydict()
+        available = set(pq.read_schema(parquet_path).names)
+        read_columns = [column for column in columns if column in available]
+        table = pq.read_table(parquet_path, columns=read_columns).to_pydict()
         for row_index in range(len(table["episode_index"])):
-            rows.append({key: table[key][row_index] for key in columns})
+            rows.append({key: table.get(key, [None] * len(table["episode_index"]))[row_index] for key in columns})
+    info["_canonical_tasks"] = tasks
     return info, rows
 
 
@@ -62,6 +76,18 @@ def build_motion_audit(
     dimension = len(joint_names)
     actions: list[list[float]] = []
     states: list[list[float]] = []
+    tasks = list(info.pop("_canonical_tasks", []))
+    # A legacy task-free recording is valid for the existing ACT/Diffusion
+    # flow.  Only validate references when canonical task metadata exists;
+    # malformed metadata is rejected while genuinely absent metadata remains
+    # distinguishable from a corrupt task association.
+    task_associations_valid = True
+    if tasks:
+        for row in rows:
+            task_index = row.get("task_index")
+            if type(task_index) is not int or not 0 <= task_index < len(tasks):
+                task_associations_valid = False
+                break
     for row in rows:
         action = row.get("action")
         state = row.get("observation.state")
@@ -118,6 +144,10 @@ def build_motion_audit(
         "read_only": True,
         "hardware_accessed": False,
         "finite_failures": int(finite_failures),
+        "tasks": tasks,
+        "tasks_present": bool(tasks),
+        "task_metadata_present": bool(tasks),
+        "task_associations_valid": task_associations_valid,
         "inference_start_pose": {
             "method": "recorded_medoid_nearest_component_median",
             "episode_count": len(start_states),

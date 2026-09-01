@@ -177,6 +177,10 @@ class Controller(ABC):
                 for item in vector
             ):
                 return False
+        rotation = value["rot"]
+        rotation_norm = math.hypot(*(float(item) for item in rotation))
+        if not 0.5 <= rotation_norm <= 1.5:
+            return False
         for key in ("joystickX", "trigger"):
             if key in value:
                 if not Controller._finite_controller_number(value[key]):

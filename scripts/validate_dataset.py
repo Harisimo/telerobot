@@ -192,36 +192,36 @@ def _load_dataset(repo_id_or_path: str, root: Path) -> Tuple[Any, Optional[str]]
         if not dataset_path.exists():
             return None, f"Dataset path does not exist: {dataset_path}"
         repo_id = dataset_path.name
-    elif "/" not in repo_id_or_path:
-        # Bare name: check standard LeRobot local cache
+    else:
+        # LeRobot 0.6.1 stores local datasets directly below
+        # HF_LEROBOT_HOME/<repo_id>. Keep the former /local layout as a
+        # read-only compatibility fallback for older TeLeRobot recordings.
         lerobot_home = root or Path.home() / ".cache" / "huggingface" / "lerobot"
-        local_dataset_path = lerobot_home / "local" / repo_id_or_path
-        if local_dataset_path.exists():
-            dataset_path = local_dataset_path
-            parent_root = lerobot_home / "local"
+        canonical_dataset_path = lerobot_home / repo_id_or_path
+        legacy_dataset_path = lerobot_home / "local" / repo_id_or_path
+        if canonical_dataset_path.exists():
+            dataset_path = canonical_dataset_path
+            repo_id = repo_id_or_path
+        elif legacy_dataset_path.exists():
+            dataset_path = legacy_dataset_path
             repo_id = repo_id_or_path
         else:
-            # Plain HF repo_id
             dataset_path = None
             repo_id = repo_id_or_path
-            parent_root = root or lerobot_home
-    else:
-        # HF repo_id like "org/dataset"
-        dataset_path = None
-        repo_id = repo_id_or_path
-        parent_root = root or Path.home() / ".cache" / "huggingface" / "lerobot"
 
     if LeRobotDataset is None:
         return None, "lerobot is not installed; cannot load dataset."
 
     if dataset_path is not None and dataset_path.exists():
         try_root = str(dataset_path)
-        try_repo = dataset_path.name
+        try_repo = repo_id
     else:
-        try_root = str(parent_root)
+        try_root = None
         try_repo = repo_id
 
     try:
+        if try_root is None:
+            return LeRobotDataset(repo_id=try_repo), None
         return LeRobotDataset(repo_id=try_repo, root=try_root), None
     except Exception as exc:
         return None, f"LeRobotDataset could not load '{repo_id_or_path}': {exc}"

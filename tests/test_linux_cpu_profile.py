@@ -24,7 +24,7 @@ class LinuxCpuProfileTests(unittest.TestCase):
             source.read_text(encoding="utf-8").splitlines()
         )
 
-        self.assertIn("lerobot==0.6.0", requirements)
+        self.assertIn("lerobot==0.6.1", requirements)
         self.assertIn("qrcode==8.2", requirements)
         self.assertFalse(any(line.startswith("nvidia-") for line in requirements))
         self.assertFalse(any(line.startswith("cuda-") for line in requirements))
@@ -61,7 +61,7 @@ class LinuxCpuProfileTests(unittest.TestCase):
             )
             body = output.read_text(encoding="utf-8")
             self.assertIn("# Generated from", body)
-            self.assertIn("lerobot==0.6.0\n", body)
+            self.assertIn("lerobot==0.6.1\n", body)
             self.assertIn("qrcode==8.2\n", body)
 
 

@@ -61,6 +61,16 @@ class TrainingConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(policy_catalog()[2]["addon_family"], "smolvla")
 
+    def test_base_policy_health_covers_training_and_policy_extras(self):
+        entries = {spec.type: spec for spec in POLICY_REGISTRY}
+        required_training = {
+            "lerobot", "torch", "datasets", "pandas", "pyarrow", "av",
+            "jsonlines", "wandb", "accelerate",
+        }
+        self.assertTrue(required_training.issubset(entries["act"].dependencies))
+        self.assertTrue(required_training.issubset(entries["diffusion"].dependencies))
+        self.assertIn("diffusers", entries["diffusion"].dependencies)
+
     def test_public_policy_metadata_survives_supervisor_secret_filtering(self):
         store = SupervisorStateStore(instance_id="policy-test")
         desired = {

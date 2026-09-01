@@ -140,9 +140,9 @@ def setup_dataset(robot, cfg, logger) -> LeRobotDataset | None:
         prepare_dataset_root_for_create(dataset_root)
 
     if dataset_exists:
-        dataset = LeRobotDataset(
+        dataset = LeRobotDataset.resume(
             repo_id=cfg.dataset.repo_id,
-            root=cfg.dataset.root,
+            root=dataset_root,
             rgb_encoder=rgb_encoder,
             streaming_encoding=True,
         )

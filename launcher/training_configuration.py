@@ -25,6 +25,11 @@ _TRAINING_OVERRIDE_TYPES = {
     "policy.train_expert_only": bool,
 }
 
+_TRAINING_RUNTIME_MODULES = (
+    "lerobot", "torch", "datasets", "pandas", "pyarrow", "av",
+    "jsonlines", "wandb", "accelerate",
+)
+
 
 # Pi0 and Pi0.5 intentionally share one optional environment.  Keeping one
 # immutable target object makes family de-duplication explicit.
@@ -135,7 +140,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         label="ACT", type="act", source="type", pretrained_id=None,
         default_batch_size=8, reference_steps=100_000,
         reference_preset="ACT Reference: 100,000 steps", dependency_group="lerobot[training]",
-        dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
+        dependencies=_TRAINING_RUNTIME_MODULES, requires_task=False, device="cuda or cpu",
         dtype="float32", warning="Standard ACT training; CPU is acceptable for small smoke tests.",
         rollout_supported=True, inference_smoothing_supported=True,
     ),
@@ -143,7 +148,7 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
         label="Diffusion", type="diffusion", source="type", pretrained_id=None,
         default_batch_size=2, reference_steps=50_000,
         reference_preset="Diffusion Reference: 50,000 steps", dependency_group="lerobot[training]",
-        dependencies=("lerobot", "torch"), requires_task=False, device="cuda or cpu",
+        dependencies=(*_TRAINING_RUNTIME_MODULES, "diffusers"), requires_task=False, device="cuda or cpu",
         dtype="float32", warning="Higher memory use than ACT; CPU runs are likely slow.",
         rollout_supported=True, inference_smoothing_supported=True,
     ),

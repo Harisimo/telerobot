@@ -145,6 +145,50 @@ class ValidateDatasetTests(unittest.TestCase):
         self.assertEqual(loader.call_count, 1)
         self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), before)
 
+    def test_repo_id_prefers_canonical_cache_and_keeps_legacy_fallback(self):
+        sentinel = object()
+        with tempfile.TemporaryDirectory() as cache_root:
+            cache = Path(cache_root)
+            canonical = cache / "my_org" / "recording"
+            canonical.mkdir(parents=True)
+            with mock.patch.object(
+                MODULE, "LeRobotDataset", return_value=sentinel
+            ) as loader:
+                dataset, error = MODULE._load_dataset("my_org/recording", cache)
+
+            self.assertIs(dataset, sentinel)
+            self.assertIsNone(error)
+            loader.assert_called_once_with(
+                repo_id="my_org/recording", root=str(canonical)
+            )
+
+            canonical.rmdir()
+            canonical.parent.rmdir()
+            legacy = cache / "local" / "recording"
+            legacy.mkdir(parents=True)
+            with mock.patch.object(
+                MODULE, "LeRobotDataset", return_value=sentinel
+            ) as loader:
+                dataset, error = MODULE._load_dataset("recording", cache)
+
+            self.assertIs(dataset, sentinel)
+            self.assertIsNone(error)
+            loader.assert_called_once_with(repo_id="recording", root=str(legacy))
+
+    def test_uncached_repo_id_does_not_treat_cache_directory_as_dataset_root(self):
+        sentinel = object()
+        with tempfile.TemporaryDirectory() as cache_root:
+            with mock.patch.object(
+                MODULE, "LeRobotDataset", return_value=sentinel
+            ) as loader:
+                dataset, error = MODULE._load_dataset(
+                    "my_org/not_cached", Path(cache_root)
+                )
+
+        self.assertIs(dataset, sentinel)
+        self.assertIsNone(error)
+        loader.assert_called_once_with(repo_id="my_org/not_cached")
+
     def test_removed_legacy_video_options_are_not_accepted(self):
         parser = MODULE.build_arg_parser()
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

@@ -22,13 +22,14 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol, Sequence
 
 
-LEROBOT_VERSION = "0.6.0"
-STATE_VERSION = 1
+LEROBOT_VERSION = "0.6.1"
+REVIEWED_LOCK_SHA256 = "3202adcdd5cbcddf3cefe26c1e50dd3e67c902a18c06ab52ae9b5491d1383aad"
+STATE_VERSION = 2
 _FAMILY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _DISTRO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _IMPORT_CHECK = (
     "import importlib; from importlib.metadata import version; "
-    "assert version('lerobot') == '0.6.0'; "
+    "assert version('lerobot') == '0.6.1'; "
     "missing=[]\n"
     "for name in MODULES:\n"
     "    try: importlib.import_module(name)\n"
@@ -55,7 +56,7 @@ class OptionalPolicyTarget:
         if self.lock_relative_path != "install/requirements-wsl-lock.txt":
             raise ValueError("Optional policy locks must use the reviewed WSL lock")
         if self.lerobot_version != LEROBOT_VERSION:
-            raise ValueError("Optional policy environments require LeRobot 0.6.0")
+            raise ValueError("Optional policy environments require LeRobot 0.6.1")
         if not isinstance(self.health_modules, tuple) or not self.health_modules or any(
             not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", name)
             for name in self.health_modules
@@ -70,6 +71,7 @@ class OptionalPolicyTarget:
             "lerobot_extra": self.lerobot_extra,
             "lerobot_version": self.lerobot_version,
             "lock_relative_path": self.lock_relative_path,
+            "lock_sha256": REVIEWED_LOCK_SHA256,
             "health_modules": list(self.health_modules),
         }, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
@@ -620,6 +622,10 @@ def _command_script(
     q = shlex.quote
     lines = [
         "set -eu",
+        # Normalize checkout line endings so the same reviewed lock works on
+        # native Linux and when a Windows checkout is read through WSL.
+        f"actual_lock_sha256=$(sed 's/\\r$//' {q(lock_path)} | sha256sum | cut -d ' ' -f 1)",
+        f"test \"$actual_lock_sha256\" = {q(REVIEWED_LOCK_SHA256)}",
         f"{q(python_executable)} -m venv {q(staging_path)}",
         "# The reviewed lock carries every optional policy dependency; the exact extras install below records the requested LeRobot feature without resolving packages.",
         f"{q(stage_python)} -m pip install --no-deps setuptools==80.10.2 wheel==0.47.0",
@@ -775,6 +781,7 @@ class OptionalPolicyEnvironmentService:
         if (
             state.get("lerobot_version") != target.lerobot_version
             or state.get("target_lock") != target.lock_relative_path
+            or state.get("target_lock_sha256") != REVIEWED_LOCK_SHA256
             or state.get("target_fingerprint") != target.target_fingerprint
             or state.get("environment_path") != environment
         ):
@@ -934,6 +941,7 @@ class OptionalPolicyEnvironmentService:
                 "environment_identity": f"{family}:{operation_id}",
                 "lerobot_version": target.lerobot_version,
                 "target_lock": target.lock_relative_path,
+                "target_lock_sha256": REVIEWED_LOCK_SHA256,
                 "target_fingerprint": target.target_fingerprint,
                 "status": "complete",
                 "weights_status": weights_status,
@@ -991,7 +999,7 @@ class OptionalPolicyEnvironmentService:
 
 
 __all__ = [
-    "LEROBOT_VERSION", "STATE_VERSION", "OptionalPolicyTarget", "PolicyEnvironmentStatus",
+    "LEROBOT_VERSION", "REVIEWED_LOCK_SHA256", "STATE_VERSION", "OptionalPolicyTarget", "PolicyEnvironmentStatus",
     "LifecycleResult", "LocalEnvironmentOperations", "WslEnvironmentOperations",
     "OptionalPolicyEnvironmentService", "build_native_optional_install_command",
     "build_wsl_optional_install_command", "build_native_optional_health_command",

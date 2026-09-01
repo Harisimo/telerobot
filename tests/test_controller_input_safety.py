@@ -245,6 +245,8 @@ class ControllerPacketValidationTests(unittest.TestCase):
         malformed = (
             {"right": self.packet(pos=(0.0, 0.0))},
             {"right": self.packet(rot=(0.0, 0.0, 0.0, float("nan")))},
+            {"right": self.packet(rot=(0.0, 0.0, 0.0, 0.0))},
+            {"right": self.packet(rot=(1e-8, 0.0, 0.0, 0.0))},
             {"right": self.packet(pos=(0.0, 0.0, 0.0), joystick_x=True)},
             {"right": self.packet(pos=(10**1000, 0.0, 0.0))},
         )

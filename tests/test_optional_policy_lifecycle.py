@@ -1,11 +1,15 @@
 import json
+import hashlib
 import os
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
 from launcher.optional_policy_lifecycle import (
+    LEROBOT_VERSION,
+    REVIEWED_LOCK_SHA256,
     LocalEnvironmentOperations,
     OptionalPolicyEnvironmentService,
     OptionalPolicyTarget,
@@ -66,10 +70,37 @@ def service(root, *, runner, thread_factory=ImmediateThread, command_builder=Non
 
 class OptionalPolicyLifecycleTests(unittest.TestCase):
     def test_reviewed_lock_contains_molmoact2_peft_dependency(self):
-        lock = (PROJECT_ROOT / "install" / "requirements-wsl-lock.txt").read_text(
+        lock_path = PROJECT_ROOT / "install" / "requirements-wsl-lock.txt"
+        lock = lock_path.read_text(
             encoding="utf-8"
         )
         self.assertIn("peft==0.19.1\n", lock)
+        canonical_lock = lock_path.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(canonical_lock).hexdigest(), REVIEWED_LOCK_SHA256)
+
+    def test_lerobot_version_authorities_and_generated_profile_are_consistent(self):
+        expected = "0.6.1"
+        runtime_lock = (PROJECT_ROOT / "install" / "requirements-wsl-lock.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(LEROBOT_VERSION, expected)
+        self.assertIn(f"lerobot=={expected}\n", runtime_lock)
+
+        pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(pyproject["tool"]["poetry"]["group"]["dev"]["dependencies"]["lerobot"], expected)
+        poetry_lock = tomllib.loads((PROJECT_ROOT / "poetry.lock").read_text(encoding="utf-8"))
+        lerobot_record = next(item for item in poetry_lock["package"] if item["name"] == "lerobot")
+        self.assertEqual(lerobot_record["version"], expected)
+        self.assertEqual(lerobot_record["files"][0]["file"], f"lerobot-{expected}-py3-none-any.whl")
+
+        health = build_native_optional_health_command(TARGET, "/env")[-1]
+        self.assertIn(f"version('lerobot') == '{expected}'", health)
+
+        windows_setup = (PROJECT_ROOT / "install" / "setup_windows.ps1").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("grep -Fxq 'lerobot==0.6.1'", windows_setup)
+        self.assertNotIn("requirements-wsl-latest-lock.txt", windows_setup)
 
     def test_command_builders_are_reviewed_and_shell_quoted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -80,7 +111,10 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
             )
             self.assertEqual(native[:2], ["bash", "-lc"])
             self.assertIn("requirements-wsl-lock.txt", native[2])
-            self.assertIn("lerobot[smolvla]==0.6.0", native[2])
+            self.assertIn(REVIEWED_LOCK_SHA256, native[2])
+            self.assertIn("sed 's/\\r$//'", native[2])
+            self.assertIn("sha256sum", native[2])
+            self.assertIn("lerobot[smolvla]==0.6.1", native[2])
             self.assertIn("setuptools==80.10.2", native[2])
             self.assertIn("wheel==0.47.0", native[2])
             self.assertNotIn("--upgrade pip", native[2])
@@ -191,7 +225,8 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
             self.assertEqual(lifecycle.install("smolvla").accepted, True)
             self.assertEqual(lifecycle.status_for("smolvla").status, "installed")
             state = operations.read_state("smolvla")
-            self.assertEqual(state["lerobot_version"], "0.6.0")
+            self.assertEqual(state["lerobot_version"], "0.6.1")
+            self.assertEqual(state["target_lock_sha256"], REVIEWED_LOCK_SHA256)
             self.assertEqual(state["target_fingerprint"], TARGET.target_fingerprint)
             self.assertTrue(any(command[0] == "fake" for command in calls))
 
@@ -333,6 +368,7 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
             operations.write_state("smolvla", {
                 "schema_version": 1, "family": "smolvla",
                 "environment_path": operations.environment_path("smolvla"),
+                # A pre-migration state must not be treated as the current environment.
                 "environment_identity": "smolvla:old", "lerobot_version": "0.6.0",
                 "status": "complete",
             })

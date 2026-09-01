@@ -760,15 +760,16 @@ python3 -m pip install --upgrade pip wheel 'setuptools>=71,<81'
 
 cd '__PROJECT_ROOT_WSL__'
 
-if [ -f install/requirements-wsl-lock.txt ]; then
-  LOCK_FILE='install/requirements-wsl-lock.txt'
-elif [ -f install/requirements-wsl-latest-lock.txt ]; then
-  LOCK_FILE='install/requirements-wsl-latest-lock.txt'
-else
-  echo 'ERROR: No WSL requirements lock file found.'
-  echo 'Expected install/requirements-wsl-lock.txt or install/requirements-wsl-latest-lock.txt.'
+LOCK_FILE='install/requirements-wsl-lock.txt'
+if [ ! -f "$LOCK_FILE" ]; then
+  echo 'ERROR: The reviewed WSL requirements lock file was not found.'
+  echo 'Expected install/requirements-wsl-lock.txt.'
   exit 1
 fi
+tr -d '\r' < "$LOCK_FILE" | grep -Fxq 'lerobot==0.6.1' || {
+  echo 'ERROR: The reviewed WSL requirements lock does not target LeRobot 0.6.1.'
+  exit 1
+}
 
 echo "Installing exact pinned WSL dependency versions from $LOCK_FILE..."
 python3 -m pip install --no-deps -r "$LOCK_FILE"

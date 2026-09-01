@@ -22,7 +22,7 @@ pyyaml = "^6.0.3"
 [tool.poetry.group.dev.dependencies]
 # The exact WSL runtime dependency set remains pinned in
 # install/requirements-wsl-lock.txt.
-lerobot = "0.6.0"
+lerobot = "0.6.1"
 feetech-servo-sdk = "^1.0.0"
 hebi-py = "^2.8.0"
 teleop = "^0.1.0"

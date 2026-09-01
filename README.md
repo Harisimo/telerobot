@@ -293,9 +293,15 @@ authorization, teleoperation, and policy motor sessions. Cameras are captured
 by the platform camera service/readers, while the VR/WebXR client only sends
 controller input and receives state. Recording converts backend observations
 into LeRobot frames, closes episodes, and finalizes datasets. Validation audits
-dataset metadata and motion/camera health. Training launches LeRobot 0.6.0 in a
+dataset metadata and motion/camera health. Training launches LeRobot 0.6.1 in a
 bounded worker, and policy helpers inspect checkpoints and send only signed,
 supervisor-authorized actions.
+
+The 0.6.1 runtime refreshes LeRobot's validated dependency set, including
+more resilient Feetech/leader reads, stricter quaternion checks, and the
+multi-dimensional dataset-frame fixes used by newer optional policy tooling.
+These are upstream improvements; this migration does not claim hardware
+validation or enable any additional VLA rollout path.
 
 ### Platform boundaries and entry points
 

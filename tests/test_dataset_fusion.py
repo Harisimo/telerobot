@@ -1202,7 +1202,7 @@ class DatasetFusionTests(unittest.TestCase):
         from scripts.fuse_datasets import fuse
 
         # Video datasets use the "video" dtype with a (H, W, 3) shape and
-        # ``use_videos=True``.  LeRobot 0.6.0 encodes through its default
+        # ``use_videos=True``.  LeRobot 0.6.1 encodes through its default
         # RGBEncoderConfig (libsvtav1) when none is supplied, which this WSL
         # ffmpeg build provides (verified end-to-end before writing this test).
         features = {

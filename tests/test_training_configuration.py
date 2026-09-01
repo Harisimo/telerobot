@@ -21,7 +21,7 @@ from launcher.training_configuration import (
 
 class TrainingConfigurationTests(unittest.TestCase):
     def test_multitask_dataset_uses_normal_arguments_for_all_policies(self):
-        for policy in ("act", "diffusion", "smolvla", "pi0"):
+        for policy in ("act", "diffusion", "smolvla", "pi0", "pi05", "molmoact2"):
             with self.subTest(policy=policy):
                 args = build_lerobot_training_arguments(
                     policy, "/datasets/fused", "/outputs/run", 1, 2,
@@ -44,7 +44,21 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertIsNone(entries["act"].optional_environment)
         self.assertEqual(entries["smolvla"].optional_environment.family, "smolvla")
         self.assertEqual(entries["pi0"].optional_environment.family, "pi")
-        self.assertEqual([target.family for target in optional_policy_targets()], ["smolvla", "pi"])
+        self.assertEqual(entries["pi05"].optional_environment.family, "pi")
+        self.assertIs(entries["pi0"].optional_environment, entries["pi05"].optional_environment)
+        self.assertEqual(
+            entries["pi05"].optional_environment.health_modules,
+            (
+                "transformers", "scipy",
+                "lerobot.policies.pi0.modeling_pi0",
+                "lerobot.policies.pi05.modeling_pi05",
+            ),
+        )
+        self.assertEqual(entries["molmoact2"].optional_environment.family, "molmoact2")
+        self.assertEqual(
+            [target.family for target in optional_policy_targets()],
+            ["smolvla", "pi", "molmoact2"],
+        )
         self.assertEqual(policy_catalog()[2]["addon_family"], "smolvla")
 
     def test_public_policy_metadata_survives_supervisor_secret_filtering(self):
@@ -67,10 +81,23 @@ class TrainingConfigurationTests(unittest.TestCase):
         entries = {spec.type: spec for spec in POLICY_REGISTRY}
         self.assertEqual(entries["smolvla"].pretrained_id, "lerobot/smolvla_base")
         self.assertEqual(entries["pi0"].pretrained_id, "lerobot/pi0_base")
+        self.assertEqual(entries["pi05"].pretrained_id, "lerobot/pi05_base")
+        self.assertEqual(entries["molmoact2"].pretrained_id, "lerobot/MolmoAct2-SO100_101-LeRobot")
         self.assertTrue(entries["smolvla"].requires_task)
         self.assertTrue(entries["pi0"].requires_task)
+        self.assertTrue(entries["pi05"].requires_task)
+        self.assertTrue(entries["molmoact2"].requires_task)
         self.assertFalse(entries["smolvla"].rollout_supported)
         self.assertFalse(entries["pi0"].rollout_supported)
+        self.assertFalse(entries["pi05"].rollout_supported)
+        self.assertFalse(entries["molmoact2"].rollout_supported)
+        self.assertEqual(
+            entries["molmoact2"].optional_environment.health_modules,
+            (
+                "transformers", "scipy", "peft",
+                "lerobot.policies.molmoact2.modeling_molmoact2",
+            ),
+        )
 
     def test_catalog_preserves_all_legacy_values_and_generates_reference_presets(self):
         entries = {spec.type: spec for spec in POLICY_REGISTRY}
@@ -79,6 +106,8 @@ class TrainingConfigurationTests(unittest.TestCase):
             "diffusion": ("Diffusion Reference: 50,000 steps", 50_000, 2, False, True),
             "smolvla": ("SmolVLA Reference: 20,000 steps", 20_000, 64, True, False),
             "pi0": ("Pi0 Reference: 3,000 steps", 3_000, 32, True, False),
+            "pi05": ("Pi0.5 Reference: 3,000 steps", 3_000, 32, True, False),
+            "molmoact2": ("MolmoAct2 Reference: 10,000 steps", 10_000, 32, True, False),
         }
         for policy_type, (preset, steps, batch_size, requires_task, rollout) in expected.items():
             spec = entries[policy_type]
@@ -123,6 +152,8 @@ class TrainingConfigurationTests(unittest.TestCase):
             "Diffusion Reference: 50,000 steps": 50_000,
             "SmolVLA Reference: 20,000 steps": 20_000,
             "Pi0 Reference: 3,000 steps": 3_000,
+            "Pi0.5 Reference: 3,000 steps": 3_000,
+            "MolmoAct2 Reference: 10,000 steps": 10_000,
         }
         self.assertEqual(TRAINING_PRESETS, expected)
 
@@ -176,6 +207,14 @@ class TrainingConfigurationTests(unittest.TestCase):
             "pi0", "/dataset", "/output", 32, 200,
             task_instruction="pick up the plush toy",
         )
+        pi05 = build_lerobot_training_arguments(
+            "pi05", "/dataset", "/output", 32, 200,
+            task_instruction="pick up the plush toy",
+        )
+        molmo = build_lerobot_training_arguments(
+            "molmoact2", "/dataset", "/output", 32, 200,
+            task_instruction="pick up the plush toy",
+        )
         self.assertIn("--policy.path=lerobot/smolvla_base", smol)
         self.assertIn("--policy.path=lerobot/pi0_base", pi)
         self.assertNotIn("--policy.type=smolvla", smol)
@@ -183,6 +222,10 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertNotIn("--policy.pretrained_path=", pi)
         self.assertIn("--policy.dtype=bfloat16", pi)
         self.assertIn("--policy.compile_model=true", pi)
+        self.assertIn("--policy.path=lerobot/pi05_base", pi05)
+        self.assertIn("--policy.path=lerobot/MolmoAct2-SO100_101-LeRobot", molmo)
+        self.assertNotIn("--policy.type=pi05", pi05)
+        self.assertNotIn("--policy.type=molmoact2", molmo)
 
     def test_act_and_diffusion_arguments_remain_backward_compatible(self):
         act = build_lerobot_training_arguments(
@@ -230,6 +273,8 @@ class TrainingConfigurationTests(unittest.TestCase):
         for policy, expected_path in (
             ("smolvla", "lerobot/smolvla_base"),
             ("pi0", "lerobot/pi0_base"),
+            ("pi05", "lerobot/pi05_base"),
+            ("molmoact2", "lerobot/MolmoAct2-SO100_101-LeRobot"),
         ):
             arguments = build_lerobot_training_arguments(
                 policy, "/dataset", "/output", 2, 200,
@@ -252,6 +297,11 @@ class TrainingConfigurationTests(unittest.TestCase):
         )
         self.assertFalse(cuda_status["available"])
         self.assertIn("CUDA", cuda_status["missing_dependencies"])
+        molmo_status = policy_environment_status(
+            "molmoact2", module_checker=lambda name: name != "peft", cuda_available=True
+        )
+        self.assertFalse(molmo_status["available"])
+        self.assertIn("peft", molmo_status["missing_dependencies"])
 
     def test_resolution_uses_policy_specific_defaults(self):
         self.assertEqual(
@@ -261,6 +311,10 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertEqual(
             resolve_training_configuration("Pi0 (Pretrained)", "Pi0 Reference: 3,000 steps"),
             ("pi0", 3_000, 32),
+        )
+        self.assertEqual(
+            resolve_training_configuration("Pi0.5 (Pretrained)", "Pi0.5 Reference: 3,000 steps"),
+            ("pi05", 3_000, 32),
         )
 
     def test_task_extraction_supports_info_and_tasks_jsonl(self):

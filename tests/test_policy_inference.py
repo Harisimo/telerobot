@@ -193,8 +193,12 @@ class PolicyInferenceTests(unittest.TestCase):
         self.assertEqual(specs["diffusion"].execution_mode, "single")
         self.assertEqual(specs["smolvla"].execution_mode, "chunk")
         self.assertEqual(specs["pi0"].execution_mode, "chunk")
+        self.assertEqual(specs["pi05"].execution_mode, "chunk")
+        self.assertEqual(specs["molmoact2"].execution_mode, "chunk")
         self.assertFalse(specs["smolvla"].rollout_supported)
         self.assertFalse(specs["pi0"].rollout_supported)
+        self.assertFalse(specs["pi05"].rollout_supported)
+        self.assertFalse(specs["molmoact2"].rollout_supported)
         self.assertNotIn("execution_mode", specs["act"].as_dict())
 
     def test_deadline_schedule_has_no_cumulative_drift_or_burst_catchup(self):

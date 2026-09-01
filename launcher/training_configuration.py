@@ -26,6 +26,26 @@ _TRAINING_OVERRIDE_TYPES = {
 }
 
 
+# Pi0 and Pi0.5 intentionally share one optional environment.  Keeping one
+# immutable target object makes family de-duplication explicit.
+_PI_OPTIONAL_ENVIRONMENT = OptionalPolicyTarget(
+    family="pi", lerobot_extra="pi",
+    health_modules=(
+        "transformers", "scipy",
+        "lerobot.policies.pi0.modeling_pi0",
+        "lerobot.policies.pi05.modeling_pi05",
+    ),
+)
+
+_MOLMOACT2_OPTIONAL_ENVIRONMENT = OptionalPolicyTarget(
+    family="molmoact2", lerobot_extra="molmoact2",
+    health_modules=(
+        "transformers", "scipy", "peft",
+        "lerobot.policies.molmoact2.modeling_molmoact2",
+    ),
+)
+
+
 def _serialize_training_override(key: str, value: TrainingOverrideValue) -> str:
     """Validate and serialize one catalog override using LeRobot's CLI syntax."""
     expected_type = _TRAINING_OVERRIDE_TYPES.get(key)
@@ -160,12 +180,61 @@ POLICY_REGISTRY: tuple[PolicySpec, ...] = (
             ("policy.compile_model", True), ("policy.gradient_checkpointing", True),
             ("policy.freeze_vision_encoder", False), ("policy.train_expert_only", False),
         ),
-        optional_environment=OptionalPolicyTarget(
-            family="pi", lerobot_extra="pi",
-            health_modules=(
-                "transformers", "scipy", "lerobot.policies.pi0.modeling_pi0",
-            ),
+        optional_environment=_PI_OPTIONAL_ENVIRONMENT,
+    ),
+    PolicySpec(
+        label="Pi0.5", type="pi05", source="path",
+        pretrained_id="lerobot/pi05_base", default_batch_size=32, reference_steps=3_000,
+        reference_preset="Pi0.5 Reference: 3,000 steps",
+        dependency_group="lerobot[pi]",
+        dependencies=("lerobot", "torch", "transformers", "scipy"),
+        requires_task=True, device="cuda", dtype="bfloat16",
+        warning=(
+            "Requires a CUDA GPU with substantial VRAM (the documented quickstart "
+            "targets an 80 GB GPU), bfloat16, images, and a task instruction. "
+            "Pi0.5 uses quantile statistics by default; relative actions are optional "
+            "and require recomputed relative statistics when enabled. Its PaliGemma "
+            "tokenizer is gated: accept the Google terms and authenticate with Hugging "
+            "Face; Gemma weight terms also apply. Model weights download on first "
+            "training start. RTC is optional/configured separately, and rollout remains disabled."
         ),
+        rollout_supported=False, execution_mode="chunk", execution_queue_capacity=64,
+        execution_preload_target=2,
+        training_overrides=(
+            ("policy.device", "cuda"), ("policy.dtype", "bfloat16"),
+            ("policy.compile_model", True), ("policy.gradient_checkpointing", True),
+            ("policy.freeze_vision_encoder", False), ("policy.train_expert_only", False),
+        ),
+        optional_environment=_PI_OPTIONAL_ENVIRONMENT,
+    ),
+    PolicySpec(
+        label="MolmoAct2", type="molmoact2", source="path",
+        pretrained_id="lerobot/MolmoAct2-SO100_101-LeRobot", default_batch_size=32,
+        reference_steps=10_000,
+        reference_preset="MolmoAct2 Reference: 10,000 steps",
+        dependency_group="lerobot[molmoact2]",
+        dependencies=("lerobot", "torch", "transformers", "scipy", "peft"),
+        requires_task=True, device="cuda", dtype="bfloat16",
+        warning=(
+            "Requires a CUDA GPU and substantial VRAM (about 12 GiB for documented "
+            "inference; the released weights are roughly 21.8 GiB), bfloat16, images, "
+            "and a task instruction. The SO-100/101 checkpoint expects cam0/cam1 "
+            "camera renaming and its baked-in joint-frame calibration convention; "
+            "the weights repository has no explicit license tag, so review its terms "
+            "before use. Rollout remains disabled pending chunk timing and hardware "
+            "validation."
+        ),
+        rollout_supported=False, execution_mode="chunk", execution_queue_capacity=64,
+        execution_preload_target=2,
+        training_overrides=(
+            # MolmoAct2 names its dtype field ``model_dtype`` (not the
+            # generic ``policy.dtype`` used by Pi0), so leave the pinned
+            # config default of bfloat16 in place rather than emitting an
+            # unconfirmed override.
+            ("policy.device", "cuda"),
+            ("policy.gradient_checkpointing", True),
+        ),
+        optional_environment=_MOLMOACT2_OPTIONAL_ENVIRONMENT,
     ),
 )
 
@@ -218,6 +287,7 @@ def get_policy_spec(policy: str | PolicySpec) -> PolicySpec:
         "ACT (Recommended)": "ACT",
         "SmolVLA (Pretrained)": "SmolVLA",
         "Pi0 (Pretrained)": "Pi0",
+        "Pi0.5 (Pretrained)": "Pi0.5",
     }
     policy = aliases.get(policy, policy)
     if policy in POLICY_BY_LABEL:

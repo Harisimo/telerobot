@@ -47,11 +47,13 @@ class PolicyPoseControllerTests(unittest.TestCase):
         self.assertEqual(self.start.call_count, 0)
 
     def test_vla_rollout_is_explicitly_gated_until_chunk_timing_is_verified(self):
-        result = self.controller.request_policy_start(
-            ready(rollout_supported=False, policy_type="smolvla", task_instruction="pick"),
-            pose_notice_acknowledged=True,
-        )
-        self.assertEqual(result.reason_code, "policy_rollout_unavailable")
+        for policy_type in ("smolvla", "pi0", "pi05", "molmoact2"):
+            with self.subTest(policy_type=policy_type):
+                result = self.controller.request_policy_start(
+                    ready(rollout_supported=False, policy_type=policy_type, task_instruction="pick"),
+                    pose_notice_acknowledged=True,
+                )
+                self.assertEqual(result.reason_code, "policy_rollout_unavailable")
         self.prepare.assert_not_called()
         self.start.assert_not_called()
 
@@ -64,11 +66,13 @@ class PolicyPoseControllerTests(unittest.TestCase):
         self.prepare.assert_called_once()
 
     def test_catalog_task_requirement_applies_to_pretrained_policy(self):
-        result = self.controller.request_policy_start(
-            ready(policy_type="pi0", task_instruction=""),
-            pose_notice_acknowledged=True,
-        )
-        self.assertEqual(result.reason_code, "vla_task_required")
+        for policy_type in ("pi0", "pi05", "molmoact2"):
+            with self.subTest(policy_type=policy_type):
+                result = self.controller.request_policy_start(
+                    ready(policy_type=policy_type, task_instruction=""),
+                    pose_notice_acknowledged=True,
+                )
+                self.assertEqual(result.reason_code, "vla_task_required")
         self.prepare.assert_not_called()
 
     def test_unknown_policy_fails_closed_before_pose_preparation(self):

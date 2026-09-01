@@ -621,7 +621,7 @@ def _command_script(
     lines = [
         "set -eu",
         f"{q(python_executable)} -m venv {q(staging_path)}",
-        "# The reviewed lock already carries SmolVLA/Pi0 dependencies; the exact extras install below is intentionally redundant for those families.",
+        "# The reviewed lock carries every optional policy dependency; the exact extras install below records the requested LeRobot feature without resolving packages.",
         f"{q(stage_python)} -m pip install --no-deps setuptools==80.10.2 wheel==0.47.0",
         f"{q(stage_python)} -m pip install --no-deps -r {q(lock_path)}",
         f"{q(stage_python)} -m pip install --no-deps 'lerobot[{target.lerobot_extra}]=={target.lerobot_version}'",

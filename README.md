@@ -419,8 +419,19 @@ configured CUDA/bfloat16/compile/checkpointing options. The registry also owns
 defaults, reference step counts, warnings, device/dtype hints, and rollout
 availability, keeping UI metadata and command construction aligned.
 
+Pi0.5 is available as `pi05` using `--policy.path=lerobot/pi05_base`, sharing
+the Pi0 optional environment. Its catalog follows the pinned documented
+default of batch 32 with a 3,000-step reference; Pi0.5 uses quantile statistics
+by default, while relative actions are optional and need recomputed relative
+statistics only when enabled. MolmoAct2 is available as `molmoact2`
+using `--policy.path=lerobot/MolmoAct2-SO100_101-LeRobot` in its separate
+`lerobot[molmoact2]` environment, following the documented batch-32,
+10,000-step reference. The released SO-100/101 checkpoint expects `cam0`/`cam1` camera
+renaming and its baked-in joint-frame calibration convention.
+
 ACT and Diffusion need the base `lerobot[training]` environment. SmolVLA adds
-Transformers, `num2words`, and Accelerate; Pi0 adds Transformers and SciPy.
+Transformers, `num2words`, and Accelerate; Pi0 and Pi0.5 add Transformers and
+SciPy; MolmoAct2 adds Transformers, SciPy, and PEFT.
 Environment checks only inspect local prerequisites. Pretrained model weights
 are not downloaded by the dashboard or preflight unless you explicitly choose
 "Install dependencies + weights" in the policy install dialog; that optional
@@ -429,15 +440,20 @@ When weights are not
 pre-downloaded, a selected pretrained training run fetches them automatically
 the first time LeRobot training starts (lazy download via
 <code>--policy.path=lerobot/smolvla_base</code> and friends), which remains the
-default fallback. SmolVLA and Pi0 require image inputs,
-`observation.state`, and a non-empty natural-language task. The recording path
+default fallback. SmolVLA, Pi0, Pi0.5, and MolmoAct2 require image inputs,
+`observation.state`, and a non-empty natural-language task. Pi0.5 uses the
+gated PaliGemma tokenizer and Gemma weight terms; accept the Google terms and
+authenticate with Hugging Face before training. MolmoAct2's released weights
+do not carry an explicit license tag, so review the upstream terms before use.
+The recording path
 writes the configured `dataset.single_task` into each frame and validation/task
 metadata is checked before VLA training. A missing task is a fail-closed VLA
 error, not a reason to remove task-free ACT/Diffusion support.
 
 The current policy rollout helper is intentionally available for compatible
-ACT/Diffusion checkpoints only. SmolVLA and Pi0 are recognized and inspected,
-but their 30 Hz chunked inference/buffering path remains explicitly gated until
+ACT/Diffusion checkpoints only. SmolVLA, Pi0, Pi0.5, and MolmoAct2 are
+recognized and inspected, but their 30 Hz chunked inference/buffering path
+remains explicitly gated until
 hardware timing and safe action delivery are verified. Checkpoint selection,
 dataset compatibility, task presence, server session, signed authorization,
 and the dataset-derived pose interlock all still apply before any policy action.
@@ -485,7 +501,7 @@ and `tests/test_controller_input_safety.py` plus
 disconnect cleanup, neutral rearming, mapper reset, fetched-frame discard, and
 exactly-once loss handling.
 Native Linux robot/camera operation still needs supervised physical acceptance,
-SmolVLA/Pi0 rollout remains hardware-untested by design, and the controller-loss
+SmolVLA/Pi0/Pi0.5/MolmoAct2 rollout remains hardware-untested by design, and the controller-loss
 layer has hardware-free regression coverage but still needs its deliberate
 powered-arm disconnect/reconnect test. Do not describe those paths as validated
 until the required clean-host and timing tests have been run.

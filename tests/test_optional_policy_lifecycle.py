@@ -17,6 +17,9 @@ from launcher.optional_policy_lifecycle import (
 )
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
 TARGET = OptionalPolicyTarget(
     family="smolvla", lerobot_extra="smolvla",
     health_modules=(
@@ -26,7 +29,9 @@ TARGET = OptionalPolicyTarget(
 )
 PI_TARGET = OptionalPolicyTarget(
     family="pi", lerobot_extra="pi", health_modules=(
-        "transformers", "scipy", "lerobot.policies.pi0.modeling_pi0",
+        "transformers", "scipy",
+        "lerobot.policies.pi0.modeling_pi0",
+        "lerobot.policies.pi05.modeling_pi05",
     ),
 )
 
@@ -60,6 +65,12 @@ def service(root, *, runner, thread_factory=ImmediateThread, command_builder=Non
 
 
 class OptionalPolicyLifecycleTests(unittest.TestCase):
+    def test_reviewed_lock_contains_molmoact2_peft_dependency(self):
+        lock = (PROJECT_ROOT / "install" / "requirements-wsl-lock.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("peft==0.19.1\n", lock)
+
     def test_command_builders_are_reviewed_and_shell_quoted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

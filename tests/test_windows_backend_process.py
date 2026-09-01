@@ -187,6 +187,11 @@ class WindowsBackendProcessTests(unittest.TestCase):
         self.assertIn("'/mnt/c/runtime/action secret.txt'", command[4])
         self.assertNotIn("shell", kwargs)
         if shutil.which("bash"):
+            probe = subprocess.run(
+                ["bash", "--version"], capture_output=True, text=True
+            )
+            if probe.returncode != 0:
+                self.skipTest("bash launcher is present but no usable Bash environment is available")
             checked = subprocess.run(
                 ["bash", "-n", "-c", command[4]], capture_output=True, text=True
             )

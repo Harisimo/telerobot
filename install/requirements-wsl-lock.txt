@@ -108,6 +108,7 @@ orderly-set==5.5.0
 packaging==25.0
 pandas==2.3.3
 parso==0.8.7
+peft==0.19.1
 pexpect==4.9.0
 pillow==12.2.0
 pin==3.4.0

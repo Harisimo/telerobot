@@ -4,6 +4,10 @@
 Usage:
     python scripts/validate_dataset.py <dataset_path_or_repo_id> [options]
 
+Fusion uses ``--structure-only`` for the publication gate. It checks the
+written dataset without decoding every camera frame; use the default mode for
+the complete camera-freshness/deep audit.
+
 This is a standalone, read-only validator. It does not modify the dataset, does
 not touch LeRobot site-packages, and does not depend on the TeLeRobot runtime.
 """
@@ -115,6 +119,10 @@ class ValidationReport:
         # useful exact-repeat evidence even when the source camera frame ID
         # was not persisted in the dataset.
         self.camera_cadence: Dict[str, Any] = {}
+        # Fusion publication uses a structural pass so it does not decode
+        # every camera frame. The normal deep mode remains the explicit
+        # camera-freshness audit exposed by the dashboard.
+        self.validation_mode = "deep"
 
     def add(self, issue: Issue) -> None:
         self.issues.append(issue)
@@ -153,6 +161,7 @@ class ValidationReport:
             "stopped_early": self.stopped_early,
             "first_failure_frame": self.first_failure_frame,
             "camera_cadence": self.camera_cadence,
+            "validation_mode": self.validation_mode,
         }
 
 
@@ -544,6 +553,73 @@ def validate_features(dataset: Any, report: ValidationReport) -> None:
         report.dataset_info["features"][ck] = {"shape": list(shape) if shape else None}
 
 
+def validate_fusion_structure(dataset: Any, report: ValidationReport) -> None:
+    """Validate fusion output without decoding camera frames.
+
+    LeRobot's merger and the fusion helper already validate metadata and task
+    references. This pass adds cheap publication checks for Parquet footers,
+    row counts, and video containers. Full decoded-frame/freshness analysis
+    remains available through the explicit deep-validation action.
+    """
+    root = Path(getattr(dataset, "root", ""))
+    expected_frames = (report.dataset_info.get("info") or {}).get("total_frames")
+    data_files = sorted((root / "data").rglob("*.parquet"))
+    if not data_files:
+        report.error("structure", "fusion output contains no Parquet data files")
+        return
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        report.error("dependency", "pyarrow is required for fusion structure validation")
+        return
+    rows = 0
+    for path in data_files:
+        try:
+            metadata = pq.read_metadata(path)
+            if metadata.num_rows <= 0:
+                report.error("parquet", f"empty Parquet data file: {path.name}")
+            required_columns = {"action", "observation.state", "episode_index", "task_index"}
+            # ParquetSchema.names exposes leaf names for nested/fixed-size
+            # list columns (for example ``action.list.element``). Compare
+            # against Arrow's top-level schema so normal LeRobot vector
+            # columns are not falsely rejected.
+            schema = metadata.schema.to_arrow_schema()
+            missing = sorted(required_columns - set(schema.names))
+            if missing:
+                report.error("parquet", f"Parquet schema missing {', '.join(missing)} in {path.name}")
+            rows += metadata.num_rows
+        except Exception as exc:  # noqa: BLE001
+            report.error("parquet", f"cannot read Parquet footer {path.name}: {exc}")
+    if type(expected_frames) is int and rows != expected_frames:
+        report.error("parquet", f"Parquet rows {rows} do not match metadata total_frames {expected_frames}")
+
+    features = getattr(dataset, "features", {}) or {}
+    video_features = [
+        key for key, value in features.items()
+        if key.startswith(CAMERA_PREFIX) and isinstance(value, dict) and value.get("dtype") == "video"
+    ]
+    video_root = root / "videos"
+    video_files = sorted(video_root.rglob("*.mp4")) if video_root.is_dir() else []
+    if video_features and not video_files:
+        report.error("video", "video camera features are present but no video files were published")
+    if video_files:
+        try:
+            import av
+        except ImportError:
+            report.error("dependency", "PyAV is required for fusion video-container validation")
+        else:
+            for path in video_files:
+                if path.stat().st_size <= 0:
+                    report.error("video", f"empty video file: {path.name}")
+                    continue
+                try:
+                    with av.open(str(path)) as container:
+                        if not container.streams:
+                            report.error("video", f"video has no streams: {path.name}")
+                except Exception as exc:  # noqa: BLE001
+                    report.error("video", f"video container cannot be opened {path.name}: {exc}")
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +656,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Output results as JSON instead of human-readable text.",
+    )
+    parser.add_argument(
+        "--structure-only",
+        action="store_true",
+        help="Check metadata, Parquet, and video containers without decoding every frame.",
     )
     return parser
 
@@ -651,6 +732,12 @@ def run_validation(args: argparse.Namespace) -> ValidationReport:
     # Structure + features.
     validate_structure(dataset, report)
     validate_features(dataset, report)
+
+    if getattr(args, "structure_only", False):
+        report.validation_mode = "structure"
+        report.episodes_checked = num_episodes or 0
+        validate_fusion_structure(dataset, report)
+        return report
 
     # Check if we have a LeRobotDataset (supports frame loading through training path)
     _feats = getattr(dataset, "features", {}) or {}

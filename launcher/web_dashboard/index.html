@@ -125,11 +125,14 @@
           </section>
           <section class="panel">
             <h2>Dataset Selection &amp; Validation</h2>
-            <div class="dataset-path-row"><input id="dataset-path" readonly placeholder="Choose a dataset folder..."><button id="dataset-choose-open" type="button" disabled>Choose Dataset</button><button id="dataset-fusion-open" type="button" disabled>Dataset Fusion</button></div>
-            <button id="deep-validation-action" type="button" disabled>Run Deep Validation</button>
+            <div class="dataset-path-row"><input id="dataset-path" readonly placeholder="Choose a dataset folder..."></div>
+            <div class="button-row dataset-actions"><button id="dataset-choose-open" type="button" disabled>Choose Dataset</button><button id="dataset-fusion-open" type="button" disabled>Dataset Fusion</button></div>
+            <div class="button-row dataset-actions"><button id="deep-validation-action" type="button" disabled>Run Deep Validation</button></div>
             <h3>Dataset Summary</h3>
             <pre id="dataset-summary" class="dataset-summary">None selected</pre>
-            <p id="dataset-status" class="status-line" role="status" aria-live="polite">Dataset Status: Not selected</p>
+            <button id="dataset-more-info" class="text-button dataset-more-info" type="button" hidden>Show More Info</button>
+            <div id="dataset-validation-details" class="dataset-details" hidden></div>
+            <p id="dataset-validation-status" class="status-line" role="status" aria-live="polite">Dataset Status: Not selected</p>
             <p id="dataset-library-status" class="hint" role="status"></p>
           </section>
         </div>
@@ -174,7 +177,7 @@
     <span id="supervisor-status"></span><dl id="supervisor-details"></dl><span id="server-status"></span><dl id="server-details"></dl><span id="robot-status"></span><dl id="robot-details"></dl><span id="recording-status"></span><dl id="recording-details"></dl><span id="dataset-status"></span><dl id="dataset-details"></dl><span id="validation-status"></span><dl id="validation-details"></dl><span id="training-status"></span><dl id="training-details"></dl><span id="checkpoint-status"></span><dl id="checkpoint-details"></dl><span id="policy-status"></span><dl id="policy-details"></dl><span id="cameras-status"></span><table><tbody id="camera-list"></tbody></table><span id="interlocks-status"></span><ul id="interlock-list"></ul>
   </div>
   <dialog id="recording-start-dialog" class="recording-dialog" aria-labelledby="recording-start-title"><form method="dialog"><h2 id="recording-start-title">Confirm recording dataset</h2><p id="recording-start-message"></p><p id="recording-existing-task" class="hint" hidden></p><label id="recording-new-name-row" hidden>New dataset name <input id="recording-new-dataset-name" maxlength="120" autocomplete="off"></label><label id="recording-new-task-row" hidden>Task instruction for the new dataset <textarea id="recording-new-task" maxlength="500" rows="3"></textarea></label><label id="recording-task-confirm-row" class="check" hidden><input id="recording-task-confirm" type="checkbox"> I confirm this task instruction for the new dataset</label><div class="dialog-actions"><button id="recording-start-cancel" type="button" class="secondary-button">Cancel</button><button id="recording-start-new" type="button">Use New Dataset</button><button id="recording-start-resume" type="button">Resume Recording</button></div></form></dialog>
-<dialog id="dataset-choose-dialog" class="recording-dialog" aria-labelledby="dataset-choose-title">
+<dialog id="dataset-choose-dialog" class="recording-dialog dataset-fusion-dialog" aria-labelledby="dataset-choose-title">
 <form method="dialog">
 <h2 id="dataset-choose-title">Choose Dataset</h2>
 <div class="dataset-filter-row">
@@ -203,21 +206,11 @@
 <button id="dataset-import-path" type="button">Import and Select Dataset</button>
 </div>
 <section id="fusion-wizard" hidden>
-<div id="fusion-intro">
-<h3>Before fusing datasets</h3>
-<p class="hint">ACT / Diffusion work best when demonstrations show the same task. Different tasks can be ambiguous because these policies do not receive language instructions. VLAs can use different task instructions, and TeLeRobot preserves each canonical task association. Structural checks cannot prove cameras, calibration, robot setup, or environment stayed identical.</p>
-<label>How many datasets would you like to fuse?<input id="fusion-count" type="number" min="2" step="1" value="2">
-</label>
-<div class="dialog-actions">
-<button id="fusion-count-continue" type="button">Continue</button>
-</div>
-</div>
-<div id="fusion-selection" hidden>
+<div id="fusion-selection">
+<p class="hint">Choose at least two source datasets. Click each dataset to add or remove it, then check compatibility.</p>
 <p id="fusion-slot-status" class="hint">
 </p>
-<div class="dialog-actions">
-<button id="fusion-use-slot" type="button">Use Selected Dataset</button>
-</div>
+<div id="fusion-source-list" class="fusion-source-list" role="group" aria-label="Fusion source datasets"></div>
 <ul id="fusion-selected-list">
 </ul>
 <div class="dialog-actions">
@@ -227,8 +220,11 @@
 <div id="fusion-review-stage" hidden>
 <p id="fusion-review-status" class="status-line" role="status">
 </p>
-<pre id="fusion-summary" style="white-space: pre-wrap; overflow-wrap: anywhere"></pre>
-<button id="fusion-proceed" type="button">Proceed</button>
+<div id="fusion-progress-wrap" hidden>
+<progress id="fusion-progress" max="100" value="0" aria-label="Fusion progress"></progress>
+<p id="fusion-progress-message" class="hint" role="status" aria-live="polite"></p>
+</div>
+<div id="fusion-summary" class="fusion-summary" aria-live="polite"></div>
 <div id="fusion-output-settings" hidden>
 <label>Name your fused dataset<input id="fusion-name" maxlength="120" autocomplete="off">
 </label>
@@ -238,14 +234,12 @@
 </select>
 </label>
 <p id="fusion-contribution-summary" class="hint"></p>
-<div class="dialog-actions">
-<button id="fusion-start" type="button">Fuse and Validate</button>
 </div>
 </div>
-</div>
-<button id="fusion-back" type="button" class="secondary-button">Back</button>
 </section>
-<div class="dialog-actions">
+<div class="dialog-actions fusion-actions dataset-dialog-footer">
+<button id="fusion-start" type="button" hidden>Fuse and Validate</button>
+<button id="fusion-back" type="button" class="secondary-button" hidden>Back</button>
 <button id="dataset-choose-cancel" type="button" class="secondary-button">Cancel</button>
 </div>
 <p id="dataset-dialog-status" class="status-line" role="status" aria-live="polite">

@@ -38,14 +38,73 @@ class _Process:
 
 
 class DatasetValidationControllerTests(unittest.TestCase):
-    def test_quick_summary_task_is_normalized_and_limited_to_ten_words(self):
+    def test_quick_summary_is_compact_and_details_keep_the_task(self):
         from launcher.dataset_validation import format_quick_dataset_summary
-        base = {"episodes_total": 1, "total_frames": 2, "fps": 30, "action_dim": 6, "state_dim": 6, "data_folder": True, "passed": True}
+        base = {"episodes_total": 1, "total_frames": 2, "fps": 30, "action_dim": 6, "state_dim": 6, "data_folder": True, "passed": True, "cameras": [{"key": "workspace"}]}
         short = format_quick_dataset_summary({**base, "task_instruction": "  Pick   up the cube  "})
-        self.assertIn("📝 Task: Pick up the cube", short)
+        self.assertIn("📦 Episodes: 1", short)
+        self.assertIn("📷 Cameras: workspace", short)
+        self.assertIn("✅ Status: PASS", short)
+        self.assertNotIn("Task", short)
         long = format_quick_dataset_summary({**base, "task_instruction": "one two three four five six seven eight nine ten eleven"})
-        self.assertIn("📝 Task: one two three four five six seven eight nine ten...", long)
-        self.assertIn("📝 Task: not found", format_quick_dataset_summary(base))
+        self.assertEqual(short.count("\n"), 2)
+        self.assertEqual(long.count("\n"), 2)
+
+    def test_structured_details_keep_task_pose_and_camera_evidence(self):
+        from launcher.dataset_validation import build_validation_details
+
+        model = build_validation_details(
+            {
+                "passed": True,
+                "episodes_total": 3,
+                "total_frames": 90,
+                "fps": 30,
+                "action_dim": 6,
+                "state_dim": 6,
+                "cameras": [{"key": "workspace"}, {"key": "right_wrist"}],
+                "tasks": ["Move the blue cube carefully into the basket on the right."],
+                "inference_start_pose": {
+                    "joint_names": ["shoulder_pan.pos", "wrist_roll.pos"],
+                    "target": [1.25, -0.5],
+                },
+                "camera_cadence": {
+                    "cameras": {
+                        "workspace": {"decoded_distinct_fps": 29.8, "exact_adjacent_duplicate_percentage": 0.2},
+                    },
+                    "average_decoded_distinct_fps": 29.8,
+                    "average_exact_adjacent_duplicate_percentage": 0.2,
+                    "source_freshness_unavailable_reason": "not persisted",
+                },
+            }
+        )
+        self.assertEqual(model["tasks"], ["Move the blue cube carefully into the basket on the right."])
+        self.assertEqual(model["starting_pose"], [
+            {"label": "Shoulder Pan", "value": "1.25"},
+            {"label": "Wrist Roll", "value": "-0.50"},
+        ])
+        self.assertEqual(model["camera_evidence"][0]["name"], "workspace")
+        self.assertEqual(model["camera_summary"]["average_decoded_distinct_fps"], 29.8)
+
+    def test_fused_details_keep_canonical_tasks_once_and_contributed_counts(self):
+        from launcher.dataset_validation import build_validation_details
+
+        model = build_validation_details({
+            "passed": True,
+            "tasks": ["Move the blue cube into the basket."],
+            "fusion": {
+                "type": "telerobot_dataset_fusion",
+                "sources": [
+                    {"name": "source-a", "source_episodes": 10, "included_episodes": 4, "tasks": ["Move the blue cube into the basket."]},
+                    {"name": "source-b", "source_episodes": 15, "selected_episode_indices": [0, 1, 2], "tasks": ["Move the blue cube into the basket."]},
+                ],
+            },
+        })
+        self.assertEqual(model["tasks"], ["Move the blue cube into the basket."])
+        self.assertEqual(model["fusion"]["sources"], [
+            {"name": "source-a", "included_episodes": 4},
+            {"name": "source-b", "included_episodes": 3},
+        ])
+        self.assertTrue(all("tasks" not in source for source in model["fusion"]["sources"]))
     def _dataset(self, root, task=None):
         path = Path(root) / "dataset"
         (path / "meta").mkdir(parents=True)
@@ -80,10 +139,7 @@ class DatasetValidationControllerTests(unittest.TestCase):
         }
         lines = summarize_dataset_validation(summary, audit).splitlines()
         task_lines = [line for line in lines if line.startswith("📝 Task:")]
-        self.assertEqual(
-            task_lines,
-            ["📝 Task: one two three four five six seven eight nine ten..."],
-        )
+        self.assertEqual(task_lines, ["📝 Task: one two three four five six seven eight nine ten eleven twelve"])
         camera_index = next(i for i, line in enumerate(lines) if line.startswith("📷 Cameras:"))
         pose_index = next(i for i, line in enumerate(lines) if line.startswith("🎯"))
         task_index = next(i for i, line in enumerate(lines) if line.startswith("📝 Task:"))
@@ -123,10 +179,9 @@ class DatasetValidationControllerTests(unittest.TestCase):
             snapshot = controller.snapshot().as_dict()
             self.assertEqual(snapshot["status"], "succeeded")
             lines = snapshot["summary"]["lines"]
-            self.assertEqual(
-                lines[-1],
-                "📝 Task: pick up the red cube and place it gently on...",
-            )
+            self.assertEqual(lines, ["📦 Episodes: 2", "📷 Cameras: workspace, right_wrist", "✅ Status: PASS"])
+            details = snapshot["summary"]["details_lines"]
+            self.assertIn("📝 Task: pick up the red cube and place it gently on the shelf nearby", details)
             self.assertEqual(snapshot["summary"]["task_instruction"], task)
 
     def test_quick_validation_remains_running_until_motion_audit_event_is_applied(self):

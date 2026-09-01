@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .dataset_validation import (
+    build_validation_details,
     extract_marked_text,
     format_deep_dataset_summary,
     format_quick_dataset_summary,
@@ -32,6 +33,9 @@ class ValidationSnapshot:
         display = summary.get("display")
         if isinstance(display, str):
             summary["lines"] = display.splitlines()
+        details = summary.get("details")
+        if isinstance(details, str):
+            summary["details_lines"] = details.splitlines()
         labels = {
             "running": "Dataset Status: Validating...",
             "succeeded": "Dataset Status: Valid",
@@ -87,6 +91,8 @@ class DatasetValidationController:
         self._lock = threading.RLock()
         self._generation = 0
         self._snapshot = ValidationSnapshot()
+        self._last_summary: dict[str, Any] = {}
+        self._last_dataset_path = ""
         self._process: Any = None
         self._cancel = threading.Event()
 
@@ -145,6 +151,8 @@ class DatasetValidationController:
                 summary=dict(event.get("summary", {})),
                 error=event.get("error"),
             )
+            self._last_summary = dict(event.get("summary", {}))
+            self._last_dataset_path = str(event.get("dataset_path", ""))
         return True
 
     def _start(self, mode: str, dataset_path: str | Path, worker: Callable) -> bool:
@@ -191,12 +199,16 @@ class DatasetValidationController:
                 combined["task_instruction"] = runtime_tasks[0] if len(runtime_tasks) == 1 else None
             if isinstance(audit, Mapping) and audit.get("task_associations_valid") is False:
                 combined["task_associations_valid"] = False
-            combined["display"] = summarize_dataset_validation(combined, audit)
             combined["passed"] = bool(
                 summary["passed"]
                 and audit.get("finite_failures", 0) == 0
                 and combined.get("task_associations_valid", True)
             )
+            # Keep the compact quick result in the summary and retain the
+            # complete evidence for the optional details panel.
+            combined["details"] = summarize_dataset_validation(combined, audit)
+            combined["details_model"] = build_validation_details(combined, audit)
+            combined["display"] = format_quick_dataset_summary(combined)
             self._finish(generation, "quick", path, combined, cancelled=cancel.is_set())
         except Exception as exc:
             self._finish(
@@ -206,6 +218,11 @@ class DatasetValidationController:
 
     def _run_deep(self, generation: int, path: Path, cancel: threading.Event) -> None:
         try:
+            # Reuse the already-computed read-only motion audit when the user
+            # runs deep validation after quick validation.  This keeps the
+            # unified details report complete without a second Parquet pass.
+            with self._lock:
+                prior_summary = dict(self._last_summary) if self._last_dataset_path == str(path) else {}
             report = self._run_json_process(
                 generation,
                 self._command_builder("deep", path),
@@ -224,13 +241,28 @@ class DatasetValidationController:
                     report["task_instruction"] = tasks[0] if len(tasks) == 1 else None
                 if "task_associations_valid" in dataset_info:
                     report["task_associations_valid"] = bool(dataset_info["task_associations_valid"])
+            prior_audit = prior_summary.get("motion_audit")
+            if isinstance(prior_audit, Mapping):
+                report.setdefault("inference_start_pose", prior_audit.get("inference_start_pose"))
             try:
                 manifest = json.loads((path / "meta" / "telerobot_fusion.json").read_text(encoding="utf-8"))
                 if isinstance(manifest, Mapping) and manifest.get("type") == "telerobot_dataset_fusion":
                     report["fusion"] = dict(manifest)
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
-            report["display"] = format_deep_dataset_summary(report)
+            # Deep validation supplies the same unified details model.  The
+            # browser opens it automatically when this operation completes.
+            report["details"] = format_deep_dataset_summary(report)
+            report["details_model"] = build_validation_details(report)
+            report["display"] = format_quick_dataset_summary({
+                "episodes_total": (dataset_info or {}).get("num_episodes", "?") if isinstance(dataset_info, Mapping) else "?",
+                "cameras": [
+                    {"key": key.removeprefix("observation.images.")}
+                    for key in ((dataset_info or {}).get("features", {}) if isinstance(dataset_info, Mapping) else {})
+                    if key.startswith("observation.images.")
+                ],
+                "passed": report.get("passed"),
+            })
             self._finish(generation, "deep", path, report, cancelled=cancel.is_set())
         except Exception as exc:
             self._finish(

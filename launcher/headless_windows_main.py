@@ -482,7 +482,8 @@ def build_application(
             project_root_wsl, wsl_venv_path, sources, to_wsl_path, **kwargs
         ),
         validation_command=lambda output, **kwargs: build_wsl_validation_command(
-            project_root_wsl, wsl_venv_path, output, to_wsl_path, **kwargs
+            project_root_wsl, wsl_venv_path, output, to_wsl_path,
+            structure_only=True, **kwargs
         ),
         terminate_process=terminate_fusion,
         event_sink=lambda event: holder["supervisor"].queue_event(event),

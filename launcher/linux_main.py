@@ -360,7 +360,7 @@ def build_application(
             root, python_executable, sources
         ),
         validation_command=lambda output: build_linux_dataset_validation_command(
-            root, python_executable, "deep", output
+            root, python_executable, "deep", output, structure_only=True
         ),
         terminate_process=_terminate_linux_training_process,
         event_sink=lambda event: holder["supervisor"].queue_event(event),

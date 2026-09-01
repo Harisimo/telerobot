@@ -153,9 +153,18 @@ def build_wsl_validation_command(
     output: Path,
     to_wsl_path: Callable[[str], str],
     cancel_marker: Path | None = None,
+    structure_only: bool = False,
 ) -> list[str]:
     argv = _wsl_owned_prefix(project_root_wsl, venv_path, to_wsl_path, cancel_marker)
+    # Fusion publication needs a structural/loadability check, not the
+    # intentionally expensive camera-frame freshness audit.  The latter
+    # remains available through the dashboard's explicit Deep Validation
+    # action.  Keeping the same validator with an explicit mode avoids a
+    # second bespoke validation pipeline while making fusion proportional to
+    # the amount of metadata it creates.
     argv.extend((f"{project_root_wsl.rstrip('/')}/scripts/validate_dataset.py", to_wsl_path(str(output)), "--json"))
+    if structure_only:
+        argv.append("--structure-only")
     return argv
 
 
@@ -825,7 +834,8 @@ class DatasetFusionController:
             if cancel.is_set():
                 raise RuntimeError("fusion cancelled")
             self._report_progress(
-                operation_id, "validating", "Deep-validating every frame of the staged dataset"
+                operation_id, "validating",
+                "Checking merged metadata, Parquet files, and video containers",
             )
             validation_output = self._run_process(
                 self._build_command(self.validation_command, (staged_output,), marker), cancel
@@ -911,11 +921,12 @@ class DatasetFusionController:
 
     @staticmethod
     def _check_validation_output(output: str) -> None:
-        """Require the structured deep validator's full-frame pass.
+        """Require a structured validator pass before publishing.
 
-        The real ``validate_dataset.py --json`` helper emits these markers, so
-        a helper that only exits zero without proving the full frame pass cannot
-        publish.
+        Fusion invokes the validator in ``--structure-only`` mode, while the
+        injected legacy/test command may still return a full deep report.  Both
+        must prove a passing structured result; only deep mode must prove every
+        frame was decoded.
         """
         marker, end = "__VALIDATION_JSON_START__", "__VALIDATION_JSON_END__"
         begin, finish = output.find(marker), output.find(end)
@@ -929,6 +940,8 @@ class DatasetFusionController:
             raise RuntimeError("deep validation failed")
         if int(report.get("lerobot_frames_fail", 0)) != 0:
             raise RuntimeError("deep validation reported frame failures")
+        if report.get("validation_mode") == "structure":
+            return
         expected = report.get("dataset_info", {}).get("num_frames")
         checked = int(report.get("lerobot_frames_ok", 0))
         if type(expected) is not int or expected <= 0 or checked != expected:
@@ -985,6 +998,12 @@ class DatasetFusionController:
                 raise RuntimeError("fusion cancelled")
             if process.returncode != 0:
                 detail = (output or "").strip()[-1000:]
+                for line in reversed((output or "").splitlines()):
+                    if line.startswith("fusion failed: "):
+                        detail = line.removeprefix("fusion failed: ").strip()
+                        if detail.startswith("RuntimeError: "):
+                            detail = detail.removeprefix("RuntimeError: ")
+                        raise RuntimeError(detail)
                 suffix = f": {detail}" if detail else ""
                 raise RuntimeError(
                     f"fusion helper exited with code {process.returncode}{suffix}"

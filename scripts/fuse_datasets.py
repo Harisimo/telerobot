@@ -36,6 +36,30 @@ def _local_source(path: Path) -> None:
         raise RuntimeError("dataset is incomplete: " + ", ".join(missing))
     if any(item.is_symlink() for item in path.rglob("*")):
         raise RuntimeError(f"dataset contains a symlink: {path}")
+    parquet_files = sorted(path.rglob("*.parquet"))
+    if not parquet_files:
+        raise RuntimeError(f"dataset contains no Parquet files: {path.name}")
+    for parquet_file in parquet_files:
+        try:
+            with parquet_file.open("rb") as stream:
+                if stream.seek(0, os.SEEK_END) < 8:
+                    valid = False
+                else:
+                    stream.seek(0)
+                    header = stream.read(4)
+                    stream.seek(-4, os.SEEK_END)
+                    valid = header == b"PAR1" and stream.read(4) == b"PAR1"
+        except OSError as exc:
+            raise RuntimeError(
+                f"dataset '{path.name}' could not read {parquet_file.relative_to(path)}"
+            ) from exc
+        if not valid:
+            raise RuntimeError(
+                f"dataset '{path.name}' is damaged: "
+                f"{parquet_file.relative_to(path).as_posix()} is not a complete "
+                "Parquet file. Remove this dataset from the fusion or restore it "
+                "from a backup"
+            )
 
 
 def _tasks(path: Path) -> tuple[str, ...]:

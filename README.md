@@ -375,18 +375,20 @@ extension point; a new policy must not bypass them or call the robot directly.
 ### Dataset Fusion
 
 In **Training & AI**, use **Dataset Fusion** to combine two or more local
-datasets. Read the task/compatibility notice, choose the source count, then
-choose each source using the existing searchable Dataset Explorer. Check
-compatibility, review the sources and tasks, press **Proceed**, and name the
-new dataset. Existing names are rejected, not overwritten.
+datasets. Select two or more sources directly in the searchable Dataset
+Explorer, check compatibility, then name the new dataset. Existing names are
+rejected, not overwritten.
 
 - **Keep all episodes** is the default: every source episode is included once.
 - **Equalize source contribution** samples the same number of episodes from
   each source, limited by the smallest source. Sampling is reproducible; exact
   episode choices are recorded. Custom contribution counts are not exposed.
 - LeRobot's own merge/split tools create an independent local dataset. Originals
-  stay unchanged. Private staging is published only after full Deep Validation;
-  failed or interrupted output is not a usable library entry.
+  stay unchanged. Private staging is published only after a fast structural
+  validation of metadata, Parquet files, and video containers. The separate
+  **Run Deep Validation** action remains available when a full decoded-frame
+  camera-freshness audit is wanted; it is intentionally not repeated during
+  every fusion.
 - `meta/telerobot_fusion.json` records the source names, episode counts,
   selections, tasks, creation time, and contribution mode. Quick and Deep
   Validation show the fused dataset's task list and provenance.

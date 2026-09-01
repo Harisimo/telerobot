@@ -24,6 +24,152 @@ def format_task_instruction_display(value):
     return f"📝 Task: {task or 'not found'}"
 
 
+def _format_task_instruction_details(value):
+    """Format the stored task without shortening it for the details panel."""
+    task = " ".join(str(value or "").split())
+    return f"📝 Task: {task or 'not found'}"
+
+
+def _humanize_joint_name(value):
+    """Return a short, operator-friendly joint label for structured details."""
+    name = str(value or "").replace(".pos", "").replace("_", " ")
+    return " ".join(name.split()).title() or "Joint"
+
+
+def _fusion_source_episode_count(source):
+    """Read the contributed count from current and legacy fusion manifests."""
+    if not isinstance(source, dict):
+        return None
+    for key in (
+        "included_episodes", "contributed_episodes", "selected_episodes",
+        "episode_count", "episodes", "count",
+    ):
+        value = source.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            count = int(value)
+        except (TypeError, ValueError):
+            continue
+        if count >= 0:
+            return count
+    indices = source.get("selected_episode_indices")
+    if isinstance(indices, list):
+        return len(indices)
+    return None
+
+
+def build_validation_details(data, audit_report=None):
+    """Build structured evidence for the dashboard's expandable details view.
+
+    The text summaries remain available for logs and API compatibility.  This
+    model keeps the browser from having to parse those presentation strings,
+    while retaining every task sentence and camera metric.
+    """
+    source = data if isinstance(data, dict) else dict(data or {})
+    audit = audit_report if isinstance(audit_report, dict) else dict(audit_report or {})
+    ds_info = source.get("dataset_info") or {}
+    if not isinstance(ds_info, dict):
+        ds_info = {}
+    metadata = ds_info.get("info") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    features = ds_info.get("features") or {}
+    if not isinstance(features, dict):
+        features = {}
+
+    def first_value(*values):
+        return next((value for value in values if value is not None), None)
+
+    action_shape = features.get("action", {}).get("shape", [])
+    state_shape = features.get("observation.state", {}).get("shape", [])
+    cameras = source.get("cameras") or [
+        {"key": key.removeprefix("observation.images.")}
+        for key in features
+        if key.startswith("observation.images.")
+    ]
+    camera_names = [
+        str(camera.get("key", camera.get("name", "?")))
+        for camera in cameras
+        if isinstance(camera, dict)
+    ]
+    overview_values = [
+        ("Episodes", first_value(source.get("episodes_total"), ds_info.get("num_episodes"))),
+        ("Frames", first_value(source.get("total_frames"), ds_info.get("num_frames"), metadata.get("total_frames"))),
+        ("FPS", first_value(source.get("fps"), metadata.get("fps"))),
+        ("Action dimensions", first_value(source.get("action_dim"), action_shape[0] if action_shape else None)),
+        ("State dimensions", first_value(source.get("state_dim"), state_shape[0] if state_shape else None)),
+        ("Cameras", ", ".join(camera_names) if camera_names else None),
+    ]
+    passed = source.get("passed")
+    if passed is not None:
+        overview_values.append(("Status", "PASS" if passed else "FAIL"))
+    overview = [{"label": label, "value": value} for label, value in overview_values if value is not None]
+
+    tasks = source.get("tasks") or ds_info.get("tasks") or []
+    tasks = [str(task) for task in tasks if str(task).strip()]
+    task_instruction = source.get("task_instruction")
+    if not tasks and task_instruction:
+        tasks = [str(task_instruction)]
+
+    pose_source = source.get("inference_start_pose") or audit.get("inference_start_pose") or {}
+    pose_names = pose_source.get("joint_names") or []
+    pose_target = pose_source.get("target") or []
+    starting_pose = []
+    for name, value in zip(pose_names, pose_target):
+        try:
+            formatted = f"{float(value):.2f}"
+        except (TypeError, ValueError):
+            formatted = str(value)
+        starting_pose.append({"label": _humanize_joint_name(name), "value": formatted})
+
+    cadence = source.get("camera_cadence") or audit.get("camera_cadence") or {}
+    if not isinstance(cadence, dict):
+        cadence = {}
+    camera_evidence = []
+    for camera_name, metric in (cadence.get("cameras") or {}).items():
+        if not isinstance(metric, dict):
+            continue
+        camera_evidence.append({
+            "name": str(camera_name),
+            "decoded_distinct_fps": metric.get("decoded_distinct_fps"),
+            "exact_adjacent_duplicate_percentage": metric.get("exact_adjacent_duplicate_percentage"),
+            "status": metric.get("status"),
+        })
+    camera_summary = {
+        "average_decoded_distinct_fps": cadence.get("average_decoded_distinct_fps"),
+        "average_exact_adjacent_duplicate_percentage": cadence.get("average_exact_adjacent_duplicate_percentage"),
+        "source_freshness": cadence.get("source_freshness"),
+        "source_freshness_unavailable_reason": cadence.get("source_freshness_unavailable_reason"),
+        "status": cadence.get("status"),
+    }
+    camera_summary = {key: value for key, value in camera_summary.items() if value is not None}
+
+    fusion = source.get("fusion") or {}
+    fusion_details = None
+    if isinstance(fusion, dict) and fusion.get("type") == "telerobot_dataset_fusion":
+        fusion_details = {
+            "sources": [
+                {
+                    "name": item.get("name", "?"),
+                    "included_episodes": _fusion_source_episode_count(item),
+                }
+                for item in fusion.get("sources", [])
+                if isinstance(item, dict)
+            ],
+            "mode": fusion.get("mode"),
+        }
+    return {
+        "overview": overview,
+        "tasks": tasks,
+        "starting_pose": starting_pose,
+        "camera_evidence": camera_evidence,
+        "camera_summary": camera_summary,
+        "fusion": fusion_details,
+        "issues": [str(issue) for issue in source.get("issues", [])],
+    }
+
+
 def summarize_dataset_validation(quick_summary, audit_report):
     """Combine automatic metadata and motion checks into one result."""
     cameras = quick_summary.get("cameras", [])
@@ -60,7 +206,7 @@ def summarize_dataset_validation(quick_summary, audit_report):
         )
         lines.append(f"🎯 Dataset-Derived Starting Pose: {pose}")
     if len(tasks) <= 1:
-        lines.append(format_task_instruction_display(quick_summary.get("task_instruction")))
+        lines.append(_format_task_instruction_details(quick_summary.get("task_instruction")))
     return "\n".join(lines) + "\n"
 
 
@@ -105,12 +251,26 @@ def format_deep_dataset_summary(data):
     if len(tasks) > 1:
         lines.append("📝 Tasks: " + "; ".join(str(task) for task in tasks))
         lines.append("⚠️ ACT/Diffusion advisory: mixed tasks may be ambiguous without language conditioning.")
+    elif len(tasks) == 1:
+        lines.append(_format_task_instruction_details(tasks[0]))
+    elif data.get("task_instruction"):
+        lines.append(_format_task_instruction_details(data.get("task_instruction")))
     fusion = data.get("fusion") or {}
     if isinstance(fusion, dict) and fusion.get("type") == "telerobot_dataset_fusion":
         lines.append("🔗 Type: Fused Dataset")
         sources = fusion.get("sources") or []
         if sources:
             lines.append("   Fused from: " + ", ".join(str(item.get("name", "?")) for item in sources if isinstance(item, dict)))
+
+    start_pose = data.get("inference_start_pose") or {}
+    names = start_pose.get("joint_names") or []
+    target = start_pose.get("target") or []
+    if len(names) == len(target) == 6:
+        pose = ", ".join(
+            f"{name.replace('.pos', '')}={float(value):.2f}"
+            for name, value in zip(names, target)
+        )
+        lines.append(f"🎯 Dataset-Derived Starting Pose: {pose}")
 
     cadence = data.get("camera_cadence") or {}
     cadence_cameras = cadence.get("cameras") or {}
@@ -147,22 +307,16 @@ def format_deep_dataset_summary(data):
 
 
 def format_quick_dataset_summary(summary):
-    """Format the Dataset Summary label from a quick validation result."""
-    lines = []
-    lines.append(f"📦 Episodes: {summary.get('episodes_total', '?')}")
-    lines.append(f"🎞️ Frames: {summary.get('total_frames', '?')}")
-    lines.append(f"⏱️ FPS: {summary.get('fps', '?')}")
-    lines.append(f"🦾 Action dim: {summary.get('action_dim', '?')}")
-    lines.append(f"🦾 State dim: {summary.get('state_dim', '?')}")
+    """Format the compact, always-visible quick-validation summary.
+
+    Detailed evidence is kept in ``summarize_dataset_validation`` and is
+    rendered only when the operator asks for more information.  Keeping this
+    surface intentionally small makes a long task instruction or fused-source
+    history unable to push the useful PASS result off-screen.
+    """
+    lines = [f"📦 Episodes: {summary.get('episodes_total', '?')}"]
     cameras = summary.get("cameras", [])
-    if cameras:
-        cam_names = ", ".join(camera["key"] for camera in cameras)
-        lines.append(f"📷 Cameras: {cam_names}")
-    tasks = summary.get("tasks") or []
-    if len(tasks) > 1:
-        lines.append("📝 Tasks: " + "; ".join(str(task) for task in tasks))
-    else:
-        lines.append(format_task_instruction_display(summary.get("task_instruction")))
-    lines.append(f"💾 Data: {'OK' if summary.get('data_folder') else 'MISSING'}")
+    cam_names = ", ".join(camera.get("key", "?") for camera in cameras)
+    lines.append(f"📷 Cameras: {cam_names or 'none'}")
     lines.append(f"{'✅' if summary.get('passed') else '❌'} Status: {'PASS' if summary.get('passed') else 'FAIL'}")
     return "\n".join(lines)

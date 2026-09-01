@@ -24,34 +24,39 @@ class WebDashboardAssetTests(unittest.TestCase):
         Parser().feed(html[html.index('<dialog id="dataset-choose-dialog"'):].split('</dialog>', 1)[0])
         self.assertEqual(len(identifiers), len(set(identifiers)))
 
+    def test_dataset_and_fusion_actions_have_responsive_layout_contract(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        path_index = index.index('<div class="dataset-path-row">')
+        action_index = index.index('<div class="button-row dataset-actions">', path_index)
+        path_end = index.index('</div>', path_index)
+        self.assertGreater(action_index, path_end)
+        self.assertIn('class="dialog-actions fusion-actions dataset-dialog-footer"', index)
+        self.assertIn('.fusion-actions button { flex: 0 0 auto; width: auto; }', styles)
+        self.assertIn('.dialog-actions.fusion-actions { display: flex;', styles)
+        self.assertIn('.dialog-actions.fusion-actions button { width: auto; }', styles)
+
     def test_fusion_reuses_explorer_and_reconciles_operation_identity(self):
         script = _dashboard_script()
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        for control in ("dataset-fusion-open", "fusion-proceed", "fusion-back", "fusion-mode"):
+        for control in ("dataset-fusion-open", "fusion-back", "fusion-mode"):
             self.assertIn(f'id="{control}"', index)
-        self.assertIn('snapshot.operation_id === state.fusion.previousOperation', script)
+        self.assertIn('snapshot.operation_id !== state.fusion.ownedOperation', script)
         self.assertIn('snapshot.result?.output_path', script)
         self.assertIn('snapshot.result?.compatible === true', script)
-        self.assertIn('byId("dataset-library").closest("label").hidden = !choosing', script)
+        self.assertIn('byId("fusion-source-list").hidden = !choosing', script)
+        self.assertIn('checkbox.type = "checkbox"', script)
 
     def test_fusion_review_key_resets_with_sources_and_fuse_requires_a_fresh_match(self):
         # U1: every path that mutates the chosen sources must also drop the
         # stale reviewKey, and the fuse trigger re-checks the key computed
         # from the CURRENT sources so an unreviewed set can never be fused.
         script = _dashboard_script()
-        self.assertIn(
-            'state.fusion.slot = index; state.fusion.stage = "selection"; '
-            'state.fusion.review = null; state.fusion.reviewKey = "";',
-            script,
-        )
-        self.assertIn(
-            'state.fusion.sources = []; state.fusion.review = null; state.fusion.reviewKey = "";',
-            script,
-        )
-        self.assertIn(
-            'state.fusion.review = null; state.fusion.reviewKey = ""; state.fusion.stage = "selection";',
-            script,
-        )
+        self.assertIn("function renderFusionSourceOptions()", script)
+        self.assertIn('checkbox.type = "checkbox";', script)
+        self.assertIn('checkbox.checked = state.fusion.sources.some', script)
+        self.assertIn('state.fusion.reviewKey = "";', script)
+        self.assertIn('state.fusion.sources = state.fusion.sources.filter', script)
         self.assertIn(
             'state.fusion.reviewKey !== fusionSourcesKey(sources)',
             script,
@@ -96,7 +101,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         # gate is removed from the review button, and the foreign branch
         # recovers the stage with a visible busy line and auto-clears.
         self.assertIn(
-            'byId("fusion-review").disabled = selected.length !== count || state.fusion.stage === "reviewing";',
+            'byId("fusion-review").disabled = selected.length < 2 || state.fusion.stage === "reviewing";',
             script,
         )
         self.assertIn('state.fusion.stage = state.fusion.review ? "review" : "selection";', script)
@@ -107,13 +112,56 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("Review was for a different source set", script)
         # Fuse keeps the busy gate and Cancel is scoped by the owned id.
         self.assertIn(
-            'byId("fusion-start").disabled = !review || state.fusion.reviewKey !== fusionSourcesKey(selected) || fusionControllerBusy();',
+            'startButton.disabled = !review || state.fusion.reviewKey !== fusionSourcesKey(selected) || fusionControllerBusy();',
             script,
         )
         self.assertIn(
             'postCommand("/api/v1/datasets/fusion/cancel", { operation_id: expected }',
             script,
         )
+
+    def test_fusion_waits_for_owner_snapshot_after_queue_admission(self):
+        script = _dashboard_script()
+        self.assertIn("const FUSION_OPERATION_ADOPTION_MS = 8000;", script)
+        self.assertIn(
+            "state.fusion.operationDeadline = Date.now() + FUSION_OPERATION_ADOPTION_MS;",
+            script,
+        )
+        self.assertIn(
+            "snapshot.operation_id !== state.fusion.ownedOperation",
+            script,
+        )
+        self.assertIn(
+            "if (Date.now() < state.fusion.operationDeadline) return;",
+            script,
+        )
+        self.assertIn("state.fusion.operationDeadline = 0;", script)
+
+    def test_fusion_name_errors_are_visible_before_and_after_submission(self):
+        script = _dashboard_script()
+        self.assertIn(
+            'const safeName = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(name) && !name.includes("..");',
+            script,
+        )
+        self.assertIn("Spaces and folder characters are not allowed.", script)
+        self.assertIn('byId("fusion-name").focus();', script)
+        self.assertIn('byId("dataset-dialog-status").textContent = message;', script)
+        self.assertLess(
+            script.index('renderFusionUi(null);\n    const message = `Fusion rejected:'),
+            script.index('byId("fusion-review-status").textContent = message;', script.index('renderFusionUi(null);\n    const message = `Fusion rejected:')),
+        )
+
+    def test_fusion_start_has_immediate_visible_progress(self):
+        script = _dashboard_script()
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertIn('startButton.textContent = state.fusion.stage === "running"', script)
+        self.assertIn('"Fusing and validating…"', script)
+        self.assertIn(
+            "Fusion started. Large datasets can take a few minutes; TeLeRobot will select and validate the result automatically.",
+            script,
+        )
+        self.assertIn('id="fusion-progress"', index)
+        self.assertIn('progressValues = { queued: 2, inspecting_sources: 15, merging: 55, validating: 85, publishing: 95 }', script)
 
     def test_fusion_terminal_failures_map_known_reason_codes_to_friendly_text(self):
         # NIT (review round 3): conflict rejections land in the terminal fusion
@@ -229,7 +277,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         script = _dashboard_script()
         self.assertIn("const setText = (target, value)", script)
         self.assertIn('setText(byId("dataset-summary")', script)
-        self.assertIn('setText(byId("dataset-status")', script)
+        self.assertIn('setText(byId("dataset-validation-status")', script)
 
     def test_dataset_filtering_and_inference_controls_are_capability_driven(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
@@ -589,6 +637,8 @@ class WebDashboardAssetTests(unittest.TestCase):
             "dataset-library",
             "dataset-select",
             "deep-validation-action",
+            "dataset-more-info",
+            "dataset-validation-details",
         ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("renderRecordingConfig", script)
@@ -598,9 +648,13 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('id="dataset-choose-open"', index)
         self.assertIn('id="dataset-choose-dialog"', index)
         self.assertIn('id="dataset-summary"', index)
-        self.assertIn('id="dataset-status"', index)
+        self.assertIn('id="dataset-more-info"', index)
+        self.assertIn('id="dataset-validation-details"', index)
+        self.assertIn('id="dataset-validation-status"', index)
         self.assertIn('addEventListener("click", openDatasetDialog)', script)
         self.assertIn("validation.summary", script)
+        self.assertIn("details_lines", script)
+        self.assertIn("validationDetailsOpen", script)
         self.assertIn("Enable Dataset Recording", index)
         self.assertIn('id="recording-reset-after"', index)
         self.assertIn("Reset arm after episode", index)
@@ -609,6 +663,53 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('id="training-policy-details"', index)
         self.assertIn("policy_catalog", script)
         self.assertIn("default_batch_size", script)
+
+    def test_all_dashboard_element_ids_are_unique(self):
+        from html.parser import HTMLParser
+        identifiers = []
+        class Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                identifiers.extend(value for name, value in attrs if name == "id")
+        Parser().feed((DASHBOARD / "index.html").read_text(encoding="utf-8"))
+        self.assertEqual(len(identifiers), len(set(identifiers)))
+
+    def test_fusion_and_validation_details_use_structured_renderers(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        self.assertIn('id="fusion-summary" class="fusion-summary"', index)
+        self.assertIn('id="dataset-validation-details" class="dataset-details"', index)
+        self.assertIn("function renderFusionSummary(sources, review)", script)
+        self.assertIn("fusion-source-card", script)
+        self.assertIn("function renderValidationDetails(node, model)", script)
+        self.assertIn("validation-pose-grid", script)
+        self.assertIn("validation-camera-row", script)
+        self.assertIn('document.createElement("ol")', script)
+        self.assertIn("validation-task-list", script)
+        self.assertIn("presentation.details_model", script)
+        self.assertNotIn('byId("fusion-summary").textContent = sources.map', script)
+
+    def test_validation_details_keep_useful_camera_metrics_without_status_rows(self):
+        index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        self.assertIn("Decoded distinct FPS", script)
+        self.assertIn("Exact adjacent duplicates", script)
+        self.assertIn("Camera average", script)
+        self.assertIn("Average exact adjacent duplicates", script)
+        self.assertNotIn('{ label: "Status", value: camera.status }', script)
+        self.assertNotIn('label: "Source freshness"', script)
+        self.assertNotIn('label: "Camera evidence status"', script)
+        self.assertIn("font-family: inherit; font-size: 13px; line-height: 1.4", styles)
+        self.assertIn('id="dataset-validation-details" class="dataset-details"', index)
+
+    def test_fusion_provenance_renders_counts_without_repeating_tasks(self):
+        script = _dashboard_script()
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("function fusionSourceEpisodeCount(source)", script)
+        self.assertIn('"included_episodes", "contributed_episodes", "selected_episodes"', script)
+        self.assertIn("validation-fusion-source-count", script)
+        self.assertNotIn("(source.tasks || []).forEach((task)", script)
+        self.assertIn("display: block; margin-top: 4px", styles)
 
     def test_dashboard_exposes_advanced_control_paths(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")

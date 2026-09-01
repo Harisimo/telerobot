@@ -33,7 +33,13 @@ function renderSnapshot(snapshot) {
   const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
   const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
   const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
-  const validation = snapshot.validation || {}; state.validationStatus = validation.status || "unknown"; state.validationMode = validation.mode || ""; operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
+  const validation = snapshot.validation || {};
+  const previousValidationStatus = state.validationStatus;
+  state.validationStatus = validation.status || "unknown";
+  state.validationMode = validation.mode || "";
+  if (validation.status === "running" && previousValidationStatus !== "running") state.validationDetailsOpen = false;
+  if (previousValidationStatus === "running" && validation.status === "succeeded" && validation.mode === "deep") state.validationDetailsOpen = true;
+  operation("validation", { status: validation.status, rows: [["Mode", validation.mode], ["Progress", progressText(validation.progress)], ["Summary", validation.summary]] });
   const training = snapshot.training || {}; operation("training", { status: training.status, rows: [["Run", training.run_id], ["Policy", training.policy_type], ["Progress", progressText(training.progress)]] });
   const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
   const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
@@ -286,10 +292,118 @@ function renderRecordingConfig(config, serverStatus) {
   for (const id of fields) byId(id).disabled = !stopped || state.recordingPending || ((id === "recording-hf-owner" || id === "recording-hf-repository") && !push);
   if (!state.recordingDirty && !state.recordingPending) byId("recording-config-status").textContent = stopped ? "Recording setup is saved for the next server launch." : "Stop the server before changing recording setup.";
 }
+function appendValidationText(parent, tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.textContent = value == null ? "" : String(value);
+  parent.append(node);
+  return node;
+}
+function appendValidationRows(parent, rows) {
+  const list = document.createElement("dl");
+  list.className = "validation-detail-rows";
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    if (!row || row.label == null || row.value == null) return;
+    appendValidationText(list, "dt", "", row.label);
+    appendValidationText(list, "dd", "", row.value);
+  });
+  parent.append(list);
+}
+function appendValidationSection(parent, title) {
+  const section = document.createElement("section");
+  section.className = "validation-detail-section";
+  appendValidationText(section, "h4", "", title);
+  parent.append(section);
+  return section;
+}
+function fusionSourceEpisodeCount(source) {
+  for (const key of ["included_episodes", "contributed_episodes", "selected_episodes", "episode_count", "episodes", "count"]) {
+    const value = Number(source?.[key]);
+    if (Number.isFinite(value) && value >= 0) return value;
+  }
+  return Array.isArray(source?.selected_episode_indices) ? source.selected_episode_indices.length : null;
+}
+function renderValidationDetails(node, model) {
+  node.replaceChildren();
+  if (!model || typeof model !== "object") {
+    appendValidationText(node, "p", "hint", "Detailed validation evidence is unavailable.");
+    return;
+  }
+  const overview = appendValidationSection(node, "Overview");
+  appendValidationRows(overview, model.overview);
+  const taskSection = appendValidationSection(node, "Task");
+  const tasks = Array.isArray(model.tasks) && model.tasks.length ? model.tasks : ["Task not found"];
+  const taskList = document.createElement("ol");
+  taskList.className = "validation-task-list";
+  tasks.forEach((task) => appendValidationText(taskList, "li", "validation-task", task));
+  taskSection.append(taskList);
+  const pose = Array.isArray(model.starting_pose) ? model.starting_pose : [];
+  const poseSection = appendValidationSection(node, "Starting Pose");
+  if (pose.length) {
+    const grid = document.createElement("div");
+    grid.className = "validation-pose-grid";
+    grid.setAttribute("role", "list");
+    pose.forEach((joint) => {
+      const chip = document.createElement("div");
+      chip.className = "validation-pose-chip";
+      chip.setAttribute("role", "listitem");
+      appendValidationText(chip, "span", "validation-pose-label", joint.label);
+      appendValidationText(chip, "strong", "validation-pose-value", joint.value);
+      grid.append(chip);
+    });
+    poseSection.append(grid);
+  } else appendValidationText(poseSection, "p", "hint", "Starting pose unavailable.");
+  const cameraSection = appendValidationSection(node, "Camera Evidence");
+  const cameraRows = Array.isArray(model.camera_evidence) ? model.camera_evidence : [];
+  if (cameraRows.length) {
+    const list = document.createElement("div");
+    list.className = "validation-camera-list";
+    cameraRows.forEach((camera) => {
+      const card = document.createElement("article");
+      card.className = "validation-camera-row";
+      appendValidationText(card, "h5", "validation-camera-name", camera.name || "Camera");
+      appendValidationRows(card, [
+        { label: "Decoded distinct FPS", value: camera.decoded_distinct_fps == null ? "Unavailable" : Number(camera.decoded_distinct_fps).toFixed(2) },
+        { label: "Exact adjacent duplicates", value: camera.exact_adjacent_duplicate_percentage == null ? "Unavailable" : `${Number(camera.exact_adjacent_duplicate_percentage).toFixed(2)}%` },
+      ]);
+      list.append(card);
+    });
+    cameraSection.append(list);
+  } else appendValidationText(cameraSection, "p", "hint", "Per-camera evidence unavailable.");
+  const cameraSummary = model.camera_summary || {};
+  const summaryRows = [];
+  if (cameraSummary.average_decoded_distinct_fps != null) summaryRows.push({ label: "Camera average", value: `${Number(cameraSummary.average_decoded_distinct_fps).toFixed(2)} decoded distinct FPS` });
+  if (cameraSummary.average_exact_adjacent_duplicate_percentage != null) summaryRows.push({ label: "Average exact adjacent duplicates", value: `${Number(cameraSummary.average_exact_adjacent_duplicate_percentage).toFixed(2)}%` });
+  appendValidationRows(cameraSection, summaryRows);
+  if (model.fusion && Array.isArray(model.fusion.sources) && model.fusion.sources.length) {
+    const fusionSection = appendValidationSection(node, "Fusion Sources");
+    model.fusion.sources.forEach((source) => {
+      const row = document.createElement("article");
+      row.className = "validation-fusion-source";
+      appendValidationText(row, "strong", "", source.name || "Source");
+      const count = fusionSourceEpisodeCount(source);
+      appendValidationText(row, "span", "validation-fusion-source-count", `${count == null ? "Unknown" : count} contributed episode${count === 1 ? "" : "s"}`);
+      fusionSection.append(row);
+    });
+  }
+  if (Array.isArray(model.issues) && model.issues.length) {
+    const issues = appendValidationSection(node, "Validation Notes");
+    model.issues.forEach((issue) => appendValidationText(issues, "p", "validation-issue", issue));
+  }
+}
 function renderDatasetLibrary(library, dataset, validation, serverStatus, fusionBusy = false) {
   const select = byId("dataset-library");
   const path = byId("dataset-path");
   state.datasetLibrary = library;
+  if (state.fusion.active) {
+    const available = new Set(library.map((item) => item.path));
+    const retained = state.fusion.sources.filter((item) => available.has(item.path));
+    if (retained.length !== state.fusion.sources.length) {
+      state.fusion.sources = retained;
+      state.fusion.review = null;
+      state.fusion.reviewKey = "";
+    }
+  }
   renderDatasetOptions();
   if (!state.datasetPending && !state.fusion.active && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
   path.value = dataset.path || "";
@@ -317,8 +431,24 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus, fusion
   else byId("dataset-library-status").textContent = "Choose a project dataset to validate it.";
   const presentation = validation.summary || {};
   const lines = Array.isArray(presentation.lines) ? presentation.lines : [];
+  const details = Array.isArray(presentation.details_lines) ? presentation.details_lines : [];
+  const selectedPath = dataset.path || "";
+  if (selectedPath !== state.validationDetailsDataset) {
+    state.validationDetailsDataset = selectedPath;
+    state.validationDetailsOpen = false;
+  }
   setText(byId("dataset-summary"), lines.length ? lines.join("\n") : "None selected");
-  setText(byId("dataset-status"), presentation.status_text || "Dataset Status: Not selected");
+  const moreButton = byId("dataset-more-info");
+  const detailsNode = byId("dataset-validation-details");
+  if (moreButton && detailsNode) {
+    const available = details.length > 0;
+    moreButton.hidden = !available;
+    moreButton.disabled = !available;
+    moreButton.textContent = state.validationDetailsOpen ? "Hide More Info" : "Show More Info";
+    detailsNode.hidden = !available || !state.validationDetailsOpen;
+    renderValidationDetails(detailsNode, presentation.details_model);
+  }
+  setText(byId("dataset-validation-status"), presentation.status_text || "Dataset Status: Not selected");
 }
 function renderTraining(config, training, validation, policyEnvironments, fusionBusy = false) {
   const running = ["running", "starting", "stopping"].includes(training.status);
@@ -471,7 +601,9 @@ function setTrainingInputValue(id, value) {
 }
 function renderDatasetOptions() {
   const select = byId("dataset-library");
-  const previous = select.value;
+  const previous = select.multiple
+    ? Array.from(select.selectedOptions).map((option) => option.value)
+    : [select.value];
   const keyword = byId("dataset-filter").value.trim().toLocaleLowerCase();
   const sort = byId("dataset-sort").value || "recent";
   const visible = state.datasetLibrary.filter((item) =>
@@ -492,7 +624,9 @@ function renderDatasetOptions() {
     option.textContent = `${item.category}: ${item.name} — ${Number(item.episodes || 0)} episode${Number(item.episodes || 0) === 1 ? "" : "s"}`;
     select.append(option);
   }
-  if (visible.some((item) => item.path === previous)) select.value = previous;
+  for (const option of select.options) {
+    if (previous.includes(option.value)) option.selected = true;
+  }
   byId("dataset-select").disabled = !select.value || state.datasetPending || state.validationPending;
 }
 function renderPolicy(runs, config, checkpoint, policy, server, dataset) {

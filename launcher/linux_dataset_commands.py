@@ -16,6 +16,7 @@ def build_linux_dataset_validation_command(
     python_executable: str | Path,
     mode: str,
     dataset_path: str | Path,
+    structure_only: bool = False,
 ) -> list[str]:
     """Build a shell-free native command for one bounded dataset check."""
     try:
@@ -26,9 +27,12 @@ def build_linux_dataset_validation_command(
     dataset = Path(dataset_path).resolve()
     if not dataset.is_absolute():  # Defensive; resolve() is absolute on supported hosts.
         raise ValueError("dataset path must resolve to an absolute path")
-    return [
+    command = [
         str(Path(python_executable).resolve()),
         str(root / "scripts" / script_name),
         str(dataset),
         "--json",
     ]
+    if structure_only:
+        command.append("--structure-only")
+    return command

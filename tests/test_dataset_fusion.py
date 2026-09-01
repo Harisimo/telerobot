@@ -88,6 +88,19 @@ class _FailingProcess(_Process):
         self.returncode = 2
 
 
+class _FriendlyFusionFailureProcess(_Process):
+    def communicate(self, timeout):
+        return (
+            "fusion failed: RuntimeError: dataset 'broken' is damaged; restore it\n"
+            "__OWNED_SUBPROCESS_EXITED__\n",
+            None,
+        )
+
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.returncode = 1
+
+
 def _make_directory_link(link, target):
     """Create a junction (Windows) or directory symlink (POSIX) for tests.
 
@@ -150,6 +163,22 @@ class DatasetFusionTests(unittest.TestCase):
             self.assertEqual(extract_dataset_tasks(info, path), ("pick", "place"))
             self.assertIsNone(extract_dataset_task(info, path))
 
+    def test_owned_helper_surfaces_the_friendly_fusion_failure_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = DatasetFusionController(
+                library_root=Path(directory),
+                fusion_command=lambda _request, _output: ["fusion"],
+                validation_command=lambda _output: ["validate"],
+                process_factory=lambda argv, **_kwargs: _FriendlyFusionFailureProcess(argv),
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"^dataset 'broken' is damaged; restore it$",
+            ):
+                controller._run_process(
+                    ["run_owned_subprocess.py"],
+                    dataset_fusion_module.threading.Event(),
+                )
     def test_fusion_request_rejects_duplicate_and_external_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -727,6 +756,19 @@ class DatasetFusionTests(unittest.TestCase):
             self.assertEqual(review.snapshot().progress["stage"], "reviewing")
             self.assertIn("Reviewing source metadata", review.snapshot().progress["message"])
 
+    def test_structural_fusion_validation_does_not_require_decoded_frame_count(self):
+        report = {
+            "passed": True,
+            "validation_mode": "structure",
+            "lerobot_frames_ok": 0,
+            "lerobot_frames_fail": 0,
+        }
+        DatasetFusionController._check_validation_output(
+            "__VALIDATION_JSON_START__\n"
+            + json.dumps(report)
+            + "\n__VALIDATION_JSON_END__"
+        )
+
     def _dead_pid(self):
         child = subprocess.Popen([sys.executable, "-c", "pass"])
         dead_pid = child.pid
@@ -1060,6 +1102,23 @@ class DatasetFusionTests(unittest.TestCase):
         _assert_task_union_preserved([("pick", "place"), ("place",)], ["place", "pick"])
         with self.assertRaisesRegex(RuntimeError, "lost source tasks"):
             _assert_task_union_preserved([("pick", "place"), ("stow",)], ["pick"])
+
+    def test_source_preflight_names_an_incomplete_parquet_file(self):
+        from scripts.fuse_datasets import _local_source
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "damaged_dataset"
+            (source / "meta").mkdir(parents=True)
+            (source / "data" / "chunk-000").mkdir(parents=True)
+            (source / "meta" / "info.json").write_text("{}", encoding="utf-8")
+            broken = source / "data" / "chunk-000" / "file-000.parquet"
+            broken.write_bytes(b"PAR1unfinished")
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "dataset 'damaged_dataset' is damaged.*data/chunk-000/file-000.parquet",
+            ):
+                _local_source(source)
 
     def test_real_lerobot_all_and_equalized_fusion_round_trip(self):
         try:

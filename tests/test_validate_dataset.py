@@ -2,7 +2,9 @@ import argparse
 import importlib.util
 import io
 import os
+import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -214,6 +216,53 @@ class ValidateDatasetTests(unittest.TestCase):
                 source.index("from lerobot"),
                 f"{variable} must be enforced before the LeRobot import",
             )
+
+    def test_fusion_structure_accepts_nested_vector_columns(self):
+        """The footer's leaf names must not reject LeRobot list columns."""
+        class ArrowSchema:
+            names = ["action", "observation.state", "episode_index", "task_index"]
+
+        class ParquetSchema:
+            # Parquet exposes nested list leaves here, not the logical columns.
+            names = [
+                "element",
+                "element",
+                "episode_index",
+                "task_index",
+            ]
+
+            @staticmethod
+            def to_arrow_schema():
+                return ArrowSchema()
+
+        class Metadata:
+            num_rows = 2
+            schema = ParquetSchema()
+
+        parquet = types.ModuleType("pyarrow.parquet")
+        parquet.read_metadata = lambda path: Metadata()
+        pyarrow = types.ModuleType("pyarrow")
+        pyarrow.__path__ = []
+        pyarrow.parquet = parquet
+        with tempfile.TemporaryDirectory() as root:
+            data_file = Path(root) / "data" / "chunk-000" / "file-000.parquet"
+            data_file.parent.mkdir(parents=True)
+            data_file.write_bytes(b"footer handled by fake metadata")
+            dataset = types.SimpleNamespace(
+                root=root,
+                features={
+                    "action": {"shape": [6]},
+                    "observation.state": {"shape": [6]},
+                },
+            )
+            report = MODULE.ValidationReport()
+            report.dataset_info["info"] = {"total_frames": 2}
+            with mock.patch.dict(
+                sys.modules, {"pyarrow": pyarrow, "pyarrow.parquet": parquet}
+            ):
+                MODULE.validate_fusion_structure(dataset, report)
+
+        self.assertFalse(report.has_errors)
 
 
 if __name__ == "__main__":

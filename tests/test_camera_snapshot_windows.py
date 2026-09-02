@@ -27,15 +27,53 @@ SPEC.loader.exec_module(camera_snapshot)
 
 
 class CameraSnapshotWindowsTests(unittest.TestCase):
-    def test_probe_opens_without_reading_or_writing_a_snapshot(self):
+    def test_probe_requires_a_frame_without_writing_a_snapshot(self):
         cap = Mock()
         cap.isOpened.return_value = True
+        cap.read.return_value = (True, object())
         with patch.object(camera_snapshot.cv2, "VideoCapture", return_value=cap) as open_camera:
             self.assertTrue(camera_snapshot.probe_camera_index(3))
 
         open_camera.assert_called_once_with(3, camera_snapshot.cv2.CAP_MSMF)
-        cap.read.assert_not_called()
+        cap.read.assert_called_once()
         cap.release.assert_called_once()
+
+    def test_probe_retries_backend_when_open_handle_delivers_no_frames(self):
+        class EmptyCapture:
+            def __init__(self):
+                self.released = False
+
+            def isOpened(self):
+                return True
+
+            def read(self):
+                return False, None
+
+            def release(self):
+                self.released = True
+
+        class WorkingCapture(EmptyCapture):
+            def read(self):
+                return True, object()
+
+        msmf = EmptyCapture()
+        any_backend = WorkingCapture()
+        with patch.object(
+            camera_snapshot.cv2,
+            "VideoCapture",
+            side_effect=[msmf, any_backend],
+        ) as open_camera, patch.object(camera_snapshot.time, "sleep"):
+            self.assertTrue(camera_snapshot.probe_camera_index(3))
+
+        self.assertEqual(
+            [call.args for call in open_camera.call_args_list],
+            [
+                (3, camera_snapshot.cv2.CAP_MSMF),
+                (3, camera_snapshot.cv2.CAP_ANY),
+            ],
+        )
+        self.assertTrue(msmf.released)
+        self.assertTrue(any_backend.released)
 
     def test_preview_uses_msmf_without_selecting_dshow(self):
         class ClosedCapture:

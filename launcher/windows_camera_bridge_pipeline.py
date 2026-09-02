@@ -10,6 +10,11 @@ from typing import Callable, Sequence
 
 from .windows_camera_runtime import WindowsCameraRuntime
 
+# Written by the startup poll loop when the user aborts server startup.  The
+# failure branch matches against it so a cancelled start keeps the generic
+# message instead of the USB bandwidth advisory.
+_START_CANCELLED_STATUS = "server start cancelled"
+
 
 def windows_camera_source_ready(info, required_fps=30):
     """Accept a live camera stream without enforcing its content rate.
@@ -78,11 +83,91 @@ def format_windows_camera_health(info, required_fps):
     return detail
 
 
+# USB isochronous quota signatures captured in _runtime/camera_diag during
+# the bandwidth-starvation runs: OpenCV MSMF grab failures reporting HRESULT
+# 0x800718CF (signed decimal -2147018545, annotated as ERROR_NOT_ENOUGH_QUOTA)
+# and the canonical Windows quota HRESULT 0x800705AA (signed decimal
+# -2147020278).  Hex codes match with or without the 0x prefix.
+WINDOWS_CAMERA_QUOTA_PATTERN = re.compile(
+    r"\b(?:0x)?800718CF\b|\b(?:0x)?800705AA\b|-2147018545|-2147020278"
+    r"|NOT[\s_-]ENOUGH[\s_-]QUOTA",
+    re.IGNORECASE,
+)
+
+
+def windows_camera_usb_bandwidth_advisory(
+    role, failure_detail, health, peer_streaming
+):
+    """Return a user-facing USB bandwidth advisory when the evidence fits.
+
+    The advisory is produced only when the failure carries the proven
+    bandwidth-starvation signature for ``role``:
+      (a) the failure detail or the bridge's camera-error text carries a USB
+          quota signature (ERROR_NOT_ENOUGH_QUOTA, HRESULT 0x800718CF /
+          0x800705AA, or their signed decimal forms); or
+      (b) the bridge negotiated a capture resolution yet delivered zero
+          frames with no active stream, while at least one other camera in
+          the same startup reached active streaming -- the first-opened
+          stream wins and the later capture is starved.
+    Every other failure (never opened, explicit busy/disconnected text,
+    unknown detail, or nothing else streaming) returns "" so callers keep
+    the existing generic message verbatim.  Pure and deterministic.
+    """
+    health = health if isinstance(health, dict) else {}
+
+    def number(key):
+        try:
+            return float(health.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    detail_text = f"{failure_detail}\n{health.get('error', '')}"
+    quota_text_matched = bool(WINDOWS_CAMERA_QUOTA_PATTERN.search(detail_text))
+
+    # Current bridge health has no explicit "opened" field; a negotiated
+    # non-zero resolution is the observable opened-with-stream evidence.  If a
+    # future bridge reports opened=False, never blame bandwidth.
+    opened = bool(health.get("opened", True))
+    starved_with_healthy_peer = (
+        peer_streaming
+        and opened
+        and number("actual_width") > 0
+        and number("actual_height") > 0
+        and number("frames") <= 0
+        and not bool(health.get("stream_active", False))
+    )
+    if not quota_text_matched and not starved_with_healthy_peer:
+        return ""
+    return (
+        f"\u26a0\ufe0f '{role}' camera could not start because USB "
+        "bandwidth/resources may be exhausted. If multiple cameras are "
+        "connected through the same USB hub/controller, move one camera to "
+        "a different USB port/controller and try again.\n"
+    )
+
+
 class WindowsCameraBridgePipeline:
     """Start and verify one localhost bridge per selected camera role."""
 
     def __init__(self, runtime: WindowsCameraRuntime) -> None:
         self.runtime = runtime
+
+    @staticmethod
+    def _ordered_role_indices(
+        role_indices: Sequence[tuple[str, int]],
+    ) -> list[tuple[str, int]]:
+        """Launch wrist bridges before auxiliary cameras.
+
+        When shared USB bandwidth can only sustain one stream, whichever
+        camera opens first wins; ordering wrist-like roles first makes the
+        wrist camera the survivor. The sort is pure and deterministic:
+        wrist roles lead, and within each group entries keep their
+        (camera index, role name) order.
+        """
+        return sorted(
+            role_indices,
+            key=lambda entry: (0 if "wrist" in entry[0] else 1, entry[1], entry[0]),
+        )
 
     def start(
         self,
@@ -113,11 +198,14 @@ class WindowsCameraBridgePipeline:
         self.runtime.set_profile(width, height, fps, quality)
         successful: dict[str, str] = {}
 
-        for offset, (role, camera_index) in enumerate(role_indices):
+        for offset, (role, camera_index) in enumerate(
+            self._ordered_role_indices(role_indices)
+        ):
             if self._cancelled(stop_event):
                 break
             port = base_port + offset
             last_status = "not ready yet"
+            last_health = None
             started = False
             token = None
             video_url = None
@@ -132,6 +220,11 @@ class WindowsCameraBridgePipeline:
                     token_path.chmod(0o600)
                 except OSError:
                     pass
+
+                # The bandwidth advisory must describe the state of the
+                # current attempt, so drop any health snapshot from a
+                # previous one.
+                last_health = None
 
                 if attempt == 0:
                     log(f"  Connecting camera '{role}'...\n")
@@ -172,7 +265,7 @@ class WindowsCameraBridgePipeline:
                 saw_frames = False
                 while wall_clock() < deadline:
                     if self._cancelled(stop_event):
-                        last_status = "server start cancelled"
+                        last_status = _START_CANCELLED_STATUS
                         break
                     if process.poll() is not None:
                         last_status = "bridge process exited early"
@@ -182,6 +275,7 @@ class WindowsCameraBridgePipeline:
                             body = response.read().decode("utf-8", "replace")
                         info = json.loads(body)
                         saw_health = True
+                        last_health = info
                         frames = int(info.get("frames", 0) or 0)
                         saw_frames = saw_frames or frames > 0
                         if source_ready(info, fps):
@@ -212,10 +306,28 @@ class WindowsCameraBridgePipeline:
                 successful[role] = video_url
                 log(f"  Camera ready for '{role}' on port {port}.\n")
             else:
-                log(
-                    f"Camera '{role}' could not start. Check its USB connection, "
-                    "close other camera apps, and try Start Server again.\n"
-                )
+                # A user cancellation can interrupt the poll loop while the
+                # freshest snapshot still carries a starved shape; that is
+                # not bandwidth evidence, so keep the generic message.
+                if last_status.startswith(_START_CANCELLED_STATUS):
+                    advisory = ""
+                else:
+                    advisory = windows_camera_usb_bandwidth_advisory(
+                        role,
+                        last_status,
+                        last_health,
+                        # A role that already reached active streaming in this
+                        # same startup is the competing healthy stream; the
+                        # failing role itself is never in this set yet.
+                        bool(successful),
+                    )
+                if advisory:
+                    log(advisory)
+                else:
+                    log(
+                        f"Camera '{role}' could not start. Check its USB connection, "
+                        "close other camera apps, and try Start Server again.\n"
+                    )
                 log(
                     f"[camera-bridge] FAILED bridge for '{role}' "
                     f"(index {camera_index}, port {port}): "
@@ -234,7 +346,11 @@ class WindowsCameraBridgePipeline:
             "--index", str(camera_index), "--width", str(width),
             "--height", str(height), "--fps", str(fps),
             "--capture-fps", str(fps), "--jpeg-quality", str(quality),
-            "--backend", "winrt" if device_vidpid else "msmf",
+            # Keep index-only startup aligned with camera_snapshot_windows:
+            # some Windows cameras open/read through CAP_ANY but not MSMF.
+            # A VID/PID-bound source has an explicit WinRT path and remains
+            # unchanged.
+            "--backend", "winrt" if device_vidpid else "auto",
         ]
         if device_vidpid:
             command.extend(["--device-vidpid", device_vidpid])

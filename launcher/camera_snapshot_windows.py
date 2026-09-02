@@ -88,19 +88,25 @@ def capture_preview(index: int, output: Path, width: int, height: int) -> bool:
 
 
 def probe_camera_index(index: int) -> bool:
-    """Return whether an OpenCV index is currently exposed, without a preview.
+    """Return whether an OpenCV index currently delivers camera frames.
 
-    This is a deliberately light-weight availability check for a remembered
-    camera-role set.  It does not wait for frames or write a snapshot; actual
-    frame capture remains the bridge's responsibility.  Both backends are
-    tried because MSMF can transiently reject a just-released camera while the
-    generic OpenCV backend succeeds.
+    ``VideoCapture.isOpened()`` only proves that a backend accepted the index;
+    Windows may still return no frames (or leave a stale device handle).  The
+    saved-role fast path must use the same stronger admission signal as the
+    preview path, while remaining read-only and avoiding a JPEG write.  Both
+    backends are tried because MSMF can transiently reject a just-released
+    camera while the generic OpenCV backend succeeds.
     """
     for backend in (cv2.CAP_MSMF, cv2.CAP_ANY):
         cap = cv2.VideoCapture(index, backend)
         try:
-            if cap.isOpened():
-                return True
+            if not cap.isOpened():
+                continue
+            for _attempt in range(3):
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    return True
+                time.sleep(0.04)
         finally:
             cap.release()
     return False

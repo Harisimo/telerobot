@@ -51,6 +51,10 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     """
 
     _enabled_prev: bool = field(default=False, init=False, repr=False)
+    # Explicit sentinel for the no-teleport invariant.  A stale/disconnected
+    # input must re-latch the current controller pose before any delta can be
+    # emitted, even if the next packet arrives with enabled=True.
+    _pending_latch: bool = field(default=True, init=False, repr=False)
     _pos_reference: tuple[float, float, float] | None = field(default=None, init=False, repr=False)
     _rotvec_reference: tuple[float, float, float] | None = field(default=None, init=False, repr=False)
 
@@ -71,6 +75,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     def reset_input_state(self) -> None:
         """Forget controller latches without rebuilding the robot pipeline."""
         self._enabled_prev = False
+        self._pending_latch = True
         self._pos_reference = None
         self._rotvec_reference = None
         self._wrist_roll_offset = 0.0
@@ -183,7 +188,8 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         if control_enabled:
             # Rising edge: grip/sculpting was just pressed.
             if (
-                not self._enabled_prev
+                self._pending_latch
+                or not self._enabled_prev
                 or self._pos_reference is None
                 or self._rotvec_reference is None
             ):
@@ -192,6 +198,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self._wrist_roll_offset = 0.0
                 self._last_roll_time = now
                 self._motion_smoother.reset()
+                self._pending_latch = False
 
             target_x = (mapped_pos[0] - self._pos_reference[0]) * self.position_scale
             target_y = (mapped_pos[1] - self._pos_reference[1]) * self.position_scale
@@ -324,6 +331,9 @@ def build_vr_to_arm_processor(
             EEBoundsAndSafety(
                 end_effector_bounds=end_effector_bounds,
                 max_ee_step_m=max_ee_step_m,
+                # A transient XR packet must be clamped in live teleoperation;
+                # raising here would terminate the 30 Hz safety loop.
+                raise_on_jump=False,
             ),
             GripperVelocityToJoint(
                 speed_factor=gripper_speed_factor,

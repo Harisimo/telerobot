@@ -39,8 +39,9 @@ POLICY_ACTION_KEYS = {"type", "session_id", "sequence", "action", "signature"}
 POLICY_STOP_KEYS = {"type", "session_id", "sequence", "signature"}
 GRIPPER_REQUEST_TTL_SECONDS = 30.0
 GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
-# Quest sends controller frames at roughly 30 Hz. 300 ms tolerates several
-# delayed frames while bounding how long velocity-like input can be retained.
+# The WebXR sender publishes frames at roughly 60 Hz; the backend consumes the
+# newest frame in the configured 30 Hz robot-command loop. 300 ms tolerates
+# several delayed frames while bounding retained velocity-like input.
 CONTROLLER_INPUT_TIMEOUT_SECONDS = 0.3
 # Policy clients must keep producing signed actions; an open but silent
 # inference socket must not retain motor ownership indefinitely.  This is
@@ -48,6 +49,10 @@ CONTROLLER_INPUT_TIMEOUT_SECONDS = 0.3
 # complete without losing ownership before the first action is delivered.
 POLICY_SESSION_TIMEOUT_SECONDS = 35.0
 CONTROLLER_INPUT_NEUTRAL_DEADZONE = 0.15
+# Quest/WebXR gamepad trigger values are normalized to [0, 1].  The frontend
+# uses half-press (0.5) as the gripper hold/released-neutral value.
+CONTROLLER_TRIGGER_NEUTRAL = 0.5
+CONTROLLER_TRIGGER_NEUTRAL_TOLERANCE = 0.05
 MAX_PREPARED_STATE_CHANGE = 1.0
 REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 WEBSOCKET_STARTUP_TIMEOUT_SECONDS = 10.0
@@ -135,6 +140,9 @@ class WebSocketServer:
         self._observation_lock = threading.Lock()
         self._observation_owner = None
         self._observation_received_at = None
+        # Per-connection frame sequence.  The browser counter starts at zero
+        # for each WebSocket; stale/duplicate packets are never accepted.
+        self._controller_sequences = {}
         self._teleop_rearm_required = False
         self._input_loss_pending = False
         # WebSocket clients can explicitly end a normal UI session. Keep that
@@ -143,6 +151,9 @@ class WebSocketServer:
         self._intentional_disconnects = set()
         self._observation_clock = monotonic_clock or time.monotonic
         self.last_runtime_settings = None
+        # Settings sent before ownership is established are staged per socket;
+        # they become authoritative only when that same socket claims/rearms.
+        self._pending_runtime_settings = {}
         self._dataset_state_lock = threading.Lock()
         self._dataset_state = {
             "configured": False,
@@ -264,8 +275,15 @@ class WebSocketServer:
 
     @staticmethod
     def _controller_packets(data):
-        """Return the present Quest hand packets, or None for other payloads."""
+        """Return hand packets from a sequenced FramePacket, else ``None``."""
         if not isinstance(data, dict) or "type" in data:
+            return None
+        sequence = data.get("sequence")
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence < 0
+        ):
             return None
         packets = []
         for side in ("left", "right"):
@@ -297,6 +315,16 @@ class WebSocketServer:
                 return False
             if not math.isfinite(roll) or abs(roll) >= CONTROLLER_INPUT_NEUTRAL_DEADZONE:
                 return False
+            try:
+                trigger = float(packet.get("trigger", CONTROLLER_TRIGGER_NEUTRAL) or 0.0)
+            except (TypeError, ValueError):
+                return False
+            if (
+                not math.isfinite(trigger)
+                or abs(trigger - CONTROLLER_TRIGGER_NEUTRAL)
+                > CONTROLLER_TRIGGER_NEUTRAL_TOLERANCE
+            ):
+                return False
         return True
 
     def _clear_controller_input_locked(self, *, require_rearm, notify_loss):
@@ -327,6 +355,7 @@ class WebSocketServer:
     def _store_controller_observation(self, data, websocket):
         if not self._is_controller_observation(data):
             return False
+        sequence = data["sequence"]
         now = self._observation_clock()
         with self._observation_lock:
             if websocket in self._intentional_disconnects:
@@ -338,6 +367,10 @@ class WebSocketServer:
             ):
                 self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
 
+            previous = self._controller_sequences.get(websocket)
+            if previous is not None and sequence <= previous:
+                return False
+
             if self._teleop_rearm_required:
                 if not self._is_neutral_controller_observation(data):
                     return False
@@ -347,6 +380,11 @@ class WebSocketServer:
                 self._observation_owner = websocket
             elif self._observation_owner is not websocket:
                 return False
+
+            pending_settings = self._pending_runtime_settings.pop(websocket, None)
+            if pending_settings is not None:
+                self.last_runtime_settings = pending_settings
+            self._controller_sequences[websocket] = sequence
 
             self.last_observation = data
             self._observation_received_at = now
@@ -368,6 +406,12 @@ class WebSocketServer:
 
     def _release_controller_input(self, websocket, *, intentional=False):
         with self._observation_lock:
+            # A socket that never claimed ownership may still have staged
+            # startup preferences; discard them when its lifecycle ends.
+            self._pending_runtime_settings.pop(websocket, None)
+            # Final transport close, including a socket whose ownership was
+            # already cleared by timeout, ends this sequence namespace.
+            self._controller_sequences.pop(websocket, None)
             if self._observation_owner is not websocket:
                 return False
             if intentional:
@@ -377,6 +421,56 @@ class WebSocketServer:
                 require_rearm=True, notify_loss=not intentional
             )
             return True
+
+    def _accept_runtime_settings(self, data, websocket) -> bool:
+        """Validate settings and restrict them to the active teleop owner.
+
+        Startup is intentionally allowed before the first controller frame:
+        the browser sends its preferences immediately after connecting. Once
+        ownership exists, another connected page cannot alter the live control
+        scale, smoothing, or gripper behavior.
+        """
+        with self._observation_lock:
+            if self._observation_owner is not None and self._observation_owner is not websocket:
+                return False
+
+        workspace_scale = data.get("workspace_scale")
+        gripper_trigger_mode = data.get("gripper_trigger_mode")
+        motion_smoothing = data.get("motion_smoothing", "Off")
+        gripper_speed_mode = data.get("gripper_speed_mode")
+        valid_smoothing_presets = (
+            "Off", "Light", "Balanced", "Smooth", "Very Smooth"
+        )
+        if gripper_speed_mode is not None and gripper_speed_mode not in ("Normal", "Slow"):
+            gripper_speed_mode = "Normal"
+
+        if (
+            workspace_scale not in (
+                "1:1 (Normal)", "2:1 (Delicate)", "5:1 (Surgery)"
+            )
+            or gripper_trigger_mode not in (
+                "Press Trigger to Close", "Press Trigger to Open"
+            )
+            or motion_smoothing not in valid_smoothing_presets
+        ):
+            print(f"⚠️ Ignored invalid runtime settings message: {data}")
+            return False
+
+        runtime_dict = {
+            "workspace_scale": workspace_scale,
+            "gripper_trigger_mode": gripper_trigger_mode,
+            "motion_smoothing": motion_smoothing,
+        }
+        if gripper_speed_mode is not None:
+            runtime_dict["gripper_speed_mode"] = gripper_speed_mode
+        with self._observation_lock:
+            if self._observation_owner is not None and self._observation_owner is not websocket:
+                return False
+            if self._observation_owner is websocket:
+                self.last_runtime_settings = runtime_dict
+            else:
+                self._pending_runtime_settings[websocket] = runtime_dict
+        return True
 
     @staticmethod
     def _policy_error(code, message, session_id=None, commands=0):
@@ -1117,43 +1211,7 @@ class WebSocketServer:
                 # Runtime settings messages come from the VR/web UI.
                 # They are handled separately from controller pose frames.
                 if isinstance(data, dict) and data.get("type") == "runtime_settings":
-                    workspace_scale = data.get("workspace_scale")
-                    gripper_trigger_mode = data.get("gripper_trigger_mode")
-                    motion_smoothing = data.get("motion_smoothing", "Off")
-                    gripper_speed_mode = data.get("gripper_speed_mode")
-
-                    valid_smoothing_presets = (
-                        "Off",
-                        "Light",
-                        "Balanced",
-                        "Smooth",
-                        "Very Smooth",
-                    )
-                    if gripper_speed_mode is not None:
-                        valid_gripper_speed_modes = ("Normal", "Slow")
-                        if gripper_speed_mode not in valid_gripper_speed_modes:
-                            gripper_speed_mode = "Normal"
-
-                    if (
-                        workspace_scale in ("1:1 (Normal)", "2:1 (Delicate)")
-                        and gripper_trigger_mode
-                        in (
-                            "Press Trigger to Close",
-                            "Press Trigger to Open",
-                        )
-                        and motion_smoothing in valid_smoothing_presets
-                    ):
-                        runtime_dict = {
-                            "workspace_scale": workspace_scale,
-                            "gripper_trigger_mode": gripper_trigger_mode,
-                            "motion_smoothing": motion_smoothing,
-                        }
-                        if gripper_speed_mode is not None:
-                            runtime_dict["gripper_speed_mode"] = gripper_speed_mode
-                        self.last_runtime_settings = runtime_dict
-                    else:
-                        print(f"⚠️ Ignored invalid runtime settings message: {data}")
-
+                    self._accept_runtime_settings(data, websocket)
                     continue
 
                 self._store_controller_observation(data, websocket)

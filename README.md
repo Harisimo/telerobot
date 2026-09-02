@@ -226,7 +226,7 @@ version. See [ROADMAP.md](ROADMAP.md) for the migration sequence.
 
 The launcher and VR web UI can change runtime settings live:
 
-- Workspace Scale: `1:1 (Normal)` or `2:1 (Delicate)`
+- Workspace Scale: `1:1 (Normal)`, `2:1 (Delicate)`, or `5:1 (Surgery)`
 - Gripper Trigger Mode: `Press Trigger to Close` or `Press Trigger to Open`
 - Motion Smoothing
 - Gripper Speed
@@ -342,6 +342,22 @@ changing the 30 Hz control-loop setting. It also clears the mapper's pose and
 rotation references, wrist-roll accumulator, button latch, timing state, and
 motion smoothing so stale relative motion cannot resume later.
 
+The WebXR page emits controller packets at approximately 60 Hz while the
+backend retains the configured 30 Hz robot-command cadence. Each packet also
+carries a connection-local monotonic `sequence`; duplicate or out-of-order
+packets are rejected. The packet is an incremental clutch contract: the
+browser's grab-relative pose/yaw conversion and the backend's
+`EEReferenceAndDelta` latch are both intentional stages, so a fresh grip after
+input loss must first re-latch before motion resumes.
+
+The wire shape is `{sequence, action, left, right}` where each hand contains
+`pos[3]`, `rot[4]`, `joystickX`, `enabled`, `trigger`, `buttonA`, and
+`buttonB`. Trigger `0.5` is the project’s hold-neutral value (the same value
+used by disconnect/UI neutralization).
+
+The configured `so100` arm type intentionally resolves to the shared SO-ARM101
+kinematics implementation; `so101` is accepted as an explicit alias.
+
 The WebXR **Disconnect** button sends an explicit intentional-disconnect marker
 before closing the socket, so a normal user-requested disconnect is not reported
 as controller loss. All reusable WebXR buttons also arbitrate the shared trigger:
@@ -354,8 +370,9 @@ open or close it.
 
 After a timeout or disconnect, an active controller frame is rejected until
 the new owner first sends a neutral frame: sculpting/grip must be disabled and
-the wrist-roll thumbstick must be inside its deadzone. This neutral rearm avoids
-a pose jump when control returns. A loss detected after a frame was fetched
+the wrist-roll thumbstick must be inside its deadzone, and the trigger must be
+at its 0.5 hold-neutral value. This neutral rearm avoids a pose/gripper jump
+when control returns. A loss detected after a frame was fetched
 also discards that frame before reset, recording, or robot-action handling. The
 mechanism is source-independent groundwork for future controllers; smartphone
 teleoperation itself is researched but is not currently implemented. Powered-

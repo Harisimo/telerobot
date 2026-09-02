@@ -28,6 +28,9 @@ class WebSocketManager {
       left: null,
       right: null
     };
+    // Monotonic per-WebSocket FramePacket sequence.  The backend rejects
+    // duplicate/out-of-order packets before they can affect ownership/input.
+    this.controllerSequence = 0;
     // Set while an intentional Disconnect is being sent. This stops motion
     // while the explicit lifecycle message reaches the backend.
     this.controllerInputSuppressed = false;
@@ -125,6 +128,7 @@ class WebSocketManager {
       console.log(`🔌 Connecting to WebSocket server at ${this.serverUrl}...`);
       this.clearUiButtonInteractions();
       this.controllerInputSuppressed = false;
+      this.controllerSequence = 0;
       this._setConnectionStatus(WebSocketManager.STATUS_CONNECTING);
       
       try {
@@ -133,6 +137,11 @@ class WebSocketManager {
         this.socket.onopen = () => {
           console.log('✅ WebSocket connected successfully');
           this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
+          // Claim/re-arm the teleop path with a complete neutral packet before
+          // controller ticks can publish physical trigger values.  Quest
+          // releases its trigger at 0, while the mapper's hold-neutral value
+          // is 0.5, so reconnect must never require a half-press from a user.
+          this.sendNeutralControllerHandshake();
           this._startDatasetStatePolling();
           resolve(true);
         };
@@ -236,6 +245,13 @@ class WebSocketManager {
     this.controllerData.right = neutral();
   }
 
+  /** Send sequence zero as the explicit post-connect neutral/rearm packet. */
+  sendNeutralControllerHandshake() {
+    this.controllerSequence = 0;
+    this.neutralizeControllerData();
+    return this.sendControllerData();
+  }
+
   /**
    * Toggle connection state
    * @returns {Promise<boolean>} - New connection state
@@ -298,22 +314,24 @@ class WebSocketManager {
   }
 
   /**
-   * Send current controller data to the server (matches FramePacket structure)
+   * Send current controller data to the server (FramePacket + monotonic seq)
    */
   sendControllerData() {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       return;
     }
 
-    // FramePacket structure: { left: PosePacket, right: PosePacket }
+    // FramePacket structure: { sequence, left: PosePacket, right: PosePacket }
     const payload = {
       action: this.currentAction,
+      sequence: this.controllerSequence,
       left: this.controllerData.left,
       right: this.controllerData.right
     };
 
     try {
       this.socket.send(JSON.stringify(payload));
+      this.controllerSequence += 1;
     } catch (error) {
       console.error('❌ Failed to send controller data:', error);
     }
@@ -321,7 +339,7 @@ class WebSocketManager {
 
   /**
    * Send live runtime control settings to the backend.
-   * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
+   * @param {string} workspaceScale - "1:1 (Normal)", "2:1 (Delicate)", or "5:1 (Surgery)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
   sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal') {

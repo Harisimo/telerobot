@@ -19,7 +19,7 @@ DEFAULT_CAMERA_ROLE_ORDER = (
 )
 
 TELEOP_SETTING_OPTIONS = {
-    "workspace_scale": ("1:1 (Normal)", "2:1 (Delicate)"),
+    "workspace_scale": ("1:1 (Normal)", "2:1 (Delicate)", "5:1 (Surgery)"),
     "gripper_trigger_mode": (
         "Press Trigger to Close",
         "Press Trigger to Open",

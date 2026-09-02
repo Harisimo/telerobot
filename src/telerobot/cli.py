@@ -146,8 +146,16 @@ SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
 
 
 def precision_mode_to_runtime_scales(mode: str) -> tuple[float, float]:
-    """Convert launcher workspace scale label into live position/rotation scales."""
+    """Convert launcher workspace scale into live position/rotation scales.
+
+    Keep this runtime whitelist in sync with ``config.precision_mode_to_scales``;
+    in particular, Surgery is a supported 5:1 (0.2) mode rather than silently
+    falling back to Normal sensitivity.
+    """
     mode = (mode or "").lower()
+
+    if mode.startswith("5:1") or "surgery" in mode:
+        return 0.2, 0.2
 
     if mode.startswith("2:1") or "delicate" in mode:
         return 0.5, 0.5

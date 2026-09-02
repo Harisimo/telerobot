@@ -68,6 +68,17 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("button-press", panel)
         self.assertIn("button-press", button)
 
+    def test_connect_sends_explicit_sequence_zero_neutral_handshake(self):
+        manager = (WEB_UI / "js" / "websocket-manager.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("sendNeutralControllerHandshake", manager)
+        self.assertIn("this.sendNeutralControllerHandshake();", manager)
+        self.assertIn("this.controllerSequence = 0;", manager)
+        self.assertIn("sequence: this.controllerSequence", manager)
+        self.assertIn("this.neutralizeControllerData();", manager)
+        self.assertIn("return this.sendControllerData();", manager)
+
     def test_all_vr_buttons_arbitrate_gripper_trigger_until_action_or_cancel(self):
         manager = (WEB_UI / "js" / "websocket-manager.js").read_text(
             encoding="utf-8"

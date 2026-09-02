@@ -41,14 +41,24 @@ class FakeClock:
         self.value += seconds
 
 
-def controller_frame(*, enabled=False, joystick_x=0.0, action="none"):
+_next_test_sequence = 0
+
+
+def controller_frame(*, enabled=False, joystick_x=0.0, trigger=0.5, sequence=None, action="none"):
+    global _next_test_sequence
+    if sequence is None:
+        sequence = _next_test_sequence
+        _next_test_sequence += 1
     packet = {
         "pos": [0.0, 0.0, 0.0],
         "rot": [0.0, 0.0, 0.0, 1.0],
         "joystickX": joystick_x,
+        "trigger": trigger,
         "enabled": enabled,
     }
-    return {"action": action, "left": dict(packet), "right": dict(packet)}
+    frame = {"action": action, "left": dict(packet), "right": dict(packet)}
+    frame["sequence"] = sequence
+    return frame
 
 
 class ControllerInputSafetyTests(unittest.TestCase):
@@ -201,6 +211,144 @@ class ControllerInputSafetyTests(unittest.TestCase):
                 controller_frame(enabled=False, joystick_x=0.15), object()
             )
         )
+
+    def test_trigger_must_be_neutral_before_rearm(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        server._store_controller_observation(controller_frame(enabled=True), owner)
+        server._release_controller_input(owner)
+        server.consume_input_loss_transition()
+
+        self.assertFalse(server._store_controller_observation(
+            controller_frame(enabled=False, trigger=0.0), object()
+        ))
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, trigger=0.5), object()
+        ))
+
+    def test_controller_sequence_rejects_duplicates_and_out_of_order(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=4), owner
+        ))
+        self.assertFalse(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=4), owner
+        ))
+        self.assertFalse(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=3), owner
+        ))
+        self.assertIs(server._observation_owner, owner)
+
+    def test_controller_sequence_is_mandatory_and_typed(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        packet = controller_frame(enabled=True)
+        packet.pop("sequence")
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        for invalid in (True, -1, 1.0, "1", None):
+            malformed = controller_frame(enabled=True)
+            malformed["sequence"] = invalid
+            self.assertFalse(server._store_controller_observation(malformed, owner))
+
+    def test_controller_sequence_namespace_resets_on_disconnect(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=9), owner
+        ))
+        server._release_controller_input(owner, intentional=True)
+        replacement = object()
+        self.assertFalse(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), replacement
+        ))
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, sequence=0), replacement
+        ))
+
+    def test_timed_out_owner_sequence_is_cleaned_on_final_close(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=9), owner
+        ))
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        # Timeout clears ownership but deliberately keeps the watermark while
+        # the socket remains live and must rearm.
+        self.assertEqual(server._controller_sequences.get(owner), 9)
+        self.assertFalse(server._release_controller_input(owner))
+        self.assertNotIn(owner, server._controller_sequences)
+
+    def test_non_owner_cannot_change_runtime_settings(self):
+        server = self.make_server(FakeClock())
+        owner, other = object(), object()
+        server._store_controller_observation(controller_frame(enabled=True), owner)
+        settings = {
+            "workspace_scale": "5:1 (Surgery)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Balanced",
+        }
+        self.assertFalse(server._accept_runtime_settings(settings, other))
+        self.assertIsNone(server.last_runtime_settings)
+        self.assertTrue(server._accept_runtime_settings(settings, owner))
+        self.assertEqual(server.last_runtime_settings["workspace_scale"], "5:1 (Surgery)")
+
+    def test_pre_owner_settings_are_staged_per_socket_until_claim(self):
+        server = self.make_server(FakeClock())
+        first, second = object(), object()
+        first_settings = {
+            "workspace_scale": "5:1 (Surgery)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Balanced",
+        }
+        second_settings = dict(first_settings, workspace_scale="2:1 (Delicate)")
+        self.assertTrue(server._accept_runtime_settings(first_settings, first))
+        self.assertTrue(server._accept_runtime_settings(second_settings, second))
+        self.assertIsNone(server.last_runtime_settings)
+
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, sequence=0), first
+        ))
+        self.assertEqual(server.last_runtime_settings["workspace_scale"], "5:1 (Surgery)")
+        self.assertFalse(server._accept_runtime_settings(second_settings, second))
+
+    def test_pending_settings_are_discarded_when_socket_closes(self):
+        server = self.make_server(FakeClock())
+        socket = object()
+        settings = {
+            "workspace_scale": "5:1 (Surgery)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Balanced",
+        }
+        self.assertTrue(server._accept_runtime_settings(settings, socket))
+        self.assertFalse(server._release_controller_input(socket, intentional=True))
+        self.assertNotIn(socket, server._pending_runtime_settings)
+
+    def test_checkpoint3_source_contracts_are_present(self):
+        processor_source = (
+            PROJECT_ROOT / "src" / "telerobot" / "controller" / "vr_processor.py"
+        ).read_text(encoding="utf-8")
+        cli_source = (PROJECT_ROOT / "src" / "telerobot" / "cli.py").read_text(
+            encoding="utf-8"
+        )
+        config_source = (PROJECT_ROOT / "src" / "telerobot" / "config.py").read_text(
+            encoding="utf-8"
+        )
+        server_source = (
+            PROJECT_ROOT / "src" / "telerobot" / "server" / "websocket_server.py"
+        ).read_text(encoding="utf-8")
+        panel_source = (
+            PROJECT_ROOT / "src" / "telerobot" / "web_ui" / "js" / "components"
+            / "websocket-panel.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("raise_on_jump=False", processor_source)
+        self.assertIn('mode.startswith("5:1")', cli_source)
+        self.assertIn('"5:1"', config_source)
+        self.assertIn('"5:1 (Surgery)"', server_source)
+        self.assertIn("_pending_latch", processor_source)
+        self.assertIn("5:1 (Surgery)", panel_source)
 
 
 @unittest.skipUnless(Controller is not None, "LeRobot controller runtime unavailable")

@@ -132,9 +132,18 @@ class WebSocketManager {
       this._setConnectionStatus(WebSocketManager.STATUS_CONNECTING);
       
       try {
-        this.socket = new WebSocket(this.serverUrl);
+        const socket = new WebSocket(this.serverUrl);
+        this.socket = socket;
 
-        this.socket.onopen = () => {
+        socket.onopen = () => {
+          // A reconnect may have replaced this socket while it was opening.
+          // Stale callbacks must never change the replacement connection's
+          // state or clear its reference.
+          if (this.socket !== socket) {
+            socket.close();
+            reject(new Error('WebSocket connection was superseded'));
+            return;
+          }
           console.log('✅ WebSocket connected successfully');
           this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
           // Claim/re-arm the teleop path with a complete neutral packet before
@@ -146,24 +155,34 @@ class WebSocketManager {
           resolve(true);
         };
 
-        this.socket.onclose = (event) => {
+        socket.onclose = (event) => {
+          if (this.socket !== socket) return;
           console.log(`🔌 WebSocket disconnected (code: ${event.code})`);
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
           this._stopDatasetStatePolling();
           this.socket = null;
         };
 
-        this.socket.onerror = (error) => {
+        socket.onerror = (error) => {
+          if (this.socket !== socket) return;
           console.error('❌ WebSocket error:', error);
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
           reject(error);
         };
 
-        this.socket.onmessage = (event) => {
+        socket.onmessage = (event) => {
+          if (this.socket !== socket) return;
           try {
             const message = JSON.parse(event.data);
             if (message && message.type === 'dataset_state') {
               this._notifyDatasetState(message);
+              return;
+            }
+            if (message && message.type === 'controller_rearm_required') {
+              // Policy takeover/release can force a re-arm while this socket
+              // remains open. Preserve the current sequence namespace; only a
+              // brand-new connection starts at zero.
+              this.sendNeutralControllerHandshake({ resetSequence: false });
               return;
             }
           } catch (error) {
@@ -246,8 +265,8 @@ class WebSocketManager {
   }
 
   /** Send sequence zero as the explicit post-connect neutral/rearm packet. */
-  sendNeutralControllerHandshake() {
-    this.controllerSequence = 0;
+  sendNeutralControllerHandshake({ resetSequence = true } = {}) {
+    if (resetSequence) this.controllerSequence = 0;
     this.neutralizeControllerData();
     return this.sendControllerData();
   }

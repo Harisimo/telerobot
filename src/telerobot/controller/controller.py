@@ -181,10 +181,16 @@ class Controller(ABC):
         rotation_norm = math.hypot(*(float(item) for item in rotation))
         if not 0.5 <= rotation_norm <= 1.5:
             return False
+        # These fields are mandatory in the FramePacket contract.  In
+        # particular, a missing trigger must not fall through to the mapper's
+        # default and become a full-speed gripper command.
         for key in ("joystickX", "trigger"):
-            if key in value:
-                if not Controller._finite_controller_number(value[key]):
-                    return False
+            if key not in value or not Controller._finite_controller_number(value[key]):
+                return False
+        if not -1.0 <= float(value["joystickX"]) <= 1.0:
+            return False
+        if not 0.0 <= float(value["trigger"]) <= 1.0:
+            return False
         return True
 
     def _controller_observation(self, vr_obs, side: str):

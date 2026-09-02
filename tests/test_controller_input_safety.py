@@ -226,6 +226,65 @@ class ControllerInputSafetyTests(unittest.TestCase):
             controller_frame(enabled=False, trigger=0.5), object()
         ))
 
+    def test_missing_trigger_cannot_claim_or_rearm_input(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        packet = controller_frame(enabled=False, sequence=0)
+        del packet["left"]["trigger"]
+        del packet["right"]["trigger"]
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        self.assertIsNone(server._observation_owner)
+
+        server._teleop_rearm_required = True
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        self.assertTrue(server._teleop_rearm_required)
+
+    def test_out_of_range_trigger_is_rejected_before_ownership(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        packet = controller_frame(enabled=False, sequence=0, trigger=2.0)
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        self.assertIsNone(server._observation_owner)
+
+    def test_malformed_pose_is_rejected_before_ownership(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        packet = controller_frame(enabled=False, sequence=0)
+        packet["left"]["rot"] = [0.0, 0.0, 0.0, float("nan")]
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        self.assertIsNone(server._observation_owner)
+
+    def test_zero_quaternion_is_rejected_before_ownership_or_rearm(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        packet = controller_frame(enabled=False, sequence=0)
+        packet["left"]["rot"] = [0.0, 0.0, 0.0, 0.0]
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        self.assertIsNone(server._observation_owner)
+        server._teleop_rearm_required = True
+        self.assertFalse(server._store_controller_observation(packet, owner))
+        self.assertTrue(server._teleop_rearm_required)
+
+    def test_missing_or_out_of_range_joystick_is_rejected(self):
+        server = self.make_server(FakeClock())
+        owner = object()
+        missing = controller_frame(enabled=False, sequence=0)
+        del missing["left"]["joystickX"]
+        self.assertFalse(server._store_controller_observation(missing, owner))
+        out_of_range = controller_frame(enabled=False, sequence=0, joystick_x=2.0)
+        self.assertFalse(server._store_controller_observation(out_of_range, owner))
+        self.assertIsNone(server._observation_owner)
+
+    def test_policy_session_cannot_be_reclaimed_by_webxr_socket(self):
+        server = self.make_server(FakeClock())
+        server._active_policy_session = {"owner": object()}
+        self.assertFalse(
+            server._store_controller_observation(
+                controller_frame(enabled=False, sequence=0), object()
+            )
+        )
+        self.assertIsNone(server._observation_owner)
+
     def test_controller_sequence_rejects_duplicates_and_out_of_order(self):
         server = self.make_server(FakeClock())
         owner = object()

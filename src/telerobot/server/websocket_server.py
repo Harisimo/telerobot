@@ -143,6 +143,11 @@ class WebSocketServer:
         # Per-connection frame sequence.  The browser counter starts at zero
         # for each WebSocket; stale/duplicate packets are never accepted.
         self._controller_sequences = {}
+        # Each forced re-arm gets a generation so an already-connected client
+        # can be prompted exactly once, without a notification loop while a
+        # policy session is still active.
+        self._controller_rearm_generation = 0
+        self._controller_rearm_notified = {}
         self._teleop_rearm_required = False
         self._input_loss_pending = False
         # WebSocket clients can explicitly end a normal UI session. Keep that
@@ -292,7 +297,45 @@ class WebSocketServer:
                 continue
             if not isinstance(packet, dict):
                 return None
-            if not {"enabled", "pos", "rot"}.issubset(packet):
+            # Trigger is part of the safety contract.  A missing trigger must
+            # never be interpreted as neutral during re-arm and then default
+            # to a full gripper command in the mapper.
+            if not {"enabled", "pos", "rot", "trigger"}.issubset(packet):
+                return None
+            if not isinstance(packet.get("enabled"), bool):
+                return None
+            for field, size in (("pos", 3), ("rot", 4)):
+                vector = packet.get(field)
+                if (
+                    not isinstance(vector, list)
+                    or len(vector) != size
+                    or any(
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(float(value))
+                        for value in vector
+                    )
+                ):
+                    return None
+            rotation = packet["rot"]
+            rotation_norm = math.hypot(*(float(value) for value in rotation))
+            if not 0.5 <= rotation_norm <= 1.5:
+                return None
+            joystick = packet.get("joystickX")
+            if (
+                isinstance(joystick, bool)
+                or not isinstance(joystick, (int, float))
+                or not math.isfinite(float(joystick))
+                or not -1.0 <= float(joystick) <= 1.0
+            ):
+                return None
+            trigger = packet.get("trigger")
+            if (
+                isinstance(trigger, bool)
+                or not isinstance(trigger, (int, float))
+                or not math.isfinite(float(trigger))
+                or not 0.0 <= float(trigger) <= 1.0
+            ):
                 return None
             packets.append(packet)
         return packets or None
@@ -316,7 +359,7 @@ class WebSocketServer:
             if not math.isfinite(roll) or abs(roll) >= CONTROLLER_INPUT_NEUTRAL_DEADZONE:
                 return False
             try:
-                trigger = float(packet.get("trigger", CONTROLLER_TRIGGER_NEUTRAL) or 0.0)
+                trigger = float(packet["trigger"])
             except (TypeError, ValueError):
                 return False
             if (
@@ -336,6 +379,8 @@ class WebSocketServer:
         self._observation_received_at = None
         self._observation_owner = None
         self._teleop_rearm_required = require_rearm
+        if require_rearm:
+            self._controller_rearm_generation += 1
         if notify_loss and had_input:
             self._input_loss_pending = True
 
@@ -357,37 +402,56 @@ class WebSocketServer:
             return False
         sequence = data["sequence"]
         now = self._observation_clock()
-        with self._observation_lock:
-            if websocket in self._intentional_disconnects:
+        # Policy and teleoperation share one motor-action lock.  Checking the
+        # policy state under that lock, before taking the observation lock,
+        # prevents a live WebXR socket from reclaiming input between policy
+        # actions or while policy startup is clearing its old frame.
+        with self._robot_action_lock:
+            if self._active_policy_session is not None:
                 return False
-            if (
-                self._observation_owner is not None
-                and self._observation_received_at is not None
-                and now - self._observation_received_at >= CONTROLLER_INPUT_TIMEOUT_SECONDS
-            ):
-                self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
-
-            previous = self._controller_sequences.get(websocket)
-            if previous is not None and sequence <= previous:
-                return False
-
-            if self._teleop_rearm_required:
-                if not self._is_neutral_controller_observation(data):
+            with self._observation_lock:
+                if websocket in self._intentional_disconnects:
                     return False
-                self._observation_owner = websocket
-                self._teleop_rearm_required = False
-            elif self._observation_owner is None:
-                self._observation_owner = websocket
-            elif self._observation_owner is not websocket:
+                if (
+                    self._observation_owner is not None
+                    and self._observation_received_at is not None
+                    and now - self._observation_received_at >= CONTROLLER_INPUT_TIMEOUT_SECONDS
+                ):
+                    self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
+
+                previous = self._controller_sequences.get(websocket)
+                if previous is not None and sequence <= previous:
+                    return False
+
+                if self._teleop_rearm_required:
+                    if not self._is_neutral_controller_observation(data):
+                        return False
+                    self._observation_owner = websocket
+                    self._teleop_rearm_required = False
+                elif self._observation_owner is None:
+                    self._observation_owner = websocket
+                elif self._observation_owner is not websocket:
+                    return False
+
+                pending_settings = self._pending_runtime_settings.pop(websocket, None)
+                if pending_settings is not None:
+                    self.last_runtime_settings = pending_settings
+                self._controller_sequences[websocket] = sequence
+                self._controller_rearm_notified.pop(websocket, None)
+
+                self.last_observation = data
+                self._observation_received_at = now
+                return True
+
+    def _controller_rearm_notice_needed(self, websocket) -> bool:
+        """Claim one re-arm notification for a live WebSocket client."""
+        with self._observation_lock:
+            if not self._teleop_rearm_required:
                 return False
-
-            pending_settings = self._pending_runtime_settings.pop(websocket, None)
-            if pending_settings is not None:
-                self.last_runtime_settings = pending_settings
-            self._controller_sequences[websocket] = sequence
-
-            self.last_observation = data
-            self._observation_received_at = now
+            generation = self._controller_rearm_generation
+            if self._controller_rearm_notified.get(websocket) == generation:
+                return False
+            self._controller_rearm_notified[websocket] = generation
             return True
 
     def get_fresh_observation(self):
@@ -412,6 +476,7 @@ class WebSocketServer:
             # Final transport close, including a socket whose ownership was
             # already cleared by timeout, ends this sequence namespace.
             self._controller_sequences.pop(websocket, None)
+            self._controller_rearm_notified.pop(websocket, None)
             if self._observation_owner is not websocket:
                 return False
             if intentional:
@@ -1214,7 +1279,18 @@ class WebSocketServer:
                     self._accept_runtime_settings(data, websocket)
                     continue
 
-                self._store_controller_observation(data, websocket)
+                accepted = self._store_controller_observation(data, websocket)
+                if (
+                    not accepted
+                    and self._is_controller_observation(data)
+                    and self._controller_rearm_notice_needed(websocket)
+                ):
+                    # A live WebXR page may remain connected while policy
+                    # control starts/stops.  Tell it to send an explicit
+                    # neutral packet using its current sequence number.
+                    await websocket.send(
+                        json.dumps({"type": "controller_rearm_required"})
+                    )
         except Exception as e:
             if _websockets is not None and isinstance(
                 e, _websockets.ConnectionClosedOK

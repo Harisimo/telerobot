@@ -79,6 +79,16 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("this.neutralizeControllerData();", manager)
         self.assertIn("return this.sendControllerData();", manager)
 
+    def test_reconnect_and_policy_rearm_preserve_socket_and_sequence_identity(self):
+        manager = (WEB_UI / "js" / "websocket-manager.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("if (this.socket !== socket) return;", manager)
+        self.assertIn("if (this.socket !== socket) {", manager)
+        self.assertIn("resetSequence = true", manager)
+        self.assertIn("resetSequence: false", manager)
+        self.assertIn("controller_rearm_required", manager)
+
     def test_all_vr_buttons_arbitrate_gripper_trigger_until_action_or_cancel(self):
         manager = (WEB_UI / "js" / "websocket-manager.js").read_text(
             encoding="utf-8"

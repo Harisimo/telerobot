@@ -152,6 +152,45 @@ class RecvWebSocket:
 
 
 class WebSocketActionSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_policy_rejection_prompts_monotonic_neutral_rearm(self):
+        """A live WebXR client can rearm after policy stop without seq reset."""
+        server = WebSocketServer(use_ssl=False, action_secret=ACTION_SECRET)
+        policy_socket = object()
+        browser_socket = object()
+        server._active_policy_session = {"owner": policy_socket}
+        server._teleop_rearm_required = True
+        server._controller_rearm_generation = 1
+
+        first = {
+            "sequence": 0,
+            "left": {
+                "enabled": False, "pos": [0, 0, 0], "rot": [0, 0, 0, 1],
+                "joystickX": 0.0, "trigger": 0.5,
+            },
+            "right": {
+                "enabled": False, "pos": [0, 0, 0], "rot": [0, 0, 0, 1],
+                "joystickX": 0.0, "trigger": 0.5,
+            },
+        }
+        second = json.loads(json.dumps(first))
+        second["sequence"] = 1
+        # Policy owns the motor arbitration; even a neutral-looking WebXR
+        # frame cannot reclaim teleop while policy is active.
+        self.assertFalse(server._store_controller_observation(first, browser_socket))
+        self.assertTrue(server._controller_rearm_notice_needed(browser_socket))
+
+        # Model the policy stop and the browser's response to the one-shot
+        # notice. The browser preserves its current sequence namespace.
+        with server._robot_action_lock:
+            server._active_policy_session = None
+            with server._observation_lock:
+                server._clear_controller_input_locked(
+                    require_rearm=True, notify_loss=False
+                )
+        self.assertTrue(server._store_controller_observation(second, browser_socket))
+        self.assertIs(server._observation_owner, browser_socket)
+        self.assertEqual(server.last_observation["sequence"], 1)
+
     async def test_disconnect_closes_server_releases_policy_and_joins_thread(self):
         server = WebSocketServer(use_ssl=False, action_secret=ACTION_SECRET)
         websocket = object()

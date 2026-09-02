@@ -152,7 +152,12 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         joystickX = float(action.pop("joystickX", 0.0) or 0.0)
 
         # New frontend fields.
-        trigger = float(action.pop("trigger", 0.0) or 0.0)
+        # Missing trigger data is fail-safe hold-neutral, not a full-speed
+        # gripper command.  Normal transport validation still requires the
+        # field, but this protects direct pipeline callers too.
+        raw_trigger = action.pop("trigger", 0.5)
+        trigger = float(0.5 if raw_trigger is None else raw_trigger)
+        trigger = max(0.0, min(1.0, trigger))
         action.pop("buttonA", None)
         action.pop("buttonB", None)
         action.pop("buttonsRaw", None)

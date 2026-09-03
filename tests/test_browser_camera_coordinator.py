@@ -18,6 +18,10 @@ class ImmediateThread:
         self.target()
 
 
+def _raise_oserror():
+    raise OSError("injected enumeration failure")
+
+
 class FakeProcess:
     def __init__(self, output="AVAILABLE\t1\n"):
         self.output = output
@@ -315,6 +319,151 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
         self.assertEqual(outcome, "awaiting_roles")
         self.assertEqual(starts, [])
         self.assertEqual(coordinator.state.workflow, "awaiting_roles")
+
+    # -- camera USB-identity topology sidecar --------------------------------
+
+    def _identity_fixture(self, root, **overrides):
+        defaults = dict(
+            saved_assignments=lambda roles, presets: [
+                {"windows_index": 1, "role": "workspace"}
+            ],
+            camera_identity_enumeration=lambda: ["USB\\VID_B\\2"],
+            save_camera_identities=Mock(),
+            load_camera_identities=lambda: ["USB\\VID_A\\1"],
+        )
+        defaults.update(overrides)
+        processes = []
+
+        def process_factory(command, **_kwargs):
+            processes.append(command)
+            return FakeProcess()
+
+        defaults.setdefault("process_factory", process_factory)
+        coordinator, events, starts = self._coordinator(root, **defaults)
+        return coordinator, processes, events, starts
+
+    def test_changed_camera_identities_skip_probe_fast_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, processes, _events, _starts = self._identity_fixture(root)
+
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+
+        # The probe fast-path was skipped; only the preview scan launched.
+        self.assertEqual(len(processes), 1)
+        self.assertIn("--scan-indices", processes[0])
+        logged = [call.args[0] for call in coordinator.log.call_args_list]
+        warnings = [line for line in logged if line.startswith("⚠️ ")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(
+            "Windows camera devices changed since roles were saved", warnings[0]
+        )
+        self.assertIn(r"removed: ['USB\\VID_A\\1']", warnings[0])
+        self.assertIn(r"added: ['USB\\VID_B\\2']", warnings[0])
+        self.assertIn("Capturing previews for role confirmation", warnings[0])
+
+    def test_unchanged_camera_identities_keep_probe_fast_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            coordinator, processes, _events, _starts = self._identity_fixture(
+                root,
+                camera_identity_enumeration=lambda: ["USB\\VID_A\\1"],
+            )
+
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+
+        self.assertIn("--probe-indices", processes[0])
+        logged = [call.args[0] for call in coordinator.log.call_args_list]
+        self.assertFalse(any(line.startswith("⚠️ ") for line in logged))
+
+    def test_missing_saved_identities_keep_legacy_probe_fast_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            enumerations = []
+            coordinator, processes, _events, _starts = self._identity_fixture(
+                root,
+                load_camera_identities=lambda: [],
+                camera_identity_enumeration=lambda: enumerations.append(1) or ["X"],
+            )
+
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+
+        # Unknown saved identities never enumerate and never block startup.
+        self.assertEqual(enumerations, [])
+        self.assertIn("--probe-indices", processes[0])
+
+    def test_failing_identity_enumeration_keeps_legacy_probe_fast_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            def boom():
+                raise OSError("powershell unavailable")
+
+            coordinator, processes, _events, _starts = self._identity_fixture(
+                root, camera_identity_enumeration=boom
+            )
+
+            self.assertTrue(coordinator.queue_start({"recording_mode": "new"}))
+
+        self.assertIn("--probe-indices", processes[0])
+        logged = [call.args[0] for call in coordinator.log.call_args_list]
+        self.assertFalse(any(line.startswith("⚠️ ") for line in logged))
+
+    def test_apply_roles_saves_enumerated_camera_identities(self):
+        with tempfile.TemporaryDirectory() as root:
+            saved = []
+            coordinator, _events, _starts = self._coordinator(
+                root,
+                camera_identity_enumeration=lambda: ["USB\\VID_B\\2", "USB\\VID_A\\1"],
+                save_camera_identities=saved.append,
+                load_camera_identities=lambda: [],
+            )
+            coordinator.state.pending_start = {
+                "launch_id": "launch-one",
+                "recording_decision": {"recording_mode": "resume"},
+                "scan_generation": 3,
+            }
+            coordinator.state.launch_id = "launch-one"
+            coordinator.state.generation = 3
+            coordinator.state.completed_generation = 3
+            coordinator.state.completed_at = 10.0
+            coordinator.state.candidates = [
+                {"key": "windows-index:1", "windows_index": 1}
+            ]
+
+            result = coordinator.apply_roles(
+                "launch-one", [{"key": "windows-index:1", "role": "workspace"}]
+            )
+
+        self.assertEqual(result, {"status": "succeeded"})
+        self.assertEqual(saved, [["USB\\VID_B\\2", "USB\\VID_A\\1"]])
+
+    def test_apply_roles_ignores_empty_or_failing_identity_enumeration(self):
+        for enumerator in (lambda: [], _raise_oserror):
+            with self.subTest(enumerator=enumerator):
+                with tempfile.TemporaryDirectory() as root:
+                    saver = Mock()
+                    coordinator, _events, _starts = self._coordinator(
+                        root,
+                        camera_identity_enumeration=enumerator,
+                        save_camera_identities=saver,
+                        load_camera_identities=lambda: [],
+                    )
+                    coordinator.state.pending_start = {
+                        "launch_id": "launch-one",
+                        "recording_decision": {},
+                        "scan_generation": 3,
+                    }
+                    coordinator.state.launch_id = "launch-one"
+                    coordinator.state.generation = 3
+                    coordinator.state.completed_generation = 3
+                    coordinator.state.completed_at = 10.0
+                    coordinator.state.candidates = [
+                        {"key": "windows-index:1", "windows_index": 1}
+                    ]
+
+                    result = coordinator.apply_roles(
+                        "launch-one",
+                        [{"key": "windows-index:1", "role": "workspace"}],
+                    )
+
+                self.assertEqual(result, {"status": "succeeded"})
+                saver.assert_not_called()
 
     def test_single_saved_enabled_camera_can_auto_resume(self):
         with tempfile.TemporaryDirectory() as root:

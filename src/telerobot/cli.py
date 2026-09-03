@@ -46,6 +46,16 @@ from telerobot.camera_runtime import (
 )
 
 
+# A fresh visual-content rate around the ~16.7 FPS auto-exposure floor (dim
+# scene => long exposure => fewer new frames; the driver pads deliveries back
+# to the negotiated rate with duplicates) is transparency-only information:
+# recording cadence is unchanged.  Warn once per camera at startup when the
+# fresh rate falls below this absolute FPS threshold, with a relative guard
+# (see the warning site) so cameras that legitimately negotiate low rates do
+# not false-alarm.
+FRESH_RATE_WARNING_FPS = 20.0
+
+
 def _reset_request_allowed(
     *, recording: bool, reset_action_active: bool, elapsed_s: float
 ) -> bool:
@@ -690,6 +700,24 @@ def main():
                     and diag_health.get("capture_measurement_ready")
                     and diag_health.get("delivered_fps") is not None
                 ):
+                    try:
+                        fresh_value = float(diag_health.get("capture_fps"))
+                    except (TypeError, ValueError, OverflowError):
+                        fresh_value = None
+                    fresh_text = (
+                        f", fresh {fresh_value:.1f} FPS"
+                        if fresh_value is not None
+                        else ", fresh unknown"
+                    )
+                    try:
+                        delivered_diag_value = float(diag_health["delivered_fps"])
+                    except (TypeError, ValueError, OverflowError):
+                        delivered_diag_value = None
+                    delivered_diag_text = (
+                        f"{delivered_diag_value:.1f} FPS"
+                        if delivered_diag_value is not None
+                        else "unknown FPS"
+                    )
                     log_message(
                         logger,
                         f"📷 Camera bridge {diag_name}: requested "
@@ -697,10 +725,47 @@ def main():
                         f"@{diag_health.get('fps_target')}, negotiated "
                         f"{diag_health.get('actual_width')}x{diag_health.get('actual_height')}"
                         f"@{diag_health.get('actual_fps')} "
-                        f"{diag_health.get('actual_fourcc', '')}, delivered "
-                        f"{float(diag_health['delivered_fps']):.1f} FPS",
+                        f"{diag_health.get('actual_fourcc', '')} "
+                        f"(backend {diag_health.get('backend', '')}), delivered "
+                        f"{delivered_diag_text}"
+                        f"{fresh_text}",
                     )
                     camera_diagnostics_logged.add(diag_name)
+                    # Loud-once startup transparency warning when the fresh
+                    # visual-content rate sits at the camera's auto-exposure
+                    # floor (dim scene => long exposure => ~16.7 fresh FPS;
+                    # a static scene also legitimately lowers the fresh rate).
+                    # The absolute threshold is guarded relatively against the
+                    # negotiated rate so cameras that legitimately negotiate
+                    # below ~25 FPS do not false-alarm.
+                    try:
+                        negotiated_value = float(diag_health.get("actual_fps"))
+                    except (TypeError, ValueError, OverflowError):
+                        negotiated_value = 0.0
+                    if not negotiated_value > 0:
+                        try:
+                            negotiated_value = float(diag_health.get("fps_target"))
+                        except (TypeError, ValueError, OverflowError):
+                            negotiated_value = 0.0
+                    if (
+                        fresh_value is not None
+                        and negotiated_value > 0
+                        and fresh_value >= 0
+                        and fresh_value < FRESH_RATE_WARNING_FPS
+                        and fresh_value < 0.8 * negotiated_value
+                    ):
+                        log_message(
+                            logger,
+                            f"⚠️ Camera {diag_name}: only {fresh_value:.1f} "
+                            f"fresh FPS of {negotiated_value:.1f} negotiated. "
+                            "Auto-exposure is limiting the sensor in this "
+                            "lighting (long exposure = fewer new frames) and "
+                            "the driver pads the stream back to "
+                            f"{negotiated_value:.1f} FPS with duplicated "
+                            "frames — recording stays at "
+                            f"{negotiated_value:.1f} FPS for consistency; "
+                            "more light on the scene raises the fresh rate.",
+                        )
 
             # Poll runtime teleop settings without reconnecting hardware/cameras.
             now_runtime_check = time.perf_counter()

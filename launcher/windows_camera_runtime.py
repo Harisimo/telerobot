@@ -7,6 +7,7 @@ steps used by the browser-supervisor launch path.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import time
@@ -205,6 +206,54 @@ class WindowsCameraRuntime:
         if path is None:
             raise ValueError("role_store_path is required for role persistence")
         return Path(path)
+
+    def _identity_store(self, configured: Path | None) -> Path:
+        """Return the identity sidecar path next to the role store."""
+        return self._role_store(configured).with_name(
+            "windows_camera_identities.json"
+        )
+
+    def save_camera_identities(
+        self,
+        ids: Sequence[str],
+        *,
+        role_store_path: Path | None = None,
+    ) -> None:
+        """Atomically persist the camera USB instance ids beside the role store.
+
+        The identities are a topology sidecar only: they never become role
+        keys, so ``saved_vidpid_for_role`` and the MSMF/ANY backend selection
+        are unaffected.
+        """
+        path = self._identity_store(role_store_path)
+        payload = {
+            "saved_at": datetime.datetime.now(datetime.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat(),
+            "identities": sorted({str(item).strip() for item in ids if str(item).strip()}),
+        }
+        temporary = path.with_suffix(".tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(
+            json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        temporary.replace(path)
+
+    def load_camera_identities(
+        self, *, role_store_path: Path | None = None
+    ) -> list[str]:
+        """Read persisted camera identities, treating missing/bad data as empty."""
+        path = self._identity_store(role_store_path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        identities = data.get("identities")
+        if not isinstance(identities, list):
+            return []
+        return sorted({str(item).strip() for item in identities if str(item).strip()})
 
     def set_profile(self, width: int, height: int, fps: int, quality: int) -> None:
         self.last_width = int(width)

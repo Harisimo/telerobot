@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -8,6 +9,69 @@ from unittest.mock import Mock
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.windows_camera_runtime import CameraAssignmentState, WindowsCameraRuntime  # noqa: E402
+
+
+class WindowsCameraIdentityStoreTests(unittest.TestCase):
+    def test_camera_identities_round_trip_atomically_beside_role_store(self):
+        with tempfile.TemporaryDirectory() as parent:
+            store = Path(parent) / "windows_camera_roles.json"
+            runtime = WindowsCameraRuntime(role_store_path=store)
+
+            runtime.save_camera_identities(
+                ["USB\\VID_0C45&PID_64AB\\6&2", "USB\\VID_1BCF&PID_2C99\\5&3",
+                 "USB\\VID_0C45&PID_64AB\\6&2", "  "]
+            )
+
+            sidecar = Path(parent) / "windows_camera_identities.json"
+            self.assertTrue(sidecar.is_file())
+            self.assertFalse(sidecar.with_suffix(".tmp").exists())
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+            self.assertIn("saved_at", payload)
+            self.assertEqual(
+                payload["identities"],
+                [
+                    "USB\\VID_0C45&PID_64AB\\6&2",
+                    "USB\\VID_1BCF&PID_2C99\\5&3",
+                ],
+            )
+            self.assertEqual(runtime.load_camera_identities(), payload["identities"])
+
+    def test_camera_identities_are_kept_out_of_the_role_store(self):
+        with tempfile.TemporaryDirectory() as parent:
+            store = Path(parent) / "windows_camera_roles.json"
+            runtime = WindowsCameraRuntime(role_store_path=store)
+            runtime.save_roles(
+                [{"key": "windows-index:0", "role": "right_wrist"}],
+                role_presets=("right_wrist", "workspace", "disabled"),
+                role_key=lambda camera: camera["key"],
+            )
+            runtime.save_camera_identities(["USB\\VID_0C45&PID_64AB\\6&2"])
+
+            # The identity sidecar never becomes a role key: index-only stores
+            # keep the MSMF/ANY backend coupling intact.
+            self.assertEqual(
+                runtime.load_roles(), {"windows-index:0": "right_wrist"}
+            )
+            self.assertEqual(runtime.saved_vidpid_for_role("right_wrist"), "")
+
+    def test_load_camera_identities_missing_or_corrupt_returns_empty(self):
+        with tempfile.TemporaryDirectory() as parent:
+            store = Path(parent) / "windows_camera_roles.json"
+            runtime = WindowsCameraRuntime(role_store_path=store)
+            sidecar = Path(parent) / "windows_camera_identities.json"
+
+            self.assertEqual(runtime.load_camera_identities(), [])
+
+            sidecar.write_text("not json", encoding="utf-8")
+            self.assertEqual(runtime.load_camera_identities(), [])
+
+            sidecar.write_text(json.dumps(["unexpected", "list"]), encoding="utf-8")
+            self.assertEqual(runtime.load_camera_identities(), [])
+
+            sidecar.write_text(
+                json.dumps({"saved_at": "x", "identities": "nope"}), encoding="utf-8"
+            )
+            self.assertEqual(runtime.load_camera_identities(), [])
 
 
 class MemoryConfig:

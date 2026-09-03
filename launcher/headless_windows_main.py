@@ -69,6 +69,7 @@ from .windows_camera_bridge_pipeline import (
     windows_camera_source_ready,
 )
 from .windows_camera_runtime import WindowsCameraRuntime
+from .windows_camera_identities import query_windows_camera_identities
 from .windows_camera_indices import (
     MAX_WINDOWS_CAMERA_INDICES,
     parse_available_windows_indices,
@@ -191,6 +192,9 @@ def build_application(
         start_callback=lambda _decision, _assignments: False,
         log=log,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        camera_identity_enumeration=query_windows_camera_identities,
+        save_camera_identities=camera_runtime.save_camera_identities,
+        load_camera_identities=camera_runtime.load_camera_identities,
     )
 
     def cleanup_orphan_camera_bridges() -> None:

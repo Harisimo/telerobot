@@ -301,6 +301,8 @@ _BRIDGE_HEALTH_READY = {
     "actual_height": 480,
     "actual_fps": 30.0,
     "actual_fourcc": "MJPG",
+    "backend": "MSMF",
+    "capture_fps": 29.9,
 }
 _BRIDGE_HEALTH_GATE_CLOSED = {
     "capture_measurement_ready": False,
@@ -308,6 +310,52 @@ _BRIDGE_HEALTH_GATE_CLOSED = {
     "width": 640,
     "height": 480,
     "fps_target": 30,
+}
+# Same ready snapshot, but the driver only delivers ~half fresh content.
+_BRIDGE_HEALTH_THROTTLED = {
+    **_BRIDGE_HEALTH_READY,
+    "delivered_fps": 30.1,
+    "capture_fps": 16.7,
+}
+# Fresh rates straddling the absolute 20-FPS warning threshold (negotiated 30).
+_BRIDGE_HEALTH_FRESH_19_9 = {
+    **_BRIDGE_HEALTH_READY,
+    "delivered_fps": 30.0,
+    "capture_fps": 19.9,
+}
+_BRIDGE_HEALTH_FRESH_20_1 = {
+    **_BRIDGE_HEALTH_READY,
+    "delivered_fps": 30.0,
+    "capture_fps": 20.1,
+}
+# A camera that legitimately negotiates a low rate: 14.9 fresh FPS is under
+# the absolute threshold but proportionate to the 15 FPS negotiation, so the
+# relative guard must keep the warning silent.
+_BRIDGE_HEALTH_LOW_NEGOTIATED = {
+    **_BRIDGE_HEALTH_READY,
+    "fps_target": 15,
+    "actual_fps": 15.0,
+    "delivered_fps": 15.0,
+    "capture_fps": 14.9,
+}
+# Absolute fresh-rate collapse with an otherwise-ready gate.
+_BRIDGE_HEALTH_FRESH_ZERO = {
+    **_BRIDGE_HEALTH_READY,
+    "delivered_fps": 30.0,
+    "capture_fps": 0.0,
+}
+# Gate-passing snapshots with unusable fresh-rate telemetry.
+_BRIDGE_HEALTH_FRESH_MISSING = {
+    key: value
+    for key, value in _BRIDGE_HEALTH_READY.items()
+    if key != "capture_fps"
+}
+_BRIDGE_HEALTH_FRESH_NONE = {**_BRIDGE_HEALTH_READY, "capture_fps": None}
+_BRIDGE_HEALTH_FRESH_NEGATIVE = {**_BRIDGE_HEALTH_READY, "capture_fps": -1.0}
+# Gate-passing snapshot whose delivered rate is a non-numeric string.
+_BRIDGE_HEALTH_DELIVERED_NON_NUMERIC = {
+    **_BRIDGE_HEALTH_READY,
+    "delivered_fps": "oops",
 }
 
 
@@ -752,13 +800,120 @@ class CliStartupCancellationTests(unittest.TestCase):
             diagnostics,
             [
                 "📷 Camera bridge right_wrist: requested 640x480@30, "
-                "negotiated 640x480@30.0 MJPG, delivered 29.9 FPS"
+                "negotiated 640x480@30.0 MJPG (backend MSMF), delivered "
+                "29.9 FPS, fresh 29.9 FPS"
             ],
         )
+        # A healthy fresh/negotiated ratio must not raise the throttle warning.
+        self.assertFalse(any(m.startswith("⚠️ Camera ") for m in messages))
         # The loop still reached the normal running-stop path and released
         # the shared reader during cleanup.
         self.assertIn("\nStopping teleop...", messages)
         self.assertEqual(used.release_calls, 1)
+
+    def test_throttled_bridge_health_logs_startup_warning_once(self):
+        """Auto-exposure-capped fresh FPS triggers exactly one loud warning."""
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_THROTTLED)
+        messages, _used = self._run_main_with_url_camera(reader)
+
+        diagnostics = [m for m in messages if m.startswith("📷 Camera bridge ")]
+        self.assertEqual(
+            diagnostics,
+            [
+                "📷 Camera bridge right_wrist: requested 640x480@30, "
+                "negotiated 640x480@30.0 MJPG (backend MSMF), delivered "
+                "30.1 FPS, fresh 16.7 FPS"
+            ],
+        )
+        warnings = [m for m in messages if m.startswith("⚠️ Camera ")]
+        self.assertEqual(
+            warnings,
+            [
+                "⚠️ Camera right_wrist: only 16.7 fresh FPS of 30.0 "
+                "negotiated. Auto-exposure is limiting the sensor in this "
+                "lighting (long exposure = fewer new frames) and the driver "
+                "pads the stream back to 30.0 FPS with duplicated frames — "
+                "recording stays at 30.0 FPS for consistency; more light on "
+                "the scene raises the fresh rate."
+            ],
+        )
+        self.assertIn("Auto-exposure", warnings[0])
+        self.assertIn("duplicated frames", warnings[0])
+        self.assertNotIn("different USB port", warnings[0])
+
+    def test_fresh_rate_boundary_around_warning_threshold(self):
+        """Below 20 fresh FPS warns; at/above the threshold stays silent."""
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_FRESH_19_9)
+        messages, _used = self._run_main_with_url_camera(reader)
+        warnings = [m for m in messages if m.startswith("⚠️ Camera ")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("only 19.9 fresh FPS of 30.0", warnings[0])
+
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_FRESH_20_1)
+        messages, _used = self._run_main_with_url_camera(reader)
+        self.assertFalse(any(m.startswith("⚠️ Camera ") for m in messages))
+
+    def test_low_negotiated_rate_relative_guard_silences_warning(self):
+        """14.9 fresh FPS on a 15 FPS negotiation is honest, not throttled."""
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_LOW_NEGOTIATED)
+        messages, _used = self._run_main_with_url_camera(reader)
+        diagnostics = [m for m in messages if m.startswith("📷 Camera bridge ")]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertFalse(any(m.startswith("⚠️ Camera ") for m in messages))
+
+    def test_zero_fresh_rate_with_ready_gate_warns(self):
+        """fresh 0.0 is a valid measurement and fires the warning."""
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_FRESH_ZERO)
+        messages, _used = self._run_main_with_url_camera(reader)
+        warnings = [m for m in messages if m.startswith("⚠️ Camera ")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("only 0.0 fresh FPS of 30.0", warnings[0])
+        self.assertIn("Auto-exposure", warnings[0])
+
+    def test_healthy_bridge_health_logs_no_startup_warning(self):
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_READY)
+        messages, _used = self._run_main_with_url_camera(reader)
+        diagnostics = [m for m in messages if m.startswith("📷 Camera bridge ")]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertFalse(any(m.startswith("⚠️ Camera ") for m in messages))
+
+    def test_malformed_fresh_telemetry_logs_diagnostic_without_warning_or_crash(self):
+        """Missing/None/negative capture_fps never warns and never raises."""
+        for health in (
+            _BRIDGE_HEALTH_FRESH_MISSING,
+            _BRIDGE_HEALTH_FRESH_NONE,
+            _BRIDGE_HEALTH_FRESH_NEGATIVE,
+        ):
+            with self.subTest(health=health.get("capture_fps", "missing")):
+                reader = FakeBridgeUrlCameraReader(health)
+                messages, _used = self._run_main_with_url_camera(reader)
+                diagnostics = [
+                    m for m in messages if m.startswith("📷 Camera bridge ")
+                ]
+                self.assertEqual(len(diagnostics), 1)
+                self.assertFalse(
+                    any(m.startswith("⚠️ Camera ") for m in messages)
+                )
+                self.assertIn("\nStopping teleop...", messages)
+
+        with self.subTest(health="non-numeric delivered_fps"):
+            reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_DELIVERED_NON_NUMERIC)
+            messages, _used = self._run_main_with_url_camera(reader)
+            diagnostics = [
+                m for m in messages if m.startswith("📷 Camera bridge ")
+            ]
+            self.assertEqual(
+                diagnostics,
+                [
+                    "📷 Camera bridge right_wrist: requested 640x480@30, "
+                    "negotiated 640x480@30.0 MJPG (backend MSMF), delivered "
+                    "unknown FPS, fresh 29.9 FPS"
+                ],
+            )
+            self.assertFalse(
+                any(m.startswith("⚠️ Camera ") for m in messages)
+            )
+            self.assertIn("\nStopping teleop...", messages)
 
     def test_measurement_gate_closed_suppresses_startup_diagnostic(self):
         reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_GATE_CLOSED)

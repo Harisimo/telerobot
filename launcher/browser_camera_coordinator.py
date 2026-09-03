@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from .windows_camera_identities import camera_identities_changed
 from .windows_camera_runtime import CameraAssignmentState
 
 
@@ -48,6 +49,9 @@ class BrowserCameraCoordinator:
         executable: str = sys.executable,
         creationflags: int = 0,
         assignment_ttl: float = 300.0,
+        camera_identity_enumeration: Callable[[], Sequence[str]] | None = None,
+        save_camera_identities: Callable[[Sequence[str]], None] | None = None,
+        load_camera_identities: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.state = state or CameraAssignmentState()
         self.runtime_dir = Path(runtime_dir)
@@ -79,6 +83,12 @@ class BrowserCameraCoordinator:
         self.executable = executable
         self.creationflags = creationflags
         self.assignment_ttl = float(assignment_ttl)
+        # Optional camera USB-identity sidecar.  All three default to None so
+        # the topology check is fully off and behavior is unchanged unless the
+        # launcher wires every callable.
+        self.camera_identity_enumeration = camera_identity_enumeration
+        self.save_camera_identities = save_camera_identities
+        self.load_camera_identities = load_camera_identities
 
     def queue_start(self, recording_decision: Mapping[str, object]) -> bool:
         if self.state.pending_start is not None:
@@ -98,7 +108,11 @@ class BrowserCameraCoordinator:
             for item in remembered
             if item.get("role") != "disabled"
         )
-        if remembered and self.probe_starter(remembered):
+        if (
+            remembered
+            and not self._saved_camera_topology_changed()
+            and self.probe_starter(remembered)
+        ):
             self.log("Checking saved Windows camera roles before preview capture.\n")
             return True
         if self.scan_starter():
@@ -116,6 +130,58 @@ class BrowserCameraCoordinator:
             "setup was attempted. Try scanning cameras again.\n"
         )
         return False
+
+    def _save_present_camera_identities(self) -> None:
+        """Best-effort sidecar snapshot of present camera identities.
+
+        Never blocks or fails the role save: an empty or raised enumeration
+        simply leaves the previous sidecar (if any) untouched.
+        """
+        if self.camera_identity_enumeration is None or self.save_camera_identities is None:
+            return
+        try:
+            identities = list(self.camera_identity_enumeration())
+        except Exception:
+            return
+        if not identities:
+            return
+        try:
+            self.save_camera_identities(identities)
+        except Exception:
+            pass
+
+    def _saved_camera_topology_changed(self) -> bool:
+        """True only when saved and enumerated identities both exist and differ.
+
+        Any unknown side (unwired feature, unreadable store, failed or empty
+        enumeration) keeps the existing saved-role probe fast path intact.
+        """
+        if (
+            self.camera_identity_enumeration is None
+            or self.save_camera_identities is None
+            or self.load_camera_identities is None
+        ):
+            return False
+        try:
+            saved = list(self.load_camera_identities())
+        except Exception:
+            return False
+        if not saved:
+            return False
+        try:
+            present = list(self.camera_identity_enumeration())
+        except Exception:
+            return False
+        if not present:
+            return False
+        changed, removed, added = camera_identities_changed(saved, present)
+        if changed:
+            self.log(
+                f"⚠️ Windows camera devices changed since roles were saved "
+                f"(removed: {removed}; added: {added}). Capturing previews "
+                "for role confirmation.\n"
+            )
+        return changed
 
     def stop_preview(self, *, fast: bool = False) -> None:
         process = self.state.preview_process
@@ -404,6 +470,7 @@ class BrowserCameraCoordinator:
         ]
         self.state.candidates = selected
         self.save_roles(pending_roles)
+        self._save_present_camera_identities()
         if pending is None:
             return {"status": "succeeded"}
         self.log(

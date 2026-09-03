@@ -8,11 +8,15 @@ camera-consuming applications (including TeLeRobot) closed.
 Example (the focused diagnostic):
     py launcher/benchmark_windows_cameras.py --quick \
         --output _runtime/camera_msmf_benchmark.json
+
+Example (the simplest both-cameras fresh-FPS probe):
+    py launcher/benchmark_windows_cameras.py --fresh-check --indices 0 1
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import platform
@@ -23,6 +27,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import cv2
+
+try:  # Fingerprinting degrades to "no fresh counting" without numpy.
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
 
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
@@ -133,6 +142,17 @@ def _warmup(capture: Any, seconds: float, clock: Callable[[], float]) -> dict[st
     return {"frames": frames, "failures": failures}
 
 
+def _frame_fingerprint(frame: Any) -> bytes | None:
+    """Return a small digest for visually distinct raw frames (mirrors the bridge)."""
+    if _np is None or not isinstance(frame, _np.ndarray):
+        return None
+    try:
+        array = _np.ascontiguousarray(frame)
+        return hashlib.blake2b(array, digest_size=16).digest()
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
 def _measure_phase(
     capture: Any,
     seconds: float,
@@ -143,7 +163,8 @@ def _measure_phase(
     """Measure either raw reads or bridge-like read+JPEG work over one window."""
     started = clock()
     deadline = started + seconds
-    frames = failures = encoded = 0
+    frames = failures = encoded = fresh_frames = 0
+    last_fingerprint: bytes | None = None
     read_ms: list[float] = []
     encode_ms: list[float] = []
     jpeg_sizes: list[int] = []
@@ -155,6 +176,10 @@ def _measure_phase(
             failures += 1
             continue
         frames += 1
+        fingerprint = _frame_fingerprint(frame)
+        if fingerprint is not None and fingerprint != last_fingerprint:
+            fresh_frames += 1
+        last_fingerprint = fingerprint
         if encode:
             encode_started = clock()
             jpeg_ok, buffer = cv2.imencode(
@@ -173,6 +198,8 @@ def _measure_phase(
         "frames": frames,
         "failures": failures,
         "fps": frames / elapsed,
+        "fresh_frames": fresh_frames,
+        "fresh_fps": fresh_frames / elapsed,
         "read_latency_ms_p50": _percentile(read_ms, 0.50),
         "read_latency_ms_p95": _percentile(read_ms, 0.95),
         "encoded_frames": encoded if encode else None,
@@ -390,6 +417,120 @@ def measure_concurrent_best(
     return response
 
 
+def fresh_check_verdict(fps: float, raw_fps: float, fresh_fps: float) -> str:
+    """Return the fresh-check verdict text for one camera.
+
+    ``raw_fps`` is intentionally accepted alongside ``fresh_fps`` so callers
+    pass their full measurement pair; the verdict itself depends only on the
+    fresh (distinct-content) rate versus 90% of the requested FPS.
+    """
+    threshold = 0.9 * float(fps)
+    if float(fresh_fps) >= threshold:
+        return "OK"
+    return (
+        f"THROTTLED (fresh below {threshold:.0f}; likely USB bandwidth: "
+        "shared hub/controller or extender)"
+    )
+
+
+def _summarize_fresh_check(
+    index: int,
+    width: int,
+    height: int,
+    fps: int,
+    capture: Any,
+    measurement: dict[str, Any],
+) -> dict[str, Any]:
+    raw_fps = float(measurement.get("fps") or 0.0)
+    fresh_fps = float(measurement.get("fresh_fps") or 0.0)
+    duplicate_pct = (
+        max(0.0, 100.0 * (1.0 - fresh_fps / raw_fps)) if raw_fps > 0 else 0.0
+    )
+    return {
+        "index": index,
+        # Every fresh-check capture opens CAP_MSMF, so this is also the
+        # empirical proof that the probe (and the 30 FPS claim) is MSMF, not
+        # DirectShow.
+        "backend": "MSMF",
+        "requested": {
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "fourcc": "MJPG",
+        },
+        "reported": _reported_properties(capture),
+        "frames": int(measurement.get("frames") or 0),
+        "raw_fps": raw_fps,
+        "fresh_frames": int(measurement.get("fresh_frames") or 0),
+        "fresh_fps": fresh_fps,
+        "duplicate_pct": duplicate_pct,
+        "verdict": fresh_check_verdict(fps, raw_fps, fresh_fps),
+    }
+
+
+def measure_fresh_check(
+    indices: Iterable[int],
+    width: int,
+    height: int,
+    fps: int,
+    *,
+    warmup_seconds: float = 1.0,
+    fresh_seconds: float = 10.0,
+    capture_factory: Callable[[int, int], Any] | None = None,
+    clock: Callable[[], float] = time.perf_counter,
+) -> dict[str, Any]:
+    """Open every index concurrently at one profile and count fresh frames.
+
+    This is the simplest possible hardware question: at the program's usual
+    640x480@30 MSMF profile, do all requested cameras deliver ~30 genuinely
+    new frames per second at the same time?
+    """
+    factory = capture_factory or cv2.VideoCapture
+    response: dict[str, Any] = {"results": [], "error": ""}
+    opened: list[tuple[int, Any]] = []
+    try:
+        for index in indices:
+            capture = factory(int(index), cv2.CAP_MSMF)
+            if not capture.isOpened():
+                try:
+                    capture.release()
+                except Exception:
+                    pass
+                response["error"] = (
+                    f"Camera index {index}: Could not open MSMF capture"
+                )
+                return response
+            opened.append((int(index), capture))
+            _apply_properties(capture, width, height, fps, "size-fps-fourcc")
+        if not opened:
+            response["error"] = "No camera indices were requested"
+            return response
+        with ThreadPoolExecutor(max_workers=len(opened)) as executor:
+            list(
+                executor.map(
+                    lambda item: _warmup(item[1], warmup_seconds, clock), opened
+                )
+            )
+            futures = [
+                executor.submit(_measure_phase, capture, fresh_seconds, False, 70, clock)
+                for _index, capture in opened
+            ]
+            measurements = [future.result() for future in futures]
+        response["results"] = [
+            _summarize_fresh_check(index, width, height, fps, capture, measurement)
+            for (index, capture), measurement in zip(opened, measurements)
+        ]
+    except Exception as exc:
+        response["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        for _index, capture in opened:
+            try:
+                capture.release()
+            except Exception:
+                pass
+    return response
+
+
 def _output_path(value: str) -> Path:
     candidate = Path(value).expanduser().resolve()
     try:
@@ -410,9 +551,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run the focused 0/1, 640x480/320x240 matrix in about 90 seconds.",
     )
+    parser.add_argument(
+        "--fresh-check",
+        action="store_true",
+        help=(
+            "Run only the simplest fresh-FPS probe: open every --index "
+            "concurrently at --width/--height/--fps and report the distinct-"
+            "content rate per camera."
+        ),
+    )
     parser.add_argument("--indices", nargs="+", type=int, default=[0, 1])
-    parser.add_argument("--output", required=True, type=_output_path)
+    parser.add_argument("--output", type=_output_path, default=None)
     parser.add_argument("--jpeg-quality", type=int, default=70)
+    parser.add_argument(
+        "--fresh-seconds",
+        type=float,
+        default=10.0,
+        help="Fresh-check measurement window in seconds (2-60).",
+    )
+    parser.add_argument("--width", type=int, default=640)
+    parser.add_argument("--height", type=int, default=480)
+    parser.add_argument("--fps", type=int, default=30)
     args = parser.parse_args(argv)
     if not args.indices or len(args.indices) > 8 or len(set(args.indices)) != len(args.indices):
         parser.error("--indices must contain one to eight unique camera indices")
@@ -420,11 +579,81 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--indices must be between 0 and 7")
     if not 1 <= args.jpeg_quality <= 100:
         parser.error("--jpeg-quality must be between 1 and 100")
+    if not 2.0 <= args.fresh_seconds <= 60.0:
+        parser.error("--fresh-seconds must be between 2 and 60")
+    if args.fresh_check:
+        if args.output is None:
+            args.output = RUNTIME_ROOT / "camera_fresh_fps.json"
+        if args.width <= 0 or args.height <= 0 or args.fps <= 0:
+            parser.error("--width, --height and --fps must be positive")
+    elif args.output is None:
+        parser.error("--output is required unless --fresh-check is used")
     return args
+
+
+def run_fresh_check(args: argparse.Namespace) -> int:
+    """Print and persist the simplest both-cameras fresh-FPS probe."""
+    response = measure_fresh_check(
+        args.indices,
+        args.width,
+        args.height,
+        args.fps,
+        fresh_seconds=args.fresh_seconds,
+    )
+    for camera in response["results"]:
+        print(
+            f"Camera {camera['index']} (backend MSMF): raw {camera['raw_fps']:.1f} FPS, "
+            f"fresh {camera['fresh_fps']:.1f} FPS, "
+            f"duplicates {camera['duplicate_pct']:.1f}% -> {camera['verdict']}",
+            flush=True,
+        )
+    if response["error"]:
+        print(f"Fresh check error: {response['error']}", flush=True)
+    threshold = 0.9 * float(args.fps)
+    passed = (
+        not response["error"]
+        and len(response["results"]) == len(args.indices)
+        and all(camera["verdict"] == "OK" for camera in response["results"])
+    )
+    outcome = "PASS" if passed else "FAIL"
+    print(
+        f"Overall: {len(response['results'])}/{len(args.indices)} cameras opened, "
+        f"fresh FPS below {threshold:.0f} means throttling: {outcome}",
+        flush=True,
+    )
+    output = {
+        "schema_version": 2,
+        "purpose": "MSMF-only fresh-FPS probe at one profile, all cameras concurrent",
+        "started_at_epoch_seconds": time.time(),
+        "platform": platform.platform(),
+        "python": sys.version,
+        "opencv_version": getattr(cv2, "__version__", "unknown"),
+        "mode": "fresh_check",
+        "indices": args.indices,
+        "profile": {
+            "width": args.width,
+            "height": args.height,
+            "fps": args.fps,
+            "fourcc": "MJPG",
+        },
+        "timing": {
+            "warmup_seconds": 1.0,
+            "fresh_seconds": args.fresh_seconds,
+        },
+        "results": response["results"],
+        "error": response["error"],
+        "passed": passed,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(output, indent=2, sort_keys=True), encoding="utf-8")
+    print(f"Wrote diagnostic JSON: {args.output}", flush=True)
+    return 0 if passed else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.fresh_check:
+        return run_fresh_check(args)
     matrix = list(build_matrix(args.quick))
     # In quick mode: 16 cases x (1s warmup + 2s raw + 2s encode) plus the
     # concurrent 1s warmup + 5s mixed phase: approximately 86 seconds.

@@ -120,8 +120,6 @@ function openRecordingStartDialog() {
   const existingTask = byId("recording-existing-task");
   const taskRow = byId("recording-new-task-row");
   const task = byId("recording-new-task");
-  const taskConfirmRow = byId("recording-task-confirm-row");
-  const taskConfirm = byId("recording-task-confirm");
   const resume = byId("recording-start-resume");
   const create = byId("recording-start-new");
   const decision = target.decision;
@@ -130,8 +128,6 @@ function openRecordingStartDialog() {
     ? `Stored task instruction (read-only): ${target.task_instruction}`
     : "";
   taskRow.hidden = false;
-  taskConfirmRow.hidden = false;
-  taskConfirm.checked = false;
   task.value = target.task_suggestion || "";
   if (decision === "resume_or_new") {
     message.textContent = `A recording dataset named “${target.dataset_name}” already exists. Resume it or provide a distinct new name.`;
@@ -142,7 +138,7 @@ function openRecordingStartDialog() {
     nameRow.hidden = false; resume.hidden = true; create.hidden = false;
     name.value = target.suggested_new_name || `${target.dataset_name}_new`;
   } else if (decision === "new") {
-    message.textContent = `No recording dataset named “${target.dataset_name}” exists. Confirm its name and task instruction before the first recording.`;
+    message.textContent = `No recording dataset named “${target.dataset_name}” exists. Enter its name and task instruction before the first recording.`;
     nameRow.hidden = false; resume.hidden = true; create.hidden = false;
     name.value = target.dataset_name || "";
   } else if (decision === "task_missing") {
@@ -168,8 +164,38 @@ function startRecordingWith(mode) {
     };
   if (mode === "new" && !payload.new_dataset_name) { byId("recording-start-message").textContent = "Enter a new dataset name."; return; }
   if (mode === "new" && !payload.task_instruction) { byId("recording-start-message").textContent = "Enter a task instruction for the new dataset."; return; }
-  if (mode === "new" && !byId("recording-task-confirm").checked) { byId("recording-start-message").textContent = "Confirm the task instruction before creating the dataset."; return; }
   closeRecordingStartDialog(); sendServerCommand(payload);
+}
+async function continueWithoutRecording() {
+  const button = byId("recording-start-no-recording");
+  if (button.disabled) return;
+  const pushToHub = byId("recording-push-to-hub").checked;
+  const hubOwner = byId("recording-hf-owner").value.trim();
+  const hubRepository = byId("recording-hf-repository").value.trim();
+  const payload = {
+    enabled: false,
+    dataset_name: byId("recording-dataset-name").value.trim(),
+    repository_id: hubOwner && hubRepository ? `${hubOwner}/${hubRepository}` : (hubOwner || hubRepository),
+    push_to_hub: pushToHub,
+    reset_after_recording: byId("recording-reset-after").checked
+  };
+  button.disabled = true;
+  state.recordingPendingValues = { enabled: false, push_to_hub: payload.push_to_hub, reset_after_recording: payload.reset_after_recording };
+  try {
+    await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
+  } catch (error) {
+    // Surface the rejection without starting, mirroring saveRecordingConfig.
+    state.recordingPendingValues = null;
+    button.disabled = false;
+    byId("recording-start-message").textContent = `Recording setup rejected: ${error.message}`;
+    byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;
+    return;
+  }
+  button.disabled = false;
+  byId("recording-enabled").checked = false;
+  state.recordingDirty = false;
+  closeRecordingStartDialog();
+  sendServerCommand();
 }
 function cameraProfileChanged() {
   state.cameraProfileDirty = true;
@@ -1205,6 +1231,7 @@ byId("server-reset-pose").addEventListener("click", resetServerPose);
 byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
 byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
 byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));
+byId("recording-start-no-recording").addEventListener("click", () => { void continueWithoutRecording(); });
 for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) byId(id).addEventListener("change", saveLauncherToggles);
 byId("camera-resolution").addEventListener("change", cameraProfileChanged);
 byId("camera-fps").addEventListener("change", cameraProfileChanged);

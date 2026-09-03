@@ -452,6 +452,46 @@ class SupervisorAPITests(unittest.TestCase):
         )
         self.assertEqual(payload["latest_cursor"], latest)
 
+    def test_drop_live_telemetry_removes_only_replaceable_status_lines(self):
+        logs = FilteredLogBuffer(capacity=500)
+        event = logs.append("Camera ready for 'workspace' on port 8766.")
+        telemetry = logs.append(
+            "⏱ Loop 100 | camera: wrist reader 30.0fps | loop fps: 120.0"
+        )
+        history = logs.append("⏱ Recording loop 240 | actual 30.0 Hz")
+
+        logs.drop_live_telemetry()
+
+        fresh = logs.read(after=0, limit=MAX_LOG_LIMIT)
+        self.assertEqual(
+            [entry["line"] for entry in fresh["entries"]],
+            [
+                "Camera ready for 'workspace' on port 8766.",
+                "⏱ Recording loop 240 | actual 30.0 Hz",
+            ],
+        )
+        self.assertFalse(fresh["resync_required"])
+        # A reader that had already seen the telemetry line never resurfaces
+        # it and is not forced to resynchronize.
+        continuing = logs.read(after=telemetry, limit=MAX_LOG_LIMIT)
+        self.assertEqual(
+            [entry["line"] for entry in continuing["entries"]],
+            ["⏱ Recording loop 240 | actual 30.0 Hz"],
+        )
+        self.assertFalse(continuing["resync_required"])
+        # The cursor stays monotonic: later appends keep delivering normally.
+        self.assertGreater(event, 0)
+        self.assertGreater(history, telemetry)
+        latest = logs.append(
+            "⏱ Loop 200 | camera: wrist reader 29.8fps | loop fps: 118.5"
+        )
+        self.assertGreater(latest, history)
+        delivered = logs.read(after=history, limit=MAX_LOG_LIMIT)
+        self.assertEqual(
+            [entry["line"] for entry in delivered["entries"]],
+            ["⏱ Loop 200 | camera: wrist reader 29.8fps | loop fps: 118.5"],
+        )
+
     def test_log_query_defaults_and_bounds(self):
         self.logs.append("one")
         _response, payload = self.get("/api/v1/logs")

@@ -52,9 +52,21 @@ class RuntimeTelemetryTests(unittest.TestCase):
         telemetry.consume("Episode discarded. Previously saved episodes are unchanged.")
         self.assertEqual(telemetry.recording_status, "configured")
         telemetry.consume("🔴 Recording episode...")
+        telemetry.consume(
+            "⏱ Loop 300 | camera: wrist reader 30.0fps | loop fps: 120.0"
+        )
+        self.assertEqual(telemetry.loop_count, 300)
+        self.assertEqual(telemetry.camera_distinct_fps, {"wrist": 30.0})
         telemetry.end_session()
         self.assertEqual(telemetry.recording_status, "failed")
         self.assertFalse(telemetry.session_active)
+        # An idle snapshot must stop serving the previous session's last
+        # loop/camera samples.
+        self.assertIsNone(telemetry.loop_count)
+        self.assertEqual(telemetry.camera_distinct_fps, {})
+        snapshot = telemetry.as_dict()
+        self.assertIsNone(snapshot["loop_count"])
+        self.assertEqual(snapshot["camera_distinct_fps"], {})
 
     def test_new_idle_visual_changes_label_parses_into_camera_rates(self):
         telemetry = RuntimeTelemetry()

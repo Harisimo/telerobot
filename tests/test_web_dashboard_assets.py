@@ -441,6 +441,22 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn('id="live-telemetry"', index)
         self.assertIn('setConnectionStatus("", "connected")', script)
 
+    def test_dashboard_clears_live_telemetry_when_the_server_stops(self):
+        script = _dashboard_script()
+        # The previous session's last sample must not survive into the idle
+        # view: the running/stopping -> stopped transition resets the slot.
+        self.assertIn("const previousServerStatus = state.serverStatus", script)
+        self.assertIn(
+            'if (["running", "stopping"].includes(previousServerStatus) '
+            "&& serverIsStopped(state.serverStatus)) state.logTelemetry = \"\";",
+            script,
+        )
+        self.assertIn(
+            'setTextIfChanged(byId("live-telemetry"), state.logTelemetry || '
+            '"Live telemetry: waiting for server");',
+            script,
+        )
+
     def test_dashboard_recovers_once_from_a_stale_command_revision(self):
         script = _dashboard_script()
         self.assertIn('reasonCode === "stale_revision"', script)
@@ -642,7 +658,7 @@ class WebDashboardAssetTests(unittest.TestCase):
             "recording-hf-repository",
             "recording-existing-task",
             "recording-new-task",
-            "recording-task-confirm",
+            "recording-start-no-recording",
             "dataset-library",
             "dataset-select",
             "deep-validation-action",
@@ -669,6 +685,29 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("Reset arm after episode", index)
         self.assertIn("task_instruction", script)
         self.assertIn("Stored task instruction (read-only)", script)
+        # The confirmation checkbox was removed from the recording-start dialog;
+        # the dialog instead offers an explicit "Continue Without Recording"
+        # action that saves the recording config with recording disabled and
+        # then starts the server with the plain (no recording decision) path.
+        self.assertNotIn("I confirm this task instruction", index)
+        self.assertNotIn("recording-task-confirm", index)
+        self.assertNotIn("recording-task-confirm", script)
+        self.assertIn('id="recording-start-no-recording"', index)
+        self.assertIn("Continue Without Recording", index)
+        self.assertIn('byId("recording-start-no-recording").addEventListener("click"', script)
+        start = script.index("async function continueWithoutRecording() {")
+        handler = script[start:script.index("\n}", start)]
+        self.assertIn("enabled: false", handler)
+        self.assertIn(
+            'await postCommand("/api/v1/recording/config", payload, '
+            "(snapshot) => serverIsStopped(snapshot.server?.status));",
+            handler,
+        )
+        self.assertLess(
+            handler.index("/api/v1/recording/config"),
+            handler.index("sendServerCommand()"),
+        )
+        self.assertIn("sendServerCommand()", handler)
         self.assertIn('id="training-policy-details"', index)
         self.assertIn("policy_catalog", script)
         self.assertIn("default_batch_size", script)

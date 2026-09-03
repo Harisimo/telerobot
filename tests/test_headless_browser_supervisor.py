@@ -995,5 +995,32 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertTrue(any("cleanup needs attention" in item["line"] for item in lines))
             self.assertFalse(any("Windows cameras were released" in item["line"] for item in lines))
 
+    def test_backend_exit_drops_live_telemetry_but_keeps_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            supervisor._apply_event({
+                "type": "backend_output",
+                "line": "⏱ Loop 400 | camera: workspace 27.5fps, right_wrist 29.6fps | loop fps: 900.0",
+            })
+            supervisor._apply_event({
+                "type": "backend_output",
+                "line": "⏱ Recording loop 450 | actual 30.0 Hz | Camera delivery: workspace 29.9 Hz",
+            })
+            process = object()
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(process, "session")
+            supervisor.backend.lifecycle.mark_ready(identity)
+
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+
+            lines = [
+                item["line"]
+                for item in supervisor.host.log_buffer.read(after=0, limit=20)["entries"]
+            ]
+            self.assertFalse(any("Loop 400" in line for line in lines))
+            self.assertTrue(any("Recording loop 450" in line for line in lines))
+
 if __name__ == "__main__":
     unittest.main()

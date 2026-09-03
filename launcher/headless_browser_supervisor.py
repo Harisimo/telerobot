@@ -991,6 +991,11 @@ class HeadlessBrowserSupervisor:
                 else:
                     self._log("Server connection ended; Windows cameras were released.\n")
             self._runtime_telemetry.end_session()
+            # The long-lived host buffer outlives this backend; drop only the
+            # replaceable live status line so the next launch (and new headset
+            # terminals reading from cursor 0) never replay the previous
+            # session's final sample.  Durable history stays in place.
+            self.host.log_buffer.drop_live_telemetry()
         elif event_type == "shutdown_finished":
             self.backend.lifecycle.finish_shutdown(
                 int(event["generation"]),

@@ -123,6 +123,24 @@ class FilteredLogBuffer:
             self._entries.append((self._cursor, filtered))
             return self._cursor
 
+    def drop_live_telemetry(self) -> None:
+        """Remove replaceable live status lines after the session that made them.
+
+        The cursor deliberately keeps advancing: already-connected readers and
+        the headset terminal must not resynchronize or replay, so dropped
+        cursors simply never reappear.  Only ``is_live_telemetry_line``
+        matches are removed; durable ``⏱ Recording loop`` history survives.
+        """
+        with self._lock:
+            self._entries = deque(
+                (
+                    entry
+                    for entry in self._entries
+                    if not is_live_telemetry_line(entry[1])
+                ),
+                maxlen=self._capacity,
+            )
+
     def read(self, *, after: int, limit: int) -> dict:
         if after < 0 or not 1 <= limit <= MAX_LOG_LIMIT:
             raise ValueError("Invalid log bounds")

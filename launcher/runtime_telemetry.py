@@ -73,6 +73,10 @@ class RuntimeTelemetry:
 
     def end_session(self) -> None:
         self.session_active = False
+        # An idle snapshot must not keep serving the previous session's last
+        # loop/camera samples as if they were current.
+        self.loop_count = None
+        self.camera_distinct_fps.clear()
         if self.recording_status == "recording":
             self.recording_status = "failed"
 

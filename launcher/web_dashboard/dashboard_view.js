@@ -29,7 +29,12 @@ function renderSnapshot(snapshot) {
   applyCapabilities(desired.capabilities);
   state.cameraAssignment = desired.camera_assignment || {};
   state.serverStartBlocked = interlocks.some((item) => (item.blocked_commands || []).includes("server.start"));
-  const server = snapshot.server || {}; state.serverStatus = server.status || "unknown"; state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server); renderStartupProgress(snapshot.startup || {}, server);
+  const server = snapshot.server || {}; const previousServerStatus = state.serverStatus; state.serverStatus = server.status || "unknown";
+  // The last live telemetry sample belongs to the session that just ended.
+  // Reset the slot to its placeholder the moment the server reports stopped
+  // so a completed run can never present its final sample as current status.
+  if (["running", "stopping"].includes(previousServerStatus) && serverIsStopped(state.serverStatus)) state.logTelemetry = "";
+  state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server); renderStartupProgress(snapshot.startup || {}, server);
   const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
   const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
   const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });

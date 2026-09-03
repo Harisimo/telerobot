@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import deque
 import hashlib
+import json
 import logging
 import os
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 import cv2
@@ -21,6 +23,15 @@ _LOGGER = logging.getLogger("telerobot.cli")
 # deliberately small bounds camera-to-dataset latency even when an attached
 # camera produces faster than the fixed 30 Hz dataset timeline.
 RECORDING_FRAME_QUEUE_SIZE = 4
+
+# The Windows camera bridge already measures the true callback/delivery rate
+# at the sensor.  A reader polls that JSON snapshot on its own small daemon
+# thread so the teleop loop never performs network I/O.  Three consecutive
+# failures end polling permanently: a source without a bridge health API is
+# simply not a bridge, and the backend must not keep hammering it.
+BRIDGE_HEALTH_POLL_INTERVAL_SECONDS = 2.0
+BRIDGE_HEALTH_POLL_TIMEOUT_SECONDS = 1.0
+BRIDGE_HEALTH_MAX_CONSECUTIVE_FAILURES = 3
 
 
 def configure_v4l2_stream(source, width, height, fps, fourcc) -> bool:
@@ -277,18 +288,49 @@ def recording_camera_metrics(stat: dict) -> tuple[float | None, float | None, fl
     return saved_fps, fresh_fps, fresh_pct, repeated_pct
 
 
+def recording_camera_sampled_rates(cadence: dict) -> dict[str, float]:
+    """Return each camera's dataset-sampling rate (Hz) while recording.
+
+    ``saved_fps`` is derived from timestamps surrounding successful
+    ``dataset.add_frame`` calls and counts every stored sample, including the
+    honest repeats of the newest source image.  It therefore tracks the loop's
+    fixed dataset sampling cadence and is independent of scene content; it is
+    never a camera delivery rate.  A pure accessor over the running
+    ``recording_camera_cadence`` state fed by ``update_recording_camera_cadence``.
+    Cameras with fewer than two recorded samples have no measurable cadence
+    yet and are omitted.
+    """
+    rates = {}
+    for camera_name, stat in cadence.items():
+        saved_fps, _fresh_fps, _fresh_pct, _repeated_pct = recording_camera_metrics(
+            stat
+        )
+        if saved_fps is not None:
+            rates[camera_name] = saved_fps
+    return rates
+
+
 def format_recording_camera_cadence(camera_stats: dict) -> str:
-    """Return only the distinct visual-frame rate saved for an episode."""
+    """Return the dataset-sampling cadence plus the visual-change subset.
+
+    ``Hz sampled`` is the rate of images actually stored in the episode at the
+    loop's fixed dataset sampling cadence (scene content irrelevant).  ``Hz
+    visually distinct`` is the content-dependent subset whose pixels changed;
+    it is a diagnostic only and never a camera delivery/source rate.
+    """
     summaries = []
     for camera_name, stat in camera_stats.items():
         samples = int(stat.get("samples", 0))
         if samples <= 0:
             continue
-        _saved_fps, fresh_fps, _fresh_pct, _repeated_pct = recording_camera_metrics(stat)
-        if fresh_fps is None:
-            summaries.append(f"{camera_name} distinct FPS pending")
+        saved_fps, fresh_fps, _fresh_pct, _repeated_pct = recording_camera_metrics(stat)
+        if saved_fps is None:
+            summaries.append(f"{camera_name} sampling pending")
         else:
-            summaries.append(f"{camera_name} {fresh_fps:.1f} distinct FPS")
+            summaries.append(
+                f"{camera_name} {saved_fps:.1f} Hz sampled, "
+                f"{fresh_fps:.1f} Hz visually distinct (content-dependent)"
+            )
     return "Camera cadence: " + ", ".join(summaries) if summaries else ""
 
 
@@ -331,6 +373,24 @@ def is_url_camera_source(source):
     return isinstance(source, str) and source.startswith(("http://", "https://"))
 
 
+def bridge_health_url(video_url):
+    """Return the camera bridge's ``/health`` URL for an MJPEG video URL.
+
+    The Windows camera bridge serves its health JSON at ``/health`` on the
+    same scheme/host/port and with the same token query string as
+    ``/video.mjpg``.  ``None`` means *video_url* is not a usable absolute
+    HTTP(S) URL, so the caller must not poll anything (a non-bridge source
+    never receives health requests).
+    """
+    try:
+        parsed = urllib.parse.urlparse(str(video_url))
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return urllib.parse.urlunparse(parsed._replace(path="/health"))
+
+
 def _read_mjpeg_chunk(response, size=8192):
     """Read a small available MJPEG chunk without waiting for a large buffer."""
     read1 = getattr(response, "read1", None)
@@ -353,6 +413,13 @@ def _initialize_reader_frame_state(reader):
     reader.reader_fps = 0.0
     reader._fps_window_start = time.perf_counter()
     reader._fps_window_count = 0
+    # MJPEG transport arrival window: counts every fully decoded image the
+    # reader received, before the exact-duplicate gate below.  The bridge
+    # publishes latest-wins visual changes only, so this measures what the
+    # transport delivered, not what the scene contained.
+    reader.transport_fps = 0.0
+    reader._transport_window_start = time.perf_counter()
+    reader._transport_window_count = 0
 
 
 def _enqueue_distinct_recording_frame(reader, frame):
@@ -386,6 +453,45 @@ def _enqueue_distinct_recording_frame(reader, frame):
             reader.recording_queue_drops = getattr(reader, "recording_queue_drops", 0) + 1
         queue.append((frame, reader.frame_id))
         return True
+
+
+def _note_transport_arrival(reader, accepted_at=None):
+    """Record one fully decoded MJPEG image before the distinct-frame gate.
+
+    The reader-side analogue of the bridge's delivered-callback counter:
+    ``/video.mjpg`` is a single latest-wins HTTP connection, so the rate at
+    which complete decoded images arrive here equals what the bridge actually
+    transported.  Unlike ``reader_fps`` this deliberately includes frames the
+    dedupe gate later classifies as duplicates.  Uses the same 1-second
+    window/EMA shape as the visual-rate estimate and stays safe on instances
+    constructed without ``__init__``.
+    """
+    now = time.perf_counter() if accepted_at is None else float(accepted_at)
+    lock = getattr(reader, "lock", None)
+
+    def _record():
+        if getattr(reader, "_transport_window_start", None) is None:
+            reader._transport_window_start = now
+            reader._transport_window_count = 1
+            return
+        reader._transport_window_count = (
+            getattr(reader, "_transport_window_count", 0) + 1
+        )
+        elapsed = now - reader._transport_window_start
+        if elapsed >= 1.0:
+            instant_fps = reader._transport_window_count / elapsed
+            current = getattr(reader, "transport_fps", 0.0) or 0.0
+            reader.transport_fps = (
+                instant_fps if current <= 0 else current * 0.8 + instant_fps * 0.2
+            )
+            reader._transport_window_start = now
+            reader._transport_window_count = 0
+
+    if lock is None:
+        _record()
+    else:
+        with lock:
+            _record()
 
 
 def _publish_distinct_reader_frame(
@@ -479,14 +585,102 @@ class _NativeMjpegReader:
         self.running = True
         self.disabled = False
         _initialize_reader_frame_state(self)
+        # Cached bridge health state.  Only a URL from which a bridge
+        # /health endpoint can be derived (same host/port, same token query)
+        # starts the poller; native or foreign MJPEG sources never do.
+        self._bridge_health_url = bridge_health_url(url)
+        self._bridge_health_lock = threading.Lock()
+        self._bridge_health = None
+        self._bridge_health_at = None
+        self._bridge_health_failures = 0
+        self._bridge_health_stop = False
+        self._health_thread = None
+        if self._bridge_health_url is not None:
+            self._health_thread = threading.Thread(
+                target=self._bridge_health_loop, daemon=True
+            )
+            self._health_thread.start()
         # This is the rate of successfully decoded MJPEG images.  It is the
         # only ingress rate that matters for the dataset: negotiated camera
         # FPS and HTTP byte reads do not establish that WSL received an image.
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
+    def _bridge_health_loop(self):
+        """Poll the bridge health endpoint until release or the budget ends."""
+        while self.running and not self._bridge_health_stop:
+            if not self._poll_bridge_health_once():
+                break
+            time.sleep(BRIDGE_HEALTH_POLL_INTERVAL_SECONDS)
+
+    def _poll_bridge_health_once(self):
+        """Fetch, validate, and store one bridge ``/health`` snapshot.
+
+        Returns whether polling should continue.  A payload counts as bridge
+        health only when it is a JSON object carrying ``delivered_fps``;
+        anything else (including any network/parse failure) is one
+        consecutive failure.  After the bounded budget the poller stops
+        permanently so a non-bridge source is never hammered.
+        """
+        if not self.running or self._bridge_health_stop:
+            return False
+        try:
+            with urllib.request.urlopen(
+                self._bridge_health_url,
+                timeout=BRIDGE_HEALTH_POLL_TIMEOUT_SECONDS,
+            ) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            payload = None
+        if isinstance(payload, dict) and payload.get("delivered_fps") is not None:
+            with self._bridge_health_lock:
+                self._bridge_health = payload
+                self._bridge_health_at = time.monotonic()
+                self._bridge_health_failures = 0
+            return True
+        with self._bridge_health_lock:
+            self._bridge_health_failures += 1
+            stopping = (
+                self._bridge_health_failures
+                >= BRIDGE_HEALTH_MAX_CONSECUTIVE_FAILURES
+            )
+            if stopping:
+                self._bridge_health_stop = True
+        return not stopping
+
+    def get_bridge_health(self):
+        """Return a copy of the last accepted bridge health snapshot."""
+        lock = getattr(self, "_bridge_health_lock", None)
+        if lock is None:
+            snapshot = getattr(self, "_bridge_health", None)
+        else:
+            with lock:
+                snapshot = self._bridge_health
+        return dict(snapshot) if isinstance(snapshot, dict) else None
+
+    def get_delivered_fps(self):
+        """Return the bridge's true callback/delivery rate (Hz) once measured.
+
+        ``None`` while the bridge's own measurement gate
+        (``capture_measurement_ready``) is closed, so "not enough samples
+        yet" can never be printed as a false 0 Hz camera delivery rate.
+        """
+        snapshot = self.get_bridge_health()
+        if not snapshot or not snapshot.get("capture_measurement_ready"):
+            return None
+        try:
+            return float(snapshot["delivered_fps"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def get_transport_fps(self):
+        """Return the decoded MJPEG arrival rate (Hz) once a window measured it."""
+        value = getattr(self, "transport_fps", 0.0) or 0.0
+        return float(value) if value > 0 else None
+
     def _publish_decoded_frame(self, frame, accepted_at=None):
-        """Publish one distinct decoded MJPEG frame and measure its cadence."""
+        """Count transport arrival, then publish one distinct decoded frame."""
+        _note_transport_arrival(self, accepted_at=accepted_at)
         _publish_distinct_reader_frame(self, frame, accepted_at=accepted_at)
 
     def _loop(self):
@@ -866,6 +1060,32 @@ class LatestUrlCameraReader:
             return self._reader.get_frame_id()
         with self.lock:
             return self.frame_id
+
+    def get_bridge_health(self):
+        """Return the underlying bridge health snapshot for URL sources only.
+
+        Native WSL/V4L2 cameras have no Windows camera bridge, so ``None``
+        (no data) is truthful while a URL reader reports what its bridge
+        measured at the sensor.
+        """
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            return reader.get_bridge_health()
+        return None
+
+    def get_delivered_fps(self):
+        """Return the bridge callback/delivery rate (Hz) for URL sources."""
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            return reader.get_delivered_fps()
+        return None
+
+    def get_transport_fps(self):
+        """Return the MJPEG transport arrival rate (Hz) for URL sources."""
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            return reader.get_transport_fps()
+        return None
 
     def release(self):
         self.running = False

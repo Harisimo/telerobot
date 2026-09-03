@@ -363,8 +363,8 @@ function renderValidationDetails(node, model) {
       card.className = "validation-camera-row";
       appendValidationText(card, "h5", "validation-camera-name", camera.name || "Camera");
       appendValidationRows(card, [
-        { label: "Decoded distinct FPS", value: camera.decoded_distinct_fps == null ? "Unavailable" : Number(camera.decoded_distinct_fps).toFixed(2) },
-        { label: "Exact adjacent duplicates", value: camera.exact_adjacent_duplicate_percentage == null ? "Unavailable" : `${Number(camera.exact_adjacent_duplicate_percentage).toFixed(2)}%` },
+        { label: "Decoded distinct FPS (post-encoding)", value: camera.decoded_distinct_fps == null ? "Unavailable" : Number(camera.decoded_distinct_fps).toFixed(2) },
+        { label: "Exact adjacent duplicates (post-encoding)", value: camera.exact_adjacent_duplicate_percentage == null ? "Unavailable" : `${Number(camera.exact_adjacent_duplicate_percentage).toFixed(2)}%` },
       ]);
       list.append(card);
     });
@@ -372,8 +372,8 @@ function renderValidationDetails(node, model) {
   } else appendValidationText(cameraSection, "p", "hint", "Per-camera evidence unavailable.");
   const cameraSummary = model.camera_summary || {};
   const summaryRows = [];
-  if (cameraSummary.average_decoded_distinct_fps != null) summaryRows.push({ label: "Camera average", value: `${Number(cameraSummary.average_decoded_distinct_fps).toFixed(2)} decoded distinct FPS` });
-  if (cameraSummary.average_exact_adjacent_duplicate_percentage != null) summaryRows.push({ label: "Average exact adjacent duplicates", value: `${Number(cameraSummary.average_exact_adjacent_duplicate_percentage).toFixed(2)}%` });
+  if (cameraSummary.average_decoded_distinct_fps != null) summaryRows.push({ label: "Camera average", value: `${Number(cameraSummary.average_decoded_distinct_fps).toFixed(2)} post-encoding decoded distinct FPS` });
+  if (cameraSummary.average_exact_adjacent_duplicate_percentage != null) summaryRows.push({ label: "Average exact adjacent duplicates (post-encoding)", value: `${Number(cameraSummary.average_exact_adjacent_duplicate_percentage).toFixed(2)}%` });
   appendValidationRows(cameraSection, summaryRows);
   if (model.fusion && Array.isArray(model.fusion.sources) && model.fusion.sources.length) {
     const fusionSection = appendValidationSection(node, "Fusion Sources");
@@ -681,7 +681,7 @@ function renderCalibration(calibration, serverStatus) {
 }
 function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
 function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
-function isLiveTelemetry(line) { return /^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*|⏳\s*Training\b)/i.test(line); }
+function isLiveTelemetry(line) { return /^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\b(?:loop\s+fps:|actual:)\s*|⏳\s*Training\b)/i.test(line); }
 function isTrainingTerminal(line) { return /^(?:✅|❌|⏹️?)\s*Training\b/i.test(line); }
 function visibleLogText(lines) { return lines.slice(-MAX_VISIBLE_LOGS).join("\n"); }
 function logSelectionOffsets(node) {

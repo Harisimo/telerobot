@@ -25,7 +25,13 @@ from telerobot.dataset import (
     record_step,
     finalize_dataset,
 )
-from telerobot.logger import get_logger, log_message, maybe_log_loop_timing
+from telerobot.logger import (
+    TIMING_INTERVAL,
+    LoopTimingWindow,
+    get_logger,
+    log_message,
+    maybe_log_loop_timing,
+)
 from telerobot.server import setup_webxr_server, setup_websocket_server
 from telerobot.camera_runtime import (
     LatestUrlCameraReader,
@@ -34,6 +40,7 @@ from telerobot.camera_runtime import (
     is_url_camera_source,
     make_mock_camera_frame,
     read_recording_camera_batch,
+    recording_camera_sampled_rates,
     update_camera_fps_estimate,
     update_recording_camera_cadence,
 )
@@ -47,6 +54,48 @@ def _reset_request_allowed(
 
 def _finalize_request_allowed(*, recording: bool, finalized: bool) -> bool:
     return not recording and not finalized
+
+
+def _run_intentional_reset(teleop_device, reset_callback) -> None:
+    """Run a reset while suppressing the expected controller-timeout transition."""
+    begin = getattr(teleop_device, "begin_reset_suppression", None)
+    end = getattr(teleop_device, "end_reset_suppression", None)
+    if callable(begin):
+        begin()
+    try:
+        reset_callback()
+    finally:
+        if callable(end):
+            end()
+
+
+def _camera_delivery_stats_from_readers(camera_readers):
+    """Collect cached bridge delivery/transport rates per recording camera.
+
+    Purely reads poller-cached state (never network I/O on the teleop loop).
+    Both keys are optional: a camera is included only when at least one
+    measurement exists, and the logger omits any segment lacking data.
+    """
+    stats = {}
+    for name, reader in (camera_readers or {}).items():
+        delivered = (
+            reader.get_delivered_fps()
+            if hasattr(reader, "get_delivered_fps")
+            else None
+        )
+        transport = (
+            reader.get_transport_fps()
+            if hasattr(reader, "get_transport_fps")
+            else None
+        )
+        entry = {}
+        if delivered is not None:
+            entry["delivered_fps"] = delivered
+        if transport is not None:
+            entry["transport_fps"] = transport
+        if entry:
+            stats[name] = entry
+    return stats or None
 
 
 def _fetch_controller_input(
@@ -148,14 +197,9 @@ SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
 def precision_mode_to_runtime_scales(mode: str) -> tuple[float, float]:
     """Convert launcher workspace scale into live position/rotation scales.
 
-    Keep this runtime whitelist in sync with ``config.precision_mode_to_scales``;
-    in particular, Surgery is a supported 5:1 (0.2) mode rather than silently
-    falling back to Normal sensitivity.
+    Keep this runtime whitelist in sync with ``config.precision_mode_to_scales``.
     """
     mode = (mode or "").lower()
-
-    if mode.startswith("5:1") or "surgery" in mode:
-        return 0.2, 0.2
 
     if mode.startswith("2:1") or "delicate" in mode:
         return 0.5, 0.5
@@ -253,339 +297,410 @@ def main():
         except ImportError:
             pass
 
-    duo_robot, cfg = load_robot(args.config)
-
-    if getattr(args, "calibrate_only", False):
-        try:
-            duo_robot.connect()
-            print(
-                "Calibration-only mode complete. Exiting before server/teleop starts."
-            )
-        finally:
-            try:
-                duo_robot.disconnect()
-            except Exception:
-                pass
-        return
-
-    # Initialize url_camera_readers before the WebSocket server is created so
-    # the server holds a reference to the same dict. Readers are added later
-    # (after arm/camera setup) and will be visible to the server via the shared
-    # reference, since get_observation reads camera_readers lazily at request time.
+    # The launcher's Stop sends SIGINT to this process, so any startup
+    # stage below can be interrupted. A KeyboardInterrupt raised before
+    # the old loop-scoped try used to escape main() as a raw traceback
+    # and skip every cleanup step (bound servers, partially opened
+    # robot/dataset resources). The whole lifecycle from load_robot
+    # through the teleop loop is therefore guarded here, and every
+    # resource the cleanup touches is pre-initialized so the shared
+    # except/finally below runs idempotently no matter how far startup
+    # got. Genuine (non-KeyboardInterrupt) startup errors still clean up
+    # here and then propagate with their original traceback.
+    duo_robot = None
+    cfg = None
+    camera_server = None
+    teleop_device = None
+    controller = None
+    dataset = None
     url_camera_readers = {}
-    # Last source-frame forwarded to WebRTC for each manual reader.  The
-    # control loop is intentionally much faster than the camera; retain the
-    # latest frame in WebRTC instead of copying/converting the same image on
-    # every control iteration.
-    # Robot commands still follow the configured 30 Hz control cadence; camera
-    # capture/delivery cadence must never be used as a control-rate substitute.
-    streamed_camera_frame_ids = {}
-    inference_only = os.getenv("TELEROBOT_INFERENCE_ONLY", "0") == "1"
-
-    camera_server = setup_webxr_server(
-        duo_robot,
-        logger,
-        dataset_configured=cfg.dataset is not None,
-        cert_file=SSL_CERT_FILE,
-        key_file=SSL_KEY_FILE,
-        action_secret=action_secret,
-        inference_only=inference_only,
-    )
-    # Shared with the WebSocket gripper protocol so VR/reset dispatch cannot
-    # overlap the one confirmed command or its after-state verification.
-    robot_action_lock = threading.RLock()
-    teleop_device = setup_websocket_server(
-        cert_file=SSL_CERT_FILE,
-        key_file=SSL_KEY_FILE,
-        robot=duo_robot,
-        camera_readers=url_camera_readers,
-        action_secret=action_secret,
-        action_lock=robot_action_lock,
-        local_only=inference_only,
-    )
-
-    controller = build_controller(duo_robot, cfg)
-    teleop_device.configure_reset(
-        controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,
-        lambda: getattr(controller, "initial_obs", None),
-    )
-
-    def _move_to_dataset_pose(target_state):
-        """Reuse the existing soft reset without changing its stored target."""
-        _move_controller_to_dataset_pose(controller, target_state)
-
-    teleop_device.configure_dataset_pose(_move_to_dataset_pose)
-    dataset = setup_dataset(duo_robot, cfg, logger)
-
-    # --- DUMMY MODE HARDWARE BYPASS ---
-    original_input = builtins.input
-    bridge_url_cameras_for_manual_read = {}
-    wsl_cameras_for_manual_read = {}
-    failed_wsl_readers = set()
-
-    # Remove direct WSL cameras from duo_robot.cameras so they are never
-    # opened by LeRobot in either dummy or real-arm mode. They are handled
-    # by TeLeRobot's non-blocking LatestUrlCameraReader background readers.
-    if getattr(duo_robot, "cameras", None):
-        for cam_name, cam in list(duo_robot.cameras.items()):
-            try:
-                source = camera_source_from_obj(cam)
-            except Exception:
-                source = None
-            if source is not None and not is_url_camera_source(source):
-                wsl_cameras_for_manual_read[cam_name] = cam
-        for cam_name in wsl_cameras_for_manual_read:
-            duo_robot.cameras.pop(cam_name, None)
-
-    if args.dummy:
-        builtins.input = original_input
-        if debug_logs:
-            log_message(logger, "Dummy Mode: skipped physical robot connection.")
-    else:
-        if not getattr(args, "calibrate_only", False) and not sys.stdin.isatty():
-            builtins.input = auto_accept_existing_calibration
-
-        try:
-            # Windows-native cameras arrive as HTTP/MJPEG URLs.
-            # LeRobot's OpenCVCamera tries to set capture width/height/fourcc on connect(),
-            # which can fail for URL streams. Temporarily remove URL cameras during
-            # physical robot connection, then restore them so TeLeRobot's low-latency
-            # URL reader handles them in the main camera streaming loop.
-            if getattr(duo_robot, "cameras", None):
-                for cam_name, cam in list(duo_robot.cameras.items()):
-                    try:
-                        source = camera_source_from_obj(cam)
-                    except Exception:
-                        source = None
-
-                    if is_url_camera_source(source):
-                        bridge_url_cameras_for_manual_read[cam_name] = cam
-
-                for cam_name in bridge_url_cameras_for_manual_read:
-                    duo_robot.cameras.pop(cam_name, None)
-
-                if bridge_url_cameras_for_manual_read:
-                    log_message(
-                        logger,
-                        "Windows-native URL cameras will be opened by TeLeRobot's low-latency reader after arm connection.",
-                    )
-
-            duo_robot.connect()
-        finally:
-            # Keep Windows-native URL cameras out of duo_robot.cameras in real-arm mode.
-            # LeRobot's SOFollower.is_connected includes camera connection state, and URL cameras
-            # are intentionally handled by TeLeRobot's low-latency URL reader instead of LeRobot.
-            robot_connected = bool(getattr(duo_robot, "is_connected", False))
-            teleop_connected = bool(getattr(teleop_device, "is_connected", False))
-
-            builtins.input = original_input
-
-            if not robot_connected or not teleop_connected:
-                raise ValueError("Robot or teleop is not connected!")
-
-    if cfg.use_rerun:
-        init_rerun(session_name="vr_lerobot_teleop")
-
-    # Temporarily remove all cameras from duo_robot.cameras so
-    # robot.get_observation() reads only arm joint state. Direct
-    # WSL cameras can fail during camera reads; this ensures startup
-    # succeeds even with unstable cameras. Cameras are restored
-    # immediately after the observation is captured.
-    saved_cameras = {}
-    if getattr(duo_robot, "cameras", None):
-        for cam_name, cam in list(duo_robot.cameras.items()):
-            if cam_name in bridge_url_cameras_for_manual_read:
-                continue
-            # Re-remove WSL cameras in case duo_robot.connect() re-added them.
-            if cam_name in wsl_cameras_for_manual_read:
-                duo_robot.cameras.pop(cam_name, None)
-                continue
-            saved_cameras[cam_name] = duo_robot.cameras.pop(cam_name)
-
-    try:
-        controller.capture_initial_observations()
-        if bridge_url_cameras_for_manual_read and debug_logs:
-            log_message(
-                logger,
-                "Windows-native cameras: captured initial arm pose; URL cameras are handled by TeLeRobot's reader.",
-            )
-    except Exception as e:
-        if args.dummy:
-            if debug_logs:
-                log_message(
-                    logger,
-                    "Dummy Mode: Skipped capturing initial hardware observations.",
-                )
-        else:
-            raise e
-    finally:
-        for cam_name, cam in saved_cameras.items():
-            duo_robot.cameras[cam_name] = cam
-
     recording = False
     finalized_dataset = False
-    push_to_hub = cfg.dataset.push_to_hub if cfg.dataset else False
+    push_to_hub = False
+    controller_input_active = False
+    robot_connected = False
+    teleop_loop_started = False
 
-    def _publish_dataset_state() -> None:
-        teleop_device.set_dataset_state(
-            configured=dataset is not None,
-            recording=recording,
-            finalized=finalized_dataset,
-            auto_return=bool(cfg.dataset and cfg.dataset.reset_after_recording),
+    try:
+        duo_robot, cfg = load_robot(args.config)
+
+        if getattr(args, "calibrate_only", False):
+            try:
+                duo_robot.connect()
+                print(
+                    "Calibration-only mode complete. Exiting before server/teleop starts."
+                )
+            finally:
+                try:
+                    duo_robot.disconnect()
+                except Exception:
+                    pass
+            return
+
+        # Initialize url_camera_readers before the WebSocket server is created so
+        # the server holds a reference to the same dict. Readers are added later
+        # (after arm/camera setup) and will be visible to the server via the shared
+        # reference, since get_observation reads camera_readers lazily at request time.
+        url_camera_readers = {}
+        # Last source-frame forwarded to WebRTC for each manual reader.  The
+        # control loop is intentionally much faster than the camera; retain the
+        # latest frame in WebRTC instead of copying/converting the same image on
+        # every control iteration.
+        # Robot commands still follow the configured 30 Hz control cadence; camera
+        # capture/delivery cadence must never be used as a control-rate substitute.
+        streamed_camera_frame_ids = {}
+        inference_only = os.getenv("TELEROBOT_INFERENCE_ONLY", "0") == "1"
+
+        camera_server = setup_webxr_server(
+            duo_robot,
+            logger,
+            dataset_configured=cfg.dataset is not None,
+            cert_file=SSL_CERT_FILE,
+            key_file=SSL_KEY_FILE,
+            action_secret=action_secret,
+            inference_only=inference_only,
+        )
+        # Shared with the WebSocket gripper protocol so VR/reset dispatch cannot
+        # overlap the one confirmed command or its after-state verification.
+        robot_action_lock = threading.RLock()
+        teleop_device = setup_websocket_server(
+            cert_file=SSL_CERT_FILE,
+            key_file=SSL_KEY_FILE,
+            robot=duo_robot,
+            camera_readers=url_camera_readers,
+            action_secret=action_secret,
+            action_lock=robot_action_lock,
+            local_only=inference_only,
         )
 
-    _publish_dataset_state()
+        controller = build_controller(duo_robot, cfg)
+        teleop_device.configure_reset(
+            controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,
+            lambda: getattr(controller, "initial_obs", None),
+        )
 
-    def _reset_after_recording() -> None:
+        def _move_to_dataset_pose(target_state):
+            """Reuse the existing soft reset without changing its stored target."""
+            _move_controller_to_dataset_pose(controller, target_state)
+
+        teleop_device.configure_dataset_pose(_move_to_dataset_pose)
+        dataset = setup_dataset(duo_robot, cfg, logger)
+
+        # --- DUMMY MODE HARDWARE BYPASS ---
+        original_input = builtins.input
+        bridge_url_cameras_for_manual_read = {}
+        wsl_cameras_for_manual_read = {}
+        failed_wsl_readers = set()
+
+        # Remove direct WSL cameras from duo_robot.cameras so they are never
+        # opened by LeRobot in either dummy or real-arm mode. They are handled
+        # by TeLeRobot's non-blocking LatestUrlCameraReader background readers.
+        if getattr(duo_robot, "cameras", None):
+            for cam_name, cam in list(duo_robot.cameras.items()):
+                try:
+                    source = camera_source_from_obj(cam)
+                except Exception:
+                    source = None
+                if source is not None and not is_url_camera_source(source):
+                    wsl_cameras_for_manual_read[cam_name] = cam
+            for cam_name in wsl_cameras_for_manual_read:
+                duo_robot.cameras.pop(cam_name, None)
+
         if args.dummy:
-            return
-        with robot_action_lock:
-            if hasattr(controller, "soft_reset"):
-                controller.soft_reset()
-            else:
-                controller.reset()
+            builtins.input = original_input
+            if debug_logs:
+                log_message(logger, "Dummy Mode: skipped physical robot connection.")
+        else:
+            if not getattr(args, "calibrate_only", False) and not sys.stdin.isatty():
+                builtins.input = auto_accept_existing_calibration
 
-    # Real-arm bridge mode: URL cameras were removed from duo_robot.cameras so LeRobot
-    # keeps the arm connected. Open them here with TeLeRobot's low-latency URL reader.
-    if bridge_url_cameras_for_manual_read and not mock_cameras:
-        for cam_name, cam in bridge_url_cameras_for_manual_read.items():
             try:
-                source = camera_source_from_obj(cam)
+                # Windows-native cameras arrive as HTTP/MJPEG URLs.
+                # LeRobot's OpenCVCamera tries to set capture width/height/fourcc on connect(),
+                # which can fail for URL streams. Temporarily remove URL cameras during
+                # physical robot connection, then restore them so TeLeRobot's low-latency
+                # URL reader handles them in the main camera streaming loop.
+                if getattr(duo_robot, "cameras", None):
+                    for cam_name, cam in list(duo_robot.cameras.items()):
+                        try:
+                            source = camera_source_from_obj(cam)
+                        except Exception:
+                            source = None
 
-                if is_url_camera_source(source):
-                    if debug_logs:
+                        if is_url_camera_source(source):
+                            bridge_url_cameras_for_manual_read[cam_name] = cam
+
+                    for cam_name in bridge_url_cameras_for_manual_read:
+                        duo_robot.cameras.pop(cam_name, None)
+
+                    if bridge_url_cameras_for_manual_read:
                         log_message(
                             logger,
-                            f"Windows-native camera service: opening low-latency reader for '{cam_name}'...",
+                            "Windows-native URL cameras will be opened by TeLeRobot's low-latency reader after arm connection.",
                         )
-                    reader = LatestUrlCameraReader(source, name=cam_name)
+
+                duo_robot.connect()
+            finally:
+                # Keep Windows-native URL cameras out of duo_robot.cameras in real-arm mode.
+                # LeRobot's SOFollower.is_connected includes camera connection state, and URL cameras
+                # are intentionally handled by TeLeRobot's low-latency URL reader instead of LeRobot.
+                robot_connected = bool(getattr(duo_robot, "is_connected", False))
+                teleop_connected = bool(getattr(teleop_device, "is_connected", False))
+
+                builtins.input = original_input
+
+                # Only raise the connection error when the connect attempt did not
+                # already fail: during a KeyboardInterrupt (launcher SIGINT) this
+                # raise would replace the in-flight exception with a traceback.
+                if (
+                    not robot_connected or not teleop_connected
+                ) and sys.exc_info()[0] is None:
+                    raise ValueError("Robot or teleop is not connected!")
+
+        if cfg.use_rerun:
+            init_rerun(session_name="vr_lerobot_teleop")
+
+        # Temporarily remove all cameras from duo_robot.cameras so
+        # robot.get_observation() reads only arm joint state. Direct
+        # WSL cameras can fail during camera reads; this ensures startup
+        # succeeds even with unstable cameras. Cameras are restored
+        # immediately after the observation is captured.
+        saved_cameras = {}
+        if getattr(duo_robot, "cameras", None):
+            for cam_name, cam in list(duo_robot.cameras.items()):
+                if cam_name in bridge_url_cameras_for_manual_read:
+                    continue
+                # Re-remove WSL cameras in case duo_robot.connect() re-added them.
+                if cam_name in wsl_cameras_for_manual_read:
+                    duo_robot.cameras.pop(cam_name, None)
+                    continue
+                saved_cameras[cam_name] = duo_robot.cameras.pop(cam_name)
+
+        try:
+            controller.capture_initial_observations()
+            if bridge_url_cameras_for_manual_read and debug_logs:
+                log_message(
+                    logger,
+                    "Windows-native cameras: captured initial arm pose; URL cameras are handled by TeLeRobot's reader.",
+                )
+        except Exception as e:
+            if args.dummy:
+                if debug_logs:
+                    log_message(
+                        logger,
+                        "Dummy Mode: Skipped capturing initial hardware observations.",
+                    )
+            else:
+                raise e
+        finally:
+            for cam_name, cam in saved_cameras.items():
+                duo_robot.cameras[cam_name] = cam
+
+        recording = False
+        finalized_dataset = False
+        push_to_hub = cfg.dataset.push_to_hub if cfg.dataset else False
+
+        def _publish_dataset_state() -> None:
+            teleop_device.set_dataset_state(
+                configured=dataset is not None,
+                recording=recording,
+                finalized=finalized_dataset,
+                auto_return=bool(cfg.dataset and cfg.dataset.reset_after_recording),
+            )
+
+        _publish_dataset_state()
+
+        def _reset_after_recording() -> None:
+            if args.dummy:
+                return
+
+            def reset_robot() -> None:
+                with robot_action_lock:
+                    if hasattr(controller, "soft_reset"):
+                        controller.soft_reset()
+                    else:
+                        controller.reset()
+
+            _run_intentional_reset(teleop_device, reset_robot)
+
+        # Real-arm bridge mode: URL cameras were removed from duo_robot.cameras so LeRobot
+        # keeps the arm connected. Open them here with TeLeRobot's low-latency URL reader.
+        if bridge_url_cameras_for_manual_read and not mock_cameras:
+            for cam_name, cam in bridge_url_cameras_for_manual_read.items():
+                try:
+                    source = camera_source_from_obj(cam)
+
+                    if is_url_camera_source(source):
+                        if debug_logs:
+                            log_message(
+                                logger,
+                                f"Windows-native camera service: opening low-latency reader for '{cam_name}'...",
+                            )
+                        reader = LatestUrlCameraReader(source, name=cam_name)
+                        if reader.running:
+                            url_camera_readers[cam_name] = reader
+                            if debug_logs:
+                                log_message(
+                                    logger,
+                                    f"Windows-native camera service: reader for '{cam_name}' opened.",
+                                )
+                        else:
+                            log_message(
+                                logger,
+                                f"Windows-native camera service: reader for '{cam_name}' failed to open or timed out.",
+                            )
+                except Exception as e:
+                    log_message(
+                        logger,
+                        f"Windows-native camera service: failed to open reader for '{cam_name}': {type(e).__name__}: {e}",
+                    )
+
+        # Open direct WSL cameras via LatestUrlCameraReader so camera reads
+        # never block the teleop loop (the same pattern as Windows-native cameras).
+        if wsl_cameras_for_manual_read and not mock_cameras:
+            for cam_name, cam in list(wsl_cameras_for_manual_read.items()):
+                try:
+                    source = camera_source_from_obj(cam)
+                    cam_cfg = cfg.cameras.get(cam_name)
+                    reader = LatestUrlCameraReader(
+                        source,
+                        width=cam_cfg.width if cam_cfg else None,
+                        height=cam_cfg.height if cam_cfg else None,
+                        fps=cam_cfg.fps if cam_cfg else None,
+                        fourcc=cam_cfg.fourcc if cam_cfg else None,
+                        name=cam_name,
+                    )
                     if reader.running:
                         url_camera_readers[cam_name] = reader
                         if debug_logs:
                             log_message(
-                                logger,
-                                f"Windows-native camera service: reader for '{cam_name}' opened.",
+                                logger, f"Direct WSL camera reader for '{cam_name}' opened."
                             )
                     else:
                         log_message(
                             logger,
-                            f"Windows-native camera service: reader for '{cam_name}' failed to open or timed out.",
+                            f"Direct WSL camera reader for '{cam_name}' failed to open.",
                         )
-            except Exception as e:
-                log_message(
-                    logger,
-                    f"Windows-native camera service: failed to open reader for '{cam_name}': {type(e).__name__}: {e}",
-                )
-
-    # Open direct WSL cameras via LatestUrlCameraReader so camera reads
-    # never block the teleop loop (the same pattern as Windows-native cameras).
-    if wsl_cameras_for_manual_read and not mock_cameras:
-        for cam_name, cam in list(wsl_cameras_for_manual_read.items()):
-            try:
-                source = camera_source_from_obj(cam)
-                cam_cfg = cfg.cameras.get(cam_name)
-                reader = LatestUrlCameraReader(
-                    source,
-                    width=cam_cfg.width if cam_cfg else None,
-                    height=cam_cfg.height if cam_cfg else None,
-                    fps=cam_cfg.fps if cam_cfg else None,
-                    fourcc=cam_cfg.fourcc if cam_cfg else None,
-                    name=cam_name,
-                )
-                if reader.running:
-                    url_camera_readers[cam_name] = reader
-                    if debug_logs:
-                        log_message(
-                            logger, f"Direct WSL camera reader for '{cam_name}' opened."
-                        )
-                else:
+                        wsl_cameras_for_manual_read.pop(cam_name, None)
+                        failed_wsl_readers.add(cam_name)
+                        duo_robot.cameras.pop(cam_name, None)
+                except Exception as e:
                     log_message(
                         logger,
-                        f"Direct WSL camera reader for '{cam_name}' failed to open.",
+                        f"Direct WSL camera reader for '{cam_name}' failed: {type(e).__name__}: {e}",
                     )
                     wsl_cameras_for_manual_read.pop(cam_name, None)
                     failed_wsl_readers.add(cam_name)
                     duo_robot.cameras.pop(cam_name, None)
-            except Exception as e:
-                log_message(
-                    logger,
-                    f"Direct WSL camera reader for '{cam_name}' failed: {type(e).__name__}: {e}",
-                )
-                wsl_cameras_for_manual_read.pop(cam_name, None)
-                failed_wsl_readers.add(cam_name)
-                duo_robot.cameras.pop(cam_name, None)
 
-    # Dummy mode: connect cameras manually because robot.connect() is skipped.
-    # Bridge URL cameras are opened through LatestUrlCameraReader (MJPEG via cv2.VideoCapture internally).
-    # WSL cameras are handled above -- skip them here.
-    if (
-        getattr(args, "dummy", False)
-        and not mock_cameras
-        and getattr(duo_robot, "cameras", None)
-    ):
-        for cam_name, cam in duo_robot.cameras.items():
-            try:
-                source = camera_source_from_obj(cam)
+        # Dummy mode: connect cameras manually because robot.connect() is skipped.
+        # Bridge URL cameras are opened through LatestUrlCameraReader (MJPEG via cv2.VideoCapture internally).
+        # WSL cameras are handled above -- skip them here.
+        if (
+            getattr(args, "dummy", False)
+            and not mock_cameras
+            and getattr(duo_robot, "cameras", None)
+        ):
+            for cam_name, cam in duo_robot.cameras.items():
+                try:
+                    source = camera_source_from_obj(cam)
 
-                if cam_name in wsl_cameras_for_manual_read:
-                    continue
-                if is_url_camera_source(source):
-                    if debug_logs:
-                        log_message(
-                            logger,
-                            f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...",
-                        )
-                    reader = LatestUrlCameraReader(source, name=cam_name)
-                    if reader.running:
-                        url_camera_readers[cam_name] = reader
+                    if cam_name in wsl_cameras_for_manual_read:
+                        continue
+                    if is_url_camera_source(source):
                         if debug_logs:
                             log_message(
                                 logger,
-                                f"Dummy Mode: URL camera reader for '{cam_name}' opened.",
+                                f"Dummy Mode: opening low-latency URL camera reader for '{cam_name}'...",
                             )
-                    else:
+                        reader = LatestUrlCameraReader(source, name=cam_name)
+                        if reader.running:
+                            url_camera_readers[cam_name] = reader
+                            if debug_logs:
+                                log_message(
+                                    logger,
+                                    f"Dummy Mode: URL camera reader for '{cam_name}' opened.",
+                                )
+                        else:
+                            log_message(
+                                logger,
+                                f"Dummy Mode: failed to open URL camera reader for '{cam_name}'.",
+                            )
+                        continue
+
+                    if hasattr(cam, "is_connected") and not cam.is_connected:
                         log_message(
-                            logger,
-                            f"Dummy Mode: failed to open URL camera reader for '{cam_name}'.",
+                            logger, f"Dummy Mode: connecting camera '{cam_name}'..."
                         )
-                    continue
+                        cam.connect(warmup=True)
+                        log_message(logger, f"Dummy Mode: camera '{cam_name}' connected.")
 
-                if hasattr(cam, "is_connected") and not cam.is_connected:
+                except Exception as e:
                     log_message(
-                        logger, f"Dummy Mode: connecting camera '{cam_name}'..."
+                        logger,
+                        f"Dummy Mode: failed to connect camera '{cam_name}': {type(e).__name__}: {e}",
                     )
-                    cam.connect(warmup=True)
-                    log_message(logger, f"Dummy Mode: camera '{cam_name}' connected.")
 
-            except Exception as e:
-                log_message(
-                    logger,
-                    f"Dummy Mode: failed to connect camera '{cam_name}': {type(e).__name__}: {e}",
-                )
+        log_message(
+            logger,
+            "Starting teleop loop. Connect your VR headset to teleoperate the robot...",
+        )
+        loop_count = 0
+        camera_fps_stats = {}
+        recording_camera_cadence = {}
+        # Filtered view of the recording cameras, rebuilt while recording.
+        # Pre-initialized so the timing call below can always read it safely.
+        recording_readers = {}
+        # One-shot startup diagnostics per camera bridge (never re-logged).
+        camera_diagnostics_logged = set()
+        loop_timing = LoopTimingWindow()
+        last_reset_time = 0.0
+        reset_action_active = False
+        runtime_settings_mtime = None
+        last_runtime_settings_check = 0.0
+        last_vr_runtime_settings = None
+        robot_io_failures = 0
+        robot_io_failure_limit = 5
+        controller_input_active = False
+        teleop_loop_started = True
 
-    log_message(
-        logger,
-        "Starting teleop loop. Connect your VR headset to teleoperate the robot...",
-    )
-    loop_count = 0
-    camera_fps_stats = {}
-    recording_camera_cadence = {}
-    last_reset_time = 0.0
-    reset_action_active = False
-    runtime_settings_mtime = None
-    last_runtime_settings_check = 0.0
-    last_vr_runtime_settings = None
-    robot_io_failures = 0
-    robot_io_failure_limit = 5
-    controller_input_active = False
-
-    try:
         while True:
             camera_server.inference_only = (
                 inference_only or teleop_device.is_policy_active()
             )
             t0 = time.perf_counter()
             t_control = t_rerun = t_dataset = None
+            # Start-to-start loop cadence sampling for the timing line below.
+            loop_timing.begin(t0)
+
+            # One-shot bridge identity/delivery diagnostic.  The reader's
+            # health poller caches the data, so this never blocks; while no
+            # ready snapshot exists it stays silent, and each camera logs at
+            # most once per run.
+            for diag_name, diag_reader in url_camera_readers.items():
+                if diag_name in camera_diagnostics_logged:
+                    continue
+                diag_health = (
+                    diag_reader.get_bridge_health()
+                    if hasattr(diag_reader, "get_bridge_health")
+                    else None
+                )
+                if (
+                    isinstance(diag_health, dict)
+                    and diag_health.get("capture_measurement_ready")
+                    and diag_health.get("delivered_fps") is not None
+                ):
+                    log_message(
+                        logger,
+                        f"📷 Camera bridge {diag_name}: requested "
+                        f"{diag_health.get('width')}x{diag_health.get('height')}"
+                        f"@{diag_health.get('fps_target')}, negotiated "
+                        f"{diag_health.get('actual_width')}x{diag_health.get('actual_height')}"
+                        f"@{diag_health.get('actual_fps')} "
+                        f"{diag_health.get('actual_fourcc', '')}, delivered "
+                        f"{float(diag_health['delivered_fps']):.1f} FPS",
+                    )
+                    camera_diagnostics_logged.add(diag_name)
 
             # Poll runtime teleop settings without reconnecting hardware/cameras.
             now_runtime_check = time.perf_counter()
@@ -755,6 +870,7 @@ def main():
                                 log_message(logger, cadence_summary)
                             recording_camera_cadence.clear()
                             recording = False
+                            loop_timing.reset()
                             _publish_dataset_state()
                             last_reset_time = now_reset
                         reset_action_active = True
@@ -776,11 +892,14 @@ def main():
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(logger, "🔄 Reset action accepted.")
                         if not args.dummy:
-                            with robot_action_lock:
-                                if hasattr(controller, "soft_reset"):
-                                    controller.soft_reset()
-                                else:
-                                    controller.reset()
+                            def reset_robot():
+                                with robot_action_lock:
+                                    if hasattr(controller, "soft_reset"):
+                                        controller.soft_reset()
+                                    else:
+                                        controller.reset()
+
+                            _run_intentional_reset(teleop_device, reset_robot)
                     else:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -805,6 +924,7 @@ def main():
                     )
                     recording = True
                     recording_camera_cadence.clear()
+                    loop_timing.reset()
                     for reader in url_camera_readers.values():
                         reader.reset_recording_queue()
                     _publish_dataset_state()
@@ -835,6 +955,7 @@ def main():
                             log_message(logger, cadence_summary)
                         recording_camera_cadence.clear()
                         recording = False
+                        loop_timing.reset()
                         _publish_dataset_state()
                 elif action_str == "discard_episode" and recording:
                     try:
@@ -852,6 +973,7 @@ def main():
                         )
                     else:
                         recording = False
+                        loop_timing.reset()
                         _publish_dataset_state()
                 elif action_str == "save_dataset" and recording:
                     log_message(
@@ -901,6 +1023,7 @@ def main():
                                     _publish_dataset_state()
                                     break
                                 recording = False
+                                loop_timing.reset()
                                 _publish_dataset_state()
 
                             if robot_io_failures >= robot_io_failure_limit:
@@ -1002,6 +1125,7 @@ def main():
                                         obs_for_record[cam_name] = frame
                                 try:
                                     record_step(dataset, cfg, obs_for_record, action)
+                                    t_dataset = time.perf_counter()
                                     update_recording_camera_cadence(
                                         recording_camera_cadence,
                                         recording_readers,
@@ -1025,6 +1149,7 @@ def main():
                                             f"Failed to discard incomplete episode: {type(discard_error).__name__}: {discard_error}",
                                         )
                                     recording = False
+                                    loop_timing.reset()
                                     _publish_dataset_state()
 
             # Camera streaming
@@ -1117,25 +1242,74 @@ def main():
                 | set(failed_wsl_readers)
                 | set(url_camera_readers.keys())
             )
-            maybe_log_loop_timing(
-                logger,
-                loop_count,
-                t0,
-                t_control,
-                t_rerun,
-                t_camera,
-                camera_fps_stats,
-                manual_camera_names=manual_camera_names,
+            # Fold this iteration's timing samples into the rolling window on
+            # every loop, but only consume-and-clear them (``take``) on the
+            # iterations that actually emit a timing line.  ``take`` already
+            # folds in the current iteration, so the emission branch must not
+            # also ``note`` it or the last iteration would be double-counted.
+            timing_work_s = time.perf_counter() - t0
+            timing_control_s = (t_control - t0) if t_control is not None else None
+            timing_record_s = (
+                t_dataset - (t_rerun or t_control or t0)
+                if t_dataset is not None
+                else None
             )
+            timing_camera_s = t_camera - (t_dataset or t_rerun or t_control or t0)
+            if loop_count % TIMING_INTERVAL == 0:
+                maybe_log_loop_timing(
+                    logger,
+                    loop_count,
+                    t0,
+                    t_control,
+                    t_rerun,
+                    t_camera,
+                    camera_fps_stats,
+                    manual_camera_names=manual_camera_names,
+                    t_dataset=t_dataset,
+                    recording=recording,
+                    dataset_sampled_rates=(
+                        recording_camera_sampled_rates(recording_camera_cadence)
+                        if recording
+                        else None
+                    ),
+                    camera_delivery_stats=(
+                        _camera_delivery_stats_from_readers(recording_readers)
+                        if recording
+                        else None
+                    ),
+                    **loop_timing.take(
+                        work_s=timing_work_s,
+                        control_s=timing_control_s,
+                        record_s=timing_record_s,
+                        camera_s=timing_camera_s,
+                    ),
+                )
+            else:
+                loop_timing.note(
+                    work_s=timing_work_s,
+                    control_s=timing_control_s,
+                    record_s=timing_record_s,
+                    camera_s=timing_camera_s,
+                )
 
             precise_sleep(max(1.0 / cfg.fps - (time.perf_counter() - t0), 0.0))
 
     except KeyboardInterrupt:
-        log_message(logger, "\nStopping teleop...")
+        if teleop_loop_started:
+            log_message(logger, "\nStopping teleop...")
+        else:
+            log_message(
+                logger,
+                "Server startup cancelled. Partially started resources were released.",
+            )
     finally:
+        # Also runs when startup was cancelled before every resource
+        # existed: skip what was never created so partial startup is
+        # released resource by resource.
         shutdown_errors = []
-        teleop_device.clear_controller_input()
-        if controller_input_active:
+        if teleop_device is not None:
+            teleop_device.clear_controller_input()
+        if controller_input_active and controller is not None:
             try:
                 controller.release_teleop_input()
             except Exception:
@@ -1146,7 +1320,7 @@ def main():
             except Exception:
                 pass
         try:
-            if recording:
+            if recording and dataset is not None:
                 try:
                     discard_active_episode(dataset, logger)
                 except Exception as e:
@@ -1155,7 +1329,7 @@ def main():
                         logger,
                         f"Failed to discard active episode during shutdown: {type(e).__name__}: {e}",
                     )
-            if not finalized_dataset:
+            if dataset is not None and not finalized_dataset:
                 try:
                     finalize_dataset(dataset, push_to_hub, logger)
                 except Exception as e:
@@ -1163,24 +1337,28 @@ def main():
                     log_message(logger, f"Failed to finalize dataset during shutdown: {type(e).__name__}: {e}")
         finally:
             # The CLI owns these background services, so an ordinary loop
-            # exit must release their ports and robot connection as well.
-            try:
-                asyncio.run(teleop_device.disconnect())
-            except Exception as e:
-                shutdown_errors.append(f"WebSocket server: {type(e).__name__}: {e}")
-                log_message(
-                    logger,
-                    f"Failed to stop WebSocket server during shutdown: {type(e).__name__}: {e}",
-                )
-            try:
-                camera_server.stop()
-            except Exception as e:
-                shutdown_errors.append(f"WebXR server: {type(e).__name__}: {e}")
-                log_message(
-                    logger,
-                    f"Failed to stop WebXR server during shutdown: {type(e).__name__}: {e}",
-                )
-            if not args.dummy:
+            # exit (or a cancelled startup) must release their ports and
+            # the robot connection as well. Disconnect the arm only when
+            # the connect stage actually reported a connected robot.
+            if teleop_device is not None:
+                try:
+                    asyncio.run(teleop_device.disconnect())
+                except Exception as e:
+                    shutdown_errors.append(f"WebSocket server: {type(e).__name__}: {e}")
+                    log_message(
+                        logger,
+                        f"Failed to stop WebSocket server during shutdown: {type(e).__name__}: {e}",
+                    )
+            if camera_server is not None:
+                try:
+                    camera_server.stop()
+                except Exception as e:
+                    shutdown_errors.append(f"WebXR server: {type(e).__name__}: {e}")
+                    log_message(
+                        logger,
+                        f"Failed to stop WebXR server during shutdown: {type(e).__name__}: {e}",
+                    )
+            if not args.dummy and robot_connected and duo_robot is not None:
                 try:
                     duo_robot.disconnect()
                 except Exception as e:

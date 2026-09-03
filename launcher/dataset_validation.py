@@ -133,6 +133,10 @@ def build_validation_details(data, audit_report=None):
         camera_evidence.append({
             "name": str(camera_name),
             "decoded_distinct_fps": metric.get("decoded_distinct_fps"),
+            "decoded_distinct_fps_basis": metric.get(
+                "decoded_distinct_fps_basis",
+                "post_encoding_decoded_visual_identity",
+            ),
             "exact_adjacent_duplicate_percentage": metric.get("exact_adjacent_duplicate_percentage"),
             "status": metric.get("status"),
         })
@@ -141,6 +145,10 @@ def build_validation_details(data, audit_report=None):
         "average_exact_adjacent_duplicate_percentage": cadence.get("average_exact_adjacent_duplicate_percentage"),
         "source_freshness": cadence.get("source_freshness"),
         "source_freshness_unavailable_reason": cadence.get("source_freshness_unavailable_reason"),
+        "decoded_distinct_fps_basis": cadence.get(
+            "decoded_distinct_fps_basis",
+            "post_encoding_decoded_visual_identity",
+        ),
         "status": cadence.get("status"),
     }
     camera_summary = {key: value for key, value in camera_summary.items() if value is not None}
@@ -278,9 +286,9 @@ def format_deep_dataset_summary(data):
         decoded_fps = metric.get("decoded_distinct_fps")
         duplicate_pct = metric.get("exact_adjacent_duplicate_percentage")
         fps_text = (
-            f"{float(decoded_fps):.2f} decoded distinct FPS"
+            f"{float(decoded_fps):.2f} post-encoding decoded distinct FPS"
             if decoded_fps is not None
-            else "decoded distinct FPS unavailable"
+            else "post-encoding decoded distinct FPS unavailable"
         )
         duplicate_text = (
             f"{float(duplicate_pct):.2f}% exact adjacent duplicates"
@@ -291,7 +299,7 @@ def format_deep_dataset_summary(data):
     if cadence.get("average_decoded_distinct_fps") is not None:
         lines.append(
             "📊 Camera average: "
-            f"{float(cadence['average_decoded_distinct_fps']):.2f} decoded distinct FPS; "
+            f"{float(cadence['average_decoded_distinct_fps']):.2f} post-encoding decoded distinct FPS; "
             f"{float(cadence['average_exact_adjacent_duplicate_percentage']):.2f}% exact adjacent duplicates"
         )
     if cadence_cameras:

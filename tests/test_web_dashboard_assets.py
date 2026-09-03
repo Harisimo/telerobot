@@ -368,6 +368,15 @@ class WebDashboardAssetTests(unittest.TestCase):
         # The rapidly updated loop/camera FPS line occupies one live slot;
         # ordinary camera lifecycle lines remain part of the history.
         self.assertIn("function isLiveTelemetry", script)
+        # The client-side classifier must match both the current idle ``actual:``
+        # suffix and the legacy ``loop fps:`` suffix, exactly like the server's
+        # live-telemetry recognizer in ``launcher/log_filters.py``. ``⏱ Recording
+        # loop`` lines keep the lowercase-only "loop" after the anchor and stay
+        # normal history entries.
+        self.assertIn(r"loop\s+fps:|actual:", script)
+        from launcher.log_filters import _LIVE_TELEMETRY_LINE
+
+        self.assertIn(r"loop\s+fps:|actual:", _LIVE_TELEMETRY_LINE.pattern)
         self.assertIn("telemetryKey", script)
         self.assertIn("visibleLogText", script)
         self.assertIn('byId("live-telemetry")', script)
@@ -693,6 +702,7 @@ class WebDashboardAssetTests(unittest.TestCase):
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         script = _dashboard_script()
         self.assertIn("Decoded distinct FPS", script)
+        self.assertIn("post-encoding", script)
         self.assertIn("Exact adjacent duplicates", script)
         self.assertIn("Camera average", script)
         self.assertIn("Average exact adjacent duplicates", script)

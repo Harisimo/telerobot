@@ -7,8 +7,28 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-_LOOP_RE = re.compile(r"\bLoop\s+(\d+)\s*\|.*?\bcamera:\s*([^|]+)", re.IGNORECASE)
-_FPS_RE = re.compile(r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s*fps\b", re.IGNORECASE)
+# Anchored to the idle line prefix so a durable ``⏱ Recording loop`` line can
+# never match.  ``visual changes:`` is the truthful current label; ``camera:``
+# is kept so logs from older backends still parse.
+_LOOP_RE = re.compile(
+    r"^(?:⏱\s*)?Loop\s+(\d+)\s*\|.*?\b(?:visual changes|camera):\s*([^|]+)",
+    re.IGNORECASE,
+)
+# Per-camera rate suffixes: the current idle line reports ``Hz`` while older
+# logs use ``fps``.
+_FPS_RE = re.compile(
+    r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s*(?:fps|Hz)\b",
+    re.IGNORECASE,
+)
+# Episode-end cadence line: only the ``Hz sampled`` dataset-sampling rate is
+# captured.  The visually distinct rate is content-dependent and was wrongly
+# stored here before.
+_SAMPLED_HZ_RE = re.compile(
+    r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s*Hz\s+sampled\b",
+    re.IGNORECASE,
+)
+# Legacy episode-end lines (from older backends) reported only the visual
+# change rate as ``distinct FPS``; they remain parseable as a fallback.
 _DISTINCT_FPS_RE = re.compile(
     r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s+distinct\s+FPS\b",
     re.IGNORECASE,
@@ -83,7 +103,13 @@ class RuntimeTelemetry:
             self.recording_status = "failed"
 
         if text.startswith("Camera cadence:"):
-            rates = _camera_rates(_DISTINCT_FPS_RE, text)
+            rates = _camera_rates(_SAMPLED_HZ_RE, text)
+            if not rates:
+                # Legacy backend lines (pre-truthful labels) reported only
+                # the visual-change rate.  They still populate the field, but
+                # a legacy value can never override the sampled rate on a
+                # current-format line.
+                rates = _camera_rates(_DISTINCT_FPS_RE, text)
             if rates:
                 self.last_saved_camera_fps = rates
 

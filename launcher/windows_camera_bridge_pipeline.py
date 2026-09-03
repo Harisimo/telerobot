@@ -65,7 +65,8 @@ def format_windows_camera_health(info, required_fps):
         f"@{integer('fps_target')} FPS; capture target="
         f"{integer('capture_fps_target')} FPS; actual="
         f"{integer('actual_width')}x{integer('actual_height')}"
-        f"@{number('actual_fps'):.1f} FPS {fourcc}; distinct visual rate="
+        f"@{number('actual_fps'):.1f} FPS {fourcc}; delivered="
+        f"{number('delivered_fps'):.1f} FPS; distinct visual rate="
         f"{number('capture_fps'):.1f} FPS; recent camera callbacks required"
     )
     if "capture_measurement_ready" in info:

@@ -189,6 +189,7 @@ class CameraState:
         of early warm-up frames can be stale by the time a dataset is started.
         Delivery timestamps establish that the source is still connected;
         only distinct raw-content timestamps establish the reported FPS.
+        The delivered rate is returned alongside as pure diagnosis.
         """
         started_for = max(0.0, now - self._published_measurement_started_at)
         cutoff = now - CAPTURE_RATE_WINDOW_SECONDS
@@ -203,7 +204,7 @@ class CameraState:
                 if self._last_delivered_frame_at is None
                 else max(0.0, now - self._last_delivered_frame_at)
             )
-            return 0.0, started_for, False, False, last_frame_age
+            return 0.0, 0.0, started_for, False, False, last_frame_age
 
         last_frame_age = max(0.0, now - self._delivery_frame_times[-1])
         delivery_span = self._delivery_frame_times[-1] - self._delivery_frame_times[0]
@@ -216,20 +217,59 @@ class CameraState:
             stream_active
             and started_for >= CAPTURE_RATE_STARTUP_SECONDS
         )
+
+        # Delivered rate: the same 1.0 s sliding-window math as the content
+        # rate, but over every frame the capture/converter pipeline produced,
+        # before the exact-duplicate gate.  delivered ~= distinct means the
+        # sensor delivers mostly fresh frames at that rate; delivered >>
+        # distinct means the driver repeats frames; low delivered with a high
+        # negotiated actual_fps means an upstream delivery limit.  This
+        # discriminates sensor limit vs converter starvation vs
+        # dedup-over-suppression without new hardware.
+        delivered_fps = 0.0
+        if (
+            rate_measured
+            and len(self._delivery_frame_times) >= 2
+            and delivery_span >= CAPTURE_RATE_MIN_SAMPLE_SECONDS
+        ):
+            delivered_fps = (len(self._delivery_frame_times) - 1) / delivery_span
+
         if not rate_measured:
-            return 0.0, started_for, stream_active, False, last_frame_age
+            return (
+                0.0,
+                delivered_fps,
+                started_for,
+                stream_active,
+                False,
+                last_frame_age,
+            )
 
         if len(self._content_frame_times) < 2:
-            return 0.0, started_for, stream_active, True, last_frame_age
+            return (
+                0.0,
+                delivered_fps,
+                started_for,
+                stream_active,
+                True,
+                last_frame_age,
+            )
 
         content_span = self._content_frame_times[-1] - self._content_frame_times[0]
         if content_span < CAPTURE_RATE_MIN_SAMPLE_SECONDS:
-            return 0.0, started_for, stream_active, False, last_frame_age
+            return (
+                0.0,
+                delivered_fps,
+                started_for,
+                stream_active,
+                False,
+                last_frame_age,
+            )
 
         # This is the rate of new visual content. It intentionally excludes
         # duplicate MSMF callbacks and is the only FPS emitted by the bridge.
         return (
             (len(self._content_frame_times) - 1) / content_span,
+            delivered_fps,
             started_for,
             stream_active,
             True,
@@ -242,6 +282,7 @@ class CameraState:
             now = time.perf_counter()
             (
                 capture_fps,
+                delivered_fps,
                 measurement_seconds,
                 stream_active,
                 measurement_ready,
@@ -279,6 +320,9 @@ class CameraState:
                 # Backward-compatible key; its value is explicitly distinct
                 # visual-content FPS, never callback/delivery throughput.
                 "capture_fps": capture_fps,
+                # Diagnostic rate of every frame the pipeline delivered before
+                # the exact-duplicate gate; never gates startup or recording.
+                "delivered_fps": delivered_fps,
                 "capture_measurement_seconds": measurement_seconds,
                 "capture_measurement_ready": measurement_ready,
                 "stream_active": stream_active,

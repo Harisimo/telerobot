@@ -49,6 +49,10 @@ class ValidateDatasetTests(unittest.TestCase):
         self.assertAlmostEqual(camera["decoded_distinct_fps"], 10.0)
         self.assertEqual(camera["exact_adjacent_duplicate_count"], 0)
         self.assertEqual(camera["exact_adjacent_duplicate_percentage"], 0.0)
+        self.assertEqual(
+            camera["decoded_distinct_fps_basis"],
+            "post_encoding_decoded_visual_identity",
+        )
         self.assertIn("source_freshness_unavailable_reason", camera)
 
     def test_camera_cadence_reports_exact_repeats_without_claiming_capture_drops(self):
@@ -94,6 +98,10 @@ class ValidateDatasetTests(unittest.TestCase):
         self.assertEqual(report["status"], "available")
         self.assertAlmostEqual(report["average_decoded_distinct_fps"], 7.5)
         self.assertAlmostEqual(report["average_exact_adjacent_duplicate_percentage"], 25.0)
+        self.assertEqual(
+            report["decoded_distinct_fps_basis"],
+            "post_encoding_decoded_visual_identity",
+        )
         self.assertEqual(report["cameras_in_average"], 2)
 
     def test_camera_cadence_is_explicitly_unavailable_without_timestamp_or_identity(self):

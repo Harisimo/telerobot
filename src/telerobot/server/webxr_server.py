@@ -229,7 +229,7 @@ class WebXRServer:
             for line in snapshot.splitlines()[-500:]:
                 self.terminal_lines.append(line[:2000])
             last = self.terminal_lines[-1] if self.terminal_lines else ""
-            self.terminal_last_progress = "Loop" in last[:20]
+            self.terminal_last_progress = "loop" in last[:20].lower()
 
         lines = data.get("lines", [])
         if not isinstance(lines, list):
@@ -240,7 +240,7 @@ class WebXRServer:
             line = value.strip("\r\n")[:2000]
             if not line:
                 continue
-            is_progress = "Loop" in line[:20]
+            is_progress = "loop" in line[:20].lower()
             if self.terminal_last_progress and is_progress and self.terminal_lines:
                 self.terminal_lines[-1] = line
             else:

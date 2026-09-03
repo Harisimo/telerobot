@@ -117,7 +117,8 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(stats["right_wrist"]["repeated"], 1)
         self.assertEqual(
             format_recording_camera_cadence(stats),
-            "Camera cadence: right_wrist 22.5 distinct FPS",
+            "Camera cadence: right_wrist 30.0 Hz sampled, "
+            "22.5 Hz visually distinct (content-dependent)",
         )
 
     def test_recording_cadence_uses_the_frame_id_actually_sampled(self):
@@ -148,10 +149,32 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         )
 
         message = logger.info.call_args.args[0]
-        self.assertIn("right_wrist 44.5fps", message)
+        # Truthful relabel: the idle segment measures pixel-content change,
+        # not camera delivery, and is named accordingly.
+        self.assertIn("visual changes: right_wrist 44.5 Hz", message)
+        self.assertNotIn("camera source", message)
+        self.assertNotIn("camera:", message)
         self.assertNotIn("ingress", message)
         self.assertNotIn("saved", message)
         self.assertNotIn("bridge", message)
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "1"})
+    @patch("telerobot.logger.time.perf_counter", return_value=10.0)
+    def test_live_telemetry_breaks_out_recording_hot_path(self, _clock):
+        logger = Mock()
+        maybe_log_loop_timing(
+            logger,
+            100,
+            9.9,
+            9.92,
+            9.93,
+            9.98,
+            t_dataset=9.96,
+        )
+
+        message = logger.info.call_args.args[0]
+        self.assertIn("recording: 30.0ms", message)
+        self.assertIn("frame update: 20.0ms", message)
 
     def test_native_mjpeg_reader_does_not_copy_a_duplicate_frame(self):
         reader = object.__new__(_NativeMjpegReader)

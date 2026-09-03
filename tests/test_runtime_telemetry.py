@@ -56,6 +56,69 @@ class RuntimeTelemetryTests(unittest.TestCase):
         self.assertEqual(telemetry.recording_status, "failed")
         self.assertFalse(telemetry.session_active)
 
+    def test_new_idle_visual_changes_label_parses_into_camera_rates(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume(
+            "⏱ Loop 2400 | visual changes: workspace 28.6 Hz, right_wrist 29.8 Hz "
+            "| actual: 30.0 Hz"
+        )
+        snapshot = telemetry.as_dict()
+        self.assertEqual(snapshot["loop_count"], 2400)
+        # The stable dashboard key keeps its name even though the value is
+        # now truthfully labeled a visual-change rate.
+        self.assertEqual(
+            snapshot["camera_distinct_fps"],
+            {"workspace": 28.6, "right_wrist": 29.8},
+        )
+
+    def test_cadence_sampled_rate_is_saved_not_the_visual_change_rate(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume(
+            "Camera cadence: right_wrist 29.9 Hz sampled, "
+            "16.7 Hz visually distinct (content-dependent)"
+        )
+        # Regression: the episode-end field previously captured the
+        # content-dependent distinct rate and mislabeled it as the saved
+        # rate.  It must now hold the dataset-sampling rate only.
+        self.assertEqual(telemetry.last_saved_camera_fps, {"right_wrist": 29.9})
+
+    def test_cadence_sampled_rate_wins_over_legacy_pattern_in_same_line(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume(
+            "Camera cadence: workspace 30.0 Hz sampled, 26.9 Hz visually distinct "
+            "(content-dependent), right_wrist 29.8 Hz sampled"
+        )
+        self.assertEqual(
+            telemetry.last_saved_camera_fps,
+            {"workspace": 30.0, "right_wrist": 29.8},
+        )
+
+    def test_cadence_pending_line_and_recording_line_do_not_pollute_state(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume("Camera cadence: right_wrist sampling pending")
+        self.assertEqual(telemetry.last_saved_camera_fps, {})
+        telemetry.consume(
+            "⏱ Recording loop 4500 | actual 30.0 Hz | Camera delivery: "
+            "right_wrist 29.9 Hz | Visual changes: right_wrist 0.0 Hz"
+        )
+        # A durable recording line must never masquerade as the idle status
+        # line whose values populate loop_count/camera rates.
+        self.assertIsNone(telemetry.loop_count)
+        self.assertEqual(telemetry.camera_distinct_fps, {})
+
+    def test_legacy_idle_line_still_parses(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume(
+            "⏱ Loop 300 | camera: wrist reader 30.0fps | loop fps: 120.0"
+        )
+        self.assertEqual(telemetry.loop_count, 300)
+        self.assertEqual(telemetry.camera_distinct_fps, {"wrist": 30.0})
+
 
 if __name__ == "__main__":
     unittest.main()

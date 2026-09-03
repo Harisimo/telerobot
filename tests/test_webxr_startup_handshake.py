@@ -112,6 +112,61 @@ class WebXRStartupHandshakeTests(unittest.TestCase):
             ],
         )
 
+    def test_headset_terminal_collapses_recording_timing_line(self):
+        """Idle and recording timing lines coalesce; ordinary lines still flush."""
+        import asyncio
+
+        server = WebXRServer(host="127.0.0.1", port=0, action_secret="sekret")
+        idle = "⏱ Loop 4499 | camera: overhead 16.7fps | actual: 16.8 Hz"
+        recording = "⏱ Recording loop 4500 | actual 16.8 Hz | work 59.2 ms"
+        event = "Recording stopped: dataset/ep123"
+
+        class _FakeRequest:
+            headers = {"X-Telerobot-Action-Secret": "sekret"}
+
+            def __init__(self, lines):
+                self._lines = lines
+
+            async def json(self):
+                return {"lines": self._lines}
+
+        # The first timing line occupies one collapsible progress slot.
+        asyncio.run(server.update_control_terminal(_FakeRequest([idle])))
+        self.assertEqual(list(server.terminal_lines), [idle])
+        self.assertTrue(server.terminal_last_progress)
+
+        # The recording timing line replaces it (coalesced) exactly like the idle
+        # line did, and the following non-timing event still flushes on its own.
+        asyncio.run(
+            server.update_control_terminal(_FakeRequest([recording, event]))
+        )
+        self.assertEqual(list(server.terminal_lines), [recording, event])
+        self.assertFalse(server.terminal_last_progress)
+
+
+class WebXRHeadsetLogCollapseSourceTests(unittest.TestCase):
+    """Guard the headset-terminal coalescer without importing the WebXR stack.
+
+    The optional WebXR modules are absent in lightweight environments, so the
+    behavioral collapse test above is skipped there. This source-level check
+    always runs and pins the case-insensitive substring that lets a new
+    ``⏱ Recording loop N`` timing line collapse like an idle ``⏱ Loop N`` line.
+    """
+
+    def test_collapse_predicate_is_case_insensitive(self):
+        source = (
+            PROJECT_ROOT / "src" / "telerobot" / "server" / "webxr_server.py"
+        ).read_text(encoding="utf-8")
+        # Snapshot-restore site (line ~232) and incremental-update site
+        # (line ~243) must both use the identical case-insensitive predicate.
+        self.assertIn(
+            'self.terminal_last_progress = "loop" in last[:20].lower()', source
+        )
+        self.assertIn('is_progress = "loop" in line[:20].lower()', source)
+        # Neither site may regress to the old case-sensitive form.
+        self.assertNotIn('"Loop" in last[:20]', source)
+        self.assertNotIn('"Loop" in line[:20]', source)
+
 
 if __name__ == "__main__":
     unittest.main()

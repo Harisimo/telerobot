@@ -100,6 +100,41 @@ class ControllerInputSafetyTests(unittest.TestCase):
         self.assertFalse(server.consume_input_loss_transition())
         self.assertFalse(server.consume_input_loss_transition())
 
+    def test_intentional_reset_suppresses_timeout_until_post_reset_frame(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        frame = controller_frame(enabled=True)
+        server._store_controller_observation(frame, owner)
+
+        server.begin_reset_suppression()
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertFalse(server.consume_input_loss_transition())
+
+        server.end_reset_suppression()
+        # A queued frame arriving during the grace period resumes ownership
+        # without manufacturing a disconnect transition.
+        clock.advance(0.001)
+        resumed = controller_frame(enabled=False, sequence=frame["sequence"] + 1)
+        self.assertTrue(server._store_controller_observation(resumed, owner))
+        self.assertFalse(server.consume_input_loss_transition())
+
+    def test_reset_grace_expires_into_a_real_timeout(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        server._store_controller_observation(controller_frame(enabled=True), owner)
+
+        server.begin_reset_suppression()
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        server.get_fresh_observation()
+        server.end_reset_suppression()
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS + 0.001)
+
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertTrue(server.consume_input_loss_transition())
+
     def test_owner_disconnect_clears_input_but_non_owner_disconnect_does_not(self):
         clock = FakeClock()
         server = self.make_server(clock)
@@ -345,24 +380,24 @@ class ControllerInputSafetyTests(unittest.TestCase):
         owner, other = object(), object()
         server._store_controller_observation(controller_frame(enabled=True), owner)
         settings = {
-            "workspace_scale": "5:1 (Surgery)",
+            "workspace_scale": "2:1 (Delicate)",
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
         }
         self.assertFalse(server._accept_runtime_settings(settings, other))
         self.assertIsNone(server.last_runtime_settings)
         self.assertTrue(server._accept_runtime_settings(settings, owner))
-        self.assertEqual(server.last_runtime_settings["workspace_scale"], "5:1 (Surgery)")
+        self.assertEqual(server.last_runtime_settings["workspace_scale"], "2:1 (Delicate)")
 
     def test_pre_owner_settings_are_staged_per_socket_until_claim(self):
         server = self.make_server(FakeClock())
         first, second = object(), object()
         first_settings = {
-            "workspace_scale": "5:1 (Surgery)",
+            "workspace_scale": "2:1 (Delicate)",
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
         }
-        second_settings = dict(first_settings, workspace_scale="2:1 (Delicate)")
+        second_settings = dict(first_settings, workspace_scale="1:1 (Normal)")
         self.assertTrue(server._accept_runtime_settings(first_settings, first))
         self.assertTrue(server._accept_runtime_settings(second_settings, second))
         self.assertIsNone(server.last_runtime_settings)
@@ -370,20 +405,31 @@ class ControllerInputSafetyTests(unittest.TestCase):
         self.assertTrue(server._store_controller_observation(
             controller_frame(enabled=False, sequence=0), first
         ))
-        self.assertEqual(server.last_runtime_settings["workspace_scale"], "5:1 (Surgery)")
+        self.assertEqual(server.last_runtime_settings["workspace_scale"], "2:1 (Delicate)")
         self.assertFalse(server._accept_runtime_settings(second_settings, second))
 
     def test_pending_settings_are_discarded_when_socket_closes(self):
         server = self.make_server(FakeClock())
         socket = object()
         settings = {
-            "workspace_scale": "5:1 (Surgery)",
+            "workspace_scale": "2:1 (Delicate)",
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
         }
         self.assertTrue(server._accept_runtime_settings(settings, socket))
         self.assertFalse(server._release_controller_input(socket, intentional=True))
         self.assertNotIn(socket, server._pending_runtime_settings)
+
+    def test_removed_surgery_scale_is_rejected(self):
+        server = self.make_server(FakeClock())
+        settings = {
+            "workspace_scale": "5:1 (Surgery)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Balanced",
+        }
+
+        self.assertFalse(server._accept_runtime_settings(settings, object()))
+        self.assertIsNone(server.last_runtime_settings)
 
     def test_checkpoint3_source_contracts_are_present(self):
         processor_source = (
@@ -403,11 +449,11 @@ class ControllerInputSafetyTests(unittest.TestCase):
             / "websocket-panel.js"
         ).read_text(encoding="utf-8")
         self.assertIn("raise_on_jump=False", processor_source)
-        self.assertIn('mode.startswith("5:1")', cli_source)
-        self.assertIn('"5:1"', config_source)
-        self.assertIn('"5:1 (Surgery)"', server_source)
+        self.assertNotIn('mode.startswith("5:1")', cli_source)
+        self.assertNotIn('"5:1"', config_source)
+        self.assertNotIn('"5:1 (Surgery)"', server_source)
         self.assertIn("_pending_latch", processor_source)
-        self.assertIn("5:1 (Surgery)", panel_source)
+        self.assertNotIn("5:1 (Surgery)", panel_source)
 
 
 @unittest.skipUnless(Controller is not None, "LeRobot controller runtime unavailable")

@@ -358,7 +358,7 @@ class WebSocketManager {
 
   /**
    * Send live runtime control settings to the backend.
-   * @param {string} workspaceScale - "1:1 (Normal)", "2:1 (Delicate)", or "5:1 (Surgery)"
+   * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
   sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal') {

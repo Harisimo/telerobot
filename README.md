@@ -226,7 +226,7 @@ version. See [ROADMAP.md](ROADMAP.md) for the migration sequence.
 
 The launcher and VR web UI can change runtime settings live:
 
-- Workspace Scale: `1:1 (Normal)`, `2:1 (Delicate)`, or `5:1 (Surgery)`
+- Workspace Scale: `1:1 (Normal)` or `2:1 (Delicate)`
 - Gripper Trigger Mode: `Press Trigger to Close` or `Press Trigger to Open`
 - Motion Smoothing
 - Gripper Speed
@@ -500,8 +500,11 @@ episode is preserved and the failure is reported.
 
 **Run Deep Validation** checks the complete dataset through LeRobot's normal
 loader. In addition to structure, dimensions, finite values, camera presence,
-and frame readability, it reports each camera's decoded distinct FPS and exact
-adjacent duplicate count/percentage, plus camera averages. Duplicate comparisons
+and frame readability, it reports each camera's post-encoding decoded distinct
+FPS and exact post-encoding adjacent duplicate count/percentage, plus camera
+averages. Lossy H.264 inter-frame quantization can make adjacent decoded frames
+identical even when source images differed, so these values are visual evidence
+after encoding, not camera/source freshness. Duplicate comparisons
 are kept inside episode boundaries, and elapsed time is summed per episode, so a
 timestamp reset or repeated image between two episodes is not misclassified.
 

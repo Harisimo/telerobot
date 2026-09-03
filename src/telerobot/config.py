@@ -21,12 +21,8 @@ def precision_mode_to_scales(mode: str) -> tuple[float, float]:
 
     1:1 Normal   -> 1.0
     2:1 Delicate -> 0.5
-    5:1 Surgery  -> 0.2
     """
     mode = (mode or "").lower()
-
-    if mode.startswith("5:1") or "surgery" in mode:
-        return 0.2, 0.2
 
     if mode.startswith("2:1") or "delicate" in mode:
         return 0.5, 0.5

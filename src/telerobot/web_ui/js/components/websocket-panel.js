@@ -369,7 +369,7 @@ AFRAME.registerComponent('websocket-panel', {
   },
 
   onScaleButtonAction: function(event) {
-    const scales = ['1:1 (Normal)', '2:1 (Delicate)', '5:1 (Surgery)'];
+    const scales = ['1:1 (Normal)', '2:1 (Delicate)'];
     const currentIndex = scales.indexOf(this.workspaceScale);
     this.workspaceScale = scales[(currentIndex + 1) % scales.length];
 
@@ -377,8 +377,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (buttonComponent) {
       const labels = {
         '1:1 (Normal)': ['Scale: 1:1', '#3F51B5'],
-        '2:1 (Delicate)': ['Scale: 2:1', '#2196F3'],
-        '5:1 (Surgery)': ['Scale: 5:1', '#7B1FA2']
+        '2:1 (Delicate)': ['Scale: 2:1', '#2196F3']
       };
       const [label, color] = labels[this.workspaceScale];
       buttonComponent.setText(label);

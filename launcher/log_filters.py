@@ -21,11 +21,14 @@ ALWAYS_HIDDEN_KEYWORDS = [
 
 
 # The backend emits this line frequently while teleoperation is running.  It
-# contains the current camera estimate and loop throughput, so it is a status
+# contains the current camera estimate and loop cadence, so it is a status
 # display rather than historical output.  Keep the recognizer deliberately
 # narrow: ordinary log lines mentioning FPS must remain in the log history.
+# The ``actual:`` suffix is the current idle form; ``loop fps:`` is kept so
+# older backends still coalesce.  ``⏱ Recording loop`` lines deliberately do
+# NOT match: recording-period timing is durable history and must be retained.
 _LIVE_TELEMETRY_LINE = re.compile(
-    r"^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\bloop\s+fps:\s*|⏳\s*Training\b)",
+    r"^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\b(?:loop\s+fps:|actual:)\s*|⏳\s*Training\b)",
     re.IGNORECASE,
 )
 

@@ -423,6 +423,11 @@ class CameraCadenceTracker:
                     else None
                 ),
                 "decoded_distinct_fps": decoded_fps,
+                # This is deliberately a post-encoding metric.  H.264
+                # inter-frames can decode identically after quantization even
+                # when the source images differ, so it must never be used as
+                # a camera/source freshness estimate.
+                "decoded_distinct_fps_basis": "post_encoding_decoded_visual_identity",
                 "source_freshness_unavailable_reason": (
                     "source camera frame identity was not persisted"
                 ),
@@ -459,6 +464,7 @@ class CameraCadenceTracker:
             "source_freshness_unavailable_reason": (
                 "source camera frame identity was not persisted"
             ),
+            "decoded_distinct_fps_basis": "post_encoding_decoded_visual_identity",
         }
 
 
@@ -1125,7 +1131,7 @@ def render_human(report: ValidationReport, dataset_id: str) -> str:
         lines.append(f"Camera cadence evidence: {cadence.get('status', 'unavailable')}")
         for camera_name, metric in cadence.get("cameras", {}).items():
             decoded_fps = metric.get("decoded_distinct_fps")
-            fps_text = f"{decoded_fps:.2f} decoded distinct FPS" if decoded_fps is not None else "decoded distinct FPS unavailable"
+            fps_text = f"{decoded_fps:.2f} post-encoding decoded distinct FPS" if decoded_fps is not None else "post-encoding decoded distinct FPS unavailable"
             duplicate_pct = metric.get("exact_adjacent_duplicate_percentage")
             duplicate_text = (
                 f"{duplicate_pct:.2f}% exact adjacent duplicates"
@@ -1140,7 +1146,7 @@ def render_human(report: ValidationReport, dataset_id: str) -> str:
         if cadence.get("average_decoded_distinct_fps") is not None:
             lines.append(
                 "  Camera average: "
-                f"{cadence['average_decoded_distinct_fps']:.2f} decoded distinct FPS; "
+                f"{cadence['average_decoded_distinct_fps']:.2f} post-encoding decoded distinct FPS; "
                 f"{cadence['average_exact_adjacent_duplicate_percentage']:.2f}% exact adjacent duplicates"
             )
     lines.append("")

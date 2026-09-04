@@ -29,7 +29,7 @@ from .supervisor_host import SupervisorHost
 from .supervisor_runtime import BackendLifecycle, ShutdownRequest
 from .supervisor_backend import SupervisorBackend
 from .supervisor_api import FilteredLogBuffer
-from .log_filters import should_hide_log_line
+from .log_filters import NormalModeLogCompactor, should_hide_log_line
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
@@ -149,6 +149,7 @@ class HeadlessBrowserSupervisor:
         self._runtime_telemetry = RuntimeTelemetry(
             control_target_hz=self._settings.teleop_frequency
         )
+        self._normal_log_compactor = NormalModeLogCompactor()
         lifecycle = (
             backend_process.lifecycle
             if backend_process is not None
@@ -929,6 +930,7 @@ class HeadlessBrowserSupervisor:
                 self._log(prepared.log_message)
         else:
             decision = {}
+        self._normal_log_compactor.reset()
         self._runtime_telemetry.begin_session(
             recording_enabled=self._settings.recording_enabled
         )
@@ -970,10 +972,21 @@ class HeadlessBrowserSupervisor:
         elif event_type == "backend_output":
             line = str(event.get("line", ""))
             self._runtime_telemetry.consume(line)
-            self._log(line)
+            clean = line.strip("\r\n")
+            for display_line in self._normal_log_compactor.feed(
+                clean, debug_enabled=self._settings.debug_logs
+            ):
+                self._log(display_line + "\n")
         elif event_type == "backend_ready":
             self.backend.lifecycle.mark_ready(event["identity"])
         elif event_type == "backend_exited":
+            compacted_lines, _compacted_robot_failure = (
+                self._normal_log_compactor.flush(
+                    debug_enabled=self._settings.debug_logs
+                )
+            )
+            for display_line in compacted_lines:
+                self._log(display_line + "\n")
             process = event["identity"]
             exit_code = getattr(event.get("process"), "returncode", None)
             exited = self.backend.lifecycle.backend_exited(process, exit_code)

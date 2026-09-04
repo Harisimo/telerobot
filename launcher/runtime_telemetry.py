@@ -14,17 +14,16 @@ _LOOP_RE = re.compile(
     r"^(?:⏱\s*)?Loop\s+(\d+)\s*\|.*?\b(?:visual changes|camera):\s*([^|]+)",
     re.IGNORECASE,
 )
-# Per-camera rate suffixes: the current idle line reports ``Hz`` while older
-# logs use ``fps``.
+# Per-camera rate suffixes use ``FPS``; ``Hz`` remains accepted for older logs.
 _FPS_RE = re.compile(
     r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s*(?:fps|Hz)\b",
     re.IGNORECASE,
 )
-# Episode-end cadence line: only the ``Hz sampled`` dataset-sampling rate is
+# Episode-end cadence line: only the ``FPS sampled`` dataset-sampling rate is
 # captured.  The visually distinct rate is content-dependent and was wrongly
 # stored here before.
 _SAMPLED_HZ_RE = re.compile(
-    r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s*Hz\s+sampled\b",
+    r"([a-z][a-z0-9_ -]*?)\s+(\d+(?:\.\d+)?)\s*(?:FPS|Hz)\s+sampled\b",
     re.IGNORECASE,
 )
 # Legacy episode-end lines (from older backends) reported only the visual

@@ -313,8 +313,8 @@ def recording_camera_sampled_rates(cadence: dict) -> dict[str, float]:
 def format_recording_camera_cadence(camera_stats: dict) -> str:
     """Return the dataset-sampling cadence plus the visual-change subset.
 
-    ``Hz sampled`` is the rate of images actually stored in the episode at the
-    loop's fixed dataset sampling cadence (scene content irrelevant).  ``Hz
+    ``FPS sampled`` is the rate of images actually stored in the episode at the
+    loop's fixed dataset sampling cadence (scene content irrelevant).  ``FPS
     visually distinct`` is the content-dependent subset whose pixels changed;
     it is a diagnostic only and never a camera delivery/source rate.
     """
@@ -328,8 +328,8 @@ def format_recording_camera_cadence(camera_stats: dict) -> str:
             summaries.append(f"{camera_name} sampling pending")
         else:
             summaries.append(
-                f"{camera_name} {saved_fps:.1f} Hz sampled, "
-                f"{fresh_fps:.1f} Hz visually distinct (content-dependent)"
+                f"{camera_name} {saved_fps:.1f} FPS sampled, "
+                f"{fresh_fps:.1f} FPS visually distinct (content-dependent)"
             )
     return "Camera cadence: " + ", ".join(summaries) if summaries else ""
 

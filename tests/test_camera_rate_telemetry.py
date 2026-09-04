@@ -335,10 +335,10 @@ class DatasetSamplingTelemetryTests(unittest.TestCase):
         # Segments appear in the specified order and delivery never claims 0
         # while the sensor delivered 30 Hz; the 0.0 belongs to content only.
         self.assertIn(
-            "Camera delivery: right_wrist 30.0 Hz"
-            " | Bridge transport: right_wrist 30.0 Hz"
-            " | Dataset sampling: right_wrist 30.0 Hz"
-            " | Visual changes: right_wrist 0.0 Hz",
+            "Camera delivery: right_wrist 30.0 FPS"
+            " | Bridge transport: right_wrist 30.0 FPS"
+            " | Dataset sampling: right_wrist 30.0 FPS"
+            " | Visual changes: right_wrist 0.0 FPS",
             message,
         )
         self.assertNotIn("Camera delivery: right_wrist 0.0", message)
@@ -383,7 +383,7 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
 
     def test_idle_coalesces_and_recording_line_with_four_segments_is_retained(self):
         idle, recording = self._messages()
-        self.assertIn("visual changes: right_wrist 16.7 Hz", idle)
+        self.assertIn("visual changes: right_wrist 16.7 FPS", idle)
         self.assertTrue(is_live_telemetry_line(idle))
         self.assertFalse(is_live_telemetry_line(recording))
         self.assertFalse(should_hide_log_line(recording, debug_enabled=False))

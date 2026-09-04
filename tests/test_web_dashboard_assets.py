@@ -368,15 +368,15 @@ class WebDashboardAssetTests(unittest.TestCase):
         # The rapidly updated loop/camera FPS line occupies one live slot;
         # ordinary camera lifecycle lines remain part of the history.
         self.assertIn("function isLiveTelemetry", script)
-        # The client-side classifier must match both the current idle ``actual:``
+        # The client-side classifier must match current ``robot:`` telemetry
         # suffix and the legacy ``loop fps:`` suffix, exactly like the server's
         # live-telemetry recognizer in ``launcher/log_filters.py``. ``⏱ Recording
         # loop`` lines keep the lowercase-only "loop" after the anchor and stay
         # normal history entries.
-        self.assertIn(r"loop\s+fps:|actual:", script)
+        self.assertIn(r"loop\s+fps:|actual:|robot:", script)
         from launcher.log_filters import _LIVE_TELEMETRY_LINE
 
-        self.assertIn(r"loop\s+fps:|actual:", _LIVE_TELEMETRY_LINE.pattern)
+        self.assertIn(r"loop\s+fps:|actual:|robot:", _LIVE_TELEMETRY_LINE.pattern)
         self.assertIn("telemetryKey", script)
         self.assertIn("visibleLogText", script)
         self.assertIn('byId("live-telemetry")', script)
@@ -703,8 +703,17 @@ class WebDashboardAssetTests(unittest.TestCase):
             "(snapshot) => serverIsStopped(snapshot.server?.status));",
             handler,
         )
+        self.assertIn("await waitForSnapshot((snapshot) => (", handler)
+        self.assertIn(
+            "snapshot.settings?.desired?.recording_config?.enabled === false",
+            handler,
+        )
         self.assertLess(
             handler.index("/api/v1/recording/config"),
+            handler.index("await waitForSnapshot"),
+        )
+        self.assertLess(
+            handler.index("await waitForSnapshot"),
             handler.index("sendServerCommand()"),
         )
         self.assertIn("sendServerCommand()", handler)

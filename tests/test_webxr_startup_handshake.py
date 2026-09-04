@@ -117,8 +117,8 @@ class WebXRStartupHandshakeTests(unittest.TestCase):
         import asyncio
 
         server = WebXRServer(host="127.0.0.1", port=0, action_secret="sekret")
-        idle = "⏱ Loop 4499 | camera: overhead 16.7fps | actual: 16.8 Hz"
-        recording = "⏱ Recording loop 4500 | actual 16.8 Hz | work 59.2 ms"
+        idle = "⏱ Loop 4499 | visual changes: overhead 16.7 FPS | robot: 16.8 Hz"
+        recording = "⏱ Recording loop 4500 | robot 16.8 Hz | work 59.2 ms"
         event = "Recording stopped: dataset/ep123"
 
         class _FakeRequest:

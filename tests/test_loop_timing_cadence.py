@@ -131,10 +131,10 @@ class LoopTimingWindowMathTests(unittest.TestCase):
                 logger, recording=True, **averages, loop_count=100, t0=600.0,
                 t_camera=600.0021,
             )
-        self.assertIn("actual 30.0 Hz", message)
+        self.assertIn("robot 30.0 Hz", message)
         # A 1/60 s leak would blend toward 43.7 Hz; the exact prefix proves
         # only post-reset periods were averaged.
-        self.assertTrue(message.startswith("⏱ Recording loop 100 | actual 30.0 Hz |"))
+        self.assertTrue(message.startswith("⏱ Recording loop 100 | robot 30.0 Hz |"))
 
 
 class IdleTimingLineTests(unittest.TestCase):
@@ -145,7 +145,7 @@ class IdleTimingLineTests(unittest.TestCase):
         # work iteration inside a 33.3 ms period is a 30 Hz loop.
         message = _emit(logger, avg_period_s=1 / 30.0, avg_work_s=0.0012)
         self.assertTrue(message.startswith("⏱ Loop 4500 | "))
-        self.assertIn("actual: 30.0 Hz", message)
+        self.assertIn("robot: 30.0 Hz", message)
         self.assertNotIn("loop fps", message)
         self.assertNotIn("815", message)
 
@@ -158,11 +158,11 @@ class IdleTimingLineTests(unittest.TestCase):
             avg_period_s=1 / 30.0,
         )
         # The idle segment is explicitly a content-change rate, never a
-        # camera delivery/source label, while ``actual:`` keeps the
+        # camera delivery/source label, while ``robot:`` keeps the
         # live-telemetry recognizer working.
-        self.assertIn("visual changes: overhead 16.7 Hz", message)
+        self.assertIn("visual changes: overhead 16.7 FPS", message)
         self.assertNotIn("camera source", message)
-        self.assertIn("actual: 30.0 Hz", message)
+        self.assertIn("robot: 30.0 Hz", message)
         self.assertTrue(message.startswith("⏱ Loop 4500 | "))
 
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
@@ -194,7 +194,7 @@ class IdleTimingLineTests(unittest.TestCase):
         self.assertIn("recording: 30.0ms", message)
         self.assertIn("frame update: 20.0ms", message)
         self.assertIn("total: 100.0ms", message)
-        self.assertIn("actual: 30.0 Hz", message)
+        self.assertIn("robot: 30.0 Hz", message)
         self.assertNotIn("loop fps", message)
 
 
@@ -222,12 +222,12 @@ class RecordingTimingLineTests(unittest.TestCase):
         # changes are four different measurements.
         self.assertEqual(
             message,
-            "⏱ Recording loop 4500 | actual 30.0 Hz | work 5.0 ms "
+            "⏱ Recording loop 4500 | robot 30.0 Hz | work 5.0 ms "
             "| robot/control 1.2 ms | recording 3.4 ms | camera/WebXR 2.1 ms "
-            "| Camera delivery: overhead 29.9 Hz, right_wrist 29.8 Hz "
-            "| Bridge transport: overhead 16.7 Hz "
-            "| Dataset sampling: overhead 30.0 Hz, right_wrist 30.0 Hz "
-            "| Visual changes: overhead 16.7 Hz",
+            "| Camera delivery: overhead 29.9 FPS, right_wrist 29.8 FPS "
+            "| Bridge transport: overhead 16.7 FPS "
+            "| Dataset sampling: overhead 30.0 FPS, right_wrist 30.0 FPS "
+            "| Visual changes: overhead 16.7 FPS",
         )
 
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
@@ -244,7 +244,7 @@ class RecordingTimingLineTests(unittest.TestCase):
         # until their counters have data; nothing defaults to a fake 0.
         self.assertEqual(
             message,
-            "⏱ Recording loop 4500 | actual 30.0 Hz | work 5.0 ms "
+            "⏱ Recording loop 4500 | robot 30.0 Hz | work 5.0 ms "
             "| camera/WebXR 2.1 ms",
         )
 
@@ -264,7 +264,7 @@ class RecordingTimingLineTests(unittest.TestCase):
             },
             manual_camera_names={"right_wrist"},
         )
-        self.assertIn("Visual changes: overhead 16.7 Hz", message)
+        self.assertIn("Visual changes: overhead 16.7 FPS", message)
         self.assertNotIn("right_wrist", message)
 
 
@@ -293,7 +293,7 @@ class DatasetSampledRateTests(unittest.TestCase):
         # Consistency: the live accessor and the retained end report agree,
         # and the end report separates sampling from visual distinctness.
         self.assertIn(
-            "right_wrist 30.0 Hz sampled, 22.5 Hz visually distinct "
+            "right_wrist 30.0 FPS sampled, 22.5 FPS visually distinct "
             "(content-dependent)",
             format_recording_camera_cadence(stats),
         )
@@ -415,14 +415,14 @@ class BridgeDeliveredRateTests(unittest.TestCase):
 
 class RetentionCompatTests(unittest.TestCase):
     NEW_IDLE = (
-        "⏱ Loop 4500 | visual changes: overhead 16.7 Hz, right_wrist 16.7 Hz "
-        "| actual: 30.0 Hz"
+        "⏱ Loop 4500 | visual changes: overhead 16.7 FPS, right_wrist 16.7 FPS "
+        "| robot: 30.0 Hz"
     )
     RECORDING = (
-        "⏱ Recording loop 4500 | actual 30.0 Hz | work 5.0 ms "
+        "⏱ Recording loop 4500 | robot 30.0 Hz | work 5.0 ms "
         "| robot/control 1.2 ms | recording 3.4 ms | camera/WebXR 2.1 ms "
-        "| Camera delivery: overhead 29.9 Hz | Bridge transport: overhead 16.7 Hz "
-        "| Dataset sampling: overhead 30.0 Hz | Visual changes: overhead 16.7 Hz"
+        "| Camera delivery: overhead 29.9 FPS | Bridge transport: overhead 16.7 FPS "
+        "| Dataset sampling: overhead 30.0 FPS | Visual changes: overhead 16.7 FPS"
     )
 
     def test_idle_line_still_coalesces_and_recording_line_is_retained(self):
@@ -441,7 +441,7 @@ class RetentionCompatTests(unittest.TestCase):
             "Bridge transport",
             "Dataset sampling",
             "Visual changes",
-            "actual",
+            "robot 30.0 Hz",
         ):
             self.assertIn(keyword, self.RECORDING)
         self.assertFalse(should_hide_log_line(self.RECORDING, debug_enabled=False))
@@ -454,7 +454,7 @@ class RetentionCompatTests(unittest.TestCase):
         )
         self.assertFalse(
             is_live_telemetry_line(
-                "Camera cadence: overhead 30.0 Hz sampled, 22.5 Hz visually "
+                "Camera cadence: overhead 30.0 FPS sampled, 22.5 FPS visually "
                 "distinct (content-dependent)"
             )
         )
@@ -617,7 +617,7 @@ class LoopTimingEmissionCadenceIntegrationTests(unittest.TestCase):
         # The emitted line reflects the multi-sample average, not the outlier.
         message = emission["message"]
         self.assertTrue(message.startswith("⏱ Recording loop 200 | "))
-        self.assertIn("actual 28.2 Hz", message)
+        self.assertIn("robot 28.2 Hz", message)
         self.assertIn("recording 3.0 ms", message)
         self.assertNotIn("4.0 Hz", message)
 
@@ -640,7 +640,7 @@ class LoopTimingEmissionCadenceIntegrationTests(unittest.TestCase):
         # periods (off-by-one) yet still averages the whole segment cleanly.
         self.assertEqual(len(first["periods"]), 99)
         self.assertAlmostEqual(first["averages"]["avg_period_s"], 1 / 30, places=12)
-        self.assertIn("actual 30.0 Hz", first["message"])
+        self.assertIn("robot 30.0 Hz", first["message"])
 
 
 class LoopTimingSourceContractTests(unittest.TestCase):

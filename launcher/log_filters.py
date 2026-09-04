@@ -5,8 +5,8 @@ import re
 
 
 ROBOT_NO_RESPONSE_MESSAGE = (
-    "Robot did not respond. Check the arm power supply and USB cable, "
-    "then start the server again."
+    "Robot arm did not respond. Make sure its power supply is switched on "
+    "and connected, then start the server again."
 )
 
 # Always hidden regardless of Debug Logs toggle.
@@ -24,11 +24,12 @@ ALWAYS_HIDDEN_KEYWORDS = [
 # contains the current camera estimate and loop cadence, so it is a status
 # display rather than historical output.  Keep the recognizer deliberately
 # narrow: ordinary log lines mentioning FPS must remain in the log history.
-# The ``actual:`` suffix is the current idle form; ``loop fps:`` is kept so
-# older backends still coalesce.  ``⏱ Recording loop`` lines deliberately do
+# The ``robot:`` suffix is the current idle form; the prior ``actual:`` and
+# ``loop fps:`` labels remain accepted so older backends still coalesce.
+# ``⏱ Recording loop`` lines deliberately do
 # NOT match: recording-period timing is durable history and must be retained.
 _LIVE_TELEMETRY_LINE = re.compile(
-    r"^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\b(?:loop\s+fps:|actual:)\s*|⏳\s*Training\b)",
+    r"^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\b(?:loop\s+fps:|actual:|robot:)\s*|⏳\s*Training\b)",
     re.IGNORECASE,
 )
 

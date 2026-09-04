@@ -458,7 +458,7 @@ class SupervisorAPITests(unittest.TestCase):
         telemetry = logs.append(
             "⏱ Loop 100 | camera: wrist reader 30.0fps | loop fps: 120.0"
         )
-        history = logs.append("⏱ Recording loop 240 | actual 30.0 Hz")
+        history = logs.append("⏱ Recording loop 240 | robot 30.0 Hz")
 
         logs.drop_live_telemetry()
 
@@ -467,7 +467,7 @@ class SupervisorAPITests(unittest.TestCase):
             [entry["line"] for entry in fresh["entries"]],
             [
                 "Camera ready for 'workspace' on port 8766.",
-                "⏱ Recording loop 240 | actual 30.0 Hz",
+                "⏱ Recording loop 240 | robot 30.0 Hz",
             ],
         )
         self.assertFalse(fresh["resync_required"])
@@ -476,7 +476,7 @@ class SupervisorAPITests(unittest.TestCase):
         continuing = logs.read(after=telemetry, limit=MAX_LOG_LIMIT)
         self.assertEqual(
             [entry["line"] for entry in continuing["entries"]],
-            ["⏱ Recording loop 240 | actual 30.0 Hz"],
+            ["⏱ Recording loop 240 | robot 30.0 Hz"],
         )
         self.assertFalse(continuing["resync_required"])
         # The cursor stays monotonic: later appends keep delivering normally.

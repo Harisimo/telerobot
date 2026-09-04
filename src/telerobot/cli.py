@@ -424,6 +424,7 @@ def main():
             if not getattr(args, "calibrate_only", False) and not sys.stdin.isatty():
                 builtins.input = auto_accept_existing_calibration
 
+            connect_completed = False
             try:
                 # Windows-native cameras arrive as HTTP/MJPEG URLs.
                 # LeRobot's OpenCVCamera tries to set capture width/height/fourcc on connect(),
@@ -450,11 +451,17 @@ def main():
                         )
 
                 duo_robot.connect()
+                connect_completed = True
             finally:
                 # Keep Windows-native URL cameras out of duo_robot.cameras in real-arm mode.
                 # LeRobot's SOFollower.is_connected includes camera connection state, and URL cameras
                 # are intentionally handled by TeLeRobot's low-latency URL reader instead of LeRobot.
-                robot_connected = bool(getattr(duo_robot, "is_connected", False))
+                # LeRobot may leave the motor bus partially marked connected
+                # when its handshake fails (for example when the arm has no
+                # power). Only a fully returned connect call owns disconnect.
+                robot_connected = connect_completed and bool(
+                    getattr(duo_robot, "is_connected", False)
+                )
                 teleop_connected = bool(getattr(teleop_device, "is_connected", False))
 
                 builtins.input = original_input
@@ -661,8 +668,10 @@ def main():
         # Filtered view of the recording cameras, rebuilt while recording.
         # Pre-initialized so the timing call below can always read it safely.
         recording_readers = {}
-        # One-shot startup diagnostics per camera bridge (never re-logged).
-        camera_diagnostics_logged = set()
+        # One grouped startup diagnostic after every camera bridge has a
+        # measurement.  Keeping this as one event avoids one info/warning pair
+        # per camera in the user-facing activity log.
+        camera_diagnostics_logged = False
         loop_timing = LoopTimingWindow()
         last_reset_time = 0.0
         reset_action_active = False
@@ -683,23 +692,26 @@ def main():
             # Start-to-start loop cadence sampling for the timing line below.
             loop_timing.begin(t0)
 
-            # One-shot bridge identity/delivery diagnostic.  The reader's
-            # health poller caches the data, so this never blocks; while no
-            # ready snapshot exists it stays silent, and each camera logs at
-            # most once per run.
-            for diag_name, diag_reader in url_camera_readers.items():
-                if diag_name in camera_diagnostics_logged:
-                    continue
-                diag_health = (
-                    diag_reader.get_bridge_health()
-                    if hasattr(diag_reader, "get_bridge_health")
-                    else None
-                )
-                if (
-                    isinstance(diag_health, dict)
-                    and diag_health.get("capture_measurement_ready")
-                    and diag_health.get("delivered_fps") is not None
-                ):
+            # The reader health pollers cache these snapshots, so collecting
+            # them never blocks.  Wait for all cameras, then emit one summary
+            # and (when needed) one warning naming only the affected cameras.
+            if url_camera_readers and not camera_diagnostics_logged:
+                diagnostic_parts = []
+                warning_parts = []
+                all_diagnostics_ready = True
+                for diag_name, diag_reader in url_camera_readers.items():
+                    diag_health = (
+                        diag_reader.get_bridge_health()
+                        if hasattr(diag_reader, "get_bridge_health")
+                        else None
+                    )
+                    if not (
+                        isinstance(diag_health, dict)
+                        and diag_health.get("capture_measurement_ready")
+                        and diag_health.get("delivered_fps") is not None
+                    ):
+                        all_diagnostics_ready = False
+                        break
                     try:
                         fresh_value = float(diag_health.get("capture_fps"))
                     except (TypeError, ValueError, OverflowError):
@@ -718,9 +730,8 @@ def main():
                         if delivered_diag_value is not None
                         else "unknown FPS"
                     )
-                    log_message(
-                        logger,
-                        f"📷 Camera bridge {diag_name}: requested "
+                    diagnostic_parts.append(
+                        f"{diag_name}: requested "
                         f"{diag_health.get('width')}x{diag_health.get('height')}"
                         f"@{diag_health.get('fps_target')}, negotiated "
                         f"{diag_health.get('actual_width')}x{diag_health.get('actual_height')}"
@@ -728,16 +739,8 @@ def main():
                         f"{diag_health.get('actual_fourcc', '')} "
                         f"(backend {diag_health.get('backend', '')}), delivered "
                         f"{delivered_diag_text}"
-                        f"{fresh_text}",
+                        f"{fresh_text}"
                     )
-                    camera_diagnostics_logged.add(diag_name)
-                    # Loud-once startup transparency warning when the fresh
-                    # visual-content rate sits at the camera's auto-exposure
-                    # floor (dim scene => long exposure => ~16.7 fresh FPS;
-                    # a static scene also legitimately lowers the fresh rate).
-                    # The absolute threshold is guarded relatively against the
-                    # negotiated rate so cameras that legitimately negotiate
-                    # below ~25 FPS do not false-alarm.
                     try:
                         negotiated_value = float(diag_health.get("actual_fps"))
                     except (TypeError, ValueError, OverflowError):
@@ -754,18 +757,27 @@ def main():
                         and fresh_value < FRESH_RATE_WARNING_FPS
                         and fresh_value < 0.8 * negotiated_value
                     ):
+                        warning_parts.append(
+                            f"{diag_name} {fresh_value:.1f}/{negotiated_value:.1f} FPS"
+                        )
+
+                if all_diagnostics_ready:
+                    log_message(
+                        logger,
+                        "📷 Cameras: " + "; ".join(diagnostic_parts),
+                    )
+                    if warning_parts:
                         log_message(
                             logger,
-                            f"⚠️ Camera {diag_name}: only {fresh_value:.1f} "
-                            f"fresh FPS of {negotiated_value:.1f} negotiated. "
-                            "Auto-exposure is limiting the sensor in this "
-                            "lighting (long exposure = fewer new frames) and "
-                            "the driver pads the stream back to "
-                            f"{negotiated_value:.1f} FPS with duplicated "
-                            "frames — recording stays at "
-                            f"{negotiated_value:.1f} FPS for consistency; "
-                            "more light on the scene raises the fresh rate.",
+                            "⚠️ Low fresh camera FPS: "
+                            + ", ".join(warning_parts)
+                            + ". Auto-exposure is limiting these sensors in "
+                            "this lighting (long exposure = fewer new frames), "
+                            "and their drivers pad the streams with duplicates. "
+                            "Recording remains at the negotiated FPS for "
+                            "consistency; more light can raise the fresh rate.",
                         )
+                    camera_diagnostics_logged = True
 
             # Poll runtime teleop settings without reconnecting hardware/cameras.
             now_runtime_check = time.perf_counter()

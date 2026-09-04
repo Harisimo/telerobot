@@ -72,8 +72,8 @@ class RuntimeTelemetryTests(unittest.TestCase):
         telemetry = RuntimeTelemetry()
         telemetry.begin_session(recording_enabled=True)
         telemetry.consume(
-            "⏱ Loop 2400 | visual changes: workspace 28.6 Hz, right_wrist 29.8 Hz "
-            "| actual: 30.0 Hz"
+            "⏱ Loop 2400 | visual changes: workspace 28.6 FPS, right_wrist 29.8 FPS "
+            "| robot: 30.0 Hz"
         )
         snapshot = telemetry.as_dict()
         self.assertEqual(snapshot["loop_count"], 2400)
@@ -88,8 +88,8 @@ class RuntimeTelemetryTests(unittest.TestCase):
         telemetry = RuntimeTelemetry()
         telemetry.begin_session(recording_enabled=True)
         telemetry.consume(
-            "Camera cadence: right_wrist 29.9 Hz sampled, "
-            "16.7 Hz visually distinct (content-dependent)"
+            "Camera cadence: right_wrist 29.9 FPS sampled, "
+            "16.7 FPS visually distinct (content-dependent)"
         )
         # Regression: the episode-end field previously captured the
         # content-dependent distinct rate and mislabeled it as the saved
@@ -100,8 +100,8 @@ class RuntimeTelemetryTests(unittest.TestCase):
         telemetry = RuntimeTelemetry()
         telemetry.begin_session(recording_enabled=True)
         telemetry.consume(
-            "Camera cadence: workspace 30.0 Hz sampled, 26.9 Hz visually distinct "
-            "(content-dependent), right_wrist 29.8 Hz sampled"
+            "Camera cadence: workspace 30.0 FPS sampled, 26.9 FPS visually distinct "
+            "(content-dependent), right_wrist 29.8 FPS sampled"
         )
         self.assertEqual(
             telemetry.last_saved_camera_fps,
@@ -114,8 +114,8 @@ class RuntimeTelemetryTests(unittest.TestCase):
         telemetry.consume("Camera cadence: right_wrist sampling pending")
         self.assertEqual(telemetry.last_saved_camera_fps, {})
         telemetry.consume(
-            "⏱ Recording loop 4500 | actual 30.0 Hz | Camera delivery: "
-            "right_wrist 29.9 Hz | Visual changes: right_wrist 0.0 Hz"
+            "⏱ Recording loop 4500 | robot 30.0 Hz | Camera delivery: "
+            "right_wrist 29.9 FPS | Visual changes: right_wrist 0.0 FPS"
         )
         # A durable recording line must never masquerade as the idle status
         # line whose values populate loop_count/camera rates.

@@ -686,7 +686,7 @@ function renderCalibration(calibration, serverStatus) {
 }
 function renderCameras(cameras) { const body = byId("camera-list"); body.replaceChildren(); byId("cameras-status").hidden = cameras.length > 0; for (const camera of cameras) { const row = document.createElement("tr"); const profile = camera.active || camera.desired || {}; [camera.role || camera.name, camera.process_status || camera.status, camera.health_status, `${text(profile.width)} × ${text(profile.height)} @ ${text(profile.fps)}`, camera.capture_fps].forEach((value) => { const cell = document.createElement("td"); cell.textContent = text(value); row.append(cell); }); body.append(row); } }
 function renderInterlocks(interlocks) { const list = byId("interlock-list"); list.replaceChildren(); byId("interlocks-status").hidden = interlocks.length > 0; for (const item of interlocks) { const row = document.createElement("li"); row.textContent = `${text(item.severity)}: ${text(item.reason)} (${text(item.code)})`; list.append(row); } }
-function isLiveTelemetry(line) { return /^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\b(?:loop\s+fps:|actual:)\s*|⏳\s*Training\b)/i.test(line); }
+function isLiveTelemetry(line) { return /^(?:(?:⏱\s*)?Loop\s+\d+\s*\|.*\b(?:loop\s+fps:|actual:|robot:)\s*|⏳\s*Training\b)/i.test(line); }
 function isTrainingTerminal(line) { return /^(?:✅|❌|⏹️?)\s*Training\b/i.test(line); }
 function visibleLogText(lines) { return lines.slice(-MAX_VISIBLE_LOGS).join("\n"); }
 function logSelectionOffsets(node) {

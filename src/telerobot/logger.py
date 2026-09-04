@@ -134,11 +134,11 @@ def _camera_content_rates(
     camera_stats: dict | None,
     manual_camera_names: set | None,
 ) -> list[tuple[str, float]]:
-    """Return (name, Hz) for cameras with a distinct-content rate estimate.
+    """Return (name, FPS) for cameras with a distinct-content rate estimate.
 
     ``reader_fps`` is calculated only from exact distinct images; fallback
     content timing uses the same comparison.  An explicitly measured zero is
-    surfaced as 0.0 Hz: no pixel change was detected in the window, which is
+    surfaced as 0.0 FPS: no pixel change was detected in the window, which is
     a truthful visual-change reading and must never be read as the camera
     delivery/source rate.
     """
@@ -194,7 +194,7 @@ def maybe_log_loop_timing(
         # sampling rate, and the content-dependent visual-change rate.
         parts = []
         if avg_period_s:
-            parts.append(f"actual {1.0 / avg_period_s:.1f} Hz")
+            parts.append(f"robot {1.0 / avg_period_s:.1f} Hz")
         if avg_work_s is not None:
             parts.append(f"work {avg_work_s * 1000:.1f} ms")
         if avg_control_s is not None:
@@ -211,9 +211,9 @@ def maybe_log_loop_timing(
             delivered = stats.get("delivered_fps")
             transport = stats.get("transport_fps")
             if delivered is not None:
-                delivery_parts.append(f"{name} {float(delivered):.1f} Hz")
+                delivery_parts.append(f"{name} {float(delivered):.1f} FPS")
             if transport is not None:
-                transport_parts.append(f"{name} {float(transport):.1f} Hz")
+                transport_parts.append(f"{name} {float(transport):.1f} FPS")
         if delivery_parts:
             parts.append("Camera delivery: " + ", ".join(delivery_parts))
         if transport_parts:
@@ -222,14 +222,15 @@ def maybe_log_loop_timing(
             parts.append(
                 "Dataset sampling: "
                 + ", ".join(
-                    f"{name} {hz:.1f} Hz" for name, hz in dataset_sampled_rates.items()
+                    f"{name} {fps:.1f} FPS"
+                    for name, fps in dataset_sampled_rates.items()
                 )
             )
         visual_rates = _camera_content_rates(camera_stats, manual_camera_names)
         if visual_rates:
             parts.append(
                 "Visual changes: "
-                + ", ".join(f"{name} {fps:.1f} Hz" for name, fps in visual_rates)
+                + ", ".join(f"{name} {fps:.1f} FPS" for name, fps in visual_rates)
             )
         logger.info(f"⏱ Recording loop {loop_count} | " + " | ".join(parts))
         return
@@ -254,7 +255,7 @@ def maybe_log_loop_timing(
     # This segment is explicitly the rate of distinct pixel content, never a
     # camera delivery/source rate: an unmoving scene legitimately reads low.
     summaries = [
-        f"{name} {fps:.1f} Hz"
+        f"{name} {fps:.1f} FPS"
         for name, fps in _camera_content_rates(camera_stats, manual_camera_names)
     ]
     if summaries:
@@ -267,5 +268,5 @@ def maybe_log_loop_timing(
         # Real loop cadence: the window average of start-to-start periods,
         # replacing the old work-rate ``loop fps:`` suffix (1/time-since-t0
         # measured before the final sleep is not the loop rate).
-        parts.append(f"actual: {1.0 / avg_period_s:.1f} Hz")
+        parts.append(f"robot: {1.0 / avg_period_s:.1f} Hz")
     logger.info(f"⏱ Loop {loop_count} | " + " | ".join(parts))

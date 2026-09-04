@@ -47,6 +47,19 @@ async function postCommand(path, payload, stillApplicable, operationId = "") {
   throw new Error("Command could not be applied.");
 }
 
+async function waitForSnapshot(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const snapshot = await getJson("/api/v1/snapshot");
+    if (predicate(snapshot)) {
+      renderSnapshot(snapshot);
+      return snapshot;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 100));
+  }
+  throw new Error("The requested setting was not applied in time.");
+}
+
 async function sendServerCommand(payload = {}) {
   const button = byId("server-action");
   const action = button.dataset.action;
@@ -183,6 +196,12 @@ async function continueWithoutRecording() {
   state.recordingPendingValues = { enabled: false, push_to_hub: payload.push_to_hub, reset_after_recording: payload.reset_after_recording };
   try {
     await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
+    // Command admission is asynchronous.  Do not issue the dependent start
+    // until the supervisor snapshot confirms that recording is really off.
+    await waitForSnapshot((snapshot) => (
+      serverIsStopped(snapshot.server?.status)
+      && snapshot.settings?.desired?.recording_config?.enabled === false
+    ));
   } catch (error) {
     // Surface the rejection without starting, mirroring saveRecordingConfig.
     state.recordingPendingValues = null;

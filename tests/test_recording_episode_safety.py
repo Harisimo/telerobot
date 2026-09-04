@@ -117,8 +117,8 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         self.assertEqual(stats["right_wrist"]["repeated"], 1)
         self.assertEqual(
             format_recording_camera_cadence(stats),
-            "Camera cadence: right_wrist 30.0 Hz sampled, "
-            "22.5 Hz visually distinct (content-dependent)",
+            "Camera cadence: right_wrist 30.0 FPS sampled, "
+            "22.5 FPS visually distinct (content-dependent)",
         )
 
     def test_recording_cadence_uses_the_frame_id_actually_sampled(self):
@@ -151,7 +151,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         message = logger.info.call_args.args[0]
         # Truthful relabel: the idle segment measures pixel-content change,
         # not camera delivery, and is named accordingly.
-        self.assertIn("visual changes: right_wrist 44.5 Hz", message)
+        self.assertIn("visual changes: right_wrist 44.5 FPS", message)
         self.assertNotIn("camera source", message)
         self.assertNotIn("camera:", message)
         self.assertNotIn("ingress", message)

@@ -584,6 +584,59 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             )
             self.assertEqual(public["recording"]["status"], "finalized")
 
+    def test_unpowered_robot_traceback_is_compacted_in_normal_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            process = type("ExitedProcess", (), {"returncode": 1})()
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(process, "session")
+            traceback_lines = [
+                "Traceback (most recent call last):",
+                '  File "/venv/lerobot/robots/so_follower.py", line 98, in connect',
+                "RuntimeError: FeetechMotorsBus motor check failed on port '/dev/ttyACM0':",
+                "Missing motor IDs:",
+                *[f"  - {motor_id} (expected model: 777)" for motor_id in range(1, 7)],
+                "Full expected motor list (id: model_number):",
+                "{1: 777, 2: 777, 3: 777, 4: 777, 5: 777, 6: 777}",
+                "Full found motor list (id: model_number):",
+                "{}",
+            ]
+            for line in traceback_lines:
+                supervisor._apply_event({"type": "backend_output", "line": line})
+
+            self.assertEqual(
+                supervisor.host.log_buffer.read(after=0, limit=30)["entries"], []
+            )
+            supervisor._apply_event(
+                {"type": "backend_exited", "identity": identity, "process": process}
+            )
+
+            lines = [
+                item["line"]
+                for item in supervisor.host.log_buffer.read(after=0, limit=30)["entries"]
+            ]
+            self.assertTrue(any("power supply is switched on" in line for line in lines))
+            self.assertFalse(any("Traceback" in line for line in lines))
+            self.assertFalse(any("Missing motor IDs" in line for line in lines))
+
+    def test_debug_mode_keeps_robot_connection_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            supervisor.update_settings(debug_logs=True)
+            supervisor._apply_event(
+                {"type": "backend_output", "line": "Traceback (most recent call last):"}
+            )
+            supervisor._apply_event(
+                {"type": "backend_output", "line": "RuntimeError: motor handshake failed"}
+            )
+
+            lines = [
+                item["line"]
+                for item in supervisor.host.log_buffer.read(after=0, limit=10)["entries"]
+            ]
+            self.assertIn("Traceback (most recent call last):", lines)
+            self.assertIn("RuntimeError: motor handshake failed", lines)
+
     def test_direct_camera_free_start_uses_host_backend_and_immutable_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             supervisor, launches = self._supervisor(directory)
@@ -1004,7 +1057,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             })
             supervisor._apply_event({
                 "type": "backend_output",
-                "line": "⏱ Recording loop 450 | actual 30.0 Hz | Camera delivery: workspace 29.9 Hz",
+                "line": "⏱ Recording loop 450 | robot 30.0 Hz | Camera delivery: workspace 29.9 FPS",
             })
             process = object()
             supervisor.backend.lifecycle.begin()

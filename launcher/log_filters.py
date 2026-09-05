@@ -57,6 +57,7 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "Headless supervisor event failed:",
     "Map:",
     "[camera-bridge]",
+    "[camera-identities]",
 
     # Detailed USB/camera startup noise.
     "✨ Arm BUSID",

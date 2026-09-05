@@ -346,6 +346,7 @@ class WebDashboardAssetTests(unittest.TestCase):
     def test_dashboard_has_bounded_logs_and_stale_instance_handling(self):
         script = _dashboard_script()
         self.assertIn("MAX_VISIBLE_LOGS", script)
+        self.assertIn("MAX_VISIBLE_LOGS = 2000", script)
         self.assertIn("supervisor_instance_id", script)
         self.assertIn("snapshot.revision < state.revision", script)
 
@@ -556,7 +557,20 @@ class WebDashboardAssetTests(unittest.TestCase):
             "teleop-frequency",
         ):
             self.assertIn(f'id="{element_id}"', index)
+        self.assertIn("Target Robot Control Frequency (Hz):", index)
+        self.assertIn("Keep this at the configured target (30 Hz)", index)
         self.assertIn("Other frequencies can make arm motion or recording cadence unstable", index)
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(".settings-stack .warning-hint { grid-column: 1 / -1; }", styles)
+        self.assertEqual(
+            index.count("Distinct FPS may fall in low light, so use even room lighting when recording."),
+            1,
+        )
+        camera_profile_pos = index.index('id="camera-profile-status"')
+        low_light_pos = index.index("Distinct FPS may fall in low light")
+        camera_roles_pos = index.index("Camera Roles")
+        self.assertGreater(low_light_pos, camera_profile_pos)
+        self.assertLess(low_light_pos, camera_roles_pos)
         self.assertIn("renderCameraRoles", script)
         self.assertIn("renderTeleop", script)
         self.assertIn("window.confirm", script)

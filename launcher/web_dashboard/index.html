@@ -51,6 +51,7 @@
           <button id="camera-profile-apply" type="button" disabled>Apply &amp; Restart Server</button>
         </div>
         <p id="camera-profile-status" class="status-line" role="status" aria-live="polite"></p>
+        <p class="hint">Distinct FPS may fall in low light, so use even room lighting when recording.</p>
       </section>
 
       <details class="panel">
@@ -60,15 +61,15 @@
           <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
           <label>Motion Smoothing: <select id="teleop-motion-smoothing" disabled></select></label>
           <label>Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
-          <label>Teleop Frequency (Hz): <input id="teleop-frequency" type="number" min="10" max="60" step="1" value="30" disabled></label>
+          <label>Target Robot Control Frequency (Hz): <input id="teleop-frequency" type="number" min="10" max="60" step="1" value="30" disabled></label>
+          <p class="hint warning-hint">Keep this at the configured target (30 Hz) unless you are diagnosing a specific problem. Other frequencies can make arm motion or recording cadence unstable.</p>
         </div>
-        <p class="hint warning-hint">Keep this at 30 Hz unless you are diagnosing a specific problem. Other frequencies can make arm motion or recording cadence unstable.</p>
         <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>
       </details>
 
       <details class="panel">
         <summary>Camera Roles</summary>
-        <p class="hint">Identify each connected camera and select its persistent role. TeLeRobot keeps normal automatic exposure enabled to preserve image quality. Distinct FPS may fall in low light, so use even room lighting when recording.</p>
+        <p class="hint">Identify each connected camera and select its persistent role. TeLeRobot keeps normal automatic exposure enabled to preserve image quality.</p>
         <button id="camera-scan" class="compact-button" type="button" disabled>Scan Cameras</button>
         <div id="camera-role-list" class="assignment-grid"></div>
         <button id="camera-roles-apply" class="compact-button" type="button" disabled>Save Camera Roles</button>

@@ -56,6 +56,41 @@ from telerobot.camera_runtime import (
 FRESH_RATE_WARNING_FPS = 20.0
 
 
+def configure_logging_verbosity(debug_logs: bool) -> None:
+    logging.basicConfig(
+        level=logging.INFO if debug_logs else logging.WARNING,
+        format="%(levelname)s:%(name)s:%(message)s",
+        force=True,
+    )
+
+    if not debug_logs:
+        for noisy_logger in [
+            "aioice",
+            "aioice.ice",
+            "aiortc",
+            "websockets",
+            "websockets.server",
+            "aiohttp",
+            "aiohttp.access",
+            "telerobot.server.webxr_server",
+            "lerobot",
+            "lerobot.cameras.opencv.camera_opencv",
+            "lerobot.robots.so_follower.so_follower",
+            "av",
+            "av.logging",
+            "lerobot.common.video",
+            "lerobot.datasets.image_writer",
+        ]:
+            logging.getLogger(noisy_logger).setLevel(logging.ERROR)
+
+        try:
+            import av
+
+            av.logging.set_level(av.logging.FATAL)
+        except ImportError:
+            pass
+
+
 def _reset_request_allowed(
     *, recording: bool, reset_action_active: bool, elapsed_s: float
 ) -> bool:
@@ -274,38 +309,7 @@ def main():
     debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
     mock_cameras = os.getenv("TELEROBOT_MOCK_CAMERAS", "0") == "1"
 
-    logging.basicConfig(
-        level=logging.INFO if debug_logs else logging.WARNING,
-        format="%(levelname)s:%(name)s:%(message)s",
-        force=True,
-    )
-
-    if not debug_logs:
-        for noisy_logger in [
-            "aioice",
-            "aioice.ice",
-            "aiortc",
-            "websockets",
-            "websockets.server",
-            "aiohttp",
-            "aiohttp.access",
-            "telerobot.server.webxr_server",
-            "lerobot",
-            "lerobot.cameras.opencv.camera_opencv",
-            "lerobot.robots.so_follower.so_follower",
-            "av",
-            "av.logging",
-            "lerobot.common.video",
-            "lerobot.datasets.image_writer",
-        ]:
-            logging.getLogger(noisy_logger).setLevel(logging.ERROR)
-
-        try:
-            import av
-
-            av.logging.set_level(av.logging.FATAL)
-        except ImportError:
-            pass
+    configure_logging_verbosity(debug_logs)
 
     # The launcher's Stop sends SIGINT to this process, so any startup
     # stage below can be interrupted. A KeyboardInterrupt raised before
@@ -669,8 +673,9 @@ def main():
         # Pre-initialized so the timing call below can always read it safely.
         recording_readers = {}
         # One grouped startup diagnostic after every camera bridge has a
-        # measurement.  Keeping this as one event avoids one info/warning pair
-        # per camera in the user-facing activity log.
+        # measurement.  Normal mode shows one concise ready line plus the
+        # low-fresh warning when needed; debug mode additionally shows the
+        # full per-camera negotiated/backend/delivered/fresh diagnostic.
         camera_diagnostics_logged = False
         loop_timing = LoopTimingWindow()
         last_reset_time = 0.0
@@ -697,6 +702,7 @@ def main():
             # and (when needed) one warning naming only the affected cameras.
             if url_camera_readers and not camera_diagnostics_logged:
                 diagnostic_parts = []
+                ready_camera_names = []
                 warning_parts = []
                 all_diagnostics_ready = True
                 for diag_name, diag_reader in url_camera_readers.items():
@@ -741,6 +747,7 @@ def main():
                         f"{delivered_diag_text}"
                         f"{fresh_text}"
                     )
+                    ready_camera_names.append(diag_name)
                     try:
                         negotiated_value = float(diag_health.get("actual_fps"))
                     except (TypeError, ValueError, OverflowError):
@@ -764,8 +771,13 @@ def main():
                 if all_diagnostics_ready:
                     log_message(
                         logger,
-                        "📷 Cameras: " + "; ".join(diagnostic_parts),
+                        "📷 Cameras ready: " + ", ".join(ready_camera_names),
                     )
+                    if debug_logs:
+                        log_message(
+                            logger,
+                            "📷 Cameras: " + "; ".join(diagnostic_parts),
+                        )
                     if warning_parts:
                         log_message(
                             logger,

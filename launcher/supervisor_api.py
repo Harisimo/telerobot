@@ -78,7 +78,7 @@ class FilteredLogBuffer:
     def __init__(
         self,
         *,
-        capacity: int = 500,
+        capacity: int = 2000,
         max_line_length: int = 2000,
         filter_line: Callable[[str], str | None] | None = None,
     ):

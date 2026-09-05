@@ -484,6 +484,7 @@ class CliStartupCancellationTests(unittest.TestCase):
         teleop,
         build_controller=None,
         dataset=None,
+        extra_env=None,
     ):
         """Call the real main() with every startup stage mocked."""
         cli = self.cli
@@ -511,7 +512,7 @@ class CliStartupCancellationTests(unittest.TestCase):
         original_input = builtins.input
         with (
             mock.patch.object(sys, "argv", argv),
-            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.dict(os.environ, extra_env or {}, clear=True),
             mock.patch.multiple(cli, **patches),
         ):
             result = cli.main()
@@ -787,7 +788,7 @@ class CliStartupCancellationTests(unittest.TestCase):
 
     # -- one-shot startup camera diagnostic ---------------------------------
 
-    def _run_main_with_url_camera(self, reader):
+    def _run_main_with_url_camera(self, reader, extra_env=None):
         """Drive main() with one URL camera served by the given fake reader."""
         cli = self.cli
         robot = make_url_camera_robot()
@@ -803,11 +804,12 @@ class CliStartupCancellationTests(unittest.TestCase):
                 camera=camera,
                 teleop=teleop,
                 build_controller=mock.Mock(return_value=FakeController()),
+                extra_env=extra_env,
             )
         self.assertIsNone(result)
         return messages, reader
 
-    def _run_main_with_two_url_cameras(self, first_reader, second_reader):
+    def _run_main_with_two_url_cameras(self, first_reader, second_reader, extra_env=None):
         """Drive main() with two independently measured URL cameras."""
         cli = self.cli
         robot = make_url_camera_robot()
@@ -824,6 +826,7 @@ class CliStartupCancellationTests(unittest.TestCase):
                 camera=camera,
                 teleop=teleop,
                 build_controller=mock.Mock(return_value=FakeController()),
+                extra_env=extra_env,
             )
         self.assertIsNone(result)
         return messages
@@ -835,6 +838,27 @@ class CliStartupCancellationTests(unittest.TestCase):
 
         # Two completed iterations plus the exit iteration ran the
         # diagnostic check; only the first may log.
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+        # Normal mode stays concise: the full per-camera diagnostic is
+        # debug-only.
+        self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
+        # A healthy fresh/negotiated ratio must not raise the throttle warning.
+        self.assertFalse(any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages))
+        # The loop still reached the normal running-stop path and released
+        # the shared reader during cleanup.
+        self.assertIn("\nStopping teleop...", messages)
+        self.assertEqual(used.release_calls, 1)
+
+    def test_ready_bridge_health_debug_logs_concise_and_verbose(self):
+        """Debug mode keeps the concise line and adds the full diagnostic."""
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_READY)
+        messages, used = self._run_main_with_url_camera(
+            reader, extra_env={"TELEROBOT_DEBUG": "1"}
+        )
+
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
         diagnostics = [m for m in messages if m.startswith("📷 Cameras: ")]
         self.assertEqual(
             diagnostics,
@@ -844,10 +868,7 @@ class CliStartupCancellationTests(unittest.TestCase):
                 "29.9 FPS, fresh 29.9 FPS"
             ],
         )
-        # A healthy fresh/negotiated ratio must not raise the throttle warning.
         self.assertFalse(any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages))
-        # The loop still reached the normal running-stop path and released
-        # the shared reader during cleanup.
         self.assertIn("\nStopping teleop...", messages)
         self.assertEqual(used.release_calls, 1)
 
@@ -856,15 +877,9 @@ class CliStartupCancellationTests(unittest.TestCase):
         reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_THROTTLED)
         messages, _used = self._run_main_with_url_camera(reader)
 
-        diagnostics = [m for m in messages if m.startswith("📷 Cameras: ")]
-        self.assertEqual(
-            diagnostics,
-            [
-                "📷 Cameras: right_wrist: requested 640x480@30, "
-                "negotiated 640x480@30.0 MJPG (backend MSMF), delivered "
-                "30.1 FPS, fresh 16.7 FPS"
-            ],
-        )
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+        self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
         warnings = [m for m in messages if m.startswith("⚠️ Low fresh camera FPS:")]
         self.assertEqual(
             warnings,
@@ -881,17 +896,38 @@ class CliStartupCancellationTests(unittest.TestCase):
         self.assertIn("streams with duplicates", warnings[0])
         self.assertNotIn("different USB port", warnings[0])
 
+    def test_throttled_bridge_health_debug_logs_verbose_diagnostic(self):
+        """Debug mode adds the full per-camera diagnostic next to the warning."""
+        reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_THROTTLED)
+        messages, _used = self._run_main_with_url_camera(
+            reader, extra_env={"TELEROBOT_DEBUG": "1"}
+        )
+
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+        diagnostics = [m for m in messages if m.startswith("📷 Cameras: ")]
+        self.assertEqual(
+            diagnostics,
+            [
+                "📷 Cameras: right_wrist: requested 640x480@30, "
+                "negotiated 640x480@30.0 MJPG (backend MSMF), delivered "
+                "30.1 FPS, fresh 16.7 FPS"
+            ],
+        )
+        warnings = [m for m in messages if m.startswith("⚠️ Low fresh camera FPS:")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("right_wrist 16.7/30.0 FPS", warnings[0])
+
     def test_two_cameras_share_one_summary_and_one_filtered_warning(self):
         messages = self._run_main_with_two_url_cameras(
             FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_THROTTLED),
             FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_READY),
         )
 
-        diagnostics = [m for m in messages if m.startswith("📷 Cameras: ")]
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist, overhead"])
+        self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
         warnings = [m for m in messages if m.startswith("⚠️ Low fresh camera FPS:")]
-        self.assertEqual(len(diagnostics), 1)
-        self.assertIn("right_wrist:", diagnostics[0])
-        self.assertIn("overhead:", diagnostics[0])
         self.assertEqual(len(warnings), 1)
         self.assertIn("right_wrist 16.7/30.0 FPS", warnings[0])
         self.assertNotIn("overhead", warnings[0])
@@ -912,8 +948,9 @@ class CliStartupCancellationTests(unittest.TestCase):
         """14.9 fresh FPS on a 15 FPS negotiation is honest, not throttled."""
         reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_LOW_NEGOTIATED)
         messages, _used = self._run_main_with_url_camera(reader)
-        diagnostics = [m for m in messages if m.startswith("📷 Cameras: ")]
-        self.assertEqual(len(diagnostics), 1)
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+        self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
         self.assertFalse(any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages))
 
     def test_zero_fresh_rate_with_ready_gate_warns(self):
@@ -928,8 +965,9 @@ class CliStartupCancellationTests(unittest.TestCase):
     def test_healthy_bridge_health_logs_no_startup_warning(self):
         reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_READY)
         messages, _used = self._run_main_with_url_camera(reader)
-        diagnostics = [m for m in messages if m.startswith("📷 Cameras: ")]
-        self.assertEqual(len(diagnostics), 1)
+        concise = [m for m in messages if m.startswith("📷 Cameras ready: ")]
+        self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+        self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
         self.assertFalse(any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages))
 
     def test_malformed_fresh_telemetry_logs_diagnostic_without_warning_or_crash(self):
@@ -942,10 +980,13 @@ class CliStartupCancellationTests(unittest.TestCase):
             with self.subTest(health=health.get("capture_fps", "missing")):
                 reader = FakeBridgeUrlCameraReader(health)
                 messages, _used = self._run_main_with_url_camera(reader)
-                diagnostics = [
-                    m for m in messages if m.startswith("📷 Cameras: ")
+                concise = [
+                    m for m in messages if m.startswith("📷 Cameras ready: ")
                 ]
-                self.assertEqual(len(diagnostics), 1)
+                self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+                self.assertFalse(
+                    any(m.startswith("📷 Cameras: ") for m in messages)
+                )
                 self.assertFalse(
                     any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages)
                 )
@@ -954,6 +995,27 @@ class CliStartupCancellationTests(unittest.TestCase):
         with self.subTest(health="non-numeric delivered_fps"):
             reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_DELIVERED_NON_NUMERIC)
             messages, _used = self._run_main_with_url_camera(reader)
+            concise = [
+                m for m in messages if m.startswith("📷 Cameras ready: ")
+            ]
+            self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
+            self.assertFalse(
+                any(m.startswith("📷 Cameras: ") for m in messages)
+            )
+            self.assertFalse(
+                any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages)
+            )
+            self.assertIn("\nStopping teleop...", messages)
+
+        with self.subTest(health="non-numeric delivered_fps debug"):
+            reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_DELIVERED_NON_NUMERIC)
+            messages, _used = self._run_main_with_url_camera(
+                reader, extra_env={"TELEROBOT_DEBUG": "1"}
+            )
+            concise = [
+                m for m in messages if m.startswith("📷 Cameras ready: ")
+            ]
+            self.assertEqual(concise, ["📷 Cameras ready: right_wrist"])
             diagnostics = [
                 m for m in messages if m.startswith("📷 Cameras: ")
             ]
@@ -965,19 +1027,17 @@ class CliStartupCancellationTests(unittest.TestCase):
                     "unknown FPS, fresh 29.9 FPS"
                 ],
             )
-            self.assertFalse(
-                any(m.startswith("⚠️ Low fresh camera FPS:") for m in messages)
-            )
-            self.assertIn("\nStopping teleop...", messages)
 
     def test_measurement_gate_closed_suppresses_startup_diagnostic(self):
         reader = FakeBridgeUrlCameraReader(_BRIDGE_HEALTH_GATE_CLOSED)
         messages, _used = self._run_main_with_url_camera(reader)
+        self.assertFalse(any(m.startswith("📷 Cameras ready: ") for m in messages))
         self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
 
     def test_reader_without_bridge_health_logs_no_diagnostic_and_no_crash(self):
         reader = FakeHealthlessCameraReader()
         messages, used = self._run_main_with_url_camera(reader)
+        self.assertFalse(any(m.startswith("📷 Cameras ready: ") for m in messages))
         self.assertFalse(any(m.startswith("📷 Cameras: ") for m in messages))
         self.assertIn("\nStopping teleop...", messages)
         self.assertEqual(used.release_calls, 1)

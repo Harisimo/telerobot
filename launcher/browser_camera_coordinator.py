@@ -176,10 +176,10 @@ class BrowserCameraCoordinator:
             return False
         changed, removed, added = camera_identities_changed(saved, present)
         if changed:
+            self.log("⚠️ Windows camera connections changed; confirming saved roles.\n")
             self.log(
-                f"⚠️ Windows camera devices changed since roles were saved "
-                f"(removed: {removed}; added: {added}). Capturing previews "
-                "for role confirmation.\n"
+                f"[camera-identities] Identity changes since saved roles "
+                f"(removed: {removed}; added: {added}).\n"
             )
         return changed
 

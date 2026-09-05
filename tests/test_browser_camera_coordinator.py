@@ -355,11 +355,27 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
         warnings = [line for line in logged if line.startswith("⚠️ ")]
         self.assertEqual(len(warnings), 1)
         self.assertIn(
-            "Windows camera devices changed since roles were saved", warnings[0]
+            "⚠️ Windows camera connections changed; confirming saved roles.",
+            warnings[0],
         )
-        self.assertIn(r"removed: ['USB\\VID_A\\1']", warnings[0])
-        self.assertIn(r"added: ['USB\\VID_B\\2']", warnings[0])
-        self.assertIn("Capturing previews for role confirmation", warnings[0])
+        details = [
+            line for line in logged if "[camera-identities]" in line
+        ]
+        self.assertEqual(len(details), 1)
+        self.assertIn(r"removed: ['USB\\VID_A\\1']", details[0])
+        self.assertIn(r"added: ['USB\\VID_B\\2']", details[0])
+
+        from launcher.log_filters import should_hide_log_line
+
+        self.assertFalse(
+            should_hide_log_line(warnings[0], debug_enabled=False)
+        )
+        self.assertTrue(
+            should_hide_log_line(details[0], debug_enabled=False)
+        )
+        self.assertFalse(
+            should_hide_log_line(details[0], debug_enabled=True)
+        )
 
     def test_unchanged_camera_identities_keep_probe_fast_path(self):
         with tempfile.TemporaryDirectory() as root:

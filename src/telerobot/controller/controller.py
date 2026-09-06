@@ -41,6 +41,16 @@ def _interpolate_action(start: dict, target: dict, keys: list[str], alpha: float
     return action
 
 
+def get_arm_motor_names(robot: Robot, side: str) -> list[str]:
+    """Return the exact per-arm motor selection used by BiController."""
+    if hasattr(robot, "motor_names"):
+        # V0.5+ unified namespace (for example, ``left_shoulder_pan``).
+        return [motor for motor in robot.motor_names if motor.startswith(side)]
+    # Legacy modular robots expose each arm's bus independently.
+    arm = getattr(robot, f"{side}_arm")
+    return list(arm.bus.motors.keys())
+
+
 class Controller(ABC):
     """Base class for VR teleop controllers that manage processors and arm dispatch."""
 
@@ -60,6 +70,13 @@ class Controller(ABC):
         )
         self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
         self._runtime_gripper_speed_scale = 1.0
+        # Passive timing from the existing read -> processor -> send path.
+        # The tuple is replaced only after a successful teleop cycle.
+        self._last_teleop_timing_ns = None
+
+    def last_teleop_timing_ns(self):
+        """Return (robot_read, processor, robot_send) durations in nanoseconds."""
+        return self._last_teleop_timing_ns
 
     def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
@@ -381,10 +398,21 @@ class SingleController(Controller):
         if controller_obs["enabled"]:
             self.has_initial_position = False
 
+        read_started = time.perf_counter_ns()
         obs = self.robot.get_observation()
+        read_finished = time.perf_counter_ns()
+        processor_started = read_finished
         joint_action = self.processor((controller_obs, obs))
+        processor_finished = time.perf_counter_ns()
         joint_action = self._apply_base_button_control(joint_action, obs, controller_obs)
+        send_started = time.perf_counter_ns()
         self.robot.send_action(joint_action)
+        send_finished = time.perf_counter_ns()
+        self._last_teleop_timing_ns = (
+            read_finished - read_started,
+            processor_finished - processor_started,
+            send_finished - send_started,
+        )
         return obs, joint_action
 
 
@@ -397,13 +425,7 @@ class BiController(Controller):
 
     def _get_arm_motors(self, side: str) -> list[str]:
         """Extract motor names for a specific arm from the namespace."""
-        if hasattr(self.robot, "motor_names"):
-            # V0.5+ Unified namespace (e.g., 'left_shoulder_pan')
-            return [m for m in self.robot.motor_names if m.startswith(side)]
-        else:
-            # Fallback if the robot config exposes arms as legacy sub-objects
-            arm = getattr(self.robot, f"{side}_arm")
-            return list(arm.bus.motors.keys())
+        return get_arm_motor_names(self.robot, side)
 
     def _build_processors(self) -> None:
         self.processors = {
@@ -547,8 +569,12 @@ class BiController(Controller):
         # Handle both unified robot and legacy sub-arm dispatch seamlessly
         is_unified = hasattr(self.robot, "get_observation")
 
+        read_started = time.perf_counter_ns()
         if is_unified:
             full_obs = self.robot.get_observation()
+        read_finished = time.perf_counter_ns()
+        processor_started = read_finished
+        if is_unified:
             combined_obs.update(full_obs)
 
         for side in ("right", "left"):
@@ -577,8 +603,11 @@ class BiController(Controller):
 
             combined_action.update(joint_action)
 
+        processor_finished = time.perf_counter_ns()
+        send_started = processor_finished
         if is_unified:
             self.robot.send_action(combined_action)
+        send_finished = time.perf_counter_ns()
 
         # Merge any full-system observations (e.g. cameras) missing from combined_obs
         if not is_unified:
@@ -587,6 +616,15 @@ class BiController(Controller):
                 if key not in combined_obs:
                     combined_obs[key] = full_obs[key]
 
+        self._last_teleop_timing_ns = (
+            (
+                read_finished - read_started,
+                processor_finished - processor_started,
+                send_finished - send_started,
+            )
+            if is_unified
+            else None
+        )
         return combined_obs, combined_action
 
 

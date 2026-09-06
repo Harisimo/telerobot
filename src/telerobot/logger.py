@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+from collections import deque
 
 TIMING_INTERVAL = 100  # Log detailed timing every N loops
 
@@ -20,6 +21,18 @@ def log_message(logger: logging.Logger, message: str) -> None:
     logger.info(message)
 
 
+def _p95(values: list[float]) -> float | None:
+    """Return an interpolated 95th percentile for a small bounded sample."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * 0.95
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
 class LoopTimingWindow:
     """Rolling accumulation of teleop-loop timing samples.
 
@@ -29,8 +42,12 @@ class LoopTimingWindow:
     stops so an emitted average never mixes recording and idle iterations.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, target_hz: float = 30.0, telemetry_enabled: bool = False) -> None:
+        self.target_hz = float(target_hz)
+        self.telemetry_enabled = bool(telemetry_enabled)
         self.prev_t0: float | None = None
+        self._current_t0: float | None = None
+        self._last_completed_control_t0: float | None = None
         self.n_periods = 0
         self.sum_periods = 0.0
         self.n_work = 0
@@ -41,10 +58,27 @@ class LoopTimingWindow:
         self.sum_record = 0.0
         self.n_camera = 0
         self.sum_camera = 0.0
+        self.control_attempts = 0
+        self.control_completions = 0
+        self.period_samples: deque[float] = deque(maxlen=100)
+        self.work_samples: deque[float] = deque(maxlen=100)
+        self.control_samples: deque[float] = deque(maxlen=100)
+        self.record_samples: deque[float] = deque(maxlen=100)
+        self.camera_samples: deque[float] = deque(maxlen=100)
+        self.quest_age_samples: deque[float] = deque(maxlen=100)
+        self.ik_samples: deque[float] = deque(maxlen=100)
+        self.robot_read_samples: deque[float] = deque(maxlen=100)
+        self.robot_send_samples: deque[float] = deque(maxlen=100)
+        self.command_path_samples: deque[float] = deque(maxlen=100)
+        self.control_period_samples: deque[float] = deque(maxlen=100)
+        self.control_work_samples: deque[float] = deque(maxlen=100)
+        self.input_stats: dict[str, int] = {}
 
     def reset(self) -> None:
         """Discard all samples; the next iteration starts a fresh window."""
         self.prev_t0 = None
+        self._current_t0 = None
+        self._last_completed_control_t0 = None
         self.n_periods = 0
         self.sum_periods = 0.0
         self.n_work = 0
@@ -55,6 +89,24 @@ class LoopTimingWindow:
         self.sum_record = 0.0
         self.n_camera = 0
         self.sum_camera = 0.0
+        self.control_attempts = 0
+        self.control_completions = 0
+        for samples in (
+            self.period_samples,
+            self.work_samples,
+            self.control_samples,
+            self.record_samples,
+            self.camera_samples,
+            self.quest_age_samples,
+            self.ik_samples,
+            self.robot_read_samples,
+            self.robot_send_samples,
+            self.command_path_samples,
+            self.control_period_samples,
+            self.control_work_samples,
+        ):
+            samples.clear()
+        self.input_stats = {}
 
     def begin(self, t0: float) -> None:
         """Accumulate the start-to-start period and remember this ``t0``.
@@ -63,9 +115,12 @@ class LoopTimingWindow:
         contributes a period sample of nothing but never a stale pre-reset
         period.
         """
+        self._current_t0 = t0
         if self.prev_t0 is not None:
             self.n_periods += 1
-            self.sum_periods += t0 - self.prev_t0
+            period = t0 - self.prev_t0
+            self.sum_periods += period
+            self.period_samples.append(period)
         self.prev_t0 = t0
 
     def note(
@@ -75,10 +130,48 @@ class LoopTimingWindow:
         control_s: float | None = None,
         record_s: float | None = None,
         camera_s: float | None = None,
+        quest_age_s: float | None = None,
+        ik_s: float | None = None,
+        robot_read_s: float | None = None,
+        robot_send_s: float | None = None,
+        command_path_s: float | None = None,
+        input_stats: dict[str, int] | None = None,
+        control_attempted: bool = True,
+        control_completed: bool = True,
     ) -> None:
         """Accumulate this iteration's work and per-stage durations (seconds)."""
         self.n_work += 1
         self.sum_work += work_s
+        self.work_samples.append(work_s)
+        if control_attempted:
+            self.control_attempts += 1
+        if control_completed:
+            self.control_completions += 1
+            if self._current_t0 is not None:
+                if self._last_completed_control_t0 is not None:
+                    self.control_period_samples.append(
+                        self._current_t0 - self._last_completed_control_t0
+                    )
+                self._last_completed_control_t0 = self._current_t0
+            self.control_work_samples.append(work_s)
+        if control_s is not None:
+            self.control_samples.append(control_s)
+        if record_s is not None:
+            self.record_samples.append(record_s)
+        if camera_s is not None:
+            self.camera_samples.append(camera_s)
+        if quest_age_s is not None:
+            self.quest_age_samples.append(quest_age_s)
+        if ik_s is not None:
+            self.ik_samples.append(ik_s)
+        if robot_read_s is not None:
+            self.robot_read_samples.append(robot_read_s)
+        if robot_send_s is not None:
+            self.robot_send_samples.append(robot_send_s)
+        if command_path_s is not None:
+            self.command_path_samples.append(command_path_s)
+        if input_stats is not None:
+            self.input_stats = dict(input_stats)
         for count_attr, sum_attr, value in (
             ("n_control", "sum_control", control_s),
             ("n_record", "sum_record", record_s),
@@ -95,6 +188,14 @@ class LoopTimingWindow:
         control_s: float | None = None,
         record_s: float | None = None,
         camera_s: float | None = None,
+        quest_age_s: float | None = None,
+        ik_s: float | None = None,
+        robot_read_s: float | None = None,
+        robot_send_s: float | None = None,
+        command_path_s: float | None = None,
+        input_stats: dict[str, int] | None = None,
+        control_attempted: bool = True,
+        control_completed: bool = True,
     ) -> dict:
         """Accumulate the current iteration and return window averages.
 
@@ -108,7 +209,61 @@ class LoopTimingWindow:
             control_s=control_s,
             record_s=record_s,
             camera_s=camera_s,
+            quest_age_s=quest_age_s,
+            ik_s=ik_s,
+            robot_read_s=robot_read_s,
+            robot_send_s=robot_send_s,
+            command_path_s=command_path_s,
+            input_stats=input_stats,
+            control_attempted=control_attempted,
+            control_completed=control_completed,
         )
+        # The performance panel presents these fields as one control-session
+        # window.  Use the same completed-control sample set for work,
+        # cadence, jitter, and overruns.  ``work_samples`` includes idle,
+        # no-fresh-input, and reset-transition iterations, so averaging it
+        # here could pair a control-only cadence with unrelated work time.
+        period_samples = list(self.control_period_samples)
+        completed_work_samples = list(self.control_work_samples)
+        target_period = 1.0 / self.target_hz if self.target_hz > 0 else None
+        telemetry = None
+        if self.telemetry_enabled:
+            jitter_samples = (
+                [abs(period - target_period) for period in period_samples]
+                if target_period is not None
+                else []
+            )
+
+            def average(samples: deque[float]) -> float | None:
+                return sum(samples) / len(samples) if samples else None
+
+            telemetry = {
+                "target_hz": self.target_hz if self.target_hz > 0 else None,
+                "actual_hz": (1.0 / (sum(period_samples) / len(period_samples))
+                               if period_samples and sum(period_samples) > 0 else None),
+                "work_ms": (sum(completed_work_samples) / len(completed_work_samples) * 1000
+                             if completed_work_samples else None),
+                "jitter_p95_ms": (_p95(jitter_samples) * 1000
+                                  if jitter_samples else None),
+                "overruns": (
+                    sum(1 for work in completed_work_samples if target_period is not None and work > target_period)
+                    if target_period is not None else None
+                ),
+                "cycle_count": self.control_completions,
+                "control_completed": self.control_completions,
+                "control_attempts": self.control_attempts,
+                "control_failures": max(0, self.control_attempts - self.control_completions),
+                "quest_receive_age_ms": (self.quest_age_samples[-1] * 1000
+                                          if self.quest_age_samples else None),
+                "ik_ms": (average(self.ik_samples) * 1000 if self.ik_samples else None),
+                "robot_read_ms": (average(self.robot_read_samples) * 1000
+                                   if self.robot_read_samples else None),
+                "robot_send_ms": (average(self.robot_send_samples) * 1000
+                                   if self.robot_send_samples else None),
+                "command_path_ms": (average(self.command_path_samples) * 1000
+                                     if self.command_path_samples else None),
+                "input_stats": dict(self.input_stats),
+            }
         averages = {
             "avg_period_s": (
                 self.sum_periods / self.n_periods if self.n_periods else None
@@ -123,10 +278,13 @@ class LoopTimingWindow:
             "avg_camera_s": (
                 self.sum_camera / self.n_camera if self.n_camera else None
             ),
+            "teleop_metrics": telemetry,
         }
         prev_t0 = self.prev_t0
+        last_completed_control_t0 = self._last_completed_control_t0
         self.reset()
         self.prev_t0 = prev_t0
+        self._last_completed_control_t0 = last_completed_control_t0
         return averages
 
 
@@ -161,6 +319,50 @@ def _camera_content_rates(
     return rates
 
 
+def _log_teleop_metrics(
+    logger: logging.Logger,
+    metrics: dict | None,
+    *,
+    capture_active: bool,
+    capture_samples: int,
+    capture_duration_s: float | None,
+) -> None:
+    """Emit one coalesced metrics line for both idle and recording windows."""
+    if not metrics:
+        return
+
+    def fmt(name: str, suffix: str = "") -> str:
+        value = metrics.get(name)
+        return f"{value:.1f}{suffix}" if isinstance(value, (int, float)) else "unavailable"
+
+    overruns = metrics.get("overruns")
+    cycles = metrics.get("cycle_count")
+    overrun_text = (
+        f"{overruns}/{cycles}" if isinstance(overruns, int) and isinstance(cycles, int) else "unavailable"
+    )
+    input_stats = metrics.get("input_stats") or {}
+    control_attempts = metrics.get("control_attempts")
+    control_completions = metrics.get("control_completed", metrics.get("cycle_count"))
+    logger.info(
+        "⏱ Teleop metrics | "
+        f"target={fmt('target_hz', 'Hz')} | actual={fmt('actual_hz', 'Hz')} | "
+        f"work={fmt('work_ms', 'ms')} | jitter_p95={fmt('jitter_p95_ms', 'ms')} | "
+        f"overruns={overrun_text} | receive_age={fmt('quest_receive_age_ms', 'ms')} | "
+        f"ik={fmt('ik_ms', 'ms')} | read={fmt('robot_read_ms', 'ms')} | "
+        f"send={fmt('robot_send_ms', 'ms')} | command_path={fmt('command_path_ms', 'ms')} | "
+        f"control={control_completions}/{control_attempts} | "
+        f"duplicate_or_stale={input_stats.get('duplicate_or_stale', 0)} | "
+        f"skipped={input_stats.get('skipped', 0)} | no_fresh={input_stats.get('no_fresh', 0)}"
+        + (
+            f" | capture_active={1 if capture_active else 0}"
+            f" | capture_samples={int(capture_samples)}"
+            f" | capture_duration={capture_duration_s:.1f}s"
+            if capture_active and capture_duration_s is not None
+            else f" | capture_active={1 if capture_active else 0}"
+        )
+    )
+
+
 def maybe_log_loop_timing(
     logger: logging.Logger,
     loop_count: int,
@@ -180,10 +382,15 @@ def maybe_log_loop_timing(
     recording: bool = False,
     dataset_sampled_rates: dict | None = None,
     camera_delivery_stats: dict | None = None,
+    teleop_metrics: dict | None = None,
+    capture_active: bool = False,
+    capture_samples: int = 0,
+    capture_duration_s: float | None = None,
 ) -> None:
     if loop_count % TIMING_INTERVAL != 0:
         return
 
+    debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
     if recording:
         # Recording keeps the same 1-per-100-loops cadence but replaces the
         # coalesced status line with a retained, fully attributed line: the
@@ -233,9 +440,18 @@ def maybe_log_loop_timing(
                 + ", ".join(f"{name} {fps:.1f} FPS" for name, fps in visual_rates)
             )
         logger.info(f"⏱ Recording loop {loop_count} | " + " | ".join(parts))
+        # Keep emitting the machine-readable line.  The supervisor consumes
+        # it before applying normal-log presentation filtering, so the
+        # desktop performance panel remains live without terminal spam.
+        _log_teleop_metrics(
+            logger,
+            teleop_metrics,
+            capture_active=capture_active,
+            capture_samples=capture_samples,
+            capture_duration_s=capture_duration_s,
+        )
         return
 
-    debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
     parts = []
 
     if debug_logs:
@@ -270,3 +486,14 @@ def maybe_log_loop_timing(
         # measured before the final sleep is not the loop rate).
         parts.append(f"robot: {1.0 / avg_period_s:.1f} Hz")
     logger.info(f"⏱ Loop {loop_count} | " + " | ".join(parts))
+
+    # RuntimeTelemetry consumes this line before the supervisor's normal-log
+    # filter.  Technical/debug mode therefore keeps the detailed dump while
+    # normal presentation can hide it without losing live dashboard state.
+    _log_teleop_metrics(
+        logger,
+        teleop_metrics,
+        capture_active=capture_active,
+        capture_samples=capture_samples,
+        capture_duration_s=capture_duration_s,
+    )

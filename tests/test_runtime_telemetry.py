@@ -131,6 +131,21 @@ class RuntimeTelemetryTests(unittest.TestCase):
         self.assertEqual(telemetry.loop_count, 300)
         self.assertEqual(telemetry.camera_distinct_fps, {"wrist": 30.0})
 
+    def test_live_capture_progress_is_coalesced_into_teleop_metrics(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume(
+            "⏱ Teleop metrics | target=30Hz | actual=30Hz | capture_active=1 "
+            "| capture_samples=123 | capture_duration=4.2s"
+        )
+        self.assertEqual(telemetry.capture["status"], "capturing")
+        self.assertEqual(telemetry.capture["samples"], 123)
+        self.assertAlmostEqual(telemetry.capture["duration_s"], 4.2)
+        telemetry.consume("Quest capture stopped: samples=123 path=captures/demo")
+        self.assertEqual(telemetry.capture["status"], "stopped")
+        self.assertEqual(telemetry.capture["samples"], 123)
+        self.assertIsNone(telemetry.capture["duration_s"])
+
 
 if __name__ == "__main__":
     unittest.main()

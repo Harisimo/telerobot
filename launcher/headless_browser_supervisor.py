@@ -7,6 +7,8 @@ loop and no Tk objects.
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -112,6 +114,9 @@ class HeadlessBrowserSupervisor:
         ):
             raise TypeError("settings_repository must provide load and save")
         self.recording_target = BrowserRecordingTargetService(Path(config_path))
+        self._quest_capture_command_path = (
+            Path(config_path).resolve().parent / ".quest_motion_capture_command.json"
+        )
         # These switches belong to a running dashboard session, not the saved
         # preferences. Server restarts reuse this instance and keep user choices.
         self._settings = self.settings_repository.load().updated(
@@ -397,6 +402,8 @@ class HeadlessBrowserSupervisor:
             return self._set_launcher_toggles(command.get("payload"))
         if command_type == "teleop.settings":
             return self._set_teleop_settings(command.get("payload"))
+        if command_type == "teleop.capture":
+            return self._set_teleop_capture(command.get("payload"))
         if command_type == "recording.config":
             return self._set_recording_config(command.get("payload"))
         if command_type in PART_2_COMMANDS:
@@ -827,6 +834,28 @@ class HeadlessBrowserSupervisor:
         changes["teleop_frequency"] = payload["teleop_frequency"]
         self._persist_settings(**changes)
         self._runtime_telemetry.control_target_hz = payload["teleop_frequency"]
+        return {"status": "succeeded"}
+
+    def _set_teleop_capture(self, payload: object) -> Mapping[str, Any]:
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != {"enabled"}
+            or not isinstance(payload["enabled"], bool)
+        ):
+            return {"status": "rejected", "reason_code": "invalid_payload"}
+        if self.backend.lifecycle.snapshot()["status"] != "running":
+            return {"status": "rejected", "reason_code": "server_must_be_running"}
+        command = {
+            "enabled": payload["enabled"],
+            "requested_at": time.time(),
+        }
+        temporary = self._quest_capture_command_path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps(command), encoding="utf-8")
+            temporary.replace(self._quest_capture_command_path)
+        except OSError as exc:
+            self._log(f"Quest capture command failed: {exc}")
+            return {"status": "failed", "reason_code": "capture_command_failed"}
         return {"status": "succeeded"}
 
     def _set_recording_config(self, payload: object) -> Mapping[str, Any]:

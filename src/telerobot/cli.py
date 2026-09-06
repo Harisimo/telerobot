@@ -33,6 +33,12 @@ from telerobot.logger import (
     maybe_log_loop_timing,
 )
 from telerobot.server import setup_webxr_server, setup_websocket_server
+from telerobot.quest_motion_capture import (
+    QuestMotionCapture,
+    capture_context,
+    robot_state_observation,
+)
+from telerobot.quest_motion_capture import replay_capture
 from telerobot.camera_runtime import (
     LatestUrlCameraReader,
     camera_source_from_obj,
@@ -54,6 +60,22 @@ from telerobot.camera_runtime import (
 # (see the warning site) so cameras that legitimately negotiate low rates do
 # not false-alarm.
 FRESH_RATE_WARNING_FPS = 20.0
+
+
+def clear_stale_quest_capture_command(path: Path) -> bool:
+    """Discard a one-shot capture request left by a stopped backend.
+
+    The command file is only meaningful after this process has finished
+    startup and exposed the running dashboard endpoint.  Clearing it before
+    loading the robot prevents a request that was never consumed from being
+    applied to a later server launch.  Live requests cannot race this point:
+    the endpoint is not created until startup has completed.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def configure_logging_verbosity(debug_logs: bool) -> None:
@@ -385,9 +407,27 @@ def main():
         action="store_true",
         help="Connect and calibrate the robot, then exit without starting teleoperation/server.",
     )
+    parser.add_argument(
+        "--replay-quest-motion",
+        default=None,
+        help="Replay a captured Quest motion directory through pure processors and exit.",
+    )
+    parser.add_argument(
+        "--replay-output",
+        default=None,
+        help="Optional JSONL output path for --replay-quest-motion.",
+    )
 
     args = parser.parse_args()
+    if args.replay_quest_motion:
+        output = replay_capture(args.replay_quest_motion, args.replay_output)
+        print(f"Quest motion replay written: {output}", flush=True)
+        return
+    quest_capture_command_path = (
+        Path(args.config).resolve().parent / ".quest_motion_capture_command.json"
+    )
     verify_active_checkout_provenance(args.config)
+    clear_stale_quest_capture_command(quest_capture_command_path)
     action_secret = _load_action_secret()
 
     debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
@@ -418,6 +458,7 @@ def main():
     controller_input_active = False
     robot_connected = False
     teleop_loop_started = False
+    quest_capture = None
 
     try:
         duo_robot, cfg = load_robot(args.config)
@@ -473,6 +514,7 @@ def main():
         )
 
         controller = build_controller(duo_robot, cfg)
+        quest_capture = QuestMotionCapture(PROJECT_ROOT)
         teleop_device.configure_reset(
             controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,
             lambda: getattr(controller, "initial_obs", None),
@@ -762,7 +804,9 @@ def main():
         # low-fresh warning when needed; debug mode additionally shows the
         # full per-camera negotiated/backend/delivered/fresh diagnostic.
         camera_diagnostics_logged = False
-        loop_timing = LoopTimingWindow()
+        loop_timing = LoopTimingWindow(
+            target_hz=float(cfg.fps), telemetry_enabled=True
+        )
         last_reset_time = 0.0
         reset_action_active = False
         # The launcher writes the four live teleop fields before every backend
@@ -776,6 +820,8 @@ def main():
             else runtime_settings_file_mtime(RUNTIME_SETTINGS_PATH)
         )
         last_runtime_settings_check = 0.0
+        last_capture_command_check = 0.0
+        capture_sample_id = 0
         last_vr_runtime_settings = None
         robot_io_failures = 0
         robot_io_failure_limit = 5
@@ -788,6 +834,15 @@ def main():
             )
             t0 = time.perf_counter()
             t_control = t_rerun = t_dataset = None
+            input_metadata = None
+            input_age_s = None
+            input_stats = None
+            command_path_started_ns = None
+            current_capture_sample_id = None
+            robot_read_s = robot_send_s = ik_s = command_path_s = None
+            control_attempted = False
+            control_completed = False
+            result = None
             # Start-to-start loop cadence sampling for the timing line below.
             loop_timing.begin(t0)
 
@@ -1009,16 +1064,73 @@ def main():
 
                     last_vr_runtime_settings = vr_runtime_tuple
 
+            # Capture commands are one-shot files written by the desktop
+            # supervisor.  Polling this management path does not touch the
+            # controller or robot and keeps the normal loop structure intact.
+            capture_poll_interval = 0.25 if quest_capture.active else 1.0
+            if now_runtime_check - last_capture_command_check >= capture_poll_interval:
+                last_capture_command_check = now_runtime_check
+                try:
+                    if quest_capture_command_path.exists():
+                        command = yaml.safe_load(
+                            quest_capture_command_path.read_text(encoding="utf-8")
+                        ) or {}
+                        quest_capture_command_path.unlink(missing_ok=True)
+                        if isinstance(command, dict) and isinstance(command.get("enabled"), bool):
+                            if command["enabled"] and not quest_capture.active:
+                                capture_path = quest_capture.start(capture_context(cfg, controller))
+                                log_message(logger, f"Quest capture started: {capture_path}")
+                            elif not command["enabled"] and quest_capture.active:
+                                capture_path = quest_capture.stop()
+                                log_message(logger, f"Quest capture stopped: samples={quest_capture.sample_count} path={capture_path}")
+                except Exception as exc:
+                    log_message(logger, f"Quest capture command failed: {type(exc).__name__}: {exc}")
+
             # Get only the active owner's fresh teleop action. A timeout or
             # disconnect produces one transition, so mapper state is reset once.
+            was_controller_input_active = controller_input_active
             vr_obs, controller_input_active = _fetch_controller_input(
                 teleop_device, controller, controller_input_active, logger
             )
+            if was_controller_input_active and not controller_input_active:
+                # A release/reset transition is not a control sample.  Drop
+                # the in-flight window so the final active metrics cannot be
+                # paired with release/reset work from an inactive session.
+                loop_timing.reset()
+            metadata_reader = getattr(
+                teleop_device, "get_last_consumed_input_metadata", None
+            )
+            if callable(metadata_reader):
+                input_metadata = metadata_reader()
+                if vr_obs is not None and isinstance(input_metadata, dict):
+                    input_age_s = input_metadata.get("receive_age_s")
+            counter_reader = getattr(teleop_device, "get_input_counters", None)
+            if callable(counter_reader):
+                input_stats = counter_reader()
+            if vr_obs is not None:
+                command_path_started_ns = time.perf_counter_ns()
+                if quest_capture is not None and quest_capture.active:
+                    capture_sample_id += 1
+                    current_capture_sample_id = capture_sample_id
+                    quest_capture.record(
+                        {
+                            "kind": "input",
+                            "sample_id": current_capture_sample_id,
+                            "sequence": input_metadata.get("sequence") if isinstance(input_metadata, dict) else None,
+                            "controller_observation": vr_obs,
+                            "input_metadata": input_metadata,
+                            "action": vr_obs.get("action") if isinstance(vr_obs, dict) else None,
+                        }
+                    )
             camera_frames = {}
 
             if vr_obs is None:
                 pass
             else:
+                if not controller_input_active:
+                    # Start a fresh compatible window when input resumes;
+                    # startup/no-fresh iterations are not control samples.
+                    loop_timing.reset()
                 controller_input_active = True
                 action_str = vr_obs.get("action", "none")
 
@@ -1077,6 +1189,13 @@ def main():
                                         controller.reset()
 
                             _run_intentional_reset(teleop_device, reset_robot)
+                            # Reset work is a session boundary, not a normal
+                            # teleop control sample.  Do not mix its duration
+                            # into the next active window.
+                            loop_timing.reset()
+                            # The next accepted observation starts a fresh
+                            # control session after the reset transition.
+                            controller_input_active = False
                     else:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -1177,6 +1296,7 @@ def main():
                         reset_action_active = False
 
                     if not args.dummy:
+                        control_attempted = True
                         try:
                             with robot_action_lock:
                                 result = controller.process_vr_observation(vr_obs)
@@ -1208,8 +1328,22 @@ def main():
                                     logger,
                                     "Robot communication did not recover after 5 attempts. Stopping the backend safely; check arm power and USB before restarting.",
                                 )
+                                loop_timing.note(
+                                    work_s=time.perf_counter() - t0,
+                                    quest_age_s=input_age_s,
+                                    input_stats=input_stats,
+                                    control_attempted=True,
+                                    control_completed=False,
+                                )
                                 break
 
+                            loop_timing.note(
+                                work_s=time.perf_counter() - t0,
+                                quest_age_s=input_age_s,
+                                input_stats=input_stats,
+                                control_attempted=True,
+                                control_completed=False,
+                            )
                             time.sleep(0.25)
                             continue
                         else:
@@ -1217,9 +1351,49 @@ def main():
                                 log_message(logger, "Robot communication restored.")
                                 robot_io_failures = 0
                         t_control = time.perf_counter()
+                        timing_reader = getattr(
+                            controller, "last_teleop_timing_ns", None
+                        )
+                        timing_ns = timing_reader() if callable(timing_reader) else None
+                        if timing_ns is not None and len(timing_ns) == 3:
+                            robot_read_s, ik_s, robot_send_s = (
+                                value / 1_000_000_000.0 for value in timing_ns
+                            )
+                        if command_path_started_ns is not None:
+                            command_path_s = (
+                                time.perf_counter_ns() - command_path_started_ns
+                            ) / 1_000_000_000.0
 
                         if result is not None:
+                            control_completed = True
                             obs, action = result
+                            if quest_capture is not None and quest_capture.active:
+                                capture_sides = (
+                                    (controller.arm_name,)
+                                    if hasattr(controller, "arm_name")
+                                    else ("left", "right")
+                                )
+                                for side in capture_sides:
+                                    packet = vr_obs.get(side) if isinstance(vr_obs, dict) else None
+                                    if isinstance(packet, dict):
+                                        quest_capture.record(
+                                            {
+                                                "kind": "result",
+                                                "sample_id": current_capture_sample_id,
+                                                "sequence": input_metadata.get("sequence") if isinstance(input_metadata, dict) else None,
+                                                "replay_time_s": input_metadata.get("consumed_at") if isinstance(input_metadata, dict) else None,
+                                                "side": side,
+                                                "controller_observation": packet,
+                                                "robot_observation": robot_state_observation(obs),
+                                                "live_action": action,
+                                                "timing_s": {
+                                                    "robot_read": robot_read_s,
+                                                    "processor": ik_s,
+                                                    "robot_send": robot_send_s,
+                                                    "command_path": command_path_s,
+                                                },
+                                            }
+                                        )
                             for cam_name in duo_robot.cameras:
                                 if cam_name in obs:
                                     camera_frames[cam_name] = obs[cam_name]
@@ -1429,6 +1603,13 @@ def main():
                 else None
             )
             timing_camera_s = t_camera - (t_dataset or t_rerun or t_control or t0)
+            capture_progress = (
+                (True, quest_capture.sample_count, max(0.0, time.monotonic() - quest_capture.started_monotonic))
+                if quest_capture is not None
+                and quest_capture.active
+                and quest_capture.started_monotonic is not None
+                else (False, 0, None)
+            )
             if loop_count % TIMING_INTERVAL == 0:
                 maybe_log_loop_timing(
                     logger,
@@ -1451,19 +1632,38 @@ def main():
                         if recording
                         else None
                     ),
-                    **loop_timing.take(
-                        work_s=timing_work_s,
-                        control_s=timing_control_s,
-                        record_s=timing_record_s,
-                        camera_s=timing_camera_s,
-                    ),
-                )
+                    capture_active=capture_progress[0],
+                    capture_samples=capture_progress[1],
+                    capture_duration_s=capture_progress[2],
+                        **loop_timing.take(
+                            work_s=timing_work_s,
+                            control_s=timing_control_s,
+                            record_s=timing_record_s,
+                            camera_s=timing_camera_s,
+                            quest_age_s=input_age_s,
+                            ik_s=ik_s,
+                            robot_read_s=robot_read_s,
+                            robot_send_s=robot_send_s,
+                            command_path_s=command_path_s,
+                            input_stats=input_stats,
+                            control_attempted=control_attempted,
+                            control_completed=control_completed,
+                        ),
+                    )
             else:
                 loop_timing.note(
                     work_s=timing_work_s,
                     control_s=timing_control_s,
                     record_s=timing_record_s,
                     camera_s=timing_camera_s,
+                    quest_age_s=input_age_s,
+                    ik_s=ik_s,
+                    robot_read_s=robot_read_s,
+                    robot_send_s=robot_send_s,
+                    command_path_s=command_path_s,
+                    input_stats=input_stats,
+                    control_attempted=control_attempted,
+                    control_completed=control_completed,
                 )
 
             precise_sleep(max(1.0 / cfg.fps - (time.perf_counter() - t0), 0.0))
@@ -1477,6 +1677,12 @@ def main():
                 "Server startup cancelled. Partially started resources were released.",
             )
     finally:
+        if quest_capture is not None and quest_capture.active:
+            try:
+                capture_path = quest_capture.stop()
+                log_message(logger, f"Quest capture stopped: samples={quest_capture.sample_count} path={capture_path}")
+            except Exception as exc:
+                log_message(logger, f"Quest capture close failed: {type(exc).__name__}: {exc}")
         # Also runs when startup was cancelled before every resource
         # existed: skip what was never created so partial startup is
         # released resource by resource.

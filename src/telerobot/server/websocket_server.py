@@ -140,6 +140,14 @@ class WebSocketServer:
         self._observation_lock = threading.Lock()
         self._observation_owner = None
         self._observation_received_at = None
+        self._last_consumed_input_metadata = None
+        self._last_consumed_sequence = None
+        self._input_counters = {
+            "accepted": 0,
+            "duplicate_or_stale": 0,
+            "skipped": 0,
+            "no_fresh": 0,
+        }
         # Per-connection frame sequence.  The browser counter starts at zero
         # for each WebSocket; stale/duplicate packets are never accepted.
         self._controller_sequences = {}
@@ -408,6 +416,8 @@ class WebSocketServer:
         )
         self.last_observation = None
         self._observation_received_at = None
+        self._last_consumed_input_metadata = None
+        self._last_consumed_sequence = None
         self._observation_owner = None
         self._teleop_rearm_required = require_rearm
         if require_rearm:
@@ -460,6 +470,7 @@ class WebSocketServer:
 
                 previous = self._controller_sequences.get(websocket)
                 if previous is not None and sequence <= previous:
+                    self._input_counters["duplicate_or_stale"] += 1
                     return False
 
                 if self._teleop_rearm_required:
@@ -480,6 +491,9 @@ class WebSocketServer:
 
                 self.last_observation = data
                 self._observation_received_at = now
+                self._input_counters["accepted"] += 1
+                if previous is not None and sequence > previous + 1:
+                    self._input_counters["skipped"] += sequence - previous - 1
                 # The first packet accepted after reset closes the grace
                 # window; any later silence is a genuine controller timeout.
                 self._reset_suppression_until = None
@@ -512,7 +526,37 @@ class WebSocketServer:
                     require_rearm=True, notify_loss=True
                 )
                 return None
+            sequence = self.last_observation.get("sequence")
+            fresh = sequence != self._last_consumed_sequence
+            if not fresh:
+                self._input_counters["no_fresh"] += 1
+            self._last_consumed_sequence = sequence
+            self._last_consumed_input_metadata = {
+                "sequence": sequence,
+                "received_at": self._observation_received_at,
+                "consumed_at": now,
+                "fresh": fresh,
+            }
             return self.last_observation
+
+    def get_last_consumed_input_metadata(self):
+        """Return server-clock metadata for the most recent consumed packet."""
+        with self._observation_lock:
+            if self._last_consumed_input_metadata is None:
+                return None
+            metadata = dict(self._last_consumed_input_metadata)
+        received_at = metadata.get("received_at")
+        consumed_at = metadata.get("consumed_at")
+        if isinstance(received_at, (int, float)) and isinstance(consumed_at, (int, float)):
+            metadata["receive_age_s"] = max(0.0, consumed_at - received_at)
+        else:
+            metadata["receive_age_s"] = None
+        return metadata
+
+    def get_input_counters(self):
+        """Return bounded receive/consume counters for passive telemetry."""
+        with self._observation_lock:
+            return dict(self._input_counters)
 
     def _release_controller_input(self, websocket, *, intentional=False):
         with self._observation_lock:

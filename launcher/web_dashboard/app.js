@@ -507,6 +507,18 @@ async function saveTeleop() {
     state.teleopPending = false;
   }
 }
+async function requestQuestCapture(enabled) {
+  const statusNode = byId("quest-capture-status");
+  statusNode.textContent = enabled ? "Starting motion capture…" : "Stopping motion capture…";
+  try {
+    await postCommand("/api/v1/teleop/capture", { enabled }, () => state.serverStatus === "running");
+    statusNode.textContent = enabled ? "Motion capture requested." : "Motion capture stop requested.";
+    window.clearTimeout(state.timer);
+    state.timer = window.setTimeout(refresh, 150);
+  } catch (error) {
+    statusNode.textContent = `Motion capture rejected: ${error.message}`;
+  }
+}
 const RECORDING_IDS = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
 function readRecordingValues() {
   return {
@@ -1429,6 +1441,8 @@ byId("server-action").addEventListener("click", () => {
   else sendServerCommand();
 });
 byId("server-reset-pose").addEventListener("click", resetServerPose);
+byId("quest-capture-start").addEventListener("click", () => { void requestQuestCapture(true); });
+byId("quest-capture-stop").addEventListener("click", () => { void requestQuestCapture(false); });
 byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
 byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
 byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));

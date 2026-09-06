@@ -218,6 +218,8 @@ _dev_backups/
 _arm_only_config.yaml
 telerobot_calibration_backup/
 /runtime_settings.yaml
+/captures/
+/.quest_motion_capture_command.json
 /datasets/
 /checkpoints/
 /.tmp/

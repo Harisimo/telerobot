@@ -34,6 +34,11 @@ _DISTINCT_FPS_RE = re.compile(
 )
 _SAVED_RE = re.compile(r"\bEpisode\s+(\d+)\s+saved\s*\((\d+)\s+total frames\)", re.IGNORECASE)
 _TOTAL_RE = re.compile(r"\bTotal episodes recorded:\s*(\d+)\b", re.IGNORECASE)
+_TELEOP_METRICS_RE = re.compile(r"^⏱\s*Teleop metrics\s*\|\s*(.*)$")
+_CAPTURE_START_RE = re.compile(r"^Quest capture started:\s*(.+)$")
+_CAPTURE_STOP_RE = re.compile(
+    r"^Quest capture stopped:\s*samples=(\d+)\s+path=(.+)$"
+)
 
 
 def _camera_rates(pattern: re.Pattern[str], value: str) -> dict[str, float]:
@@ -59,6 +64,10 @@ class RuntimeTelemetry:
     saved_episodes: int = 0
     total_frames: int | None = None
     last_saved_camera_fps: dict[str, float] = field(default_factory=dict)
+    teleop_metrics: dict[str, Any] | None = None
+    capture: dict[str, Any] = field(
+        default_factory=lambda: {"status": "stopped", "samples": 0, "last_path": None}
+    )
 
     def begin_session(self, *, recording_enabled: bool) -> None:
         self.session_active = True
@@ -69,6 +78,8 @@ class RuntimeTelemetry:
         self.saved_episodes = 0
         self.total_frames = None
         self.last_saved_camera_fps.clear()
+        self.teleop_metrics = None
+        self.capture = {"status": "stopped", "samples": 0, "last_path": None}
 
     def end_session(self) -> None:
         self.session_active = False
@@ -78,10 +89,54 @@ class RuntimeTelemetry:
         self.camera_distinct_fps.clear()
         if self.recording_status == "recording":
             self.recording_status = "failed"
+        self.teleop_metrics = None
+        self.capture = {"status": "stopped", "samples": 0, "last_path": None}
 
     def consume(self, line: str) -> None:
         """Consume one existing user log line without changing its presentation."""
         text = str(line).strip()
+        metrics_match = _TELEOP_METRICS_RE.match(text)
+        if metrics_match:
+            metrics: dict[str, Any] = {}
+            for segment in metrics_match.group(1).split("|"):
+                if "=" not in segment:
+                    continue
+                key, raw = (item.strip() for item in segment.split("=", 1))
+                if raw == "unavailable":
+                    metrics[key] = None
+                else:
+                    numeric = raw.removesuffix("Hz").removesuffix("ms").removesuffix("s")
+                    try:
+                        value = float(numeric)
+                    except ValueError:
+                        metrics[key] = raw
+                    else:
+                        metrics[key] = int(value) if value.is_integer() else value
+            self.teleop_metrics = metrics
+            if metrics.get("capture_active") == 1:
+                duration = metrics.get("capture_duration")
+                self.capture = {
+                    "status": "capturing",
+                    "samples": int(metrics.get("capture_samples", 0)),
+                    "duration_s": float(duration) if isinstance(duration, (int, float)) else None,
+                    "last_path": self.capture.get("last_path"),
+                }
+        capture_start = _CAPTURE_START_RE.match(text)
+        if capture_start:
+            self.capture = {
+                "status": "capturing",
+                "samples": 0,
+                "duration_s": None,
+                "last_path": capture_start.group(1).strip(),
+            }
+        capture_stop = _CAPTURE_STOP_RE.match(text)
+        if capture_stop:
+            self.capture = {
+                "status": "stopped",
+                "samples": int(capture_stop.group(1)),
+                "duration_s": None,
+                "last_path": capture_stop.group(2).strip(),
+            }
         loop = _LOOP_RE.search(text)
         if loop:
             self.loop_count = int(loop.group(1))
@@ -132,4 +187,6 @@ class RuntimeTelemetry:
             "saved_episodes": self.saved_episodes,
             "total_frames": self.total_frames,
             "last_saved_camera_fps": dict(self.last_saved_camera_fps),
+            "teleop_metrics": dict(self.teleop_metrics) if self.teleop_metrics else None,
+            "capture": dict(self.capture),
         }

@@ -811,6 +811,16 @@ class SupervisorAPIServer:
                     "invalid_payload",
                     "Teleoperation settings contain unsupported values",
                 )
+        elif action == "teleop.capture":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"enabled"}
+                or not isinstance(payload["enabled"], bool)
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Quest capture payload must contain a boolean enabled field",
+                )
         elif action == "recording.config":
             if (
                 not isinstance(payload, dict)

@@ -98,6 +98,11 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "⚙️ VR runtime controls updated:",
     "⚙️ Runtime settings sent:",
 
+    # The supervisor ingests this machine-readable live state before normal
+    # presentation filtering, so the desktop performance panel remains live.
+    # It is intentionally visible when Technical/Debug Logs are enabled.
+    "⏱ Teleop metrics |",
+
     # Admin/UAC setup details.
     "Administrator permission is needed",
     "A Windows UAC prompt may appear",

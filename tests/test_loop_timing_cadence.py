@@ -160,7 +160,7 @@ class IdleTimingLineTests(unittest.TestCase):
         # The idle segment is explicitly a content-change rate, never a
         # camera delivery/source label, while ``robot:`` keeps the
         # live-telemetry recognizer working.
-        self.assertIn("visual changes: overhead 16.7 FPS", message)
+        self.assertIn("cameras: overhead 16.7 FPS", message)
         self.assertNotIn("camera source", message)
         self.assertIn("robot: 30.0 Hz", message)
         self.assertTrue(message.startswith("⏱ Loop 4500 | "))
@@ -227,7 +227,7 @@ class RecordingTimingLineTests(unittest.TestCase):
             "| Camera delivery: overhead 29.9 FPS, right_wrist 29.8 FPS "
             "| Bridge transport: overhead 16.7 FPS "
             "| Dataset sampling: overhead 30.0 FPS, right_wrist 30.0 FPS "
-            "| Visual changes: overhead 16.7 FPS",
+            "| Cameras: overhead 16.7 FPS",
         )
 
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
@@ -264,8 +264,63 @@ class RecordingTimingLineTests(unittest.TestCase):
             },
             manual_camera_names={"right_wrist"},
         )
-        self.assertIn("Visual changes: overhead 16.7 FPS", message)
+        self.assertIn("Cameras: overhead 16.7 FPS", message)
         self.assertNotIn("right_wrist", message)
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
+    def test_recording_keeps_existing_line_and_emits_coalesced_capture_metrics(self):
+        logger = Mock()
+        _emit(
+            logger,
+            recording=True,
+            teleop_metrics={
+                "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
+                "jitter_p95_ms": 0.2, "overruns": 0, "cycle_count": 100,
+                "quest_receive_age_ms": 2.0, "ik_ms": 1.0,
+                "robot_read_ms": 1.0, "robot_send_ms": 1.0,
+                "command_path_ms": 3.0, "control_attempts": 100,
+                "control_completed": 100, "input_stats": {},
+            },
+            capture_active=True,
+            capture_samples=42,
+            capture_duration_s=3.5,
+        )
+        # The logger still emits the machine-readable source line; the
+        # supervisor hides it only from normal presentation after parsing it.
+        self.assertEqual(logger.info.call_count, 2)
+        self.assertTrue(logger.info.call_args_list[0].args[0].startswith("⏱ Recording loop 4500 |"))
+        metrics_line = logger.info.call_args_list[1].args[0]
+        self.assertIn("capture_active=1", metrics_line)
+        self.assertIn("capture_samples=42", metrics_line)
+        self.assertIn("capture_duration=3.5s", metrics_line)
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "1"})
+    def test_recording_metrics_remain_available_in_debug_logs(self):
+        logger = Mock()
+        _emit(
+            logger,
+            recording=True,
+            teleop_metrics={
+                "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
+                "jitter_p95_ms": 0.2, "overruns": 0, "cycle_count": 100,
+                "control_attempts": 100, "control_completed": 100,
+                "input_stats": {},
+            },
+            capture_active=True,
+            capture_samples=42,
+            capture_duration_s=3.5,
+        )
+        self.assertEqual(logger.info.call_count, 2)
+        metrics_line = logger.info.call_args_list[1].args[0]
+        self.assertIn("capture_active=1", metrics_line)
+        self.assertIn("capture_samples=42", metrics_line)
+
+
+class TeleopMetricsPresentationTests(unittest.TestCase):
+    def test_normal_filter_hides_metrics_but_debug_keeps_them(self):
+        line = "⏱ Teleop metrics | target=30Hz | actual=30Hz | control=100/100"
+        self.assertTrue(should_hide_log_line(line, debug_enabled=False))
+        self.assertFalse(should_hide_log_line(line, debug_enabled=True))
 
 
 class DatasetSampledRateTests(unittest.TestCase):
@@ -656,7 +711,9 @@ class LoopTimingSourceContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertEqual(cli_source.count("take("), 1)
-        self.assertEqual(cli_source.count(".note("), 1)
+        # The normal path notes once; two explicit exception-path notes keep
+        # failed accepted control attempts in the completed-control metrics.
+        self.assertEqual(cli_source.count(".note("), 3)
         self.assertIn("loop_count % TIMING_INTERVAL", cli_source)
 
         lines = cli_source.splitlines()

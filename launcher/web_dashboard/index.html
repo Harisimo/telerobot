@@ -64,6 +64,15 @@
           <label>Target Robot Control Frequency (Hz): <input id="teleop-frequency" type="number" min="10" max="60" step="1" value="30" disabled></label>
         </div>
         <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>
+        <section class="teleop-observability" aria-label="Teleop performance">
+          <h3>Teleop Performance</h3>
+          <dl id="teleop-performance-list" class="health-list"><div><dt>Control</dt><dd>unavailable</dd></div></dl>
+          <div class="button-row">
+            <button id="quest-capture-start" class="compact-button" type="button" disabled>Start Motion Capture</button>
+            <button id="quest-capture-stop" class="compact-button secondary-button" type="button" disabled>Stop Motion Capture</button>
+          </div>
+          <p id="quest-capture-status" class="status-line" role="status" aria-live="polite">Motion capture is stopped.</p>
+        </section>
       </details>
 
       <details class="panel">

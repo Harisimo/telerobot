@@ -60,6 +60,7 @@ function renderSnapshot(snapshot) {
   renderCameraProfile(desired.camera_profile || {}, server.status, snapshot.revision);
   renderCameraRoles(desired.camera_assignment || {}, server.status, snapshot.revision);
   renderTeleop(desired, desired.teleop_options || {}, snapshot.revision);
+  renderTeleopPerformance(desired.runtime_telemetry || {}, server.status);
   state.recordingTarget = desired.recording_target || {};
   state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
   renderRecordingConfig(desired.recording_config || {}, server.status, snapshot.revision);
@@ -342,6 +343,43 @@ function renderTeleop(settings, options, revision = state.revision) {
   applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
   frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
   if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
+}
+function renderTeleopPerformance(telemetry, serverStatus) {
+  const metrics = telemetry.teleop_metrics || null;
+  const list = byId("teleop-performance-list");
+  const value = (key, suffix = "") => {
+    const raw = metrics && metrics[key];
+    return typeof raw === "number" && Number.isFinite(raw) ? `${raw.toFixed(1)}${suffix}` : "unavailable";
+  };
+  const rows = [
+    ["Target", value("target", " Hz")],
+    ["Actual", value("actual", " Hz")],
+    ["Work", value("work", " ms")],
+    ["Jitter p95", value("jitter_p95", " ms")],
+    ["Overruns", metrics && metrics.overruns !== undefined ? text(metrics.overruns) : "unavailable"],
+    ["Quest receive age", value("receive_age", " ms")],
+    ["IK", value("ik", " ms")],
+    ["Robot read", value("read", " ms")],
+    ["Robot send", value("send", " ms")],
+    ["Command path", value("command_path", " ms")],
+  ];
+  list.replaceChildren();
+  for (const [label, display] of rows) {
+    const row = document.createElement("div");
+    const dt = document.createElement("dt"); dt.textContent = label;
+    const dd = document.createElement("dd"); dd.textContent = display;
+    row.append(dt, dd); list.append(row);
+  }
+  const capture = telemetry.capture || {};
+  const running = capture.status === "capturing";
+  byId("quest-capture-start").disabled = serverStatus !== "running" || running;
+  byId("quest-capture-stop").disabled = serverStatus !== "running" || !running;
+  const captureProgress = running && (capture.duration_s != null || capture.samples > 0)
+    ? ` Samples: ${text(capture.samples ?? 0)}; Duration: ${Number(capture.duration_s ?? 0).toFixed(1)} s`
+    : "";
+  byId("quest-capture-status").textContent = running
+    ? `Capturing…${captureProgress}`
+    : (capture.last_path ? `Last capture: ${text(capture.last_path)}` : "Motion capture is stopped.");
 }
 function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
 function renderRecordingConfig(config, serverStatus, revision = state.revision) {

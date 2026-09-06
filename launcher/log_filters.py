@@ -19,6 +19,8 @@ ALWAYS_HIDDEN_KEYWORDS = [
     "GET /",
 ]
 
+CLAMP_WARNING_HEADER = "Relative goal position magnitude had to be clamped to be safe."
+
 
 # The backend emits this line frequently while teleoperation is running.  It
 # contains the current camera estimate and loop cadence, so it is a status
@@ -163,12 +165,29 @@ class NormalModeLogCompactor:
 
     def reset(self):
         self._traceback_lines = None
+        self._clamp_warning_lines = None
 
     def feed(self, clean_text, *, debug_enabled=False):
         """Return displayable lines; normal-mode tracebacks wait for ``flush``."""
         if debug_enabled:
             buffered = self._take_buffer()
-            return buffered + [clean_text]
+            clamp = self._take_clamp_buffer()
+            return buffered + clamp + [clean_text]
+
+        if self._clamp_warning_lines is not None:
+            self._clamp_warning_lines.append(clean_text)
+            # Native pprint always starts its continuation with the opening
+            # dict brace.  Do not let an unrelated warning containing braces
+            # become indistinguishable from that continuation.
+            if len(self._clamp_warning_lines) == 2 and not clean_text.lstrip().startswith("{"):
+                self._clamp_warning_lines = None
+                return [clean_text]
+            if self._clamp_warning_complete():
+                self._clamp_warning_lines = None
+            return []
+        if clean_text.endswith(CLAMP_WARNING_HEADER):
+            self._clamp_warning_lines = [clean_text]
+            return []
 
         if self._traceback_lines is not None:
             self._traceback_lines.append(clean_text)
@@ -181,11 +200,26 @@ class NormalModeLogCompactor:
     def flush(self, *, debug_enabled=False):
         """Return ``(lines, compacted_robot_failure)`` for buffered output."""
         buffered = self._take_buffer()
+        # A truncated native clamp dump must never leak an orphan pprint line.
+        self._clamp_warning_lines = None
         if not buffered:
             return [], False
         if not debug_enabled and self._is_all_expected_feetech_motors_missing(buffered):
             return [ROBOT_NO_RESPONSE_MESSAGE], True
         return buffered, False
+
+    def _take_clamp_buffer(self):
+        buffered = self._clamp_warning_lines or []
+        self._clamp_warning_lines = None
+        return buffered
+
+    def _clamp_warning_complete(self):
+        lines = self._clamp_warning_lines or []
+        if len(lines) == 1:
+            return False
+        payload = lines[1:]
+        depth = sum(line.count("{") - line.count("}") for line in payload)
+        return depth <= 0
 
     def _take_buffer(self):
         buffered = self._traceback_lines or []

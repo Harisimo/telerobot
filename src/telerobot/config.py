@@ -16,6 +16,18 @@ from lerobot.robots.bi_so_follower.config_bi_so_follower import BiSOFollowerConf
 from lerobot.robots.bi_so_follower.bi_so_follower import BiSOFollower
 
 
+_JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Medium")
+_JOINT_MOVEMENT_CLAMP_DEFAULT = "Off"
+_SO_FOLLOWER_MOTORS = (
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+)
+
+
 def precision_mode_to_scales(mode: str) -> tuple[float, float]:
     """Convert launcher workspace scale label into position/rotation sensitivity.
 
@@ -86,6 +98,7 @@ class RobotConfig:
     fps: int
     cameras: dict[str, CameraConfig]
     arms: dict[str, ArmConfig]
+    joint_movement_clamp: str = _JOINT_MOVEMENT_CLAMP_DEFAULT
     teleop: TeleopConfig = field(default_factory=TeleopConfig)
     dataset: DatasetConfig | None = None
     use_rerun: bool = True
@@ -183,9 +196,15 @@ def load_config(path: str | Path) -> RobotConfig:
     )
 
     robot_section = raw.get("robot", {})
+    joint_movement_clamp = robot_section.get(
+        "joint_movement_clamp", _JOINT_MOVEMENT_CLAMP_DEFAULT
+    )
+    if joint_movement_clamp not in _JOINT_MOVEMENT_CLAMP_OPTIONS:
+        joint_movement_clamp = _JOINT_MOVEMENT_CLAMP_DEFAULT
     return RobotConfig(
         id=robot_section.get("id", "duo_robot"),
         fps=robot_section.get("fps", 30),
+        joint_movement_clamp=joint_movement_clamp,
         cameras=cameras,
         arms=arms,
         teleop=teleop_cfg,
@@ -207,6 +226,18 @@ def load_robot(path: str | Path) -> tuple[Robot, RobotConfig]:
         A tuple of (robot_instance, config).
     """
     cfg = load_config(path)
+
+    max_relative_target = None
+    if cfg.joint_movement_clamp == "Medium":
+        if any(not arm.use_degrees for arm in cfg.arms.values()):
+            raise ValueError(
+                "joint_movement_clamp Medium requires use_degrees: true for every arm"
+            )
+        arm_limit = 10.0 * 30.0 / float(cfg.fps)
+        max_relative_target = {
+            motor: (100.0 if motor == "gripper" else arm_limit)
+            for motor in _SO_FOLLOWER_MOTORS
+        }
 
     # Build camera configs
     camera_configs = {
@@ -230,6 +261,7 @@ def load_robot(path: str | Path) -> tuple[Robot, RobotConfig]:
             port=arm.port,
             use_degrees=arm.use_degrees,
             cameras=arm_cameras if arm_cameras else {},
+            max_relative_target=max_relative_target,
         )
 
     if len(arm_configs) == 1:
@@ -240,6 +272,7 @@ def load_robot(path: str | Path) -> tuple[Robot, RobotConfig]:
             use_degrees=arm_config.use_degrees,
             cameras=arm_config.cameras,
             id=f"{cfg.id}_{arm_name}",
+            max_relative_target=max_relative_target,
         )
         return SOFollower(single_config), cfg
     else:

@@ -12,6 +12,7 @@ from .launcher_options import (
     CAMERA_RESOLUTION_PRESETS,
     CAMERA_ROLE_PRESETS,
     TELEOP_SETTING_OPTIONS,
+    JOINT_MOVEMENT_CLAMP_OPTIONS,
 )
 from .launcher_settings import LauncherSettings
 from .policy_pose_controller import PolicyPoseSnapshot
@@ -118,7 +119,8 @@ def project_supervisor_observation(
         },
         "camera_assignment": _camera_assignment(assignment, supported_reads),
         "teleop_options": {
-            key: list(values) for key, values in TELEOP_SETTING_OPTIONS.items()
+            **{key: list(values) for key, values in TELEOP_SETTING_OPTIONS.items()},
+            "joint_movement_clamp": list(JOINT_MOVEMENT_CLAMP_OPTIONS),
         },
         "recording_config": {
             "enabled": settings.recording_enabled,

@@ -101,6 +101,7 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-trigger"] = desired.gripper_trigger_mode || "";
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
+  values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "Off";
   values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
   const recording = desired.recording_config || {};
   values["recording-enabled"] = Boolean(recording.enabled);
@@ -329,7 +330,8 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-workspace-scale", "workspace_scale"],
     ["teleop-gripper-trigger", "gripper_trigger_mode"],
     ["teleop-motion-smoothing", "motion_smoothing"],
-    ["teleop-gripper-speed", "gripper_speed_mode"]
+    ["teleop-gripper-speed", "gripper_speed_mode"],
+    ["teleop-joint-movement-clamp", "joint_movement_clamp"]
   ];
   for (const [id, key] of fields) {
     const select = byId(id);
@@ -337,7 +339,11 @@ function renderTeleop(settings, options, revision = state.revision) {
     // The guard owns the value: mid-typing/fresh picks survive the poll and
     // admitted-but-unapplied saves bridge until the snapshot confirms them.
     applyServerControl(select, settings[key] || "", revision);
-    select.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
+    select.disabled = state.teleopPending || (
+      key === "joint_movement_clamp"
+        ? !serverIsStopped(state.serverStatus)
+        : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
+    );
   }
   const frequency = byId("teleop-frequency");
   applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
@@ -353,6 +359,7 @@ function renderTeleopPerformance(telemetry, serverStatus) {
   };
   const rows = [
     ["Target", value("target", " Hz")],
+    ["Clamp events", telemetry && Number.isFinite(Number(telemetry.clamp_events)) ? text(telemetry.clamp_events) : "0"],
     ["Actual", value("actual", " Hz")],
     ["Work", value("work", " ms")],
     ["Jitter p95", value("jitter_p95", " ms")],

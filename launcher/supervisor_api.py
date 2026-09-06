@@ -20,6 +20,7 @@ from .launcher_options import (
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_OPTIONS,
+    JOINT_MOVEMENT_CLAMP_OPTIONS,
 )
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
@@ -798,13 +799,20 @@ class SupervisorAPIServer:
         elif action == "teleop.settings":
             if (
                 not isinstance(payload, dict)
-                or set(payload) != {*TELEOP_SETTING_OPTIONS, "teleop_frequency"}
+                or set(payload) not in (
+                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency"},
+                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp"},
+                )
                 or not isinstance(payload.get("teleop_frequency"), int)
                 or isinstance(payload.get("teleop_frequency"), bool)
                 or not TELEOP_FREQUENCY_MIN <= payload["teleop_frequency"] <= TELEOP_FREQUENCY_MAX
                 or any(
                     payload[key] not in values
                     for key, values in TELEOP_SETTING_OPTIONS.items()
+                )
+                or (
+                    "joint_movement_clamp" in payload
+                    and payload["joint_movement_clamp"] not in JOINT_MOVEMENT_CLAMP_OPTIONS
                 )
             ):
                 raise _RequestError(

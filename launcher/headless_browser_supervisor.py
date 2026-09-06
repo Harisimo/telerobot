@@ -38,6 +38,7 @@ from .launcher_options import (
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_OPTIONS,
+    JOINT_MOVEMENT_CLAMP_OPTIONS,
 )
 from .config_writer import recording_dataset_dirname
 from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
@@ -50,6 +51,9 @@ _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
 _OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews", "calibration-export"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
 _SESSION_TELEOP_FIELDS = frozenset(TELEOP_SETTING_OPTIONS)
+_TELEOP_SETTINGS_STOPPED_STATUSES = frozenset(
+    {"idle", "failed", "succeeded", "cancelled"}
+)
 
 
 class HeadlessBrowserSupervisor:
@@ -804,13 +808,20 @@ class HeadlessBrowserSupervisor:
     def _set_teleop_settings(self, payload: object) -> Mapping[str, Any]:
         if (
             not isinstance(payload, Mapping)
-            or set(payload) != {*TELEOP_SETTING_OPTIONS, "teleop_frequency"}
+            or set(payload) not in (
+                {*TELEOP_SETTING_OPTIONS, "teleop_frequency"},
+                {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp"},
+            )
             or not isinstance(payload.get("teleop_frequency"), int)
             or isinstance(payload.get("teleop_frequency"), bool)
             or not TELEOP_FREQUENCY_MIN <= payload["teleop_frequency"] <= TELEOP_FREQUENCY_MAX
             or any(
             payload.get(key) not in values
             for key, values in TELEOP_SETTING_OPTIONS.items()
+            )
+            or (
+                "joint_movement_clamp" in payload
+                and payload["joint_movement_clamp"] not in JOINT_MOVEMENT_CLAMP_OPTIONS
             )
         ):
             return {"status": "rejected", "reason_code": "unsupported_teleop_setting"}
@@ -827,11 +838,24 @@ class HeadlessBrowserSupervisor:
                 "status": "rejected",
                 "reason_code": "teleop_frequency_restart_required",
             }
+        requested_clamp = payload.get(
+            "joint_movement_clamp", self._settings.joint_movement_clamp
+        )
+        lifecycle_status = self.backend.lifecycle.snapshot()["status"]
+        if (
+            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
+            and requested_clamp != self._settings.joint_movement_clamp
+        ):
+            return {
+                "status": "rejected",
+                "reason_code": "joint_movement_clamp_restart_required",
+            }
         # The legacy dashboard validates the exact key set at its HTTP edge.
         # Preserve its owner-side option validation here, then persist only the
         # four immutable settings it actually consumes.
         changes = {key: payload[key] for key in TELEOP_SETTING_OPTIONS}
         changes["teleop_frequency"] = payload["teleop_frequency"]
+        changes["joint_movement_clamp"] = requested_clamp
         self._persist_settings(**changes)
         self._runtime_telemetry.control_target_hz = payload["teleop_frequency"]
         return {"status": "succeeded"}

@@ -56,6 +56,7 @@ class RuntimeTelemetry:
     """Truthful dashboard projection; it never controls robot or camera timing."""
 
     control_target_hz: int = 30
+    clamp_events: int = 0
     session_active: bool = False
     loop_count: int | None = None
     camera_distinct_fps: dict[str, float] = field(default_factory=dict)
@@ -72,6 +73,7 @@ class RuntimeTelemetry:
     def begin_session(self, *, recording_enabled: bool) -> None:
         self.session_active = True
         self.loop_count = None
+        self.clamp_events = 0
         self.camera_distinct_fps.clear()
         self.recording_status = "configured" if recording_enabled else "disabled"
         self.episode_index = None
@@ -95,6 +97,8 @@ class RuntimeTelemetry:
     def consume(self, line: str) -> None:
         """Consume one existing user log line without changing its presentation."""
         text = str(line).strip()
+        if "Relative goal position magnitude had to be clamped to be safe." in text:
+            self.clamp_events += 1
         metrics_match = _TELEOP_METRICS_RE.match(text)
         if metrics_match:
             metrics: dict[str, Any] = {}
@@ -178,6 +182,7 @@ class RuntimeTelemetry:
     def as_dict(self) -> dict[str, Any]:
         return {
             "control_target_hz": self.control_target_hz,
+            "clamp_events": self.clamp_events,
             "control_cadence_kind": "fixed_scheduler_target",
             "session_active": self.session_active,
             "loop_count": self.loop_count,

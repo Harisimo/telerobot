@@ -13,6 +13,7 @@ from .launcher_options import (
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_DEFAULTS,
+    JOINT_MOVEMENT_CLAMP_OPTIONS,
 )
 from .launcher_settings import LauncherSettings
 
@@ -87,6 +88,10 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
         and TELEOP_FREQUENCY_MIN <= frequency <= TELEOP_FREQUENCY_MAX
     ):
         changes["teleop_frequency"] = frequency
+
+    joint_movement_clamp = robot.get("joint_movement_clamp")
+    if joint_movement_clamp in JOINT_MOVEMENT_CLAMP_OPTIONS:
+        changes["joint_movement_clamp"] = joint_movement_clamp
 
     changes["dummy_mode"] = right_arm.get("port") == "dummy"
     changes["no_cameras_mode"] = cameras == {}

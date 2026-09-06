@@ -97,7 +97,12 @@ def build_linux_config_document(
         arm_port = detected_port
 
     document = {
-        "robot": {"id": "single_arm", "fps": settings.teleop_frequency, "use_rerun": False},
+        "robot": {
+            "id": "single_arm",
+            "fps": settings.teleop_frequency,
+            "joint_movement_clamp": settings.joint_movement_clamp,
+            "use_rerun": False,
+        },
         "cameras": {
             camera.role: {
                 "index": camera.path,

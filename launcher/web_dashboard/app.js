@@ -453,13 +453,14 @@ async function cancelCameraAssignment() {
     state.cameraAssignmentCancelPending = false;
   }
 }
-const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"];
+const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-frequency"];
 function readTeleopValues() {
   return {
     "teleop-workspace-scale": readControlValue(byId("teleop-workspace-scale")),
     "teleop-gripper-trigger": readControlValue(byId("teleop-gripper-trigger")),
     "teleop-motion-smoothing": readControlValue(byId("teleop-motion-smoothing")),
     "teleop-gripper-speed": readControlValue(byId("teleop-gripper-speed")),
+    "teleop-joint-movement-clamp": readControlValue(byId("teleop-joint-movement-clamp")),
     "teleop-frequency": readControlValue(byId("teleop-frequency")),
   };
 }
@@ -489,6 +490,7 @@ async function saveTeleop() {
         gripper_trigger_mode: values["teleop-gripper-trigger"],
         motion_smoothing: values["teleop-motion-smoothing"],
         gripper_speed_mode: values["teleop-gripper-speed"],
+        joint_movement_clamp: values["teleop-joint-movement-clamp"],
         teleop_frequency: values["teleop-frequency"],
       }, () => true),
       onConfirmed: () => {
@@ -1429,7 +1431,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -1457,7 +1459,7 @@ byId("camera-assignment-rescan").addEventListener("click", () => scanCameras({ f
 byId("camera-assignment-continue").addEventListener("click", () => saveCameraRoles({ fromDialog: true }));
 byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
 byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
-for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);
+for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-frequency"]) byId(id).addEventListener("change", teleopChanged);
 for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
 byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
 byId("dataset-fusion-open").addEventListener("click", openFusionDialog);

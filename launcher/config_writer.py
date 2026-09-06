@@ -15,6 +15,7 @@ class LauncherConfigSnapshot:
     motion_smoothing: str
     gripper_speed_mode: str
     teleop_frequency: int
+    joint_movement_clamp: str
     no_cameras: bool
     dummy: bool
     detected_port: str
@@ -35,6 +36,7 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
         motion_smoothing=settings.motion_smoothing,
         gripper_speed_mode=settings.gripper_speed_mode,
         teleop_frequency=settings.teleop_frequency,
+        joint_movement_clamp=settings.joint_movement_clamp,
         no_cameras=settings.no_cameras_mode,
         dummy=settings.dummy_mode,
         detected_port=detected_port,
@@ -174,6 +176,7 @@ def save_launcher_config(config, config_path):
 robot:
   id: single_arm
   fps: {config.teleop_frequency}
+  joint_movement_clamp: "{config.joint_movement_clamp}"
   use_rerun: false
 
 {cameras_block}

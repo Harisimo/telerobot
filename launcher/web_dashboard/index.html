@@ -61,8 +61,10 @@
           <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
           <label>Motion Smoothing: <select id="teleop-motion-smoothing" disabled></select></label>
           <label>Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
+          <label>Joint Movement Clamp: <select id="teleop-joint-movement-clamp" disabled></select></label>
           <label>Target Robot Control Frequency (Hz): <input id="teleop-frequency" type="number" min="10" max="60" step="1" value="30" disabled></label>
         </div>
+        <p class="hint">Medium limits arm joints to 10°/tick at 30 Hz and normalizes to the configured control frequency. Restart required.</p>
         <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>
         <section class="teleop-observability" aria-label="Teleop performance">
           <h3>Teleop Performance</h3>

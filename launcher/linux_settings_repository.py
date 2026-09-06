@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from .launcher_settings import LauncherSettings
+from .launcher_options import JOINT_MOVEMENT_CLAMP_OPTIONS
 from .launcher_settings_repository import launcher_settings_from_document
 from .linux_config_writer import (
     LinuxConfiguredCamera,
@@ -91,12 +92,19 @@ class LinuxLauncherSettingsRepository:
             return None
         values = document["settings"]
         expected = {item.name for item in fields(LauncherSettings)}
-        if set(values) != expected:
+        legacy_expected = expected - {"joint_movement_clamp"}
+        if set(values) not in (expected, legacy_expected):
             return None
         defaults = LauncherSettings()
         for name in expected:
+            if name not in values:
+                continue
             value = values[name]
             default = getattr(defaults, name)
+            if name == "joint_movement_clamp":
+                if value not in JOINT_MOVEMENT_CLAMP_OPTIONS:
+                    return None
+                continue
             if isinstance(default, bool):
                 valid = isinstance(value, bool)
             elif isinstance(default, int):
@@ -106,7 +114,9 @@ class LinuxLauncherSettingsRepository:
             if not valid:
                 return None
         try:
-            return defaults.updated(**values)
+            normalized = dict(values)
+            normalized.setdefault("joint_movement_clamp", defaults.joint_movement_clamp)
+            return defaults.updated(**normalized)
         except (TypeError, ValueError):
             return None
 

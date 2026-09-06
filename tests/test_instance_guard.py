@@ -9,6 +9,7 @@ from launcher.instance_guard import (  # noqa: E402
     ERROR_ALREADY_EXISTS,
     MUTEX_NAME,
     acquire_launcher_instance,
+    project_mutex_name,
 )
 
 
@@ -28,6 +29,14 @@ class FakeKernel32:
 
 
 class LauncherInstanceGuardTests(unittest.TestCase):
+    def test_project_mutex_name_is_stable_and_checkout_specific(self):
+        root = PROJECT_ROOT / "checkout-a"
+        self.assertEqual(project_mutex_name(root), project_mutex_name(root))
+        self.assertNotEqual(
+            project_mutex_name(root), project_mutex_name(PROJECT_ROOT / "checkout-b")
+        )
+        self.assertTrue(project_mutex_name(root).startswith(r"Local\TeLeRobotLauncher-"))
+
     def test_non_windows_returns_a_usable_noop_guard(self):
         guard = acquire_launcher_instance(platform="linux")
         self.assertTrue(guard.acquired)

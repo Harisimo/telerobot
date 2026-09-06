@@ -906,6 +906,124 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertFalse(supervisor.settings.reset_after_recording)
             self.assertEqual(supervisor.settings.teleop_frequency, 24)
 
+    def test_stopped_frequency_is_durable_for_next_backend_and_telemetry(self):
+        from launcher.launcher_settings_repository import LauncherSettingsRepository
+        from telerobot.config import load_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            payload = {
+                "workspace_scale": supervisor.settings.workspace_scale,
+                "gripper_trigger_mode": supervisor.settings.gripper_trigger_mode,
+                "motion_smoothing": supervisor.settings.motion_smoothing,
+                "gripper_speed_mode": supervisor.settings.gripper_speed_mode,
+                "teleop_frequency": 50,
+            }
+            result = self._apply(supervisor, "teleop.settings", payload, "freq-50")
+            self.assertEqual(result["status"], "succeeded")
+            self.assertEqual(
+                LauncherSettingsRepository(Path(directory) / "config.yaml")
+                .load()
+                .teleop_frequency,
+                50,
+            )
+            self.assertEqual(load_config(Path(directory) / "config.yaml").fps, 50)
+            self.assertEqual(supervisor._runtime_telemetry.control_target_hz, 50)
+
+    def test_live_teleop_controls_are_runtime_only_across_fresh_supervisor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            payload = {
+                "workspace_scale": "2:1 (Delicate)",
+                "gripper_trigger_mode": "Press Trigger to Close",
+                "motion_smoothing": "Smooth",
+                "gripper_speed_mode": "Slow",
+                "teleop_frequency": supervisor.settings.teleop_frequency,
+            }
+            result = self._apply(supervisor, "teleop.settings", payload, "live-only")
+            self.assertEqual(result["status"], "succeeded")
+            runtime = (Path(directory) / "runtime_settings.yaml").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('workspace_scale: "2:1 (Delicate)"', runtime)
+            persisted = (Path(directory) / "config.yaml").read_text(encoding="utf-8")
+            self.assertIn('workspace_scale: "1:1 (Normal)"', persisted)
+            self.assertNotIn('workspace_scale: "2:1 (Delicate)"', persisted)
+
+            fresh = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+            )
+            self.assertEqual(fresh.settings.workspace_scale, "1:1 (Normal)")
+            self.assertEqual(
+                fresh.settings.gripper_trigger_mode, "Press Trigger to Open"
+            )
+            self.assertEqual(fresh.settings.motion_smoothing, "Balanced")
+            self.assertEqual(fresh.settings.gripper_speed_mode, "Normal")
+
+    def test_backend_stop_resets_live_controls_before_next_start(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            payload = {
+                "workspace_scale": "2:1 (Delicate)",
+                "gripper_trigger_mode": "Press Trigger to Close",
+                "motion_smoothing": "Smooth",
+                "gripper_speed_mode": "Slow",
+                "teleop_frequency": supervisor.settings.teleop_frequency,
+            }
+            self.assertEqual(
+                self._apply(supervisor, "teleop.settings", payload, "before-stop")["status"],
+                "succeeded",
+            )
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(
+                SimpleNamespace(poll=lambda: None, returncode=0), "stop-session"
+            )
+            supervisor.backend.lifecycle.mark_ready(identity)
+            request = supervisor.backend.lifecycle.request_shutdown()
+            self.assertIsNotNone(request)
+            supervisor._apply_event(
+                {
+                    "type": "shutdown_finished",
+                    "generation": request.generation,
+                    "errors": (),
+                    "exit_code": 0,
+                }
+            )
+            self.assertEqual(supervisor.settings.workspace_scale, "1:1 (Normal)")
+            self.assertEqual(supervisor.settings.motion_smoothing, "Balanced")
+            self.assertEqual(supervisor.settings.gripper_speed_mode, "Normal")
+
+    def test_running_frequency_change_is_rejected_without_telemetry_drift(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            current = supervisor.settings
+            supervisor.backend.lifecycle.begin()
+            identity = supervisor.backend.lifecycle.attach_process(
+                SimpleNamespace(poll=lambda: None, returncode=None), "freq-session"
+            )
+            supervisor.backend.lifecycle.mark_ready(identity)
+            payload = {
+                "workspace_scale": current.workspace_scale,
+                "gripper_trigger_mode": current.gripper_trigger_mode,
+                "motion_smoothing": current.motion_smoothing,
+                "gripper_speed_mode": current.gripper_speed_mode,
+                "teleop_frequency": current.teleop_frequency + 1,
+            }
+            result = self._apply(supervisor, "teleop.settings", payload, "freq-live")
+            self.assertEqual(
+                result["reason_code"], "teleop_frequency_restart_required"
+            )
+            self.assertEqual(
+                supervisor._runtime_telemetry.control_target_hz,
+                current.teleop_frequency,
+            )
+
     def test_settings_validation_and_idle_interlock_use_dashboard_reason_codes(self):
         with tempfile.TemporaryDirectory() as directory:
             camera = _Camera()

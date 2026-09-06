@@ -338,7 +338,7 @@ class DatasetSamplingTelemetryTests(unittest.TestCase):
             "Camera delivery: right_wrist 30.0 FPS"
             " | Bridge transport: right_wrist 30.0 FPS"
             " | Dataset sampling: right_wrist 30.0 FPS"
-            " | Visual changes: right_wrist 0.0 FPS",
+            " | Cameras: right_wrist 0.0 FPS",
             message,
         )
         self.assertNotIn("Camera delivery: right_wrist 0.0", message)
@@ -347,6 +347,24 @@ class DatasetSamplingTelemetryTests(unittest.TestCase):
 
 
 class EmittedLineFilterIntegrationTests(unittest.TestCase):
+    def test_successful_camera_role_chatter_is_normal_only(self):
+        successful_lines = (
+            "⚠️ Windows camera connections changed; confirming saved roles.",
+            "Camera roles need confirmation. Capturing Windows camera previews before server launch.",
+            "Saved camera roles match the scanned cameras. Resuming server launch.",
+            "Camera roles saved. Resuming the requested server launch.",
+        )
+        for line in successful_lines:
+            with self.subTest(line=line):
+                self.assertTrue(should_hide_log_line(line, debug_enabled=False))
+                self.assertFalse(should_hide_log_line(line, debug_enabled=True))
+        self.assertFalse(
+            should_hide_log_line(
+                "Camera identification could not start. No robot, WSL, or USB setup was attempted.",
+                debug_enabled=False,
+            )
+        )
+
     """The real logger output must satisfy the real launcher filters."""
 
     def _messages(self):
@@ -383,7 +401,7 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
 
     def test_idle_coalesces_and_recording_line_with_four_segments_is_retained(self):
         idle, recording = self._messages()
-        self.assertIn("visual changes: right_wrist 16.7 FPS", idle)
+        self.assertIn("cameras: right_wrist 16.7 FPS", idle)
         self.assertTrue(is_live_telemetry_line(idle))
         self.assertFalse(is_live_telemetry_line(recording))
         self.assertFalse(should_hide_log_line(recording, debug_enabled=False))

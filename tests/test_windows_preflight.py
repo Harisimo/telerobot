@@ -17,6 +17,7 @@ class WindowsPreflightTests(unittest.TestCase):
             "launcher/headless_windows_main.py",
             "launcher/web_dashboard/index.html",
             "launcher/web_dashboard/app.js",
+            "launcher/web_dashboard/edit_guard.js",
             "launcher/web_dashboard/styles.css",
         ):
             path = root / relative

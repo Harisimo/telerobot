@@ -37,10 +37,27 @@ def check_windows_runtime(
             available = False
         if not available:
             failures.append(f"Windows package {package} is missing")
+    # Never silently borrow a runtime from a neighboring checkout.  The
+    # desktop launcher is often copied as a worktree, and `_runtime` may be a
+    # junction left behind by that copy.  Running that environment can load a
+    # different package tree/assets than the launcher the user started.
+    runtime_env = root / "_runtime" / "windows-venv"
+    if runtime_env.exists():
+        try:
+            resolved_runtime = runtime_env.resolve()
+            resolved_root = root.resolve()
+            if resolved_runtime != resolved_root and resolved_root not in resolved_runtime.parents:
+                failures.append(
+                    "Windows runtime environment resolves outside the active project root: "
+                    f"{resolved_runtime}"
+                )
+        except OSError:
+            failures.append("Windows runtime environment path cannot be resolved safely")
     for relative in (
         "launcher/headless_windows_main.py",
         "launcher/web_dashboard/index.html",
         "launcher/web_dashboard/app.js",
+        "launcher/web_dashboard/edit_guard.js",
         "launcher/web_dashboard/styles.css",
     ):
         if not (root / relative).is_file():

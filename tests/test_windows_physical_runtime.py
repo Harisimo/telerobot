@@ -104,6 +104,35 @@ class WindowsPhysicalRuntimeTests(unittest.TestCase):
         self.assertEqual(snapshot.teleop_frequency, 30)
         self.assertEqual(path, self.runtime.config_path)
 
+    def test_windows_native_bridge_urls_and_frequency_reach_backend_config(self):
+        settings = LauncherSettings(teleop_frequency=50)
+        cameras = [
+            {
+                "name": "right_wrist",
+                "index": "http://127.0.0.1:8766/video.mjpg?token=right",
+                "width": 960,
+                "height": 720,
+                "fps": 30,
+                "fourcc": "MJPG",
+                "backend": "ANY",
+            },
+            {
+                "name": "overhead",
+                "index": "http://127.0.0.1:8767/video.mjpg?token=overhead",
+                "width": 960,
+                "height": 720,
+                "fps": 30,
+                "fourcc": "MJPG",
+                "backend": "ANY",
+            },
+        ]
+        self.runtime.save_config(settings, cameras)
+        text = self.runtime.config_path.read_text(encoding="utf-8")
+        self.assertIn('index: "http://127.0.0.1:8766/video.mjpg?token=right"', text)
+        self.assertIn('index: "http://127.0.0.1:8767/video.mjpg?token=overhead"', text)
+        self.assertIn("cameras: [right_wrist, overhead]", text)
+        self.assertIn("fps: 50", text)
+
     def test_calibration_check_is_fail_closed_with_exact_timeout(self):
         self.run.return_value = SimpleNamespace(
             stdout="NEEDS_CALIBRATION\n", stderr="", returncode=0

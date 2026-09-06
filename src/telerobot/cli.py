@@ -237,6 +237,89 @@ DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
 RUNTIME_SETTINGS_PATH = PROJECT_ROOT / "runtime_settings.yaml"
 SSL_CERT_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.crt")
 SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
+WINDOWS_NATIVE_ENV = "TELEROBOT_WINDOWS_NATIVE"
+RUNTIME_SETTINGS_FRESH_ENV = "TELEROBOT_RUNTIME_SETTINGS_FRESH"
+ACTIVE_WSL_ROOT_ENV = "TELEROBOT_ACTIVE_WSL_ROOT"
+
+
+def validate_windows_native_camera_sources(cameras) -> None:
+    """Reject a Windows launch that would fall back to WSL/V4L2 capture.
+
+    Windows camera frames are already produced by the native bridge and are
+    represented in ``config.yaml`` as HTTP/MJPEG sources.  This gate runs
+    immediately after config loading, before robot/camera setup can open a
+    capture.  It is intentionally opt-in so Linux/WSL editions retain their
+    existing direct-camera behavior.
+    """
+    if os.getenv(WINDOWS_NATIVE_ENV, "0") != "1":
+        return
+    direct = []
+    for name, camera in (cameras or {}).items():
+        try:
+            source = camera_source_from_obj(camera)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Windows-native camera '{name}' has an unreadable source"
+            ) from exc
+        if not is_url_camera_source(source):
+            direct.append(f"{name}={source}")
+    if direct:
+        raise RuntimeError(
+            "Windows-native backend refuses direct WSL camera sources; "
+            "launch the Windows camera bridges and regenerate config.yaml. "
+            f"Invalid sources: {', '.join(direct)}"
+        )
+
+
+def verify_active_checkout_provenance(config_path: str | Path) -> None:
+    """Fail closed if a launched WSL backend imports another checkout."""
+    active_raw = os.getenv(ACTIVE_WSL_ROOT_ENV, "").strip()
+    if not active_raw:
+        return
+    active_root = Path(active_raw).resolve()
+    source_root = (active_root / "src").resolve()
+    module_path = Path(__file__).resolve()
+    package_path = Path(__import__("telerobot").__file__).resolve()
+    resolved_config = Path(config_path).resolve()
+
+    def under(path: Path, parent: Path) -> bool:
+        try:
+            path.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    if not under(module_path, source_root) or not under(package_path, source_root):
+        raise RuntimeError(
+            "WSL backend imported TeLeRobot outside the active checkout: "
+            f"module={module_path}, package={package_path}, active={active_root}"
+        )
+    if not under(resolved_config, active_root):
+        raise RuntimeError(
+            "WSL backend config is outside the active checkout: "
+            f"config={resolved_config}, active={active_root}"
+        )
+
+
+def runtime_settings_file_mtime(path: Path | None = None):
+    """Return the current runtime-settings mtime for loop baseline tracking."""
+    path = RUNTIME_SETTINGS_PATH if path is None else path
+    try:
+        return path.stat().st_mtime if path.exists() else None
+    except OSError:
+        return None
+
+
+def recording_readers_for_cameras(
+    url_camera_readers, bridge_camera_names, direct_camera_names
+):
+    """Select the already-open readers used for one dataset recording tick."""
+    names = list(bridge_camera_names) + list(direct_camera_names)
+    return {
+        name: url_camera_readers[name]
+        for name in names
+        if name in url_camera_readers
+    }
 
 
 def precision_mode_to_runtime_scales(mode: str) -> tuple[float, float]:
@@ -304,6 +387,7 @@ def main():
     )
 
     args = parser.parse_args()
+    verify_active_checkout_provenance(args.config)
     action_secret = _load_action_secret()
 
     debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
@@ -337,6 +421,7 @@ def main():
 
     try:
         duo_robot, cfg = load_robot(args.config)
+        validate_windows_native_camera_sources(getattr(duo_robot, "cameras", None))
 
         if getattr(args, "calibrate_only", False):
             try:
@@ -680,7 +765,16 @@ def main():
         loop_timing = LoopTimingWindow()
         last_reset_time = 0.0
         reset_action_active = False
-        runtime_settings_mtime = None
+        # The launcher writes the four live teleop fields before every backend
+        # start.  Treat that file as the current baseline; applying it once at
+        # loop start would resurrect a stale file from an older process and
+        # overwrite the durable config values loaded above.  Later mtime
+        # changes remain the explicit live-update mechanism.
+        runtime_settings_mtime = (
+            None
+            if os.getenv(RUNTIME_SETTINGS_FRESH_ENV, "0") == "1"
+            else runtime_settings_file_mtime(RUNTIME_SETTINGS_PATH)
+        )
         last_runtime_settings_check = 0.0
         last_vr_runtime_settings = None
         robot_io_failures = 0
@@ -765,7 +859,7 @@ def main():
                         and fresh_value < 0.8 * negotiated_value
                     ):
                         warning_parts.append(
-                            f"{diag_name} {fresh_value:.1f}/{negotiated_value:.1f} FPS"
+                            f"{diag_name} {fresh_value:.1f}/{negotiated_value:g}"
                         )
 
                 if all_diagnostics_ready:
@@ -781,13 +875,7 @@ def main():
                     if warning_parts:
                         log_message(
                             logger,
-                            "⚠️ Low fresh camera FPS: "
-                            + ", ".join(warning_parts)
-                            + ". Auto-exposure is limiting these sensors in "
-                            "this lighting (long exposure = fewer new frames), "
-                            "and their drivers pad the streams with duplicates. "
-                            "Recording remains at the negotiated FPS for "
-                            "consistency; more light can raise the fresh rate.",
+                            "⚠️ Low camera FPS: " + ", ".join(warning_parts) + ".",
                         )
                     camera_diagnostics_logged = True
 
@@ -1143,14 +1231,11 @@ def main():
 
                             if recording:
                                 obs_for_record = dict(obs)
-                                recording_readers = {
-                                    name: url_camera_readers[name]
-                                    for name in (
-                                        list(bridge_url_cameras_for_manual_read)
-                                        + list(wsl_cameras_for_manual_read)
-                                    )
-                                    if name in url_camera_readers
-                                }
+                                recording_readers = recording_readers_for_cameras(
+                                    url_camera_readers,
+                                    bridge_url_cameras_for_manual_read,
+                                    wsl_cameras_for_manual_read,
+                                )
                                 (
                                     sampled_frames,
                                     sampled_camera_frame_ids,

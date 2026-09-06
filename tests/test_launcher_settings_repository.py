@@ -49,8 +49,8 @@ class LauncherSettingsRepositoryTests(unittest.TestCase):
             repository.save(settings, detected_cameras=cameras)
             loaded = repository.load()
 
-        self.assertEqual(loaded.workspace_scale, settings.workspace_scale)
-        self.assertEqual(loaded.motion_smoothing, settings.motion_smoothing)
+        self.assertEqual(loaded.workspace_scale, LauncherSettings().workspace_scale)
+        self.assertEqual(loaded.motion_smoothing, LauncherSettings().motion_smoothing)
         self.assertEqual(loaded.teleop_frequency, 24)
         self.assertEqual(loaded.camera_resolution, "960x720")
         self.assertEqual(loaded.camera_fps, "20")

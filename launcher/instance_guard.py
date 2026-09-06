@@ -7,13 +7,22 @@ next safe launch.
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Protocol
 
 
 MUTEX_NAME = r"Local\TeLeRobotLauncher"
 ERROR_ALREADY_EXISTS = 183
+
+
+def project_mutex_name(project_root: str | Path) -> str:
+    """Return a stable Windows mutex name unique to one checkout."""
+    canonical = str(Path(project_root).resolve()).casefold().encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()[:24]
+    return rf"Local\TeLeRobotLauncher-{digest}"
 
 
 class _Kernel32(Protocol):

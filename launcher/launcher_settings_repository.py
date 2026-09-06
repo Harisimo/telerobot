@@ -10,9 +10,9 @@ from .config_writer import config_snapshot_from_settings, save_launcher_config
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
-    TELEOP_SETTING_OPTIONS,
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
+    TELEOP_SETTING_DEFAULTS,
 )
 from .launcher_settings import LauncherSettings
 
@@ -37,8 +37,12 @@ class LauncherSettingsRepository:
         detected_port: str = "/dev/ttyACM0",
         detected_cameras=(),
     ) -> None:
+        # These four controls are live session state.  Keep them in the
+        # runtime-settings channel, never in durable config.yaml, so a fresh
+        # supervisor cannot resurrect a previous session's teleop choices.
+        durable_settings = settings.updated(**TELEOP_SETTING_DEFAULTS)
         snapshot = config_snapshot_from_settings(
-            settings, detected_port, detected_cameras
+            durable_settings, detected_port, detected_cameras
         )
         temporary = self.config_path.with_suffix(".tmp")
         try:
@@ -71,16 +75,11 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     robot = document.get("robot")
     robot = robot if isinstance(robot, dict) else {}
 
+    # The four teleop controls are intentionally session-only.  Ignore legacy
+    # values still present in older config.yaml files; a new supervisor starts
+    # them from the documented defaults and the launcher/runtime file applies
+    # current-session edits explicitly.
     changes = {}
-    for field in (
-        "workspace_scale",
-        "gripper_trigger_mode",
-        "motion_smoothing",
-        "gripper_speed_mode",
-    ):
-        value = teleop.get(field)
-        if value in TELEOP_SETTING_OPTIONS[field]:
-            changes[field] = value
     frequency = robot.get("fps")
     if (
         isinstance(frequency, int)

@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -53,7 +54,7 @@ from .training_runtime import (
 from .training_runs import completed_checkpoint_candidate
 from .calibration_service import CalibrationService
 from .health_service import SystemHealthService
-from .instance_guard import acquire_launcher_instance
+from .instance_guard import acquire_launcher_instance, project_mutex_name
 from .launcher_settings import LauncherSettings
 from .launcher_settings_repository import LauncherSettingsRepository
 from .launcher_options import CAMERA_ROLE_PRESETS, CAMERA_RESOLUTION_PRESETS, CAMERA_FPS_PRESETS
@@ -92,6 +93,49 @@ CONFIG_PATH = ROOT_DIR / "config.yaml"
 RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 ASSET_DIR = ROOT_DIR / "launcher" / "web_dashboard"
 UI_ABSENCE_TIMEOUT_SECONDS = 60.0
+_PROVENANCE_ASSETS = (
+    "index.html",
+    "app.js",
+    "dashboard_core.js",
+    "dashboard_view.js",
+    "edit_guard.js",
+    "styles.css",
+)
+
+
+def verify_runtime_provenance() -> None:
+    """Fail closed if the launcher or dashboard assets come from another checkout."""
+    expected_text = os.environ.get("TELEROBOT_PROJECT_ROOT", "").strip()
+    expected_root = Path(expected_text).resolve() if expected_text else ROOT_DIR
+    if expected_root != ROOT_DIR.resolve():
+        raise RuntimeError(
+            "TeLeRobot launcher provenance mismatch: "
+            f"expected {expected_root}, loaded {ROOT_DIR.resolve()}"
+        )
+    launcher_file = Path(__file__).resolve()
+    if launcher_file.parent.parent != ROOT_DIR.resolve():
+        raise RuntimeError(
+            "TeLeRobot launcher module is outside its active project root: "
+            f"{launcher_file}"
+        )
+    for name in _PROVENANCE_ASSETS:
+        asset = (ASSET_DIR / name).resolve()
+        if asset.parent != ASSET_DIR.resolve() or not asset.is_file():
+            raise RuntimeError(
+                "TeLeRobot dashboard asset is not under the active project root: "
+                f"{asset}"
+            )
+
+
+def ensure_dashboard_port_available(host: str = "127.0.0.1", port: int = 8770) -> None:
+    """Reject another checkout already occupying the fixed dashboard port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.25)
+        if probe.connect_ex((host, port)) == 0:
+            raise RuntimeError(
+                f"TeLeRobot dashboard port {port} is already occupied; "
+                "refusing to adopt another checkout"
+            )
 
 # Windows owns camera capture and USB enumeration; WSL owns the robot/backend
 # process. Keep this composition boundary explicit when adding launch stages.
@@ -135,6 +179,7 @@ def build_application(
     public_host: str | None = None,
 ) -> HeadlessBrowserApplication:
     """Compose the real no-camera Windows application without importing Tk."""
+    verify_runtime_provenance()
     RUNTIME_DIR.mkdir(exist_ok=True)
     lifecycle = BackendLifecycle()
     exit_event = exit_event or threading.Event()
@@ -758,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.smoke_test:
         return run_smoke_test()
 
-    guard = acquire_launcher_instance()
+    guard = acquire_launcher_instance(mutex_name=project_mutex_name(ROOT_DIR))
     if guard is None:
         webbrowser.open("https://127.0.0.1:8770/", new=2)
         return 0
@@ -771,6 +816,8 @@ def main(argv: list[str] | None = None) -> int:
             if hasattr(signal, signal_name):
                 signal.signal(getattr(signal, signal_name), lambda *_args: exit_event.set())
         public_host = _local_lan_ip()
+        verify_runtime_provenance()
+        ensure_dashboard_port_available()
         app = build_application(
             exit_event=exit_event, restart_event=restart_event,
             presence_monitor=presence_monitor, public_host=public_host,

@@ -313,6 +313,19 @@ class WindowsBackendProcess:
         debug_flag = "1" if settings.debug_logs else "0"
         mock_camera_flag = "1" if settings.no_cameras_mode else "0"
         inference_only_flag = "1" if inference_only else "0"
+        active_src = f"{wsl_path.rstrip('/')}/src"
+        config_path = f"{wsl_path.rstrip('/')}/config.yaml"
+        provenance_code = (
+            "import os,pathlib,telerobot,telerobot.cli; "
+            "root=pathlib.Path(os.environ['TELEROBOT_ACTIVE_WSL_ROOT']).resolve(); "
+            "src=(root/'src').resolve(); "
+            "paths=[pathlib.Path(telerobot.__file__).resolve(), "
+            "pathlib.Path(telerobot.cli.__file__).resolve()]; "
+            "assert all(p == src or src in p.parents for p in paths), "
+            "f'wrong TeLeRobot import: {paths}'; "
+            "assert pathlib.Path('config.yaml').resolve().is_relative_to(root), "
+            "'config outside active checkout'"
+        )
         public_host_export = (
             f"export TELEROBOT_LAN_IP={shlex.quote(self._public_host)} && "
             if self._public_host is not None
@@ -320,6 +333,14 @@ class WindowsBackendProcess:
         )
         script = (
             f"cd {shlex.quote(wsl_path)} && export PYTHONUNBUFFERED=1 && "
+            # The Windows edition owns camera capture in the native camera
+            # service.  The backend must identify that contract explicitly so
+            # a stale/manual WSL config cannot silently open /dev/videoN.
+            "export TELEROBOT_WINDOWS_NATIVE=1 && "
+            "export TELEROBOT_RUNTIME_SETTINGS_FRESH=1 && "
+            f"export TELEROBOT_ACTIVE_WSL_ROOT={shlex.quote(wsl_path)} && "
+            f"export PYTHONPATH={shlex.quote(active_src)} && "
+            f"{shlex.quote(python_path)} -c {shlex.quote(provenance_code)} && "
             f"export TELEROBOT_DEBUG={debug_flag} && "
             f"export TELEROBOT_MOCK_CAMERAS={mock_camera_flag} && "
             f"export TELEROBOT_INFERENCE_ONLY={inference_only_flag} && "
@@ -329,7 +350,8 @@ class WindowsBackendProcess:
             'export LD_LIBRARY_PATH="$PY_SITE/cmeel.prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" && '
             f"export TELEROBOT_PORT={shlex.quote(detected_port)} && "
             f"export TELEROBOT_ACTION_SECRET_FILE={shlex.quote(wsl_secret_path)} && "
-            f"exec {shlex.quote(python_path)} -u -m telerobot.cli{dummy_flag}"
+            f"exec {shlex.quote(python_path)} -u -m telerobot.cli{dummy_flag} "
+            f"--config {shlex.quote(config_path)}"
         )
         return ["wsl.exe", "--", "bash", "-lc", script]
 

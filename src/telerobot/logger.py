@@ -229,7 +229,7 @@ def maybe_log_loop_timing(
         visual_rates = _camera_content_rates(camera_stats, manual_camera_names)
         if visual_rates:
             parts.append(
-                "Visual changes: "
+                "Cameras: "
                 + ", ".join(f"{name} {fps:.1f} FPS" for name, fps in visual_rates)
             )
         logger.info(f"⏱ Recording loop {loop_count} | " + " | ".join(parts))
@@ -259,7 +259,7 @@ def maybe_log_loop_timing(
         for name, fps in _camera_content_rates(camera_stats, manual_camera_names)
     ]
     if summaries:
-        parts.append("visual changes: " + ", ".join(summaries))
+        parts.append("cameras: " + ", ".join(summaries))
 
     if debug_logs:
         parts.append(f"total: {total * 1000:.1f}ms")

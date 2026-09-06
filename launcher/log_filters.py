@@ -43,8 +43,12 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     # The dashboard already renders startup progress. Keep the activity log
     # to durable milestones and actionable failures.
     "⏳ ",
+    "⚠️ Windows camera connections changed; confirming saved roles.",
+    "Camera roles need confirmation. Capturing Windows camera previews before server launch.",
     "Checking saved Windows camera roles before preview capture.",
     "Saved camera roles match the available Windows camera indexes.",
+    "Saved camera roles match the scanned cameras. Resuming server launch.",
+    "Camera roles saved.",
     ">> Scanning Windows for USB Devices",
     ">> Setting up Robot Arm",
     # Routine handoff/recording implementation details.

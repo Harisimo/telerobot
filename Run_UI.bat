@@ -1,6 +1,12 @@
 @echo off
 cd /d "%~dp0"
 
+rem Make the active checkout explicit.  This prevents a stale PYTHONPATH or
+rem package installed from a neighboring telerobot-fork from winning module
+rem resolution when this launcher is opened from another shortcut.
+set "TELEROBOT_PROJECT_ROOT=%~dp0"
+set "PYTHONPATH=%~dp0"
+
 set "TELEROBOT_WIN_PY=%~dp0_runtime\windows-venv\Scripts\python.exe"
 set "TELEROBOT_WIN_PYW=%~dp0_runtime\windows-venv\Scripts\pythonw.exe"
 

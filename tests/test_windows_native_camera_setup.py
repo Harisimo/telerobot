@@ -65,6 +65,14 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
         start.assert_called_once_with([("overhead", 4), ("right_wrist", 1)])
         self.assertEqual([camera["name"] for camera in result.detected_cameras], ["overhead", "right_wrist"])
         self.assertEqual(result.detected_cameras[0]["width"], 960)
+        self.assertEqual(
+            result.detected_cameras[0]["index"],
+            "http://127.0.0.1:8766/video.mjpg?token=one",
+        )
+        self.assertEqual(
+            result.detected_cameras[1]["index"],
+            "http://127.0.0.1:8767/video.mjpg?token=two",
+        )
 
     def test_positional_assignments_abort_when_a_required_role_is_missing(self):
         assignments = [

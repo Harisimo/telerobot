@@ -367,8 +367,11 @@ class BrowserCameraCoordinatorTests(unittest.TestCase):
 
         from launcher.log_filters import should_hide_log_line
 
-        self.assertFalse(
+        self.assertTrue(
             should_hide_log_line(warnings[0], debug_enabled=False)
+        )
+        self.assertFalse(
+            should_hide_log_line(warnings[0], debug_enabled=True)
         )
         self.assertTrue(
             should_hide_log_line(details[0], debug_enabled=False)

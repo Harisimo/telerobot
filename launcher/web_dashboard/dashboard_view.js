@@ -3,6 +3,7 @@ import {
   applyCapabilities, progressText, detail, status, operation, formatTime, setText,
   friendlyError
 } from "./dashboard_core.js";
+import { guard, applyServerControl } from "./edit_guard.js";
 
 function renderSnapshot(snapshot) {
   const serverTimeMs = Date.parse(snapshot.server_time);
@@ -49,40 +50,89 @@ function renderSnapshot(snapshot) {
   const checkpoint = snapshot.checkpoint || {}; operation("checkpoint", { status: checkpoint.status, rows: [["Selection", checkpoint.selection], ["Dataset", checkpoint.associated_dataset_id], ["Compatibility", checkpoint.compatibility]] });
   const policy = snapshot.policy || {}; operation("policy", { status: policy.status, rows: [["Phase", policy.phase], ["Sequence", policy.sequence], ["Stop reason", policy.stop_reason]] });
   state.launcherTogglesLastSnapshot = { ...(desired.launcher_toggles || {}) };
-  renderLauncherToggles(desired.launcher_toggles || {}, server.status);
-  renderCameraProfile(desired.camera_profile || {}, server.status);
-  renderCameraRoles(desired.camera_assignment || {}, server.status);
-  renderTeleop(desired, desired.teleop_options || {});
+  // Confirm admitted panel saves BEFORE rendering: only a snapshot strictly
+  // newer than a submit (revision > submitRevision) whose values match the
+  // latest user intent adopts the server values in this same cycle. Anything
+  // older keeps bridging inside the guard, so a stale snapshot can never
+  // visually undo a newer command.
+  const confirmResult = guard.confirmPendingGroup(collectGuardConfirmValues(desired, snapshot), snapshot.revision);
+  renderLauncherToggles(desired.launcher_toggles || {}, server.status, snapshot.revision);
+  renderCameraProfile(desired.camera_profile || {}, server.status, snapshot.revision);
+  renderCameraRoles(desired.camera_assignment || {}, server.status, snapshot.revision);
+  renderTeleop(desired, desired.teleop_options || {}, snapshot.revision);
   state.recordingTarget = desired.recording_target || {};
   state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
-  renderRecordingConfig(desired.recording_config || {}, server.status);
-  renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status, fusionBusy);
+  renderRecordingConfig(desired.recording_config || {}, server.status, snapshot.revision);
+  renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status, fusionBusy, snapshot.revision);
   if (typeof window.renderDatasetFusion === "function") {
     window.renderDatasetFusion(desired.dataset_fusion || null, validation, server.status);
   }
   state.trainingLastSnapshot = { ...(desired.training_config || {}) };
   renderTraining(desired.training_config || {}, training, validation, desired.policy_addons || {}, fusionBusy);
-  renderPolicy(desired.trained_runs || {}, desired.inference_config || {}, checkpoint, policy, server, dataset);
+  renderPolicy(desired.trained_runs || {}, desired.inference_config || {}, checkpoint, policy, server, dataset, snapshot.revision);
   renderHealth(desired.system_health || {}, server.status);
   renderCalibration(desired.calibration || {}, server.status);
   renderCameras(snapshot.cameras || []); renderInterlocks(interlocks);
-}
-function renderLauncherToggles(toggles, serverStatus) {
-  state.launcherTogglesLastSnapshot = { ...toggles };
-  if (state.launcherTogglesPendingValues && Date.now() - state.launcherTogglesPendingAt > 20000) {
-    state.launcherTogglesPendingValues = null;
-    state.launcherTogglesPendingAt = 0;
+  // Panel success/expiry notes run after the renders so their exact status
+  // text is not overwritten by render defaults (renders skip status text
+  // while the panel's dirty flag is still set).
+  for (const group of confirmResult.confirmedGroups) {
+    if (typeof group.onConfirmed === "function") group.onConfirmed();
   }
+  for (const group of confirmResult.expiredGroups) {
+    if (typeof group.onExpired === "function") group.onExpired();
+  }
+}
+// Server values for every guard-owned control, keyed by element id. Role
+// selects carry list-scoped ids (see updateCameraRoleCard); detached selects
+// from a previous candidate set fall back to their current DOM value so they
+// can never block confirmation of the live group.
+function collectGuardConfirmValues(desired, snapshot) {
+  const values = {};
+  const toggles = desired.launcher_toggles || {};
+  values["dummy-mode"] = Boolean(toggles.dummy_mode);
+  values["no-cameras-mode"] = Boolean(toggles.no_cameras_mode);
+  values["debug-logs"] = Boolean(toggles.debug_logs);
+  const profile = desired.camera_profile || {};
+  values["camera-resolution"] = profile.resolution || "";
+  values["camera-fps"] = profile.fps === undefined || profile.fps === null ? "" : profile.fps;
+  values["teleop-workspace-scale"] = desired.workspace_scale || "";
+  values["teleop-gripper-trigger"] = desired.gripper_trigger_mode || "";
+  values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
+  values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
+  values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
+  const recording = desired.recording_config || {};
+  values["recording-enabled"] = Boolean(recording.enabled);
+  values["recording-dataset-name"] = recording.dataset_name || "";
+  values["recording-push-to-hub"] = Boolean(recording.push_to_hub);
+  values["recording-reset-after"] = recording.reset_after_recording !== false;
+  const repository = String(recording.repository_id || "");
+  const separator = repository.indexOf("/");
+  values["recording-hf-owner"] = separator >= 0 ? repository.slice(0, separator) : "";
+  values["recording-hf-repository"] = separator >= 0 ? repository.slice(separator + 1) : repository;
+  values["dataset-library"] = (snapshot.dataset || {}).path || "";
+  const inference = desired.inference_config || {};
+  values["policy-task-instruction"] = inference.task_instruction || "";
+  values["policy-action-smoothing"] = inference.action_smoothing || "off";
+  const candidates = state.cameraAssignment.candidates || [];
+  for (const select of document.querySelectorAll("select.camera-role-select")) {
+    if (!select.id) continue;
+    const candidate = candidates.find((item) => item.key === select.dataset.key);
+    values[select.id] = candidate ? (candidate.role || "disabled") : select.value;
+  }
+  return values;
+}
+function renderLauncherToggles(toggles, serverStatus, revision = state.revision) {
+  state.launcherTogglesLastSnapshot = { ...toggles };
   const stopped = serverIsStopped(serverStatus);
   const fields = [["dummy-mode", "dummy_mode"], ["no-cameras-mode", "no_cameras_mode"], ["debug-logs", "debug_logs"]];
   for (const [id, key] of fields) {
     const input = byId(id);
-    if (state.launcherTogglesPendingValues && Boolean(toggles[key]) === state.launcherTogglesPendingValues[key]) delete state.launcherTogglesPendingValues[key];
-    if (state.launcherTogglesPendingValues && key in state.launcherTogglesPendingValues) input.checked = state.launcherTogglesPendingValues[key];
-    else input.checked = Boolean(toggles[key]);
+    // The guard owns the value: user edits and admitted-but-unapplied saves
+    // keep the local checkbox; only clean controls take the snapshot.
+    applyServerControl(input, Boolean(toggles[key]), revision);
     input.disabled = !stopped || state.launcherTogglesPending;
   }
-  if (state.launcherTogglesPendingValues && !Object.keys(state.launcherTogglesPendingValues).length) state.launcherTogglesPendingValues = null;
   if (!state.launcherTogglesPending) byId("launcher-toggles-status").textContent = stopped ? "" : "Stop the server before changing system toggles.";
 }
 function setOptions(select, values) {
@@ -93,16 +143,14 @@ function setOptions(select, values) {
   select.replaceChildren();
   for (const item of normalized) { const option = document.createElement("option"); option.value = item.value; option.textContent = item.text; select.append(option); }
 }
-function renderCameraProfile(profile, serverStatus) {
+function renderCameraProfile(profile, serverStatus, revision = state.revision) {
   const resolution = byId("camera-resolution");
   const fps = byId("camera-fps");
   const apply = byId("camera-profile-apply");
   setOptions(resolution, profile.resolution_options);
   setOptions(fps, profile.fps_options);
-  if (!state.cameraProfileDirty && !state.cameraProfilePending) {
-    resolution.value = profile.resolution || "";
-    fps.value = profile.fps === undefined ? "" : String(profile.fps);
-  }
+  applyServerControl(resolution, profile.resolution || "", revision);
+  applyServerControl(fps, profile.fps === undefined ? "" : String(profile.fps), revision);
   const serverStopped = ["idle", "failed", "succeeded", "cancelled"].includes(serverStatus);
   const serverRunning = serverStatus === "running";
   const restartSupported = supportsCommand("camera.profile.restart");
@@ -113,7 +161,7 @@ function renderCameraProfile(profile, serverStatus) {
   apply.textContent = serverRunning && restartSupported ? "Apply & Restart Server" : "Apply Camera Profile";
   if (!state.cameraProfileDirty && !state.cameraProfilePending) byId("camera-profile-status").textContent = serverRunning ? (restartSupported ? "Select a new profile to perform a controlled restart." : "Stop the server before changing the camera profile.") : "Changes apply on the next server launch.";
 }
-function renderCameraRoles(assignment, serverStatus) {
+function renderCameraRoles(assignment, serverStatus, revision = state.revision) {
   // Camera-role probing happens before any robot/WSL/backend work.  The
   // server lifecycle correctly says "starting", but role selection remains
   // safe and must stay interactive while that start is paused.
@@ -132,14 +180,14 @@ function renderCameraRoles(assignment, serverStatus) {
   } else if (!state.cameraRolesDirty && !state.cameraRolesPending && !state.cameraAssignmentSubmitting) {
     for (const camera of candidates) state.cameraRoleSelections[camera.key] = camera.role || "disabled";
   }
-  renderCameraRoleCards(byId("camera-role-list"), assignment, stopped, scanning);
+  renderCameraRoleCards(byId("camera-role-list"), assignment, stopped, scanning, revision, "camera-role-main-");
   save.hidden = candidates.length === 0;
   save.disabled = !stopped || !state.cameraRolesDirty || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning || !cameraRoleAssignmentsValid();
   if (!stopped) byId("camera-roles-status").textContent = "Stop the server before scanning or changing camera roles.";
   else if (assignment.scan_status === "required") byId("camera-roles-status").textContent = "Assign and save camera roles before launching the server. Scan Cameras to capture identification previews.";
   else if (assignment.scan_status === "failed") byId("camera-roles-status").textContent = "No connected cameras were found.";
   else if (!state.cameraRolesDirty && !state.cameraRolesPending) byId("camera-roles-status").textContent = candidates.length ? "Camera roles are ready." : "Scan to identify connected cameras.";
-  renderCameraAssignmentDialog(assignment, stopped, scanning);
+  renderCameraAssignmentDialog(assignment, stopped, scanning, revision);
 }
 function cameraRoleAssignments() {
   return (state.cameraAssignment.candidates || []).map((camera) => ({ key: camera.key, role: state.cameraRoleSelections[camera.key] || "disabled" }));
@@ -159,6 +207,15 @@ function createCameraRoleCard(camera) {
   select.addEventListener("change", () => {
     state.cameraRoleSelections[camera.key] = select.value;
     state.cameraRolesDirty = true;
+    // The page list and the dialog list mirror the same shared selection.
+    // Sync the twin select before the shared re-render below, so the guard
+    // owns both and the poll cannot revert the twin to the old server role.
+    for (const twin of document.querySelectorAll("select.camera-role-select")) {
+      if (twin.dataset.key !== camera.key || twin === select) continue;
+      if (document.activeElement !== twin) twin.value = select.value;
+      guard.noteUserEdit(twin);
+    }
+    guard.noteUserEdit(select);
     // This updates the buttons and the matching card in the other view,
     // without replacing this select while its native menu is in use.
     renderCameraRoles(state.cameraAssignment, state.serverStatus);
@@ -166,7 +223,7 @@ function createCameraRoleCard(camera) {
   card.append(name, identity, preview, select);
   return card;
 }
-function updateCameraRoleCard(card, camera, roleOptions, stopped, scanning) {
+function updateCameraRoleCard(card, camera, roleOptions, stopped, scanning, revision, idPrefix) {
   card.dataset.cameraKey = camera.key;
   card.querySelector(".camera-role-name").textContent = camera.name || camera.busid || "Camera";
   card.querySelector(".camera-role-identity").textContent = camera.busid || "Camera device";
@@ -187,22 +244,34 @@ function updateCameraRoleCard(card, camera, roleOptions, stopped, scanning) {
     preview.textContent = camera.preview_status === "pending" ? "Capturing preview..." : "Preview unavailable";
   }
   const select = card.querySelector(".camera-role-select");
+  // List-scoped stable ids (page list vs dialog list) so the guard can own
+  // each select across polls while the candidate set is unchanged.
+  select.id = `${idPrefix}${String(camera.key).replace(/[^A-Za-z0-9_-]/g, "_") || "unknown"}`;
   setOptions(select, roleOptions);
-  const selected = state.cameraRoleSelections[camera.key] || "disabled";
+  const serverRole = camera.role || "disabled";
   // Polling must never overwrite an open/focused native dropdown. Its
   // change handler has already kept the shared selection state current.
-  if (select.value !== selected && document.activeElement !== select) select.value = selected;
+  // Otherwise the guard decides: clean controls adopt the server role (and
+  // the shared selection follows), while user edits and admitted-but-
+  // unapplied saves keep their local value.
+  if (document.activeElement !== select) {
+    const decision = applyServerControl(select, serverRole, revision);
+    if (decision.write) state.cameraRoleSelections[camera.key] = serverRole;
+    else if (select.value !== (state.cameraRoleSelections[camera.key] || "disabled")) {
+      select.value = state.cameraRoleSelections[camera.key] || "disabled";
+    }
+  }
   const disabled = !stopped || state.cameraRolesPending || state.cameraAssignmentSubmitting || scanning;
   if (select.disabled !== disabled) select.disabled = disabled;
 }
-function renderCameraRoleCards(list, assignment, stopped, scanning) {
+function renderCameraRoleCards(list, assignment, stopped, scanning, revision = state.revision, idPrefix = "camera-role-main-") {
   const existing = new Map(Array.from(list.children).map((card) => [card.dataset.cameraKey, card]));
   const retained = new Set();
   let previous = null;
   for (const camera of assignment.candidates || []) {
     let card = existing.get(camera.key);
     if (!card) card = createCameraRoleCard(camera);
-    updateCameraRoleCard(card, camera, assignment.role_options, stopped, scanning);
+    updateCameraRoleCard(card, camera, assignment.role_options, stopped, scanning, revision, idPrefix);
     const expectedBefore = previous ? previous.nextSibling : list.firstChild;
     if (card !== expectedBefore) list.insertBefore(card, expectedBefore);
     previous = card;
@@ -213,7 +282,7 @@ function renderCameraRoleCards(list, assignment, stopped, scanning) {
 function cameraAssignmentWaiting(assignment = state.cameraAssignment) {
   return Boolean(assignment.resume_pending) || ["scanning", "awaiting_roles"].includes(assignment.workflow_state);
 }
-function renderCameraAssignmentDialog(assignment, stopped, scanning) {
+function renderCameraAssignmentDialog(assignment, stopped, scanning, revision = state.revision) {
   const dialog = byId("camera-assignment-dialog");
   const waiting = cameraAssignmentWaiting(assignment);
   const launchId = assignment.launch_id || null;
@@ -242,7 +311,7 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning) {
     message.textContent = "Assign a role to each connected camera, then continue. The robot arm is detected automatically.";
   }
   else message.textContent = "Waiting for camera previews…";
-  renderCameraRoleCards(byId("camera-assignment-role-list"), assignment, stopped, scanning);
+  renderCameraRoleCards(byId("camera-assignment-role-list"), assignment, stopped, scanning, revision, "camera-role-dialog-");
   const canContinue = stopped && !scanning && !state.cameraRolesPending && !state.cameraAssignmentSubmitting && candidates.length > 0 && cameraRoleAssignmentsValid();
   byId("camera-assignment-continue").disabled = !canContinue;
   byId("camera-assignment-rescan").disabled = !stopped || scanning || state.cameraRolesPending || state.cameraAssignmentSubmitting;
@@ -254,7 +323,7 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning) {
   // only once the scan needs a role decision or recovery action.
   if (!dialog.open && typeof dialog.showModal === "function" && workflow !== "scanning" && !scanning) dialog.showModal();
 }
-function renderTeleop(settings, options) {
+function renderTeleop(settings, options, revision = state.revision) {
   const fields = [
     ["teleop-workspace-scale", "workspace_scale"],
     ["teleop-gripper-trigger", "gripper_trigger_mode"],
@@ -264,34 +333,32 @@ function renderTeleop(settings, options) {
   for (const [id, key] of fields) {
     const select = byId(id);
     setOptions(select, options[key]);
-    if (!state.teleopDirty && !state.teleopPending) select.value = settings[key] || "";
+    // The guard owns the value: mid-typing/fresh picks survive the poll and
+    // admitted-but-unapplied saves bridge until the snapshot confirms them.
+    applyServerControl(select, settings[key] || "", revision);
     select.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
   }
   const frequency = byId("teleop-frequency");
-  if (!state.teleopDirty && !state.teleopPending) frequency.value = String(Number(settings.teleop_frequency) || 30);
+  applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
   frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
   if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
 }
 function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
-function renderRecordingConfig(config, serverStatus) {
+function renderRecordingConfig(config, serverStatus, revision = state.revision) {
   const stopped = serverIsStopped(serverStatus);
   byId("recording-task-status").textContent = `Task instruction: ${config.task_instruction || "not selected"}`;
   const fields = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
-  if (!state.recordingDirty && !state.recordingPending) {
-    const pending = state.recordingPendingValues;
-    if (pending && Boolean(config.enabled) === pending.enabled) delete pending.enabled;
-    if (pending && Boolean(config.push_to_hub) === pending.push_to_hub) delete pending.push_to_hub;
-    if (pending && Boolean(config.reset_after_recording !== false) === pending.reset_after_recording) delete pending.reset_after_recording;
-    byId("recording-enabled").checked = pending && "enabled" in pending ? pending.enabled : Boolean(config.enabled);
-    byId("recording-dataset-name").value = config.dataset_name || "";
-    byId("recording-push-to-hub").checked = pending && "push_to_hub" in pending ? pending.push_to_hub : Boolean(config.push_to_hub);
-    byId("recording-reset-after").checked = pending && "reset_after_recording" in pending ? pending.reset_after_recording : config.reset_after_recording !== false;
-    const repository = String(config.repository_id || "");
-    const separator = repository.indexOf("/");
-    byId("recording-hf-owner").value = separator >= 0 ? repository.slice(0, separator) : "";
-    byId("recording-hf-repository").value = separator >= 0 ? repository.slice(separator + 1) : repository;
-    if (pending && !Object.keys(pending).length) state.recordingPendingValues = null;
-  }
+  // The guard owns every value: typing, checkbox picks, and admitted-but-
+  // unapplied saves all survive the poll; only clean controls take the
+  // snapshot. There is exactly one ownership mechanism (no pendingValues).
+  applyServerControl(byId("recording-enabled"), Boolean(config.enabled), revision);
+  applyServerControl(byId("recording-dataset-name"), config.dataset_name || "", revision);
+  applyServerControl(byId("recording-push-to-hub"), Boolean(config.push_to_hub), revision);
+  applyServerControl(byId("recording-reset-after"), config.reset_after_recording !== false, revision);
+  const repository = String(config.repository_id || "");
+  const separator = repository.indexOf("/");
+  applyServerControl(byId("recording-hf-owner"), separator >= 0 ? repository.slice(0, separator) : "", revision);
+  applyServerControl(byId("recording-hf-repository"), separator >= 0 ? repository.slice(separator + 1) : repository, revision);
   const push = byId("recording-push-to-hub").checked;
   byId("recording-hub-fields").hidden = !push;
   for (const id of fields) byId(id).disabled = !stopped || state.recordingPending || ((id === "recording-hf-owner" || id === "recording-hf-repository") && !push);
@@ -396,7 +463,7 @@ function renderValidationDetails(node, model) {
     model.issues.forEach((issue) => appendValidationText(issues, "p", "validation-issue", issue));
   }
 }
-function renderDatasetLibrary(library, dataset, validation, serverStatus, fusionBusy = false) {
+function renderDatasetLibrary(library, dataset, validation, serverStatus, fusionBusy = false, revision = state.revision) {
   const select = byId("dataset-library");
   const path = byId("dataset-path");
   state.datasetLibrary = library;
@@ -410,7 +477,9 @@ function renderDatasetLibrary(library, dataset, validation, serverStatus, fusion
     }
   }
   renderDatasetOptions();
-  if (!state.datasetPending && !state.fusion.active && dataset.path && library.some((item) => item.path === dataset.path)) select.value = dataset.path;
+  // The guard owns the selection while a select submit is unconfirmed, so a
+  // stale snapshot cannot revert the user's pick before the owner applies it.
+  if (!state.fusion.active) applyServerControl(select, dataset.path || "", revision);
   path.value = dataset.path || "";
   const validationActive = validation.status === "running" || state.validationPending;
   select.disabled = !library.length || validationActive || state.datasetPending;
@@ -634,7 +703,7 @@ function renderDatasetOptions() {
   }
   byId("dataset-select").disabled = !select.value || state.datasetPending || state.validationPending;
 }
-function renderPolicy(runs, config, checkpoint, policy, server, dataset) {
+function renderPolicy(runs, config, checkpoint, policy, server, dataset, revision = state.revision) {
   const select = byId("trained-run");
   const choices = runs.choices || [];
   const active = ["starting", "running", "stopping"].includes(policy.status);
@@ -650,10 +719,10 @@ function renderPolicy(runs, config, checkpoint, policy, server, dataset) {
   setOptions(smoothing, config.action_smoothing_options || []);
   const smoothingSupported = Boolean((config.action_smoothing_options || []).length);
   byId("policy-advanced").hidden = !smoothingSupported;
-  if (!state.policyConfigDirty && !state.policyConfigPending) {
-    if (!state.policyConfigEditing) task.value = config.task_instruction || "";
-    smoothing.value = config.action_smoothing || "off";
-  }
+  // Guard-owned values: typing in the task field and admitted-but-unapplied
+  // saves survive the poll; only clean controls take the snapshot.
+  applyServerControl(task, config.task_instruction || "", revision);
+  applyServerControl(smoothing, config.action_smoothing || "off", revision);
   task.disabled = active || state.policyConfigPending;
   smoothing.disabled = active || state.policyConfigPending || !smoothingSupported;
   const action = byId("policy-action");

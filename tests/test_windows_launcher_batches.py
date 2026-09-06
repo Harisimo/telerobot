@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class WindowsLauncherBatchTests(unittest.TestCase):
     def test_launchers_verify_a_real_python_runtime(self):
         text = (ROOT / "Run_UI.bat").read_text(encoding="utf-8")
+        self.assertIn('set "TELEROBOT_PROJECT_ROOT=%~dp0"', text)
+        self.assertIn('set "PYTHONPATH=%~dp0"', text)
         self.assertIn('_runtime\\windows-venv\\Scripts\\python.exe', text)
         self.assertIn(
             '"%TELEROBOT_WIN_PY%" -c "import sys; raise SystemExit', text

@@ -132,6 +132,12 @@ class WindowsBackendProcessTests(unittest.TestCase):
             script = command[4]
             self.assertIn("cd /mnt/c/project", script)
             self.assertIn("export TELEROBOT_DEBUG=1", script)
+            self.assertIn("export TELEROBOT_WINDOWS_NATIVE=1", script)
+            self.assertIn("export TELEROBOT_RUNTIME_SETTINGS_FRESH=1", script)
+            self.assertIn("export TELEROBOT_ACTIVE_WSL_ROOT=/mnt/c/project", script)
+            self.assertIn("export PYTHONPATH=/mnt/c/project/src", script)
+            self.assertIn("wrong TeLeRobot import", script)
+            self.assertIn("--config /mnt/c/project/config.yaml", script)
             self.assertIn("export TELEROBOT_MOCK_CAMERAS=1", script)
             self.assertIn("export TELEROBOT_INFERENCE_ONLY=1", script)
             self.assertIn("export TELEROBOT_LAN_IP=192.168.1.25", script)

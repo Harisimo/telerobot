@@ -16,12 +16,31 @@ if module_available("yaml"):
         DashboardPresenceMonitor,
         _wsl_venv_path,
         build_application,
+        ensure_dashboard_port_available,
+        verify_runtime_provenance,
     )
     from launcher.supervisor_contract import ALL_COMMANDS  # noqa: E402
 
 
 @skip_unless_modules("yaml", purpose="Windows dashboard composition settings tests")
 class HeadlessWindowsMainTests(unittest.TestCase):
+    def test_runtime_provenance_accepts_this_checkout(self):
+        with mock.patch.dict(
+            os.environ,
+            {"TELEROBOT_PROJECT_ROOT": str(PROJECT_ROOT)},
+            clear=False,
+        ):
+            verify_runtime_provenance()
+
+    def test_runtime_provenance_rejects_neighbor_checkout(self):
+        with mock.patch.dict(
+            os.environ,
+            {"TELEROBOT_PROJECT_ROOT": str(PROJECT_ROOT.parent / "telerobot-fork")},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "provenance mismatch"):
+                verify_runtime_provenance()
+
     def test_wsl_environment_path_uses_the_real_linux_home(self):
         completed = SimpleNamespace(
             stdout="/home/robot-operator", stderr="", returncode=0
@@ -56,6 +75,31 @@ class HeadlessWindowsMainTests(unittest.TestCase):
         batch = (PROJECT_ROOT / "Run_UI.bat").read_text(encoding="utf-8")
         self.assertIn("-m launcher.headless_windows_main", batch)
         self.assertNotIn("launcher.py\" --browser-only", batch)
+
+    def test_launch_uses_checkout_mutex_and_port_provenance_gate(self):
+        source = (
+            PROJECT_ROOT / "launcher" / "headless_windows_main.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("project_mutex_name(ROOT_DIR)", source)
+        self.assertIn("ensure_dashboard_port_available()", source)
+
+    def test_dashboard_port_gate_rejects_listener(self):
+        class FakeSocket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def connect_ex(self, _address):
+                return 0
+
+        with mock.patch("launcher.headless_windows_main.socket.socket", return_value=FakeSocket()):
+            with self.assertRaisesRegex(RuntimeError, "refusing to adopt"):
+                ensure_dashboard_port_available()
 
     def test_entrypoint_composes_camera_coordinator_and_preview_provider(self):
         source = (

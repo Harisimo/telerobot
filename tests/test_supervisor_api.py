@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import threading
 import unittest
@@ -233,6 +234,35 @@ class SupervisorAPITests(unittest.TestCase):
         with urlopen(self.base + "/app.js", timeout=3) as script_response:
             script = script_response.read().decode("utf-8")
         self.assertIn("/api/v1/snapshot", script)
+
+        # app.js is an ES module and imports this dependency at runtime.  A
+        # static asset test alone can miss an allowlist omission here: the
+        # browser would receive app.js, then abort the whole module graph on a
+        # 404 before any polling or edit handlers run.
+        with urlopen(self.base + "/edit_guard.js", timeout=3) as guard_response:
+            guard_script = guard_response.read().decode("utf-8")
+        self.assertIn("createEditGuard", guard_script)
+        self.assertIn('Cache-Control', guard_response.headers)
+        self.assertEqual(guard_response.headers["Cache-Control"], "no-store")
+        self.assertIn('desktop-edit-guard-asset-v1', script)
+
+    def test_dashboard_module_graph_dependencies_are_served_by_the_same_api(self):
+        """Every local JS import in app.js must be reachable from this server.
+
+        This is the runtime failure that static source tests missed: a missing
+        imported module makes the browser abort the entire type=module graph,
+        leaving the old page behavior (or a previously cached page) in place.
+        """
+        with urlopen(self.base + "/app.js", timeout=3) as response:
+            app_script = response.read().decode("utf-8")
+        imports = re.findall(r'from\s+["\'](\./[^"\']+\.js)["\']', app_script)
+        self.assertGreaterEqual(len(imports), 3)
+        for relative in imports:
+            with self.subTest(relative=relative), urlopen(
+                self.base + "/" + relative[2:], timeout=3
+            ) as response:
+                self.assertEqual(response.status, 200)
+                self.assertGreater(len(response.read()), 0)
 
     def test_secure_session_cookie_and_protected_read_endpoints(self):
         secure_api = SupervisorAPIServer(

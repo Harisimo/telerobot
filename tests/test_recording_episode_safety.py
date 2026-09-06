@@ -300,12 +300,12 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         missing_reader.read_recording_frame.return_value = (None, None, "missing")
 
         frames, frame_ids, statuses = read_recording_camera_batch(
-            {"workspace": fresh_reader, "right_wrist": missing_reader}
+            {"right_wrist": fresh_reader, "overhead": missing_reader}
         )
 
-        self.assertEqual(frames, {"workspace": "frame", "right_wrist": None})
-        self.assertEqual(frame_ids, {"workspace": 5, "right_wrist": None})
-        self.assertEqual(statuses, {"workspace": "fresh", "right_wrist": "missing"})
+        self.assertEqual(frames, {"right_wrist": "frame", "overhead": None})
+        self.assertEqual(frame_ids, {"right_wrist": 5, "overhead": None})
+        self.assertEqual(statuses, {"right_wrist": "fresh", "overhead": "missing"})
 
     def test_url_reader_does_not_copy_a_duplicate_published_frame(self):
         reader = object.__new__(LatestUrlCameraReader)

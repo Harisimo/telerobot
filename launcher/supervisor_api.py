@@ -409,6 +409,7 @@ class SupervisorAPIServer:
                     "/app.js",
                     "/dashboard_core.js",
                     "/dashboard_view.js",
+                    "/edit_guard.js",
                     "/styles.css",
                 }:
                     self._require_no_query(parsed.query)
@@ -582,6 +583,7 @@ class SupervisorAPIServer:
                     "/app.js": "app.js",
                     "/dashboard_core.js": "dashboard_core.js",
                     "/dashboard_view.js": "dashboard_view.js",
+                    "/edit_guard.js": "edit_guard.js",
                     "/styles.css": "styles.css",
                 }
                 path = api._asset_dir / names[request_path]

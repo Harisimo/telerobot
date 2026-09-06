@@ -8,8 +8,87 @@ import {
   cameraRoleAssignmentsValid, cameraAssignmentWaiting, renderCameraRoles,
   renderCalibration, renderDatasetOptions
 } from "./dashboard_view.js";
+import { guard, readControlValue } from "./edit_guard.js";
+
+// Runtime identity for manual dashboard verification.  This is intentionally
+// console-only so it cannot affect the controls or any robot-facing path.
+export const DASHBOARD_BUILD_ID = "desktop-edit-guard-asset-v1";
+window.__TELEROBOT_DASHBOARD_BUILD__ = DASHBOARD_BUILD_ID;
+console.info(`[TeLeRobot dashboard] build ${DASHBOARD_BUILD_ID}`);
 
 const FUSION_OPERATION_ADOPTION_MS = 8000;
+
+// Universal input-time edit ownership (RACE A). Dirty flags used to be set on
+// `change` only, so typing in a number/text field left the control unowned
+// and the 2.5 s poll overwrote it mid-edit. This single delegated listener
+// marks the control in the edit guard the moment the user types or picks, so
+// periodic renders keep the local value. The per-panel `change` listeners
+// below keep their existing save semantics; this only records ownership.
+for (const eventName of ["input", "change"]) {
+  document.addEventListener(eventName, (event) => {
+    const target = event.target;
+    if (!event.isTrusted || !target || typeof target.matches !== "function") return;
+    if (target.matches("input, select, textarea")) guard.noteUserEdit(target);
+  }, false);
+}
+
+// Generic submit wrapper for the auto/explicit panel saves. One in-flight
+// POST per panel key: admission success keeps the guard group PENDING (never
+// clears ownership on 202) and the 150 ms refresh lets the next snapshots
+// confirm it; a POST rejection marks the controls DIRTY with the user's DOM
+// values retained and never re-renders from the snapshot (RACE D). A second
+// save while the POST is in flight only arms `retrigger`, and the in-flight
+// attempt then submits the newest DOM values, latest-wins, max 3 attempts
+// (RACE C). Confirmation/expiry callbacks run from renderSnapshot.
+const panelFlight = new Map();
+function armPanelRetrigger(controls) {
+  for (const control of controls) {
+    if (!control) continue;
+    const group = guard.groupFor(control);
+    if (group) group.retrigger = true;
+  }
+}
+async function submitPanelSave({ key, elements, readValues, post, onConfirmed, onExpired, onFailure }) {
+  const controls = elements
+    .map((entry) => (typeof entry === "string" ? byId(entry) : entry))
+    .filter(Boolean);
+  if (panelFlight.get(key)) {
+    armPanelRetrigger(controls);
+    return { submitted: false, retriggered: true };
+  }
+  panelFlight.set(key, true);
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const values = readValues();
+      const group = guard.beginSubmit(controls, values, state.revision);
+      if (typeof onConfirmed === "function") group.onConfirmed = onConfirmed;
+      if (typeof onExpired === "function") group.onExpired = onExpired;
+      try {
+        await post(values);
+      } catch (error) {
+        guard.noteSubmitFailed(controls);
+        if (typeof onFailure === "function") onFailure(error);
+        return { submitted: false, failed: true };
+      }
+      window.clearTimeout(state.timer);
+      state.timer = window.setTimeout(refresh, 150);
+      const current = controls.length ? guard.groupFor(controls[0]) : null;
+      const fresh = readValues();
+      const changed = current !== null && Object.keys(values).some((field) => String(fresh[field]) !== String(values[field]));
+      if (current) {
+        if (current.retrigger && changed) {
+          current.retrigger = false;
+          continue;
+        }
+        current.retrigger = false;
+      }
+      return { submitted: true };
+    }
+    return { submitted: true };
+  } finally {
+    panelFlight.delete(key);
+  }
+}
 
 async function getJson(path) { const response = await fetch(path, { cache: "no-store", credentials: "same-origin" }); if (!response.ok) throw new Error(`Request failed (${response.status})`); return response.json(); }
 async function postCommand(path, payload, stillApplicable, operationId = "") {
@@ -100,26 +179,30 @@ async function resetServerPose() {
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) { byId("server-reset-status").textContent = `Reset rejected: ${error.message}`; }
 }
+const LAUNCHER_TOGGLE_IDS = ["dummy-mode", "no-cameras-mode", "debug-logs"];
 async function saveLauncherToggles() {
   if (state.launcherTogglesPending || !serverIsStopped(state.serverStatus)) return;
-  const payload = {
-    dummy_mode: byId("dummy-mode").checked,
-    no_cameras_mode: byId("no-cameras-mode").checked,
-    debug_logs: byId("debug-logs").checked
-  };
   state.launcherTogglesPending = true;
-  state.launcherTogglesPendingValues = { ...payload };
-  state.launcherTogglesPendingAt = Date.now();
   byId("launcher-toggles-status").textContent = "";
-  for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) byId(id).disabled = true;
+  for (const id of LAUNCHER_TOGGLE_IDS) byId(id).disabled = true;
   try {
-    await postCommand("/api/v1/launcher/toggles", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
-    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
-  } catch (error) {
-    state.launcherTogglesPendingValues = null;
-    state.launcherTogglesPendingAt = 0;
-    renderLauncherToggles(state.launcherTogglesLastSnapshot || {}, state.serverStatus);
-    byId("launcher-toggles-status").textContent = `System toggles rejected: ${error.message}`;
+    await submitPanelSave({
+      key: "launcher-toggles",
+      elements: LAUNCHER_TOGGLE_IDS,
+      readValues: () => ({
+        "dummy-mode": readControlValue(byId("dummy-mode")),
+        "no-cameras-mode": readControlValue(byId("no-cameras-mode")),
+        "debug-logs": readControlValue(byId("debug-logs")),
+      }),
+      post: (values) => postCommand("/api/v1/launcher/toggles", {
+        dummy_mode: values["dummy-mode"],
+        no_cameras_mode: values["no-cameras-mode"],
+        debug_logs: values["debug-logs"],
+      }, (snapshot) => serverIsStopped(snapshot.server?.status)),
+      onFailure: (error) => {
+        byId("launcher-toggles-status").textContent = `System toggles rejected: ${error.message}`;
+      },
+    });
   } finally {
     state.launcherTogglesPending = false;
   }
@@ -193,7 +276,10 @@ async function continueWithoutRecording() {
     reset_after_recording: byId("recording-reset-after").checked
   };
   button.disabled = true;
-  state.recordingPendingValues = { enabled: false, push_to_hub: payload.push_to_hub, reset_after_recording: payload.reset_after_recording };
+  const recordingControls = RECORDING_IDS.map((id) => byId(id)).filter(Boolean);
+  // The submitted values must equal the posted payload (enabled is forced
+  // off here), otherwise the snapshot confirm check can never match.
+  guard.beginSubmit(recordingControls, { ...readRecordingValues(), "recording-enabled": false }, state.revision);
   try {
     await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
     // Command admission is asynchronous.  Do not issue the dependent start
@@ -204,7 +290,8 @@ async function continueWithoutRecording() {
     ));
   } catch (error) {
     // Surface the rejection without starting, mirroring saveRecordingConfig.
-    state.recordingPendingValues = null;
+    // The guard keeps the user's values; never re-render from the snapshot.
+    guard.noteSubmitFailed(recordingControls);
     button.disabled = false;
     byId("recording-start-message").textContent = `Recording setup rejected: ${error.message}`;
     byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;
@@ -225,33 +312,45 @@ function cameraProfileChanged() {
     fps_options: Array.from(byId("camera-fps").options).map((option) => Number(option.value))
   }, state.serverStatus);
 }
+const CAMERA_PROFILE_IDS = ["camera-resolution", "camera-fps"];
 async function saveCameraProfile() {
   const button = byId("camera-profile-apply");
   if (button.disabled) return;
-  const payload = { resolution: byId("camera-resolution").value, fps: Number(byId("camera-fps").value) };
   const restarting = state.serverStatus === "running";
   if (restarting && !supportsCommand("camera.profile.restart")) return;
   if (restarting && !window.confirm("Apply this camera profile and restart the server? The headset will disconnect, camera feeds will pause, and a configured recording dataset may require a new name.")) return;
   state.cameraProfilePending = true;
-  renderCameraProfile({ ...payload, resolution_options: CAMERA_OPTIONS("camera-resolution"), fps_options: CAMERA_OPTIONS("camera-fps").map(Number) }, state.serverStatus);
+  renderCameraProfile({ resolution: byId("camera-resolution").value, fps: Number(byId("camera-fps").value), resolution_options: CAMERA_OPTIONS("camera-resolution"), fps_options: CAMERA_OPTIONS("camera-fps").map(Number) }, state.serverStatus);
   byId("camera-profile-status").textContent = "Saving camera profile...";
   try {
     const endpoint = restarting ? "/api/v1/cameras/profile/restart" : "/api/v1/cameras/profile";
-    const commandPayload = restarting ? { ...payload, confirmed: true } : payload;
-    await postCommand(endpoint, commandPayload, (snapshot) => restarting ? snapshot.server?.status === "running" : ["idle", "failed", "succeeded", "cancelled"].includes(snapshot.server?.status));
-    state.cameraProfileDirty = false;
-    byId("camera-profile-status").textContent = restarting ? "Controlled camera restart requested." : "Camera profile saved for the next server launch.";
-    window.clearTimeout(state.timer);
-    state.timer = window.setTimeout(refresh, 150);
-  } catch (error) {
-    byId("camera-profile-status").textContent = `Camera profile rejected: ${error.message}`;
+    await submitPanelSave({
+      key: "camera-profile",
+      elements: CAMERA_PROFILE_IDS,
+      readValues: () => ({
+        "camera-resolution": readControlValue(byId("camera-resolution")),
+        "camera-fps": readControlValue(byId("camera-fps")),
+      }),
+      post: (values) => {
+        const commandPayload = restarting
+          ? { resolution: values["camera-resolution"], fps: values["camera-fps"], confirmed: true }
+          : { resolution: values["camera-resolution"], fps: values["camera-fps"] };
+        return postCommand(endpoint, commandPayload, (snapshot) => restarting ? snapshot.server?.status === "running" : ["idle", "failed", "succeeded", "cancelled"].includes(snapshot.server?.status));
+      },
+      onConfirmed: () => {
+        state.cameraProfileDirty = false;
+        byId("camera-profile-status").textContent = restarting ? "Controlled camera restart requested." : "Camera profile saved for the next server launch.";
+      },
+      onExpired: () => {
+        state.cameraProfileDirty = false;
+        byId("camera-profile-status").textContent = "Camera profile not confirmed; showing current server value.";
+      },
+      onFailure: (error) => {
+        byId("camera-profile-status").textContent = `Camera profile rejected: ${error.message}`;
+      },
+    });
   } finally {
     state.cameraProfilePending = false;
-    renderCameraProfile({
-      ...payload,
-      resolution_options: CAMERA_OPTIONS("camera-resolution"),
-      fps_options: CAMERA_OPTIONS("camera-fps").map(Number)
-    }, state.serverStatus);
   }
 }
 const CAMERA_OPTIONS = (id) => Array.from(byId(id).options).map((option) => option.value);
@@ -274,6 +373,9 @@ async function scanCameras({ fromDialog = false } = {}) {
     state.cameraRolesPending = false;
   }
 }
+function cameraRoleSelectElements() {
+  return Array.from(document.querySelectorAll("select.camera-role-select"));
+}
 async function saveCameraRoles({ fromDialog = false } = {}) {
   const assignments = cameraRoleAssignments();
   if (state.cameraRolesPending || !assignments.length || (!fromDialog && byId("camera-roles-apply").disabled)) return;
@@ -288,6 +390,14 @@ async function saveCameraRoles({ fromDialog = false } = {}) {
   // beyond the role-assignment workflow.
   renderCameraRoles(state.cameraAssignment, state.serverStatus);
   setCameraRoleStatus("Saving camera roles...");
+  // Own every role select in the guard: the poll bridges the admission/apply
+  // gap, and a rejection keeps the user's selections instead of re-rendering
+  // them away. Both the page list and the dialog list are submitted, since
+  // they mirror the same shared selection state.
+  const roleControls = cameraRoleSelectElements();
+  const roleValues = {};
+  for (const select of roleControls) roleValues[select.id] = select.value;
+  guard.beginSubmit(roleControls, roleValues, state.revision);
   let accepted = false;
   try {
     const launchId = state.cameraAssignment.launch_id;
@@ -306,11 +416,16 @@ async function saveCameraRoles({ fromDialog = false } = {}) {
     window.clearTimeout(state.timer);
     state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
+    guard.noteSubmitFailed(roleControls);
     setCameraRoleStatus(`Camera roles rejected: ${error.message}`);
   } finally {
     state.cameraRolesPending = false;
     if (!accepted && fromDialog) state.cameraAssignmentSubmitting = false;
     if (!accepted) renderCameraRoles(state.cameraAssignment, state.serverStatus);
+    // Latest-wins while the POST was in flight: the change handler kept the
+    // newest selection in state and the guard stashed it, so fire one
+    // follow-up save instead of stranding the edit.
+    if (accepted && state.cameraRolesDirty) void saveCameraRoles({ fromDialog });
   }
 }
 async function cancelCameraAssignment() {
@@ -338,39 +453,72 @@ async function cancelCameraAssignment() {
     state.cameraAssignmentCancelPending = false;
   }
 }
+const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"];
+function readTeleopValues() {
+  return {
+    "teleop-workspace-scale": readControlValue(byId("teleop-workspace-scale")),
+    "teleop-gripper-trigger": readControlValue(byId("teleop-gripper-trigger")),
+    "teleop-motion-smoothing": readControlValue(byId("teleop-motion-smoothing")),
+    "teleop-gripper-speed": readControlValue(byId("teleop-gripper-speed")),
+    "teleop-frequency": readControlValue(byId("teleop-frequency")),
+  };
+}
 function teleopChanged() {
-  if (state.teleopPending) return;
   state.teleopDirty = true;
   byId("teleop-status").textContent = "Unsaved teleoperation changes.";
+  if (state.teleopPending) {
+    // A save is in flight: arm the latest-wins follow-up instead of dropping
+    // this edit (RACE C). The delegated listener already stashed the value.
+    armPanelRetrigger(TELEOP_IDS.map((id) => byId(id)));
+    return;
+  }
   void saveTeleop();
 }
 async function saveTeleop() {
   if (!state.teleopDirty || state.teleopPending) return;
-  const payload = {
-    workspace_scale: byId("teleop-workspace-scale").value,
-    gripper_trigger_mode: byId("teleop-gripper-trigger").value,
-    motion_smoothing: byId("teleop-motion-smoothing").value,
-    gripper_speed_mode: byId("teleop-gripper-speed").value,
-    teleop_frequency: Number(byId("teleop-frequency").value)
-  };
   state.teleopPending = true;
-  for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-frequency"]) byId(id).disabled = true;
+  for (const id of TELEOP_IDS) byId(id).disabled = true;
   byId("teleop-status").textContent = state.serverStatus === "running" ? "Applying live teleoperation settings..." : "Saving teleoperation settings...";
   try {
-    await postCommand("/api/v1/teleop/settings", payload, () => true);
-    state.teleopDirty = false;
-    byId("teleop-status").textContent = state.serverStatus === "running" ? "Teleoperation settings applied live." : "Teleoperation settings saved.";
-    window.clearTimeout(state.timer);
-    state.timer = window.setTimeout(refresh, 150);
-  } catch (error) {
-    byId("teleop-status").textContent = `Teleoperation settings rejected: ${error.message}`;
+    await submitPanelSave({
+      key: "teleop",
+      elements: TELEOP_IDS,
+      readValues: readTeleopValues,
+      post: (values) => postCommand("/api/v1/teleop/settings", {
+        workspace_scale: values["teleop-workspace-scale"],
+        gripper_trigger_mode: values["teleop-gripper-trigger"],
+        motion_smoothing: values["teleop-motion-smoothing"],
+        gripper_speed_mode: values["teleop-gripper-speed"],
+        teleop_frequency: values["teleop-frequency"],
+      }, () => true),
+      onConfirmed: () => {
+        state.teleopDirty = false;
+        byId("teleop-status").textContent = state.serverStatus === "running" ? "Teleoperation settings applied live." : "Teleoperation settings saved.";
+      },
+      onExpired: () => {
+        state.teleopDirty = false;
+        byId("teleop-status").textContent = "Teleoperation settings not confirmed; showing current server value.";
+      },
+      onFailure: (error) => {
+        byId("teleop-status").textContent = `Teleoperation settings rejected: ${error.message}`;
+      },
+    });
   } finally {
     state.teleopPending = false;
   }
 }
+const RECORDING_IDS = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
+function readRecordingValues() {
+  return {
+    "recording-enabled": readControlValue(byId("recording-enabled")),
+    "recording-dataset-name": readControlValue(byId("recording-dataset-name")).trim(),
+    "recording-push-to-hub": readControlValue(byId("recording-push-to-hub")),
+    "recording-reset-after": readControlValue(byId("recording-reset-after")),
+    "recording-hf-owner": readControlValue(byId("recording-hf-owner")).trim(),
+    "recording-hf-repository": readControlValue(byId("recording-hf-repository")).trim(),
+  };
+}
 function recordingChanged() {
-  if (state.recordingPending) return;
-  state.recordingPendingValues = null;
   const pushToHub = byId("recording-push-to-hub").checked;
   byId("recording-hub-fields").hidden = !pushToHub;
   for (const id of ["recording-hf-owner", "recording-hf-repository"]) {
@@ -378,13 +526,19 @@ function recordingChanged() {
   }
   state.recordingDirty = true;
   byId("server-action").disabled = true;
+  if (state.recordingPending) {
+    // A save is in flight: arm the latest-wins follow-up instead of dropping
+    // this edit (RACE C). The delegated listener already stashed the value.
+    armPanelRetrigger(RECORDING_IDS.map((id) => byId(id)));
+    return;
+  }
   void saveRecordingConfig();
 }
 async function saveRecordingConfig() {
   if (!state.recordingDirty || state.recordingPending) return;
-  const pushToHub = byId("recording-push-to-hub").checked;
   const hubOwner = byId("recording-hf-owner").value.trim();
   const hubRepository = byId("recording-hf-repository").value.trim();
+  const pushToHub = byId("recording-push-to-hub").checked;
   if (pushToHub && (!hubOwner || !hubRepository)) {
     byId("recording-config-status").textContent = "Enter both the Hugging Face ID and repository name.";
     byId("server-action").disabled = false;
@@ -395,37 +549,49 @@ async function saveRecordingConfig() {
     byId("server-action").disabled = false;
     return;
   }
-  const payload = {
-    enabled: byId("recording-enabled").checked,
-    dataset_name: byId("recording-dataset-name").value.trim(),
-    repository_id: hubOwner && hubRepository ? `${hubOwner}/${hubRepository}` : (hubOwner || hubRepository),
-    push_to_hub: pushToHub,
-    reset_after_recording: byId("recording-reset-after").checked
-  };
   state.recordingPending = true;
-  state.recordingPendingValues = { enabled: payload.enabled, push_to_hub: payload.push_to_hub, reset_after_recording: payload.reset_after_recording };
   byId("recording-config-status").textContent = "";
-  for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).disabled = true;
+  for (const id of RECORDING_IDS) byId(id).disabled = true;
   try {
-    await postCommand("/api/v1/recording/config", payload, (snapshot) => serverIsStopped(snapshot.server?.status));
-    state.recordingDirty = false;
-    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
-  } catch (error) {
-    state.recordingPendingValues = null;
-    state.recordingDirty = false;
-    renderRecordingConfig(state.recordingLastSnapshot || {}, state.serverStatus);
-    byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;
+    await submitPanelSave({
+      key: "recording",
+      elements: RECORDING_IDS,
+      readValues: readRecordingValues,
+      post: (values) => postCommand("/api/v1/recording/config", {
+        enabled: values["recording-enabled"],
+        dataset_name: values["recording-dataset-name"],
+        repository_id: values["recording-hf-owner"] && values["recording-hf-repository"]
+          ? `${values["recording-hf-owner"]}/${values["recording-hf-repository"]}`
+          : (values["recording-hf-owner"] || values["recording-hf-repository"]),
+        push_to_hub: values["recording-push-to-hub"],
+        reset_after_recording: values["recording-reset-after"],
+      }, (snapshot) => serverIsStopped(snapshot.server?.status)),
+      onConfirmed: () => {
+        state.recordingDirty = false;
+        byId("recording-config-status").textContent = "Recording setup is saved for the next server launch.";
+      },
+      onExpired: () => {
+        state.recordingDirty = false;
+        byId("recording-config-status").textContent = "Recording setup not confirmed; showing current server value.";
+      },
+      onFailure: (error) => {
+        byId("recording-config-status").textContent = `Recording setup rejected: ${error.message}`;
+      },
+    });
   } finally { state.recordingPending = false; }
 }
 async function selectDataset() {
-  const path = byId("dataset-library").value;
+  const select = byId("dataset-library");
+  const path = select.value;
   if (!path || state.datasetPending || state.validationPending || state.validationStatus === "running") return;
   state.datasetPending = true;
+  guard.beginSubmit([select], { "dataset-library": path }, state.revision);
   byId("dataset-library-status").textContent = "Selecting dataset and starting quick validation...";
   try {
     await postCommand("/api/v1/datasets/select", { path }, () => true);
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
+    guard.noteSubmitFailed([select]);
     byId("dataset-library-status").textContent = `Dataset selection rejected: ${error.message}`;
   } finally { state.datasetPending = false; }
 }
@@ -912,9 +1078,11 @@ async function saveTrainingConfig() {
     byId("training-progress").textContent = "";
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
+    // Retain the user's edit on rejection (RACE D): keep trainingDirty so the
+    // next poll keeps the local values instead of reverting to the snapshot.
+    // The Train button stays gated until the user adjusts and retries.
     state.trainingPendingValues = null;
-    state.trainingDirty = false;
-    byId("training-policy").value = state.trainingPolicyConfirmed || "act";
+    state.trainingDirty = true;
     renderTraining(state.trainingLastSnapshot || {}, {}, { status: state.validationStatus }, state.trainingPolicyEnvironments || {});
     byId("training-progress").textContent = `Training settings rejected: ${error.message}`;
   } finally {
@@ -1030,20 +1198,34 @@ async function selectCheckpointPath() {
   } catch (error) { byId("checkpoint-dialog-status").textContent = `Checkpoint rejected: ${error.message}`; }
   finally { state.checkpointPending = false; }
 }
+const POLICY_CONFIG_IDS = ["policy-task-instruction", "policy-action-smoothing"];
 async function savePolicyConfig() {
   if (state.policyConfigPending || !state.policyConfigDirty) return;
   state.policyConfigPending = true;
-  const payload = {
-    task_instruction: byId("policy-task-instruction").value.trim(),
-    action_smoothing: byId("policy-action-smoothing").value || "off"
-  };
   try {
-    await postCommand("/api/v1/policy/config", payload, () => true);
-    state.policyConfigDirty = false;
-    byId("policy-browser-status").textContent = "Inference settings saved.";
-    window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
-  } catch (error) {
-    byId("policy-browser-status").textContent = `Inference settings rejected: ${error.message}`;
+    await submitPanelSave({
+      key: "policy-config",
+      elements: POLICY_CONFIG_IDS,
+      readValues: () => ({
+        "policy-task-instruction": readControlValue(byId("policy-task-instruction")).trim(),
+        "policy-action-smoothing": readControlValue(byId("policy-action-smoothing")) || "off",
+      }),
+      post: (values) => postCommand("/api/v1/policy/config", {
+        task_instruction: values["policy-task-instruction"],
+        action_smoothing: values["policy-action-smoothing"],
+      }, () => true),
+      onConfirmed: () => {
+        state.policyConfigDirty = false;
+        byId("policy-browser-status").textContent = "Inference settings saved.";
+      },
+      onExpired: () => {
+        state.policyConfigDirty = false;
+        byId("policy-browser-status").textContent = "Inference settings not confirmed; showing current server value.";
+      },
+      onFailure: (error) => {
+        byId("policy-browser-status").textContent = `Inference settings rejected: ${error.message}`;
+      },
+    });
   } finally { state.policyConfigPending = false; }
 }
 async function openTrainingOutput() {

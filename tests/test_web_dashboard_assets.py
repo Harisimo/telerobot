@@ -4,7 +4,7 @@ import unittest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD = PROJECT_ROOT / "launcher" / "web_dashboard"
-SCRIPT_FILES = ("dashboard_core.js", "dashboard_view.js", "app.js")
+SCRIPT_FILES = ("dashboard_core.js", "dashboard_view.js", "app.js", "edit_guard.js")
 
 
 def _dashboard_script() -> str:
@@ -198,7 +198,7 @@ class WebDashboardAssetTests(unittest.TestCase):
             script,
         )
         self.assertIn(
-            "renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status, fusionBusy)",
+            "renderDatasetLibrary(desired.dataset_library || [], dataset, validation, server.status, fusionBusy, snapshot.revision)",
             script,
         )
         self.assertIn(
@@ -558,8 +558,8 @@ class WebDashboardAssetTests(unittest.TestCase):
         ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("Target Robot Control Frequency (Hz):", index)
-        self.assertIn("Keep this at the configured target (30 Hz)", index)
-        self.assertIn("Other frequencies can make arm motion or recording cadence unstable", index)
+        self.assertNotIn("Keep this at the configured target (30 Hz)", index)
+        self.assertNotIn("Other frequencies can make arm motion or recording cadence unstable", index)
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         self.assertIn(".settings-stack .warning-hint { grid-column: 1 / -1; }", styles)
         self.assertEqual(
@@ -608,16 +608,47 @@ class WebDashboardAssetTests(unittest.TestCase):
 
     def test_checkbox_polls_do_not_overwrite_the_first_click(self):
         script = _dashboard_script()
-        # A stale snapshot can arrive after the command is accepted but before
-        # the supervisor applies it. Pending values preserve the click until
-        # a later snapshot confirms the requested state.
-        self.assertIn("launcherTogglesPendingValues", script)
-        self.assertIn("recordingPendingValues", script)
+        # Toggles and recording share one edit guard: a stale snapshot that
+        # arrives after admission but before the owner applies the command
+        # must not revert the click. Training keeps its bespoke pendingValues
+        # bridge, so only the two generalized maps are gone.
         self.assertIn("trainingPendingValues", script)
-        self.assertIn("Object.keys(state.launcherTogglesPendingValues)", script)
-        self.assertIn("state.launcherTogglesPendingValues = null", script)
-        self.assertIn('for (const id of ["dummy-mode", "no-cameras-mode", "debug-logs"]) byId(id).disabled = true', script)
+        self.assertNotIn("launcherTogglesPendingValues", script)
+        self.assertNotIn("recordingPendingValues", script)
+        self.assertIn("createEditGuard", script)
+        self.assertIn("submitPanelSave", script)
+        self.assertIn("guard.beginSubmit", script)
+        self.assertIn("guard.noteSubmitFailed", script)
+        self.assertIn('for (const id of LAUNCHER_TOGGLE_IDS) byId(id).disabled = true', script)
         self.assertNotIn('renderLauncherToggles(payload, state.serverStatus)', script)
+        self.assertNotIn('renderRecordingConfig(state.recordingLastSnapshot', script)
+
+    def test_panel_edits_share_one_edit_guard_with_revision_confirm(self):
+        script = _dashboard_script()
+        # ONE delegated listener marks ownership at input time, so typing in
+        # a number/text field is owned before the next poll (RACE A).
+        self.assertIn("event.isTrusted", script)
+        self.assertIn('target.matches("input, select, textarea")', script)
+        self.assertIn("guard.noteUserEdit(target)", script)
+        # Every protected panel renders through the guard instead of juggling
+        # ad-hoc dirty/pending flags for its values.
+        self.assertIn("function collectGuardConfirmValues", script)
+        self.assertIn("confirmPendingGroup", script)
+        self.assertGreaterEqual(script.count("applyServerControl("), 12)
+        for pinned in (
+            "applyServerControl(input, Boolean(toggles[key]), revision)",
+            'applyServerControl(select, settings[key] || "", revision)',
+            'applyServerControl(task, config.task_instruction || "", revision)',
+            'applyServerControl(select, dataset.path || "", revision)',
+        ):
+            self.assertIn(pinned, script)
+        # Confirmation requires a strictly newer snapshot revision plus a
+        # value match against the latest user intent (RACE B).
+        self.assertIn("snapshotRevision > group.submitRevision", script)
+        self.assertIn("latestUserValue", script)
+        # Rejected saves keep the edit: dirty again, never re-rendered away.
+        self.assertIn("guard.noteSubmitFailed(controls)", script)
+        self.assertIn("armPanelRetrigger", script)
 
     def test_camera_assignment_continue_closes_after_command_acceptance(self):
         script = _dashboard_script()

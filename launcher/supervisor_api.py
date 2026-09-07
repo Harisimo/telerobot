@@ -17,15 +17,6 @@ import uuid
 
 from .launcher_options import (
     CAMERA_ROLE_PRESETS,
-    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM,
-    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM,
-    END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS,
-    TELEOP_FREQUENCY_MAX,
-    TELEOP_FREQUENCY_MIN,
-    TELEOP_SETTING_OPTIONS,
-    JOINT_MOVEMENT_CLAMP_OPTIONS,
-    JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
-    JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
 )
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
@@ -41,6 +32,7 @@ from .policy_runtime import normalize_task_instruction
 from .config_writer import recording_dataset_dirname
 from .training_configuration import TRAINING_PRESETS
 from .dashboard_assets import DASHBOARD_ASSET_ROUTES, validate_dashboard_asset_directory
+from .teleop_settings_contract import is_valid_teleop_settings_payload
 
 from .log_filters import is_live_telemetry_line
 from .qr_code import QRCodeUnavailable, render_qr_svg
@@ -789,45 +781,7 @@ class SupervisorAPIServer:
         elif action == "teleop.settings":
             if (
                 not isinstance(payload, dict)
-                or set(payload) not in (
-                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency"},
-                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp"},
-                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp", "joint_movement_clamp_custom_deg"},
-                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
-                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp", "joint_movement_clamp_custom_deg", "end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
-                    {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp", "end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
-                )
-                or not isinstance(payload.get("teleop_frequency"), int)
-                or isinstance(payload.get("teleop_frequency"), bool)
-                or not TELEOP_FREQUENCY_MIN <= payload["teleop_frequency"] <= TELEOP_FREQUENCY_MAX
-                or any(
-                    payload[key] not in values
-                    for key, values in TELEOP_SETTING_OPTIONS.items()
-                )
-                or (
-                    "joint_movement_clamp" in payload
-                    and payload["joint_movement_clamp"] not in JOINT_MOVEMENT_CLAMP_OPTIONS
-                )
-                or (
-                    "end_effector_movement_clamp" in payload
-                    and payload["end_effector_movement_clamp"] not in END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS
-                )
-                or (
-                    "end_effector_movement_clamp_custom_cm" in payload
-                    and (
-                        isinstance(payload["end_effector_movement_clamp_custom_cm"], bool)
-                        or not isinstance(payload["end_effector_movement_clamp_custom_cm"], (int, float))
-                        or not END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM <= float(payload["end_effector_movement_clamp_custom_cm"]) <= END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM
-                    )
-                )
-                or (
-                    "joint_movement_clamp_custom_deg" in payload
-                    and (
-                        isinstance(payload["joint_movement_clamp_custom_deg"], bool)
-                        or not isinstance(payload["joint_movement_clamp_custom_deg"], (int, float))
-                        or not JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG <= float(payload["joint_movement_clamp_custom_deg"]) <= JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG
-                    )
-                )
+                or not is_valid_teleop_settings_payload(payload)
             ):
                 raise _RequestError(
                     "invalid_payload",

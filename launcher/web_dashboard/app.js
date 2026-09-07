@@ -1483,14 +1483,21 @@ byId("camera-assignment-rescan").addEventListener("click", () => scanCameras({ f
 byId("camera-assignment-continue").addEventListener("click", () => saveCameraRoles({ fromDialog: true }));
 byId("camera-assignment-cancel").addEventListener("click", () => { void cancelCameraAssignment(); });
 byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.preventDefault(); void cancelCameraAssignment(); });
-for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-frequency"]) byId(id).addEventListener("change", (event) => {
-  if (id === "teleop-joint-movement-clamp") syncClampCustomVisibility();
+// Keep one delegated listener for the whole teleoperation panel.  The
+// document-level input/change ownership listener above still runs first, so
+// the edit guard records the user's value before the panel save is admitted.
+// Scoping by both the existing TELEOP_IDS and the panel prevents unrelated
+// controls from entering the whole-panel save transaction.
+const teleopPanel = document.querySelector("#control-panel > details.panel");
+document.addEventListener("change", (event) => {
+  const target = event.target;
+  if (!event.isTrusted || !target || !TELEOP_IDS.includes(target.id)) return;
+  if (!teleopPanel || !teleopPanel.contains(target)) return;
+  if (target.id === "teleop-joint-movement-clamp" || target.id === "teleop-end-effector-movement-clamp") {
+    syncClampCustomVisibility();
+  }
   teleopChanged(event);
-});
-for (const id of SAFETY_CUSTOM_IDS) byId(id).addEventListener("change", (event) => {
-  if (id === "teleop-end-effector-movement-clamp") syncClampCustomVisibility();
-  teleopChanged(event);
-});
+}, false);
 for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
 byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
 byId("dataset-fusion-open").addEventListener("click", openFusionDialog);

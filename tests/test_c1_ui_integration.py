@@ -92,6 +92,7 @@ const controls = __CONTROLS__;
 const posts = [];
 const registry = new Map();
 const documentListeners = new Map();
+const teleopPanel = { contains: (target) => controls.some((item) => item.id === target?.id) };
 class FakeElement {
   constructor(id, tag = "DIV", type = "") {
     this.id = id; this.tagName = tag; this.type = type; this.value = "";
@@ -117,7 +118,8 @@ globalThis.document = {
   addEventListener(type, fn) { (documentListeners.get(type) ?? documentListeners.set(type, []).get(type)).push(fn); },
   createElement: (tag) => new FakeElement("", String(tag).toUpperCase()),
   createTextNode: (value) => ({ textContent: value }),
-  querySelector: () => null, querySelectorAll: () => [],
+  querySelector: (selector) => selector === "#control-panel > details.panel" ? teleopPanel : null,
+  querySelectorAll: () => [],
   body: new FakeElement("body"), title: "",
 };
 globalThis.window = {
@@ -188,31 +190,17 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             self.skipTest("node is not available")
         original = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         target_id = next(item["id"] for item in _teleop_controls_from_html() if item["payload_key"] == "joint_movement_clamp")
-        # Select the actual teleop registration, not an unrelated change-listener
-        # loop that happens to mention the same control (for example the
-        # disabled-controls setup).  Requiring the handler body to call
-        # teleopChanged makes the fault injection target the production save
-        # path that M1 exercises.
-        listener = re.search(
-            rf'for \(const id of \[(?P<ids>[^\]]*"{re.escape(target_id)}"[^\]]*)\]\) '
-            rf'byId\(id\)\.addEventListener\("change", \(event\) => \{{(?P<body>.*?)\n\}}\);',
-            original,
-            flags=re.DOTALL,
+        # Fault-inject a missing branch in the delegated listener. This keeps
+        # the test tied to the actual production event path rather than to a
+        # duplicated listener-shaped string in the source.
+        marker = 'if (!event.isTrusted || !target || !TELEOP_IDS.includes(target.id)) return;'
+        self.assertIn(marker, original)
+        faulty = original.replace(
+            marker,
+            f'if (!event.isTrusted || !target || (!TELEOP_IDS.includes(target.id) || target.id === "{target_id}")) return;',
+            1,
         )
-        self.assertIsNotNone(listener)
-        self.assertIn("teleopChanged(event)", listener.group("body"))
-        original_ids = listener.group("ids")
-        faulty_ids = re.sub(rf'"{re.escape(target_id)}",?\s*', "", original_ids, count=1)
-        faulty = original[:listener.start("ids")] + faulty_ids + original[listener.end("ids"):]
         self.assertNotEqual(original, faulty)
-        faulty_listener = re.search(
-            rf'for \(const id of \[(?P<ids>[^\]]*)\]\) byId\(id\)\.addEventListener\("change", \(event\) => \{{(?P<body>.*?)\n\}}\);',
-            faulty,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(faulty_listener)
-        self.assertNotIn(f'"{target_id}"', faulty_listener.group("ids"))
-        self.assertIn("teleopChanged(event)", faulty_listener.group("body"))
         with tempfile.TemporaryDirectory(prefix="c1-m1-fault-") as raw:
             directory = Path(raw)
             _copy_dashboard(directory, app_source=faulty)

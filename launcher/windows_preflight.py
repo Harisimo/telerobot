@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .dashboard_assets import dashboard_asset_relative_paths, validate_dashboard_asset_manifest
+
 
 @dataclass(frozen=True)
 class PreflightResult:
@@ -53,15 +55,13 @@ def check_windows_runtime(
                 )
         except OSError:
             failures.append("Windows runtime environment path cannot be resolved safely")
-    for relative in (
-        "launcher/headless_windows_main.py",
-        "launcher/web_dashboard/index.html",
-        "launcher/web_dashboard/app.js",
-        "launcher/web_dashboard/edit_guard.js",
-        "launcher/web_dashboard/styles.css",
-    ):
+    for relative in ("launcher/headless_windows_main.py", *dashboard_asset_relative_paths()):
         if not (root / relative).is_file():
             failures.append(f"Program file is missing: {relative}")
+    try:
+        validate_dashboard_asset_manifest(root)
+    except (OSError, UnicodeError, ValueError) as exc:
+        failures.append(f"Dashboard asset manifest is invalid: {exc}")
     certificate = root / "ssl_cert" / "server.crt"
     private_key = root / "ssl_cert" / "server.key"
     if not certificate.is_file() or not private_key.is_file():

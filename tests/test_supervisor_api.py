@@ -1,6 +1,8 @@
 import json
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 import uuid
@@ -20,11 +22,31 @@ from launcher.supervisor_api import (  # noqa: E402
 )
 from launcher.supervisor_api import _LoopbackHTTPServer  # noqa: E402
 from launcher.supervisor_state import SupervisorStateStore  # noqa: E402
+from launcher.dashboard_assets import DASHBOARD_ASSET_MANIFEST  # noqa: E402
 
 
 class SupervisorAPITests(unittest.TestCase):
     def test_management_listener_does_not_reuse_an_occupied_address(self):
         self.assertFalse(_LoopbackHTTPServer.allow_reuse_address)
+
+    def test_start_rejects_unmanifested_transitive_module_before_binding(self):
+        with tempfile.TemporaryDirectory(prefix="dashboard-assets-") as raw:
+            asset_dir = Path(raw)
+            source_dir = PROJECT_ROOT / "launcher" / "web_dashboard"
+            for name in DASHBOARD_ASSET_MANIFEST:
+                shutil.copy2(source_dir / name, asset_dir / name)
+            (asset_dir / "app.js").write_text(
+                'import "./missing.js";\n', encoding="utf-8"
+            )
+            api = SupervisorAPIServer(
+                self.store,
+                command_token="test-supervisor-token",
+                command_dispatch=lambda _action, _envelope: {"status": "accepted"},
+                asset_dir=asset_dir,
+            )
+            with self.assertRaisesRegex(ValueError, "not in the asset manifest"):
+                api.start()
+            self.assertEqual(api.address, ("127.0.0.1", 0))
 
     def setUp(self):
         self.now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)

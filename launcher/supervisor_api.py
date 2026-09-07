@@ -40,6 +40,7 @@ from .supervisor_contract import ACTION_ENDPOINTS
 from .policy_runtime import normalize_task_instruction
 from .config_writer import recording_dataset_dirname
 from .training_configuration import TRAINING_PRESETS
+from .dashboard_assets import DASHBOARD_ASSET_ROUTES, validate_dashboard_asset_directory
 
 from .log_filters import is_live_telemetry_line
 from .qr_code import QRCodeUnavailable, render_qr_svg
@@ -256,6 +257,7 @@ class SupervisorAPIServer:
         with self._lock:
             if self._server is not None:
                 return self.address
+            validate_dashboard_asset_directory(self._asset_dir)
             handler = self._handler_type()
             server = _LoopbackHTTPServer((self.host, self.port), handler)
             if self._ssl_context is not None:
@@ -409,15 +411,7 @@ class SupervisorAPIServer:
                         )
                     else:
                         self._bytes(200, body, "image/jpeg")
-                elif parsed.path in {
-                    "/",
-                    "/index.html",
-                    "/app.js",
-                    "/dashboard_core.js",
-                    "/dashboard_view.js",
-                    "/edit_guard.js",
-                    "/styles.css",
-                }:
+                elif parsed.path in DASHBOARD_ASSET_ROUTES:
                     self._require_no_query(parsed.query)
                     self._asset(parsed.path)
                 else:
@@ -583,16 +577,7 @@ class SupervisorAPIServer:
                 return after, limit
 
             def _asset(self, request_path):
-                names = {
-                    "/": "index.html",
-                    "/index.html": "index.html",
-                    "/app.js": "app.js",
-                    "/dashboard_core.js": "dashboard_core.js",
-                    "/dashboard_view.js": "dashboard_view.js",
-                    "/edit_guard.js": "edit_guard.js",
-                    "/styles.css": "styles.css",
-                }
-                path = api._asset_dir / names[request_path]
+                path = api._asset_dir / DASHBOARD_ASSET_ROUTES[request_path]
                 try:
                     body = path.read_bytes()
                 except OSError:

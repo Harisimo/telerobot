@@ -25,6 +25,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 from .browser_camera_coordinator import BrowserCameraCoordinator
+from .dashboard_assets import DASHBOARD_ASSET_MANIFEST, validate_dashboard_asset_manifest
 from .camera_candidates import build_windows_camera_candidates, camera_role_key
 from .dashboard_presence import DashboardPresenceMonitor
 from .headless_browser_app import HeadlessBrowserApplication
@@ -93,14 +94,6 @@ CONFIG_PATH = ROOT_DIR / "config.yaml"
 RUNTIME_SETTINGS_PATH = ROOT_DIR / "runtime_settings.yaml"
 ASSET_DIR = ROOT_DIR / "launcher" / "web_dashboard"
 UI_ABSENCE_TIMEOUT_SECONDS = 60.0
-_PROVENANCE_ASSETS = (
-    "index.html",
-    "app.js",
-    "dashboard_core.js",
-    "dashboard_view.js",
-    "edit_guard.js",
-    "styles.css",
-)
 
 
 def verify_runtime_provenance() -> None:
@@ -118,13 +111,17 @@ def verify_runtime_provenance() -> None:
             "TeLeRobot launcher module is outside its active project root: "
             f"{launcher_file}"
         )
-    for name in _PROVENANCE_ASSETS:
+    for name in DASHBOARD_ASSET_MANIFEST:
         asset = (ASSET_DIR / name).resolve()
         if asset.parent != ASSET_DIR.resolve() or not asset.is_file():
             raise RuntimeError(
                 "TeLeRobot dashboard asset is not under the active project root: "
                 f"{asset}"
             )
+    try:
+        validate_dashboard_asset_manifest(ROOT_DIR)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise RuntimeError(f"TeLeRobot dashboard asset manifest is invalid: {exc}") from exc
 
 
 def ensure_dashboard_port_available(host: str = "127.0.0.1", port: int = 8770) -> None:

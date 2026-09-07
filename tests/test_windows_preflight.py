@@ -8,18 +8,16 @@ from unittest.mock import patch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.windows_preflight import check_windows_runtime  # noqa: E402
+from launcher.dashboard_assets import (  # noqa: E402
+    dashboard_asset_relative_paths,
+    validate_dashboard_asset_manifest,
+)
 
 
 class WindowsPreflightTests(unittest.TestCase):
     @staticmethod
     def _program_tree(root: Path) -> None:
-        for relative in (
-            "launcher/headless_windows_main.py",
-            "launcher/web_dashboard/index.html",
-            "launcher/web_dashboard/app.js",
-            "launcher/web_dashboard/edit_guard.js",
-            "launcher/web_dashboard/styles.css",
-        ):
+        for relative in ("launcher/headless_windows_main.py", *dashboard_asset_relative_paths()):
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("placeholder", encoding="utf-8")
@@ -59,6 +57,31 @@ class WindowsPreflightTests(unittest.TestCase):
         self.assertIn(
             "Local HTTPS certificate and private key do not match", result.failures
         )
+
+    def test_missing_transitive_dashboard_module_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._program_tree(root)
+            (root / "launcher/web_dashboard/app.js").write_text(
+                'import "./missing.js";\n', encoding="utf-8"
+            )
+            with patch("launcher.windows_preflight.ssl.SSLContext.load_cert_chain"):
+                result = check_windows_runtime(root, module_available=lambda _name: True)
+        self.assertFalse(result.ready)
+        self.assertIn("not in the asset manifest", "\n".join(result.failures))
+
+    def test_manifest_follows_side_effect_imports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._program_tree(root)
+            (root / "launcher/web_dashboard/app.js").write_text(
+                'import "./dashboard_view.js";\n', encoding="utf-8"
+            )
+            (root / "launcher/web_dashboard/dashboard_view.js").write_text(
+                'import "./missing.js";\n', encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "not in the asset manifest"):
+                validate_dashboard_asset_manifest(root)
 
 
 def ssl_error():

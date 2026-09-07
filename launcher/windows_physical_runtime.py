@@ -12,6 +12,7 @@ from .config_writer import config_snapshot_from_settings, save_launcher_config
 from .launcher_settings import LauncherSettings
 from .path_utils import to_wsl_path
 from .usb import (
+    _terminate_owned_process,
     attach_usbipd_device_to_wsl,
     ensure_usbipd_buses_shared,
     find_wsl_serial_port,
@@ -51,6 +52,7 @@ class WindowsPhysicalRuntime:
         busid_validator: Callable[[object], bool] = is_usbipd_busid,
         config_writer: Callable[..., None] = save_launcher_config,
         path_to_wsl: Callable[[object], str] = to_wsl_path,
+        cancel_requested: Callable[[], bool] | None = None,
         create_no_window: int | None = None,
         create_new_console: int | None = None,
     ) -> None:
@@ -85,6 +87,7 @@ class WindowsPhysicalRuntime:
         self._busid_validator = busid_validator
         self._config_writer = config_writer
         self._path_to_wsl = path_to_wsl
+        self._cancel_requested = cancel_requested or (lambda: False)
         self._create_no_window = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             if create_no_window is None
@@ -95,8 +98,16 @@ class WindowsPhysicalRuntime:
             if create_new_console is None
             else int(create_new_console)
         )
+        self.use_owned_usb_helpers = True
         self.detected_port = "/dev/ttyACM0"
         self.wsl_keepalive_process: object | None = None
+
+    def set_cancel_requested(self, checker: Callable[[], bool] | None) -> None:
+        """Install the current launch cancellation latch for USB helpers."""
+        self._cancel_requested = checker or (lambda: False)
+
+    def cancel_requested(self) -> bool:
+        return bool(self._cancel_requested())
 
     def scan_windows_usb_devices(self) -> str:
         """Return raw output from the existing ``usbipd list`` command."""
@@ -136,7 +147,7 @@ class WindowsPhysicalRuntime:
             return
         try:
             if process.poll() is None:
-                process.terminate()
+                _terminate_owned_process(process)
         except Exception:
             pass
         self.wsl_keepalive_process = None

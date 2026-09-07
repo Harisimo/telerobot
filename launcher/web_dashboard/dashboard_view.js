@@ -102,6 +102,9 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
   values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "Off";
+  values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
+  values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "High";
+  values["teleop-end-effector-custom-cm"] = Number(desired.end_effector_movement_clamp_custom_cm) || 10;
   values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
   const recording = desired.recording_config || {};
   values["recording-enabled"] = Boolean(recording.enabled);
@@ -331,7 +334,8 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-gripper-trigger", "gripper_trigger_mode"],
     ["teleop-motion-smoothing", "motion_smoothing"],
     ["teleop-gripper-speed", "gripper_speed_mode"],
-    ["teleop-joint-movement-clamp", "joint_movement_clamp"]
+    ["teleop-joint-movement-clamp", "joint_movement_clamp"],
+    ["teleop-end-effector-movement-clamp", "end_effector_movement_clamp"]
   ];
   for (const [id, key] of fields) {
     const select = byId(id);
@@ -342,13 +346,30 @@ function renderTeleop(settings, options, revision = state.revision) {
     select.disabled = state.teleopPending || (
       key === "joint_movement_clamp"
         ? !serverIsStopped(state.serverStatus)
-        : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
+        : key === "end_effector_movement_clamp"
+          ? !serverIsStopped(state.serverStatus)
+          : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
     );
   }
+  const custom = byId("teleop-end-effector-custom-cm");
+  applyServerControl(custom, String(Number(settings.end_effector_movement_clamp_custom_cm) || 10), revision);
+  custom.disabled = state.teleopPending || !serverIsStopped(state.serverStatus) || settings.end_effector_movement_clamp !== "Custom";
+  const jointCustom = byId("teleop-joint-custom-deg");
+  applyServerControl(jointCustom, String(Number(settings.joint_movement_clamp_custom_deg) || 10), revision);
+  jointCustom.disabled = state.teleopPending || !serverIsStopped(state.serverStatus) || settings.joint_movement_clamp !== "Custom";
+  syncClampCustomVisibility();
   const frequency = byId("teleop-frequency");
   applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
   frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
   if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
+}
+function syncClampCustomVisibility() {
+  const joint = byId("teleop-joint-movement-clamp");
+  const ee = byId("teleop-end-effector-movement-clamp");
+  const jointRow = byId("teleop-joint-custom-row");
+  const eeRow = byId("teleop-ee-custom-row");
+  if (jointRow) jointRow.hidden = !joint || joint.value !== "Custom";
+  if (eeRow) eeRow.hidden = !ee || ee.value !== "Custom";
 }
 function renderTeleopPerformance(telemetry, serverStatus) {
   const metrics = telemetry.teleop_metrics || null;
@@ -360,6 +381,7 @@ function renderTeleopPerformance(telemetry, serverStatus) {
   const rows = [
     ["Target", value("target", " Hz")],
     ["Clamp events", telemetry && Number.isFinite(Number(telemetry.clamp_events)) ? text(telemetry.clamp_events) : "0"],
+    ["EE clamp events", metrics && Number.isFinite(Number(metrics.ee_clamp_events)) ? text(metrics.ee_clamp_events) : "0"],
     ["Actual", value("actual", " Hz")],
     ["Work", value("work", " ms")],
     ["Jitter p95", value("jitter_p95", " ms")],
@@ -924,5 +946,5 @@ export {
   renderSnapshot, renderLogs, renderServerAction, renderLauncherToggles,
   serverIsStopped, renderCameraProfile, cameraRoleAssignments,
   cameraRoleAssignmentsValid, cameraAssignmentWaiting, renderCameraRoles,
-  renderCalibration, renderDatasetOptions
+  renderCalibration, renderDatasetOptions, renderTeleop, syncClampCustomVisibility
 };

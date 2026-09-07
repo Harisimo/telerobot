@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-from .supervisor_state import SupervisorStateStore
+from .supervisor_state import SupervisorStateStore, _SENSITIVE_KEY_PARTS
 from .supervisor_contract import ALL_COMMANDS
 
 
@@ -466,6 +466,26 @@ class LauncherStateBridge:
     def __init__(self, state_store: SupervisorStateStore):
         self.state_store = state_store
 
+    @staticmethod
+    def _public_payload(value: Any) -> Any:
+        """Drop private fields without losing an otherwise valid projection.
+
+        The supervisor snapshot combines public settings with metadata owned by
+        optional runtimes.  A single private field (for example an environment
+        path) must not make the complete settings section disappear from the
+        dashboard.  The state store still validates the resulting payload.
+        """
+        if isinstance(value, Mapping):
+            return {
+                key: LauncherStateBridge._public_payload(child)
+                for key, child in value.items()
+                if isinstance(key, str)
+                and not any(part in key.lower() for part in _SENSITIVE_KEY_PARTS)
+            }
+        if isinstance(value, (list, tuple)):
+            return [LauncherStateBridge._public_payload(child) for child in value]
+        return value
+
     def publish(self, observation: Mapping[str, Any]) -> int:
         if not isinstance(observation, Mapping):
             raise TypeError("Observation must be a plain mapping")
@@ -476,7 +496,11 @@ class LauncherStateBridge:
             value = observation[section]
             if not isinstance(value, Mapping):
                 value = {"status": "unknown"} if section in self._STATUSES else {}
-            clean = {key: item for key, item in value.items() if key in self._FIELDS[section]}
+            clean = {
+                key: self._public_payload(item)
+                for key, item in value.items()
+                if key in self._FIELDS[section]
+            }
             if section in self._STATUSES and clean.get("status") not in self._STATUSES[section]:
                 clean["status"] = "unknown"
             try:

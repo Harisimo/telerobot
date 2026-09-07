@@ -16,6 +16,9 @@ class LauncherConfigSnapshot:
     gripper_speed_mode: str
     teleop_frequency: int
     joint_movement_clamp: str
+    joint_movement_clamp_custom_deg: float
+    end_effector_movement_clamp: str
+    end_effector_movement_clamp_custom_cm: float
     no_cameras: bool
     dummy: bool
     detected_port: str
@@ -37,6 +40,9 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
         gripper_speed_mode=settings.gripper_speed_mode,
         teleop_frequency=settings.teleop_frequency,
         joint_movement_clamp=settings.joint_movement_clamp,
+        joint_movement_clamp_custom_deg=settings.joint_movement_clamp_custom_deg,
+        end_effector_movement_clamp=settings.end_effector_movement_clamp,
+        end_effector_movement_clamp_custom_cm=settings.end_effector_movement_clamp_custom_cm,
         no_cameras=settings.no_cameras_mode,
         dummy=settings.dummy_mode,
         detected_port=detected_port,
@@ -177,6 +183,9 @@ robot:
   id: single_arm
   fps: {config.teleop_frequency}
   joint_movement_clamp: "{config.joint_movement_clamp}"
+  joint_movement_clamp_custom_deg: {config.joint_movement_clamp_custom_deg}
+  end_effector_movement_clamp: "{config.end_effector_movement_clamp}"
+  end_effector_movement_clamp_custom_cm: {config.end_effector_movement_clamp_custom_cm}
   use_rerun: false
 
 {cameras_block}

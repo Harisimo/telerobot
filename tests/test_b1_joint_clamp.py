@@ -35,7 +35,7 @@ from launcher.runtime_telemetry import RuntimeTelemetry  # noqa: E402
 
 class SettingsAndPresentationTests(unittest.TestCase):
     def test_default_and_options_are_exact(self):
-        self.assertEqual(JOINT_MOVEMENT_CLAMP_OPTIONS, ("Off", "Medium"))
+        self.assertEqual(JOINT_MOVEMENT_CLAMP_OPTIONS, ("Off", "Low", "Medium", "High", "Custom"))
         self.assertEqual(LauncherSettings().joint_movement_clamp, "Off")
 
     def test_warning_dump_is_statefully_hidden_without_orphans(self):
@@ -78,7 +78,7 @@ class SettingsAndPresentationTests(unittest.TestCase):
         self.assertIn("JOINT_MOVEMENT_CLAMP_OPTIONS", snapshot)
         html = (ROOT / "launcher" / "web_dashboard" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Joint Movement Clamp", html)
-        self.assertIn("Medium limits arm joints to 10°/tick at 30 Hz", html)
+        self.assertIn("references are normalized from 30 Hz", html)
         self.assertNotIn("Gripper Clamp", html)
         app = (ROOT / "launcher" / "web_dashboard" / "app.js").read_text(encoding="utf-8")
         view = (ROOT / "launcher" / "web_dashboard" / "dashboard_view.js").read_text(encoding="utf-8")
@@ -87,6 +87,66 @@ class SettingsAndPresentationTests(unittest.TestCase):
         self.assertIn("joint_movement_clamp", view)
         self.assertIn('function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }', view)
         self.assertNotIn("joint_movement_clamp", (ROOT / "src" / "telerobot" / "server" / "webxr_server.py").read_text(encoding="utf-8"))
+
+    def test_linux_state_parser_accepts_all_legacy_and_unified_shapes(self):
+        if not available("yaml"):
+            self.skipTest("Linux state parser requires PyYAML")
+        from dataclasses import asdict
+
+        from launcher.linux_settings_repository import LinuxLauncherSettingsRepository
+
+        base = asdict(LauncherSettings())
+        safety_keys = {
+            "joint_movement_clamp",
+            "joint_movement_clamp_custom_deg",
+            "end_effector_movement_clamp",
+            "end_effector_movement_clamp_custom_cm",
+        }
+        legacy = set(base) - safety_keys
+        shapes = (
+            set(base),
+            legacy,
+            legacy | {"joint_movement_clamp"},
+            legacy | {"end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
+            legacy | safety_keys,
+            set(base) - {"joint_movement_clamp_custom_deg"},
+            set(base) - {"end_effector_movement_clamp_custom_cm"},
+            set(base) - {"joint_movement_clamp_custom_deg", "end_effector_movement_clamp_custom_cm"},
+        )
+        for keys in shapes:
+            values = {key: base[key] for key in keys}
+            settings = LinuxLauncherSettingsRepository._settings_from_state(
+                {"version": 1, "settings": values}
+            )
+            self.assertIsNotNone(settings, sorted(keys))
+            self.assertEqual(settings.joint_movement_clamp, "Off")
+            self.assertEqual(settings.end_effector_movement_clamp, "High")
+
+        custom = dict(base)
+        custom.update(
+            joint_movement_clamp="Custom",
+            joint_movement_clamp_custom_deg=7.5,
+            end_effector_movement_clamp="Custom",
+            end_effector_movement_clamp_custom_cm=2.5,
+        )
+        settings = LinuxLauncherSettingsRepository._settings_from_state(
+            {"version": 1, "settings": custom}
+        )
+        self.assertEqual(settings.joint_movement_clamp_custom_deg, 7.5)
+        self.assertEqual(settings.end_effector_movement_clamp_custom_cm, 2.5)
+
+        false_off = dict(base, joint_movement_clamp=False, end_effector_movement_clamp=False)
+        settings = LinuxLauncherSettingsRepository._settings_from_state(
+            {"version": 1, "settings": false_off}
+        )
+        self.assertEqual(settings.joint_movement_clamp, "Off")
+        self.assertEqual(settings.end_effector_movement_clamp, "Off")
+
+        self.assertIsNone(
+            LinuxLauncherSettingsRepository._settings_from_state(
+                {"version": 1, "settings": dict(base, unexpected=True)}
+            )
+        )
 
     def test_snapshot_advertises_only_off_and_medium(self):
         from launcher.supervisor_snapshot import project_supervisor_observation
@@ -115,7 +175,7 @@ class SettingsAndPresentationTests(unittest.TestCase):
         )
         desired = observation["settings"]["desired"]
         self.assertEqual(desired["joint_movement_clamp"], "Off")
-        self.assertEqual(desired["teleop_options"]["joint_movement_clamp"], ["Off", "Medium"])
+        self.assertEqual(desired["teleop_options"]["joint_movement_clamp"], ["Off", "Low", "Medium", "High", "Custom"])
 
     def test_clamp_change_is_accepted_stopped_and_rejected_running(self):
         if not available("yaml"):
@@ -374,7 +434,7 @@ class DashboardClampWiringTests(unittest.TestCase):
 
         app = self._read("app.js")
         match = re.search(
-            r'for \(const id of \[(.*?)\]\) byId\(id\)\.addEventListener\("change", teleopChanged\)',
+            r'for \(const id of \[(.*?)\]\) byId\(id\)\.addEventListener\("change", \(',
             app,
         )
         self.assertIsNotNone(match, "teleopChanged change-listener registration not found")
@@ -389,9 +449,16 @@ class DashboardClampWiringTests(unittest.TestCase):
         ]
         self.assertEqual(listener_ids, expected)
         self.assertEqual(listener_ids.count("teleop-joint-movement-clamp"), 1)
+        safety_match = re.search(
+            r'for \(const id of SAFETY_CUSTOM_IDS\) byId\(id\)\.addEventListener\("change", \(event\) => \{.*?\n\}\);',
+            app,
+            re.S,
+        )
+        self.assertIsNotNone(safety_match, "Custom clamp change-listener registration not found")
+        self.assertIn("teleopChanged(event)", safety_match.group(0))
         teleop_ids = re.search(r"const TELEOP_IDS = \[(.*?)\]", app)
         self.assertIsNotNone(teleop_ids, "TELEOP_IDS declaration not found")
-        self.assertEqual(set(listener_ids), set(self._ids_in_brackets(teleop_ids.group(1))))
+        self.assertTrue(set(listener_ids).issubset(set(self._ids_in_brackets(teleop_ids.group(1)))))
 
     def test_clamp_value_reaches_teleop_settings_post_payload(self):
         app = self._read("app.js")
@@ -412,6 +479,28 @@ class DashboardClampWiringTests(unittest.TestCase):
         view = self._read("dashboard_view.js")
         self.assertIn('["teleop-joint-movement-clamp", "joint_movement_clamp"]', view)
         self.assertIn('desired.joint_movement_clamp || "Off"', view)
+
+    def test_custom_clamp_rows_are_hidden_by_default_and_compact(self):
+        import re
+
+        html = self._read("index.html")
+        css = self._read("styles.css")
+        self.assertRegex(html, r'<label id="teleop-joint-custom-row"[^>]*\bhidden\b')
+        self.assertRegex(html, r'<label id="teleop-ee-custom-row"[^>]*\bhidden\b')
+        self.assertRegex(html, re.compile(r'<div class="clamp-setting">\s*<label>Joint Movement Clamp:.*teleop-joint-custom-row', re.S))
+        self.assertRegex(html, re.compile(r'<div class="clamp-setting">\s*<label>End-Effector Movement Clamp:.*teleop-ee-custom-row', re.S))
+        self.assertIn(".clamp-custom-row { width: min(160px, 100%); }", css)
+        self.assertIn(".clamp-custom-row input { width: 100%; }", css)
+
+    def test_custom_clamp_rows_toggle_without_changing_save_wiring(self):
+        view = self._read("dashboard_view.js")
+        app = self._read("app.js")
+        self.assertIn("function syncClampCustomVisibility()", view)
+        self.assertIn('jointRow.hidden = !joint || joint.value !== "Custom"', view)
+        self.assertIn('eeRow.hidden = !ee || ee.value !== "Custom"', view)
+        self.assertIn('if (id === "teleop-joint-movement-clamp") syncClampCustomVisibility()', app)
+        self.assertIn('if (id === "teleop-end-effector-movement-clamp") syncClampCustomVisibility()', app)
+        self.assertIn('elements: TELEOP_IDS', app)
 
 
 DASHBOARD_JS_FILES = ("dashboard_core.js", "dashboard_view.js", "edit_guard.js", "app.js")
@@ -462,22 +551,51 @@ seedTeleop("teleop-motion-smoothing", "Balanced");
 seedTeleop("teleop-gripper-speed", "Normal");
 seedTeleop("teleop-joint-movement-clamp", "Off");
 byIdStub("teleop-joint-movement-clamp").options = [{ value: "Off" }, { value: "Medium" }];
+byIdStub("teleop-joint-custom-row").hidden = true;
+seedTeleop("teleop-joint-custom-deg", "7.5", "number");
+seedTeleop("teleop-end-effector-movement-clamp", "High");
+byIdStub("teleop-ee-custom-row").hidden = true;
+seedTeleop("teleop-end-effector-custom-cm", "10", "number");
 seedTeleop("teleop-frequency", "30", "number");
 await import("./app.js");
 posts.length = 0;
 const clamp = byIdStub("teleop-joint-movement-clamp");
-clamp.value = "Medium";
-clamp.dispatchEvent({ type: "change", target: clamp, isTrusted: false });
-await new Promise((resolve) => setTimeout(resolve, 300));
 const fail = (msg) => { console.log(`CLAMP-EVENT FAIL ${msg}`); process.exit(1); };
-if (posts.length !== 1) fail(`expected exactly 1 POST, saw ${posts.length}: ${JSON.stringify(posts.map((p) => p.url))}`);
-const [post] = posts;
-if (post.url !== "/api/v1/teleop/settings") fail(`unexpected POST target ${post.url}`);
-let payload;
-try { payload = JSON.parse(post.body).payload; } catch { fail("POST body is not JSON"); }
-if (payload?.joint_movement_clamp !== "Medium") fail(`joint_movement_clamp missing/wrong: ${post.body}`);
-console.log(`CLAMP-EVENT PASS joint_movement_clamp=${payload.joint_movement_clamp} posts=1`);
-console.log(`CLAMP-EVENT PAYLOAD ${post.body}`);
+const ee = byIdStub("teleop-end-effector-movement-clamp");
+const eeCustom = byIdStub("teleop-end-effector-custom-cm");
+const jointRow = byIdStub("teleop-joint-custom-row");
+const eeRow = byIdStub("teleop-ee-custom-row");
+if (!jointRow.hidden || !eeRow.hidden) fail("custom rows should start hidden");
+const sendChange = async (control, value) => {
+  const before = posts.length;
+  control.value = value;
+  control.dispatchEvent({ type: "change", target: control, isTrusted: true });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  if (posts.length !== before + 1) fail(`expected exactly 1 POST for ${control.id}=${value}, saw ${posts.length - before}`);
+  const post = posts[posts.length - 1];
+  if (post.url !== "/api/v1/teleop/settings") fail(`unexpected POST target ${post.url}`);
+  try { return JSON.parse(post.body).payload; } catch { fail(`POST body is not JSON for ${control.id}=${value}`); }
+};
+for (const mode of ["Off", "Low", "Medium", "High", "Custom"]) {
+  const payload = await sendChange(clamp, mode);
+  if (payload?.joint_movement_clamp !== mode) fail(`joint mode ${mode} missing/wrong: ${JSON.stringify(payload)}`);
+  if (payload?.joint_movement_clamp_custom_deg !== 7.5) fail(`joint custom missing for ${mode}: ${JSON.stringify(payload)}`);
+  if (jointRow.hidden !== (mode !== "Custom")) fail(`joint row visibility incorrect for ${mode}`);
+}
+for (const mode of ["Off", "Low", "Medium", "High", "Custom"]) {
+  const payload = await sendChange(ee, mode);
+  if (payload?.end_effector_movement_clamp !== mode) fail(`EE mode ${mode} missing/wrong: ${JSON.stringify(payload)}`);
+  if (payload?.end_effector_movement_clamp_custom_cm !== 10) fail(`EE custom missing for ${mode}: ${JSON.stringify(payload)}`);
+  if (eeRow.hidden !== (mode !== "Custom")) fail(`EE row visibility incorrect for ${mode}`);
+}
+let payload = await sendChange(byIdStub("teleop-joint-custom-deg"), "7.5");
+if (payload?.joint_movement_clamp_custom_deg !== 7.5) fail(`joint Custom value missing/wrong: ${JSON.stringify(payload)}`);
+if (byIdStub("teleop-joint-custom-deg").value !== "7.5") fail("joint Custom value was not preserved");
+eeCustom.value = "2.5";
+payload = await sendChange(eeCustom, "2.5");
+if (payload?.end_effector_movement_clamp_custom_cm !== 2.5) fail(`EE Custom value missing/wrong: ${JSON.stringify(payload)}`);
+if (eeCustom.value !== "2.5") fail("EE Custom value was not preserved");
+console.log(`CLAMP-EVENT PASS joint+ee Off-Low-Medium-High-Custom plus custom values posts=${posts.length}`);
 '''
 
 
@@ -506,7 +624,48 @@ class DashboardClampChangeEventTests(unittest.TestCase):
         self.assertEqual(
             completed.returncode, 0, f"harness failed:\n{completed.stdout}\n{completed.stderr}"
         )
-        self.assertIn("CLAMP-EVENT PASS joint_movement_clamp=Medium posts=1", completed.stdout)
+        self.assertIn("CLAMP-EVENT PASS joint+ee Off-Low-Medium-High-Custom plus custom values posts=12", completed.stdout)
+
+
+DOM_RENDER_HARNESS = r'''
+const registry = new Map();
+class El {
+  constructor(id, tag = "DIV", type = "") { this.id=id; this.tagName=tag; this.type=type; this.value=""; this.checked=false; this.disabled=false; this.hidden=false; this.textContent=""; this.dataset={}; this.options=[]; this.classList={toggle(){}}; }
+  replaceChildren(...children) { this.options=[]; this.children=[]; for (const child of children) this.append(child); }
+  append(...children) { for (const child of children) { (this.children ??= []).push(child); if (child.tagName === "OPTION") this.options.push(child); } }
+}
+const byId = (id) => { if (!registry.has(id)) registry.set(id, new El(id)); return registry.get(id); };
+globalThis.document = { getElementById: byId, createElement: (tag) => new El("", tag.toUpperCase()), querySelectorAll: () => [] };
+globalThis.window = {};
+const { renderCameraProfile, renderTeleop } = await import("./dashboard_view.js");
+for (const id of ["camera-resolution", "camera-fps"]) { const el=byId(id); el.tagName="SELECT"; el.type="select-one"; }
+byId("camera-profile-apply"); byId("camera-profile-status");
+renderCameraProfile({resolution_options:["640x480", "1280x720"], fps_options:[15,30,60], resolution:"640x480", fps:30}, "idle", 1);
+if (byId("camera-resolution").options.length !== 2 || byId("camera-fps").options.length !== 3 || byId("camera-fps").value !== "30") throw new Error("camera options were not populated");
+for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp"]) { const el=byId(id); el.tagName="SELECT"; el.type="select-one"; }
+for (const id of ["teleop-joint-custom-deg", "teleop-end-effector-custom-cm", "teleop-frequency"]) { const el=byId(id); el.tagName="INPUT"; el.type="number"; }
+for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-status"]) byId(id);
+renderTeleop({workspace_scale:"1:1 (Normal)", gripper_trigger_mode:"Press Trigger to Open", motion_smoothing:"Balanced", gripper_speed_mode:"Normal", joint_movement_clamp:"Off", end_effector_movement_clamp:"High", joint_movement_clamp_custom_deg:10, end_effector_movement_clamp_custom_cm:10, teleop_frequency:30}, {workspace_scale:["1:1 (Normal)"], gripper_trigger_mode:["Press Trigger to Open"], motion_smoothing:["Balanced"], gripper_speed_mode:["Normal"], joint_movement_clamp:["Off","Low","Medium","High","Custom"], end_effector_movement_clamp:["Off","Low","Medium","High","Custom"]}, 1);
+if (byId("teleop-joint-movement-clamp").options.length !== 5 || byId("teleop-end-effector-movement-clamp").options.length !== 5 || byId("teleop-end-effector-movement-clamp").value !== "High") throw new Error("teleop options were not populated");
+console.log("DOM-RENDER PASS camera+teleop options populated");
+'''
+
+
+class DashboardOptionPopulationTests(unittest.TestCase):
+    """Execute the actual render functions against the new dashboard DOM shape."""
+
+    def test_camera_and_teleop_options_populate_after_clamp_markup(self):
+        if shutil.which("node") is None:
+            self.skipTest("node is not available")
+        with tempfile.TemporaryDirectory(prefix="dashboard-render-") as tmp:
+            tmpdir = Path(tmp)
+            for name in ("dashboard_core.js", "dashboard_view.js", "edit_guard.js"):
+                (tmpdir / name).write_text((ROOT / "launcher" / "web_dashboard" / name).read_text(encoding="utf-8"), encoding="utf-8")
+            (tmpdir / "harness.mjs").write_text(DOM_RENDER_HARNESS, encoding="utf-8")
+            (tmpdir / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+            completed = subprocess.run(["node", "harness.mjs"], cwd=tmpdir, capture_output=True, text=True, timeout=60)
+        self.assertEqual(completed.returncode, 0, f"harness failed:\n{completed.stdout}\n{completed.stderr}")
+        self.assertIn("DOM-RENDER PASS camera+teleop options populated", completed.stdout)
 
 
 if __name__ == "__main__":

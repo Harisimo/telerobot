@@ -11,6 +11,7 @@ from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
     CAMERA_ROLE_PRESETS,
+    END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS,
     TELEOP_SETTING_OPTIONS,
     JOINT_MOVEMENT_CLAMP_OPTIONS,
 )
@@ -121,6 +122,7 @@ def project_supervisor_observation(
         "teleop_options": {
             **{key: list(values) for key, values in TELEOP_SETTING_OPTIONS.items()},
             "joint_movement_clamp": list(JOINT_MOVEMENT_CLAMP_OPTIONS),
+            "end_effector_movement_clamp": list(END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS),
         },
         "recording_config": {
             "enabled": settings.recording_enabled,

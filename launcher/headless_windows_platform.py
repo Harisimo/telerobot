@@ -219,6 +219,9 @@ class HeadlessWindowsPlatform:
         with self._lock:
             self._settings = settings
             self._cancel_event = cancel_event
+            set_cancel_requested = getattr(self.physical, "set_cancel_requested", None)
+            if callable(set_cancel_requested):
+                set_cancel_requested(self._cancel_requested)
             self._assignments = tuple(dict(item) for item in assignments)
             self._camera_stopped = False
             try:
@@ -230,6 +233,8 @@ class HeadlessWindowsPlatform:
                 raise
             finally:
                 self._cancel_event = None
+                if callable(set_cancel_requested):
+                    set_cancel_requested(None)
         with self._status_lock:
             self._launch_status = result.status.value
             self._launch_stage = result.stage

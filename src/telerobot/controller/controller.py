@@ -73,12 +73,81 @@ class Controller(ABC):
         # Passive timing from the existing read -> processor -> send path.
         # The tuple is replaced only after a successful teleop cycle.
         self._last_teleop_timing_ns = None
+        # Exact action returned by the robot boundary on the last successful
+        # teleop cycle.  Diagnostic capture reads this value without issuing
+        # any additional robot I/O.
+        self._last_sent_action = None
+        self._ee_clamp_observations: dict[str, dict] = {}
+        self._ee_clamp_event_count = 0
 
     def last_teleop_timing_ns(self):
         """Return (robot_read, processor, robot_send) durations in nanoseconds."""
         return self._last_teleop_timing_ns
 
-    def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig):
+    def last_sent_action(self):
+        """Return the exact action returned by the last robot send."""
+        return self._last_sent_action
+
+    def _clear_ee_clamp_diagnostics(self) -> None:
+        self._ee_clamp_observations.clear()
+        self._ee_clamp_event_count = 0
+
+    @staticmethod
+    def _bounded_ee_target(target: tuple[float, float, float], bounds: Mapping | None) -> tuple[float, float, float]:
+        """Mirror EEBoundsAndSafety's position clip for diagnostics only."""
+        try:
+            lower = tuple(float(value) for value in bounds["min"])
+            upper = tuple(float(value) for value in bounds["max"])
+            if len(lower) != 3 or len(upper) != 3:
+                raise ValueError
+            return tuple(min(max(value, lower[index]), upper[index]) for index, value in enumerate(target))
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+            return target
+
+    def _observe_ee_target(
+        self,
+        side: str,
+        phase: str,
+        action: Mapping,
+        bounds: Mapping | None = None,
+    ) -> None:
+        try:
+            target = tuple(float(action[key]) for key in ("ee.x", "ee.y", "ee.z"))
+            if not all(math.isfinite(value) for value in target):
+                return
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return
+        if phase == "before":
+            self._ee_clamp_observations[side] = {
+                "target_before": target,
+                "bounded_before": self._bounded_ee_target(target, bounds),
+            }
+            return
+        prior = self._ee_clamp_observations.get(side)
+        if not prior or "target_before" not in prior:
+            return
+        before = prior["target_before"]
+        bounded_before = prior.get("bounded_before", before)
+        distance = math.sqrt(
+            sum((after - bounded_before[index]) ** 2 for index, after in enumerate(target))
+        )
+        clamped = distance > 1e-9
+        self._ee_clamp_observations[side] = {
+            "ee_clamped": clamped,
+            "target_before": before,
+            "target_after": target,
+            "clamped_distance_m": distance,
+        }
+        if clamped:
+            self._ee_clamp_event_count += 1
+
+    def last_ee_clamp_observations(self) -> dict[str, dict]:
+        return {side: dict(value) for side, value in self._ee_clamp_observations.items()}
+
+    def ee_clamp_event_count(self) -> int:
+        return self._ee_clamp_event_count
+
+    def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig, arm_name: str):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
         kinematics_solver = build_kinematics(
             arm_type=arm_cfg.type,
@@ -97,6 +166,9 @@ class Controller(ABC):
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
             motion_smoothing=self._runtime_motion_smoothing,
             gripper_speed_scale=self._runtime_gripper_speed_scale,
+            ee_observer=lambda phase, action: self._observe_ee_target(
+                arm_name, phase, action, arm_cfg.end_effector_bounds
+            ),
         )
 
     def _iter_vr_processors(self):
@@ -160,6 +232,7 @@ class Controller(ABC):
             for step in getattr(processor, "steps", []):
                 if isinstance(step, MapVRActionToRobotAction):
                     step.reset_input_state()
+        self._clear_ee_clamp_diagnostics()
 
     @staticmethod
     def _finite_controller_number(value) -> bool:
@@ -274,12 +347,14 @@ class SingleController(Controller):
         self._build_processors()
 
     def _build_processors(self) -> None:
+        self._clear_ee_clamp_diagnostics()
         arm_cfg = self.cfg.arms[self.arm_name]
         # Handle unified motor naming in v0.5+
         motor_names = list(self.robot.motor_names) if hasattr(self.robot, "motor_names") else list(self.robot.bus.motors.keys())
         self.processor = self._build_processor(
             motor_names,
             arm_cfg=arm_cfg,
+            arm_name=self.arm_name,
         )
 
     def capture_initial_observations(self) -> None:
@@ -406,7 +481,7 @@ class SingleController(Controller):
         processor_finished = time.perf_counter_ns()
         joint_action = self._apply_base_button_control(joint_action, obs, controller_obs)
         send_started = time.perf_counter_ns()
-        self.robot.send_action(joint_action)
+        self._last_sent_action = self.robot.send_action(joint_action)
         send_finished = time.perf_counter_ns()
         self._last_teleop_timing_ns = (
             read_finished - read_started,
@@ -428,14 +503,17 @@ class BiController(Controller):
         return get_arm_motor_names(self.robot, side)
 
     def _build_processors(self) -> None:
+        self._clear_ee_clamp_diagnostics()
         self.processors = {
             "left": self._build_processor(
                 self._get_arm_motors("left"),
                 arm_cfg=self.cfg.arms["left"],
+                arm_name="left",
             ),
             "right": self._build_processor(
                 self._get_arm_motors("right"),
                 arm_cfg=self.cfg.arms["right"],
+                arm_name="right",
             ),
         }
 
@@ -558,6 +636,28 @@ class BiController(Controller):
             "right": self.robot.right_arm.get_observation(),
         }
 
+    @staticmethod
+    def _align_legacy_sent_action(
+        side: str,
+        requested: Mapping,
+        returned: Mapping,
+    ) -> dict:
+        """Align a legacy arm's returned keys to the combined action shape."""
+        aligned = {}
+        for key, value in returned.items():
+            candidate = key
+            if candidate not in requested:
+                prefixed = f"{side}_{key}"
+                if prefixed in requested:
+                    candidate = prefixed
+                elif isinstance(key, str) and key.startswith(f"{side}_"):
+                    unprefixed = key[len(side) + 1 :]
+                    if unprefixed in requested:
+                        candidate = unprefixed
+            if candidate in requested:
+                aligned[candidate] = value
+        return aligned
+
     def process_vr_observation(self, vr_obs: dict) -> tuple[RobotObservation, RobotAction] | None:
         controller_observations = self._controller_observations(vr_obs, ("right", "left"))
         if controller_observations is None:
@@ -565,6 +665,7 @@ class BiController(Controller):
 
         combined_obs: RobotObservation = {}
         combined_action: RobotAction = {}
+        sent_action: RobotAction = {}
 
         # Handle both unified robot and legacy sub-arm dispatch seamlessly
         is_unified = hasattr(self.robot, "get_observation")
@@ -599,18 +700,26 @@ class BiController(Controller):
             joint_action = self._apply_base_button_control(joint_action, obs, controller_obs)
 
             if not is_unified:
-                arm.send_action(joint_action)
+                returned_action = arm.send_action(joint_action)
+                if isinstance(returned_action, Mapping):
+                    sent_action.update(
+                        self._align_legacy_sent_action(
+                            side, joint_action, returned_action
+                        )
+                    )
 
             combined_action.update(joint_action)
 
         processor_finished = time.perf_counter_ns()
         send_started = processor_finished
         if is_unified:
-            self.robot.send_action(combined_action)
+            self._last_sent_action = self.robot.send_action(combined_action)
+        else:
+            self._last_sent_action = sent_action
         send_finished = time.perf_counter_ns()
 
         # Merge any full-system observations (e.g. cameras) missing from combined_obs
-        if not is_unified:
+        if not is_unified and hasattr(self.robot, "get_observation"):
             full_obs = self.robot.get_observation()
             for key in full_obs:
                 if key not in combined_obs:

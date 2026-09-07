@@ -476,6 +476,29 @@ class OptionalPolicyLifecycleTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             operations.delete_state("smolvla")
 
+    def test_nonrefresh_snapshot_does_not_probe_slow_wsl_runner(self):
+        calls = []
+
+        def unavailable_runner(command, timeout):
+            calls.append((command, timeout))
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        operations = WslEnvironmentOperations(
+            "/home/user/.local/share/telerobot/optional-policies",
+            "Ubuntu-24.04",
+            unavailable_runner,
+        )
+        lifecycle = OptionalPolicyEnvironmentService(
+            targets=(TARGET,),
+            operations=operations,
+            command_builder=lambda *_args, **_kwargs: [],
+            health_command_builder=lambda *_args: [],
+            runner=unavailable_runner,
+        )
+
+        self.assertEqual(lifecycle.snapshot_cached(), {})
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

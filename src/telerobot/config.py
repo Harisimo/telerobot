@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,16 @@ from lerobot.robots.bi_so_follower.config_bi_so_follower import BiSOFollowerConf
 from lerobot.robots.bi_so_follower.bi_so_follower import BiSOFollower
 
 
-_JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Medium")
+_JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
 _JOINT_MOVEMENT_CLAMP_DEFAULT = "Off"
+JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG = 10.0
+JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG = 0.1
+JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG = 100.0
+END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
+END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT = "High"
+END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM = 10.0
+END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM = 0.1
+END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM = 100.0
 _SO_FOLLOWER_MOTORS = (
     "shoulder_pan",
     "shoulder_lift",
@@ -99,9 +108,72 @@ class RobotConfig:
     cameras: dict[str, CameraConfig]
     arms: dict[str, ArmConfig]
     joint_movement_clamp: str = _JOINT_MOVEMENT_CLAMP_DEFAULT
+    joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
+    end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
+    end_effector_movement_clamp_custom_cm: float = END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM
+    resolved_max_ee_step_m: float = 0.20
+    max_relative_target: dict[str, float] | None = None
     teleop: TeleopConfig = field(default_factory=TeleopConfig)
     dataset: DatasetConfig | None = None
     use_rerun: bool = True
+
+
+def resolve_reference_per_tick(reference: float, fps: float) -> float:
+    """Normalize a 30 Hz reference to the configured control frequency."""
+    if not math.isfinite(float(fps)) or float(fps) <= 0:
+        raise ValueError("configured control frequency must be positive and finite")
+    return float(reference) * 30.0 / float(fps)
+
+
+def resolve_max_ee_step_m(mode: str, custom_cm: float, fps: float = 30.0) -> float:
+    """Resolve the launch-time end-effector clamp to metres per control tick."""
+    if mode == "Off":
+        return math.inf
+    elif mode == "Low":
+        reference_cm = 5.0
+    elif mode == "Medium":
+        reference_cm = 10.0
+    elif mode == "High":
+        reference_cm = 20.0
+    elif mode == "Custom":
+        if (
+            isinstance(custom_cm, bool)
+            or not isinstance(custom_cm, (int, float))
+            or not math.isfinite(float(custom_cm))
+            or not END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM <= float(custom_cm) <= END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM
+        ):
+            raise ValueError(
+                "end_effector_movement_clamp_custom_cm must be between 0.1 and 100 cm at 30 Hz"
+            )
+        reference_cm = float(custom_cm)
+    elif mode != "Off":
+        raise ValueError(f"Unsupported end_effector_movement_clamp: {mode!r}")
+    return resolve_reference_per_tick(reference_cm, fps) / 100.0
+
+
+def resolve_max_relative_target(mode: str, custom_deg: float, fps: float) -> dict[str, float] | None:
+    """Resolve native SO follower joint limits from 30 Hz degree references."""
+    if mode == "Off":
+        return None
+    if mode == "Low":
+        reference_deg = 5.0
+    elif mode == "Medium":
+        reference_deg = 10.0
+    elif mode == "High":
+        reference_deg = 20.0
+    elif mode == "Custom":
+        if (
+            isinstance(custom_deg, bool)
+            or not isinstance(custom_deg, (int, float))
+            or not math.isfinite(float(custom_deg))
+            or not JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG <= float(custom_deg) <= JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG
+        ):
+            raise ValueError("joint_movement_clamp_custom_deg must be between 0.1 and 100 degrees at 30 Hz")
+        reference_deg = float(custom_deg)
+    else:
+        raise ValueError(f"Unsupported joint_movement_clamp: {mode!r}")
+    arm_limit = resolve_reference_per_tick(reference_deg, fps)
+    return {motor: (100.0 if motor == "gripper" else arm_limit) for motor in _SO_FOLLOWER_MOTORS}
 
 
 def load_config(path: str | Path) -> RobotConfig:
@@ -126,6 +198,32 @@ def load_config(path: str | Path) -> RobotConfig:
 
     with open(path) as f:
         raw: dict[str, Any] = yaml.safe_load(f)
+
+    robot_section = raw.get("robot", {}) or {}
+    end_effector_movement_clamp = robot_section.get(
+        "end_effector_movement_clamp", END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
+    )
+    # YAML 1.1 parses an unquoted ``Off`` scalar as boolean false.  Accept
+    # that legacy spelling only for this explicit enum value.
+    if end_effector_movement_clamp is False:
+        end_effector_movement_clamp = "Off"
+    if end_effector_movement_clamp not in END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS:
+        end_effector_movement_clamp = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
+    custom_cm = robot_section.get(
+        "end_effector_movement_clamp_custom_cm",
+        END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM,
+    )
+    try:
+        custom_cm = float(custom_cm)
+        if not math.isfinite(custom_cm) or not END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM <= custom_cm <= END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM:
+            raise ValueError
+    except (TypeError, ValueError):
+        custom_cm = END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM
+        if end_effector_movement_clamp == "Custom":
+            end_effector_movement_clamp = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
+    resolved_max_ee_step_m = resolve_max_ee_step_m(
+        end_effector_movement_clamp, custom_cm, float(robot_section.get("fps", 30))
+    )
 
     # Parse cameras
     cameras: dict[str, CameraConfig] = {}
@@ -157,7 +255,10 @@ def load_config(path: str | Path) -> RobotConfig:
             regularization=arm.get("regularization", 1e-3),
             end_effector_step_sizes=arm.get("end_effector_step_sizes", {"x": 0.5, "y": 0.5, "z": 0.5}),
             end_effector_bounds=arm.get("end_effector_bounds", {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}),
-            max_ee_step_m=arm.get("max_ee_step_m", 0.20),
+            # The desktop launch-time setting is authoritative.  Off is
+            # represented as infinity only at this processor construction
+            # boundary; capture metadata converts it back to null.
+            max_ee_step_m=resolved_max_ee_step_m,
             gripper_speed_factor=arm.get("gripper_speed_factor", 20.0),
             cameras=arm_cameras,
         )
@@ -195,16 +296,32 @@ def load_config(path: str | Path) -> RobotConfig:
         gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
     )
 
-    robot_section = raw.get("robot", {})
     joint_movement_clamp = robot_section.get(
         "joint_movement_clamp", _JOINT_MOVEMENT_CLAMP_DEFAULT
     )
+    if joint_movement_clamp is False:
+        joint_movement_clamp = "Off"
     if joint_movement_clamp not in _JOINT_MOVEMENT_CLAMP_OPTIONS:
         joint_movement_clamp = _JOINT_MOVEMENT_CLAMP_DEFAULT
+    custom_deg = robot_section.get(
+        "joint_movement_clamp_custom_deg", JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
+    )
+    try:
+        custom_deg = float(custom_deg)
+        if not math.isfinite(custom_deg) or not JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG <= custom_deg <= JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG:
+            raise ValueError
+    except (TypeError, ValueError):
+        custom_deg = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
+        if joint_movement_clamp == "Custom":
+            joint_movement_clamp = _JOINT_MOVEMENT_CLAMP_DEFAULT
     return RobotConfig(
         id=robot_section.get("id", "duo_robot"),
         fps=robot_section.get("fps", 30),
         joint_movement_clamp=joint_movement_clamp,
+        joint_movement_clamp_custom_deg=float(custom_deg),
+        end_effector_movement_clamp=end_effector_movement_clamp,
+        end_effector_movement_clamp_custom_cm=float(custom_cm),
+        resolved_max_ee_step_m=resolved_max_ee_step_m,
         cameras=cameras,
         arms=arms,
         teleop=teleop_cfg,
@@ -228,16 +345,15 @@ def load_robot(path: str | Path) -> tuple[Robot, RobotConfig]:
     cfg = load_config(path)
 
     max_relative_target = None
-    if cfg.joint_movement_clamp == "Medium":
+    if cfg.joint_movement_clamp != "Off":
         if any(not arm.use_degrees for arm in cfg.arms.values()):
             raise ValueError(
-                "joint_movement_clamp Medium requires use_degrees: true for every arm"
+                "joint_movement_clamp requires use_degrees: true for every arm"
             )
-        arm_limit = 10.0 * 30.0 / float(cfg.fps)
-        max_relative_target = {
-            motor: (100.0 if motor == "gripper" else arm_limit)
-            for motor in _SO_FOLLOWER_MOTORS
-        }
+        max_relative_target = resolve_max_relative_target(
+            cfg.joint_movement_clamp, cfg.joint_movement_clamp_custom_deg, float(cfg.fps)
+        )
+    cfg.max_relative_target = max_relative_target
 
     # Build camera configs
     camera_configs = {

@@ -8,6 +8,114 @@ USBIPD_COMMAND_TIMEOUT_SECONDS = 15
 USBIPD_ELEVATION_TIMEOUT_SECONDS = 120
 
 
+def _cancel_requested(app) -> bool:
+    checker = getattr(app, "cancel_requested", None)
+    return bool(checker is not None and checker())
+
+
+def _terminate_owned_process(process) -> None:
+    """Gracefully stop a helper tree, then force it only if still alive."""
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int):
+        # Test doubles and non-Windows process wrappers may not expose a real
+        # PID; retain their normal termination hook in that case.
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        return
+
+    def taskkill(force: bool) -> bool:
+        argv = ["taskkill", "/T", "/PID", str(pid)]
+        if force:
+            argv.insert(1, "/F")
+        try:
+            result = subprocess.run(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5 if force else 2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    # Do not call Popen.terminate() on Windows: it is TerminateProcess and can
+    # kill the wrapper before its descendants are handled.  First target the
+    # intact owned tree without /F, then wait briefly for it to exit.
+    taskkill(False)
+    try:
+        process.wait(timeout=1)
+    except Exception:
+        pass
+    try:
+        alive = process.poll() is None
+    except Exception:
+        alive = True
+    if alive:
+        taskkill(True)
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+
+def _run_owned(command, *, timeout, app=None, creationflags=0):
+    """Run a short Windows/WSL helper without leaving pipe-owning children.
+
+    ``communicate`` is polled in small slices so startup cancellation can stop
+    an in-flight attach or serial probe.  On timeout/cancellation the whole
+    owned process tree is terminated before returning.
+    """
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=creationflags,
+    )
+    deadline = time.monotonic() + float(timeout)
+    while True:
+        if _cancel_requested(app):
+            _terminate_owned_process(process)
+            try:
+                stdout, stderr = process.communicate(timeout=2)
+            except Exception:
+                stdout, stderr = "", ""
+            return subprocess.CompletedProcess(command, 130, stdout or "", stderr or "")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate_owned_process(process)
+            try:
+                process.communicate(timeout=2)
+            except Exception:
+                pass
+            raise subprocess.TimeoutExpired(command, timeout)
+        try:
+            stdout, stderr = process.communicate(timeout=min(0.2, remaining))
+            return subprocess.CompletedProcess(
+                command, process.returncode, stdout or "", stderr or ""
+            )
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run_bounded(command, *, timeout, app=None, creationflags=0):
+    """Use owned polling for real launch state, preserving simple test apps."""
+    if bool(getattr(app, "use_owned_usb_helpers", False)):
+        return _run_owned(
+            command, timeout=timeout, app=app, creationflags=creationflags
+        )
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+
+
 def _record_owned_usbipd_bus(app, bus):
     """Remember only USB bindings TeLeRobot itself created."""
     path = app.runtime_dir / "usbipd_owned_buses.json"
@@ -180,24 +288,40 @@ def attach_usbipd_device_to_wsl(app, busid, label, attempts=3):
     """Detach then attach one usbipd device to WSL with retries."""
     # This is the Windows USB ownership boundary. A headset/network loss is
     # handled by the server/session layer and is not USB attachment state.
-    subprocess.run(
-        ["usbipd", "detach", "--busid", busid],
-        capture_output=True,
-        timeout=USBIPD_COMMAND_TIMEOUT_SECONDS,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    time.sleep(0.8)
+    if _cancel_requested(app):
+        return False, "cancelled"
+    try:
+        _run_bounded(
+            ["usbipd", "detach", "--busid", busid],
+            timeout=USBIPD_COMMAND_TIMEOUT_SECONDS,
+            app=app,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "usbipd detach timed out"
+    if _cancel_requested(app):
+        return False, "cancelled"
+    deadline = time.monotonic() + 0.8
+    while time.monotonic() < deadline:
+        if _cancel_requested(app):
+            return False, "cancelled"
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
     attach_text = ""
 
     for attempt in range(1, attempts + 1):
-        attach_res = subprocess.run(
-            ["usbipd", "attach", "--wsl", "--busid", busid],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        if _cancel_requested(app):
+            return False, "cancelled"
+        try:
+            attach_res = _run_bounded(
+                ["usbipd", "attach", "--wsl", "--busid", busid],
+                timeout=USBIPD_COMMAND_TIMEOUT_SECONDS,
+                app=app,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired:
+            attach_text = "usbipd attach timed out"
+            attach_res = subprocess.CompletedProcess([], 1, "", attach_text)
 
         attach_text = ((attach_res.stdout or "") + "\n" + (attach_res.stderr or "")).strip()
 
@@ -207,7 +331,11 @@ def attach_usbipd_device_to_wsl(app, busid, label, attempts=3):
 
         if attempt < attempts:
             app.log_to_terminal(f"⚠️ {label} BUSID {busid} attach attempt {attempt} failed. Retrying...\n")
-            time.sleep(2.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if _cancel_requested(app):
+                    return False, "cancelled"
+                time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
     return False, attach_text
 
@@ -257,8 +385,10 @@ def release_usbipd_devices_to_windows(app, buses, label="Camera", settle_s=2.0):
 def find_wsl_serial_port(app, attempts=12, delay_s=1.0):
     """Find the first WSL serial port for the robot arm."""
     for _ in range(attempts):
+        if _cancel_requested(app):
+            return None
         try:
-            res = subprocess.run(
+            res = _run_bounded(
                 [
                     "wsl",
                     "--",
@@ -266,9 +396,8 @@ def find_wsl_serial_port(app, attempts=12, delay_s=1.0):
                     "-lc",
                     "ls /dev/ttyACM* /dev/ttyUSB* 2>/dev/null | head -n 1 || true",
                 ],
-                capture_output=True,
-                text=True,
                 timeout=5,
+                app=app,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
 
@@ -276,17 +405,22 @@ def find_wsl_serial_port(app, attempts=12, delay_s=1.0):
             if port:
                 detected = port[0].strip()
 
-                subprocess.run(
+                _run_bounded(
                     ["wsl", "-u", "root", "chmod", "666", detected],
                     timeout=5,
+                    app=app,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
 
                 return detected
 
         except Exception:
-            pass
-
-        time.sleep(delay_s)
+            if _cancel_requested(app):
+                return None
+        deadline = time.monotonic() + max(0.0, delay_s)
+        while time.monotonic() < deadline:
+            if _cancel_requested(app):
+                return None
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
     return None

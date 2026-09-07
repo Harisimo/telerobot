@@ -10,10 +10,15 @@ from .config_writer import config_snapshot_from_settings, save_launcher_config
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM,
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM,
+    END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS,
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_DEFAULTS,
     JOINT_MOVEMENT_CLAMP_OPTIONS,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
 )
 from .launcher_settings import LauncherSettings
 
@@ -90,8 +95,38 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
         changes["teleop_frequency"] = frequency
 
     joint_movement_clamp = robot.get("joint_movement_clamp")
+    if joint_movement_clamp is False:
+        joint_movement_clamp = "Off"
     if joint_movement_clamp in JOINT_MOVEMENT_CLAMP_OPTIONS:
         changes["joint_movement_clamp"] = joint_movement_clamp
+    custom_deg = robot.get("joint_movement_clamp_custom_deg")
+    custom_deg_valid = (
+        isinstance(custom_deg, (int, float))
+        and not isinstance(custom_deg, bool)
+        and JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG <= custom_deg <= JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG
+    )
+    if custom_deg_valid:
+        changes["joint_movement_clamp_custom_deg"] = float(custom_deg)
+    elif changes.get("joint_movement_clamp") == "Custom":
+        changes.pop("joint_movement_clamp", None)
+
+    end_effector_movement_clamp = robot.get("end_effector_movement_clamp")
+    if end_effector_movement_clamp is False:
+        end_effector_movement_clamp = "Off"
+    if end_effector_movement_clamp in END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS:
+        changes["end_effector_movement_clamp"] = end_effector_movement_clamp
+    custom_cm = robot.get("end_effector_movement_clamp_custom_cm")
+    custom_valid = (
+        isinstance(custom_cm, (int, float))
+        and not isinstance(custom_cm, bool)
+        and END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM <= custom_cm <= END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM
+    )
+    if (
+        custom_valid
+    ):
+        changes["end_effector_movement_clamp_custom_cm"] = float(custom_cm)
+    elif changes.get("end_effector_movement_clamp") == "Custom":
+        changes.pop("end_effector_movement_clamp", None)
 
     changes["dummy_mode"] = right_arm.get("port") == "dummy"
     changes["no_cameras_mode"] = cameras == {}

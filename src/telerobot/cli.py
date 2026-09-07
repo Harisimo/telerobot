@@ -35,6 +35,7 @@ from telerobot.logger import (
 from telerobot.server import setup_webxr_server, setup_websocket_server
 from telerobot.quest_motion_capture import (
     QuestMotionCapture,
+    action_clamp_summary,
     capture_context,
     robot_state_observation,
 )
@@ -1368,6 +1369,25 @@ def main():
                             control_completed = True
                             obs, action = result
                             if quest_capture is not None and quest_capture.active:
+                                sent_action_reader = getattr(
+                                    controller, "last_sent_action", None
+                                )
+                                sent_action = (
+                                    sent_action_reader()
+                                    if callable(sent_action_reader)
+                                    else None
+                                )
+                                clamped, clamped_joints = action_clamp_summary(
+                                    action, sent_action
+                                )
+                                ee_observations_reader = getattr(
+                                    controller, "last_ee_clamp_observations", None
+                                )
+                                ee_observations = (
+                                    ee_observations_reader()
+                                    if callable(ee_observations_reader)
+                                    else {}
+                                )
                                 capture_sides = (
                                     (controller.arm_name,)
                                     if hasattr(controller, "arm_name")
@@ -1376,6 +1396,7 @@ def main():
                                 for side in capture_sides:
                                     packet = vr_obs.get(side) if isinstance(vr_obs, dict) else None
                                     if isinstance(packet, dict):
+                                        ee_info = ee_observations.get(side, {})
                                         quest_capture.record(
                                             {
                                                 "kind": "result",
@@ -1386,6 +1407,13 @@ def main():
                                                 "controller_observation": packet,
                                                 "robot_observation": robot_state_observation(obs),
                                                 "live_action": action,
+                                                "sent_action": sent_action,
+                                                "clamped": clamped,
+                                                "clamped_joints": clamped_joints,
+                                                "ee_clamped": ee_info.get("ee_clamped"),
+                                                "ee_target_before": ee_info.get("target_before"),
+                                                "ee_target_after": ee_info.get("target_after"),
+                                                "ee_clamped_distance_m": ee_info.get("clamped_distance_m"),
                                                 "timing_s": {
                                                     "robot_read": robot_read_s,
                                                     "processor": ik_s,
@@ -1611,6 +1639,12 @@ def main():
                 else (False, 0, None)
             )
             if loop_count % TIMING_INTERVAL == 0:
+                ee_clamp_event_reader = getattr(controller, "ee_clamp_event_count", None)
+                ee_clamp_events = (
+                    int(ee_clamp_event_reader())
+                    if callable(ee_clamp_event_reader)
+                    else None
+                )
                 maybe_log_loop_timing(
                     logger,
                     loop_count,
@@ -1635,6 +1669,7 @@ def main():
                     capture_active=capture_progress[0],
                     capture_samples=capture_progress[1],
                     capture_duration_s=capture_progress[2],
+                    ee_clamp_events=ee_clamp_events,
                         **loop_timing.take(
                             work_s=timing_work_s,
                             control_s=timing_control_s,

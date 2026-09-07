@@ -35,10 +35,15 @@ from .log_filters import NormalModeLogCompactor, should_hide_log_line
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM,
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM,
+    END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS,
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_OPTIONS,
     JOINT_MOVEMENT_CLAMP_OPTIONS,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
 )
 from .config_writer import recording_dataset_dirname
 from .supervisor_contract import HEADLESS_CORE_COMMANDS, PART_2_COMMANDS
@@ -432,11 +437,25 @@ class HeadlessBrowserSupervisor:
             return self._scan_cameras()
         if command_type == "camera.assignment.cancel":
             launch_id = command.get("payload", {}).get("launch_id")
-            return (
-                {"status": "succeeded"}
-                if self._camera.cancel(launch_id, stop_scan=True)
-                else {"status": "rejected", "reason_code": "stale_camera_assignment"}
-            )
+            if not self._camera.cancel(launch_id, stop_scan=True):
+                return {"status": "rejected", "reason_code": "stale_camera_assignment"}
+            # Camera-role confirmation is part of an admitted server start.
+            # Cancelling only the preview worker used to clear the camera
+            # state while leaving the shared lifecycle in ``starting``
+            # forever.  Reuse the backend's existing process-less start
+            # cancellation path so the startup cancel latch and lifecycle
+            # transition remain atomic and no hardware stop is attempted.
+            # This command is already running on the owner thread, so it did
+            # not pass through ``SupervisorHost.dispatch_command``'s
+            # admission hook. Explicitly perform that hook before consuming
+            # it through the normal backend stop path; the two steps together
+            # abort the process-less lifecycle instead of merely latching a
+            # cancellation for a later command.
+            self.backend.request_stop_cancellation()
+            result = self.backend.execute_command({"type": "server.stop", "payload": {}})
+            if result.get("status") != "succeeded":
+                return result
+            return {"status": "succeeded"}
         payload = command.get("payload", {})
         assignments = payload.get("assignments", []) if isinstance(payload, Mapping) else []
         launch_id = payload.get("launch_id") if isinstance(payload, Mapping) else None
@@ -806,12 +825,17 @@ class HeadlessBrowserSupervisor:
         return {"status": "succeeded"}
 
     def _set_teleop_settings(self, payload: object) -> Mapping[str, Any]:
+        accepted = (
+            {*TELEOP_SETTING_OPTIONS, "teleop_frequency"},
+            {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp"},
+            {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp", "joint_movement_clamp_custom_deg"},
+            {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
+            {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp", "joint_movement_clamp_custom_deg", "end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
+            {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp", "end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"},
+        )
         if (
             not isinstance(payload, Mapping)
-            or set(payload) not in (
-                {*TELEOP_SETTING_OPTIONS, "teleop_frequency"},
-                {*TELEOP_SETTING_OPTIONS, "teleop_frequency", "joint_movement_clamp"},
-            )
+            or set(payload) not in accepted
             or not isinstance(payload.get("teleop_frequency"), int)
             or isinstance(payload.get("teleop_frequency"), bool)
             or not TELEOP_FREQUENCY_MIN <= payload["teleop_frequency"] <= TELEOP_FREQUENCY_MAX
@@ -822,6 +846,26 @@ class HeadlessBrowserSupervisor:
             or (
                 "joint_movement_clamp" in payload
                 and payload["joint_movement_clamp"] not in JOINT_MOVEMENT_CLAMP_OPTIONS
+            )
+            or (
+                "end_effector_movement_clamp" in payload
+                and payload["end_effector_movement_clamp"] not in END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS
+            )
+            or (
+                "end_effector_movement_clamp_custom_cm" in payload
+                and (
+                    isinstance(payload["end_effector_movement_clamp_custom_cm"], bool)
+                    or not isinstance(payload["end_effector_movement_clamp_custom_cm"], (int, float))
+                    or not END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM <= float(payload["end_effector_movement_clamp_custom_cm"]) <= END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM
+                )
+            )
+            or (
+                "joint_movement_clamp_custom_deg" in payload
+                and (
+                    isinstance(payload["joint_movement_clamp_custom_deg"], bool)
+                    or not isinstance(payload["joint_movement_clamp_custom_deg"], (int, float))
+                    or not JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG <= float(payload["joint_movement_clamp_custom_deg"]) <= JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG
+                )
             )
         ):
             return {"status": "rejected", "reason_code": "unsupported_teleop_setting"}
@@ -841,6 +885,17 @@ class HeadlessBrowserSupervisor:
         requested_clamp = payload.get(
             "joint_movement_clamp", self._settings.joint_movement_clamp
         )
+        requested_ee_clamp = payload.get(
+            "end_effector_movement_clamp", self._settings.end_effector_movement_clamp
+        )
+        requested_custom_cm = float(payload.get(
+            "end_effector_movement_clamp_custom_cm",
+            self._settings.end_effector_movement_clamp_custom_cm,
+        ))
+        requested_joint_custom_deg = float(payload.get(
+            "joint_movement_clamp_custom_deg",
+            self._settings.joint_movement_clamp_custom_deg,
+        ))
         lifecycle_status = self.backend.lifecycle.snapshot()["status"]
         if (
             lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
@@ -850,12 +905,34 @@ class HeadlessBrowserSupervisor:
                 "status": "rejected",
                 "reason_code": "joint_movement_clamp_restart_required",
             }
+        if (
+            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
+            and requested_joint_custom_deg != self._settings.joint_movement_clamp_custom_deg
+        ):
+            return {
+                "status": "rejected",
+                "reason_code": "joint_movement_clamp_restart_required",
+            }
+        if (
+            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
+            and (
+                requested_ee_clamp != self._settings.end_effector_movement_clamp
+                or requested_custom_cm != self._settings.end_effector_movement_clamp_custom_cm
+            )
+        ):
+            return {
+                "status": "rejected",
+                "reason_code": "end_effector_movement_clamp_restart_required",
+            }
         # The legacy dashboard validates the exact key set at its HTTP edge.
         # Preserve its owner-side option validation here, then persist only the
         # four immutable settings it actually consumes.
         changes = {key: payload[key] for key in TELEOP_SETTING_OPTIONS}
         changes["teleop_frequency"] = payload["teleop_frequency"]
         changes["joint_movement_clamp"] = requested_clamp
+        changes["joint_movement_clamp_custom_deg"] = requested_joint_custom_deg
+        changes["end_effector_movement_clamp"] = requested_ee_clamp
+        changes["end_effector_movement_clamp_custom_cm"] = requested_custom_cm
         self._persist_settings(**changes)
         self._runtime_telemetry.control_target_hz = payload["teleop_frequency"]
         return {"status": "succeeded"}
@@ -1268,7 +1345,11 @@ class HeadlessBrowserSupervisor:
             ),
             last_error=self._last_error,
             policy_environments=(
-                self._optional_policy_environments.snapshot()
+                (
+                    self._optional_policy_environments.snapshot_cached()
+                    if callable(getattr(self._optional_policy_environments, "snapshot_cached", None))
+                    else self._optional_policy_environments.snapshot()
+                )
                 if self._optional_policy_environments is not None else None
             ),
             inference_config={

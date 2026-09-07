@@ -326,6 +326,7 @@ def _log_teleop_metrics(
     capture_active: bool,
     capture_samples: int,
     capture_duration_s: float | None,
+    ee_clamp_events: int | None = None,
 ) -> None:
     """Emit one coalesced metrics line for both idle and recording windows."""
     if not metrics:
@@ -353,6 +354,7 @@ def _log_teleop_metrics(
         f"control={control_completions}/{control_attempts} | "
         f"duplicate_or_stale={input_stats.get('duplicate_or_stale', 0)} | "
         f"skipped={input_stats.get('skipped', 0)} | no_fresh={input_stats.get('no_fresh', 0)}"
+        + (f" | ee_clamp_events={int(ee_clamp_events)}" if ee_clamp_events is not None else "")
         + (
             f" | capture_active={1 if capture_active else 0}"
             f" | capture_samples={int(capture_samples)}"
@@ -386,6 +388,7 @@ def maybe_log_loop_timing(
     capture_active: bool = False,
     capture_samples: int = 0,
     capture_duration_s: float | None = None,
+    ee_clamp_events: int | None = None,
 ) -> None:
     if loop_count % TIMING_INTERVAL != 0:
         return
@@ -449,6 +452,7 @@ def maybe_log_loop_timing(
             capture_active=capture_active,
             capture_samples=capture_samples,
             capture_duration_s=capture_duration_s,
+            ee_clamp_events=ee_clamp_events,
         )
         return
 
@@ -496,4 +500,5 @@ def maybe_log_loop_timing(
         capture_active=capture_active,
         capture_samples=capture_samples,
         capture_duration_s=capture_duration_s,
+        ee_clamp_events=ee_clamp_events,
     )

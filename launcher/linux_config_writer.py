@@ -101,6 +101,9 @@ def build_linux_config_document(
             "id": "single_arm",
             "fps": settings.teleop_frequency,
             "joint_movement_clamp": settings.joint_movement_clamp,
+            "joint_movement_clamp_custom_deg": settings.joint_movement_clamp_custom_deg,
+            "end_effector_movement_clamp": settings.end_effector_movement_clamp,
+            "end_effector_movement_clamp_custom_cm": settings.end_effector_movement_clamp_custom_cm,
             "use_rerun": False,
         },
         "cameras": {

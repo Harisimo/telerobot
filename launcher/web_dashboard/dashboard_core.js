@@ -21,6 +21,7 @@ const FRIENDLY_ERRORS = Object.freeze({
   server_must_be_running: "Start the server before using this action.",
   server_must_be_stopped: "Stop the server before using this action.",
   joint_movement_clamp_restart_required: "Joint Movement Clamp changes apply after restarting the server.",
+  end_effector_movement_clamp_restart_required: "End-Effector Movement Clamp changes apply after restarting the server.",
   server_transition_active: "Wait for the current server operation to finish.",
   stale_revision: "The dashboard state changed. Please try the action again.",
   validation_active: "Wait for the current dataset validation to finish.",

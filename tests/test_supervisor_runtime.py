@@ -212,6 +212,30 @@ class SupervisorRuntimeTests(unittest.TestCase):
         self.assertEqual(snapshot["cameras"], [{"role": "front"}])
         self.assertEqual(snapshot["logs"]["cursor"], 4)
 
+    def test_bridge_keeps_settings_when_private_nested_metadata_is_present(self):
+        store = SupervisorStateStore(instance_id="boot")
+        bridge = LauncherStateBridge(store)
+        bridge.publish(
+            {
+                "settings": {
+                    "desired": {
+                        "teleop_frequency": 30,
+                        "policy_addons": {
+                            "pi": {
+                                "status": "not_installed",
+                                "environment_path": "/private/optional/pi",
+                            }
+                        },
+                    },
+                    "applied": {},
+                    "revisions": {},
+                }
+            }
+        )
+        desired = store.snapshot()["settings"]["desired"]
+        self.assertEqual(desired["teleop_frequency"], 30)
+        self.assertNotIn("environment_path", desired["policy_addons"]["pi"])
+
 
 if __name__ == "__main__":
     unittest.main()

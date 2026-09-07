@@ -1,7 +1,10 @@
 from dataclasses import dataclass, replace
 
 from .launcher_options import (
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM,
+    END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT,
     JOINT_MOVEMENT_CLAMP_DEFAULT,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG,
     TELEOP_FREQUENCY_DEFAULT,
     TELEOP_SETTING_DEFAULTS,
 )
@@ -16,6 +19,9 @@ class LauncherSettings:
     motion_smoothing: str = TELEOP_SETTING_DEFAULTS["motion_smoothing"]
     gripper_speed_mode: str = TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
     joint_movement_clamp: str = JOINT_MOVEMENT_CLAMP_DEFAULT
+    joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
+    end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
+    end_effector_movement_clamp_custom_cm: float = END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM
     teleop_frequency: int = TELEOP_FREQUENCY_DEFAULT
     dummy_mode: bool = False
     no_cameras_mode: bool = False

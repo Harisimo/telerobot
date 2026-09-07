@@ -23,6 +23,7 @@ from telerobot.controller.vr_processor import build_vr_to_arm_processor
 
 
 CAPTURE_SCHEMA_VERSION = 1
+ACTION_COMPARISON_TOLERANCE = 1e-6
 
 
 class ReplayError(ValueError):
@@ -72,6 +73,39 @@ def robot_state_observation(value: Any) -> dict[str, Any]:
     return result if isinstance(result, dict) else {}
 
 
+def action_clamp_summary(
+    requested: Any,
+    sent: Any,
+    *,
+    tolerance: float = ACTION_COMPARISON_TOLERANCE,
+) -> tuple[bool, list[str]]:
+    """Identify meaningful differences between requested and sent actions.
+
+    The comparison is diagnostic-only: it never clamps, reads the robot, or
+    changes either action. Missing or unequal values are treated as a
+    difference so malformed boundary results cannot be reported as unchanged.
+    """
+    if not isinstance(requested, Mapping):
+        return False, []
+    if not isinstance(sent, Mapping):
+        return bool(requested), sorted((str(key) for key in requested), key=str)
+    changed: list[str] = []
+    for key in sorted(set(requested) | set(sent), key=str):
+        if key not in requested or key not in sent:
+            changed.append(str(key))
+            continue
+        left, right = requested[key], sent[key]
+        try:
+            different = not math.isclose(
+                float(left), float(right), rel_tol=0.0, abs_tol=tolerance
+            )
+        except (TypeError, ValueError, OverflowError):
+            different = left != right
+        if different:
+            changed.append(str(key))
+    return bool(changed), changed
+
+
 def _commit_identity() -> str:
     """Return an explicit build identity without shelling out in the loop."""
     configured = os.getenv("TELEROBOT_COMMIT_SHA")
@@ -96,12 +130,16 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
     """Build replay metadata from already-loaded runtime objects."""
     arms: dict[str, Any] = {}
     for name, arm in getattr(cfg, "arms", {}).items():
+        resolved_step = getattr(cfg, "resolved_max_ee_step_m", getattr(arm, "max_ee_step_m", 0.20))
+        finite_step = float(resolved_step) if math.isfinite(float(resolved_step)) else None
         arms[name] = {
             "type": getattr(arm, "type", "so101"),
             "regularization": getattr(arm, "regularization", 1e-3),
             "end_effector_step_sizes": _json_safe(getattr(arm, "end_effector_step_sizes", {})),
             "end_effector_bounds": _json_safe(getattr(arm, "end_effector_bounds", {})),
-            "max_ee_step_m": getattr(arm, "max_ee_step_m", 0.20),
+            # Keep this historical per-arm field JSON-finite.  The explicit
+            # safety metadata below carries the disabled (infinite) state.
+            "max_ee_step_m": finite_step,
             "gripper_speed_factor": getattr(arm, "gripper_speed_factor", 20.0),
         }
     robot = getattr(controller, "robot", None)
@@ -125,6 +163,20 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
         motor_names = list(getattr(robot.bus, "motors", {}).keys())
     if len(arms) <= 1:
         motor_names_by_arm = {name: list(motor_names) for name in arms}
+    resolved_step = getattr(cfg, "resolved_max_ee_step_m", None)
+    if resolved_step is None:
+        values = [getattr(arm, "max_ee_step_m", 0.20) for arm in getattr(cfg, "arms", {}).values()]
+        resolved_step = values[0] if values else 0.20
+    resolved_step = float(resolved_step)
+    joint_mode = getattr(cfg, "joint_movement_clamp", "Off")
+    joint_reference = {
+        "Off": None, "Low": 5.0, "Medium": 10.0, "High": 20.0,
+    }.get(joint_mode, float(getattr(cfg, "joint_movement_clamp_custom_deg", 10.0)))
+    ee_mode = getattr(cfg, "end_effector_movement_clamp", "High")
+    ee_reference = {
+        "Off": None, "Low": 5.0, "Medium": 10.0, "High": 20.0,
+    }.get(ee_mode, float(getattr(cfg, "end_effector_movement_clamp_custom_cm", 10.0)))
+    resolved_relative_target = _json_safe(getattr(cfg, "max_relative_target", None))
     return {
         "schema_version": CAPTURE_SCHEMA_VERSION,
         "commit_sha": _commit_identity(),
@@ -148,6 +200,17 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
             "gripper_trigger_mode": getattr(getattr(cfg, "teleop", None), "gripper_trigger_mode", "Press Trigger to Open"),
             "motion_smoothing": getattr(getattr(cfg, "teleop", None), "motion_smoothing", "Balanced"),
             "gripper_speed_mode": getattr(getattr(cfg, "teleop", None), "gripper_speed_mode", "Normal"),
+        },
+        "safety": {
+            "joint_movement_clamp": joint_mode,
+            "joint_reference_deg_at_30hz": joint_reference,
+            "resolved_max_relative_target": resolved_relative_target,
+            "max_relative_target": resolved_relative_target,
+            "configured_hz": getattr(cfg, "fps", None),
+            "configured_robot_frequency": getattr(cfg, "fps", None),
+            "end_effector_movement_clamp": ee_mode,
+            "end_effector_reference_cm_at_30hz": ee_reference,
+            "resolved_max_ee_step_m": resolved_step if math.isfinite(resolved_step) else None,
         },
     }
 
@@ -343,7 +406,8 @@ def _validate_metadata(metadata: Any) -> Mapping[str, Any]:
         if set(arm) != required_arm or not isinstance(arm["type"], str):
             raise ValueError(f"capture arm metadata for {arm_name} is incomplete")
         _finite(arm["regularization"], f"capture.arms.{arm_name}.regularization")
-        _finite(arm["max_ee_step_m"], f"capture.arms.{arm_name}.max_ee_step_m")
+        if arm["max_ee_step_m"] is not None:
+            _finite(arm["max_ee_step_m"], f"capture.arms.{arm_name}.max_ee_step_m")
         _finite(arm["gripper_speed_factor"], f"capture.arms.{arm_name}.gripper_speed_factor")
         _require_mapping(arm["end_effector_step_sizes"], f"capture.arms.{arm_name}.end_effector_step_sizes")
         _require_mapping(arm["end_effector_bounds"], f"capture.arms.{arm_name}.end_effector_bounds")
@@ -365,6 +429,27 @@ def _validate_metadata(metadata: Any) -> Mapping[str, Any]:
     for key in ("gripper_trigger_mode", "motion_smoothing", "gripper_speed_mode"):
         if not isinstance(teleop[key], str):
             raise ValueError(f"capture.teleop.{key} must be a string")
+    safety = capture.get("safety")
+    if safety is not None:
+        safety = _require_mapping(safety, "capture.safety")
+        for key in ("joint_movement_clamp", "end_effector_movement_clamp", "configured_hz"):
+            if key not in safety:
+                raise ValueError(f"capture safety metadata missing {key}")
+        if not isinstance(safety["joint_movement_clamp"], str) or not isinstance(safety["end_effector_movement_clamp"], str):
+            raise ValueError("capture safety clamp modes must be strings")
+        _finite(safety["configured_hz"], "capture.safety.configured_hz")
+        if safety.get("resolved_max_ee_step_m") is not None:
+            _finite(safety["resolved_max_ee_step_m"], "capture.safety.resolved_max_ee_step_m")
+        if safety.get("max_relative_target") is not None:
+            _validate_finite_tree(safety["max_relative_target"], "capture.safety.max_relative_target")
+        for key in ("resolved_max_relative_target",):
+            if safety.get(key) is not None:
+                _validate_finite_tree(safety[key], f"capture.safety.{key}")
+        for key in ("joint_reference_deg_at_30hz", "end_effector_reference_cm_at_30hz"):
+            if safety.get(key) is not None:
+                _finite(safety[key], f"capture.safety.{key}")
+        if "configured_robot_frequency" in safety:
+            _finite(safety["configured_robot_frequency"], "capture.safety.configured_robot_frequency")
     return metadata
 
 
@@ -406,6 +491,29 @@ def _validate_sample(sample: Any, index: int) -> dict[str, Any]:
         _validate_controller_packet(sample["controller_observation"], f"sample[{index}].controller_observation")
         _validate_finite_tree(sample["robot_observation"], f"sample[{index}].robot_observation", allow_none=True)
         _validate_finite_tree(sample["live_action"], f"sample[{index}].live_action", allow_none=True)
+        if "sent_action" in sample:
+            # A controller may legitimately report no native return at a
+            # boundary or malformed-return diagnostic. Preserve that explicit
+            # null instead of rejecting an otherwise valid capture row.
+            if sample["sent_action"] is not None:
+                _require_mapping(sample["sent_action"], f"sample[{index}].sent_action")
+                _validate_finite_tree(sample["sent_action"], f"sample[{index}].sent_action", allow_none=True)
+        if "clamped" in sample and not isinstance(sample["clamped"], bool):
+            raise ValueError(f"sample[{index}] clamped must be boolean")
+        if "clamped_joints" in sample:
+            joints = sample["clamped_joints"]
+            if not isinstance(joints, list) or any(not isinstance(item, str) for item in joints):
+                raise ValueError(f"sample[{index}] clamped_joints must be a string list")
+        if "ee_clamped" in sample and sample["ee_clamped"] is not None and not isinstance(sample["ee_clamped"], bool):
+            raise ValueError(f"sample[{index}] ee_clamped must be boolean or null")
+        for key in ("ee_target_before", "ee_target_after"):
+            if key in sample and sample[key] is not None:
+                target = sample[key]
+                if not isinstance(target, (list, tuple)) or len(target) != 3:
+                    raise ValueError(f"sample[{index}] {key} must be a 3-vector or null")
+                _validate_finite_tree(target, f"sample[{index}].{key}")
+        if "ee_clamped_distance_m" in sample and sample["ee_clamped_distance_m"] is not None:
+            _finite(sample["ee_clamped_distance_m"], f"sample[{index}].ee_clamped_distance_m")
         _validate_finite_tree(sample["timing_s"], f"sample[{index}].timing_s", allow_none=True)
     else:
         if not isinstance(sample.get("event"), str) or not sample["event"]:
@@ -453,6 +561,7 @@ def replay_capture(path: str | Path, output: str | Path | None = None) -> Path:
     if not motor_names or not arms:
         raise ValueError("capture lacks processor metadata")
     teleop = _require_mapping(capture.get("teleop"), "teleop")
+    safety = capture.get("safety") or {}
     processors: dict[str, Any] = {}
     for side, arm in arms.items():
         arm = _require_mapping(arm, f"arm {side}")
@@ -467,7 +576,13 @@ def replay_capture(path: str | Path, output: str | Path | None = None) -> Path:
             kinematics_solver=solver,
             end_effector_step_sizes=arm.get("end_effector_step_sizes", {}),
             end_effector_bounds=arm.get("end_effector_bounds", {}),
-            max_ee_step_m=float(arm.get("max_ee_step_m", 0.20)),
+            max_ee_step_m=(
+                math.inf
+                if safety.get("resolved_max_ee_step_m") is None and safety
+                else float(safety["resolved_max_ee_step_m"])
+                if safety
+                else float(arm.get("max_ee_step_m", 0.20))
+            ),
             gripper_speed_factor=float(arm.get("gripper_speed_factor", 20.0)),
             position_scale=float(teleop.get("position_scale", 1.0)),
             rotation_scale=float(teleop.get("rotation_scale", 1.0)),

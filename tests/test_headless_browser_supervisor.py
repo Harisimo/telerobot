@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,6 +23,7 @@ class _Camera:
             {"pending_start": None, "scan_status": "idle", "candidates": []},
         )()
         self.queued = []
+        self.cancel_calls = []
         self.state.workflow = "idle"
         self.state.launch_id = None
 
@@ -31,6 +33,7 @@ class _Camera:
         return True
 
     def cancel(self, launch_id=None, *, stop_scan=False):
+        self.cancel_calls.append((launch_id, stop_scan))
         if self.state.pending_start is None:
             return False
         self.state.pending_start = None
@@ -558,6 +561,49 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(observation["cameras"], cameras)
             self.assertIsNot(observation["cameras"][0], cameras[0])
 
+    def test_initial_observation_is_published_when_optional_wsl_is_unavailable(self):
+        from launcher.optional_policy_lifecycle import (
+            OptionalPolicyEnvironmentService,
+            OptionalPolicyTarget,
+            WslEnvironmentOperations,
+        )
+
+        target = OptionalPolicyTarget(
+            family="smolvla", lerobot_extra="smolvla", health_modules=("transformers",)
+        )
+        calls = []
+
+        def unavailable_runner(command, timeout):
+            calls.append((command, timeout))
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        optional = OptionalPolicyEnvironmentService(
+            targets=(target,),
+            operations=WslEnvironmentOperations(
+                "/home/user/.local/share/telerobot/optional-policies",
+                "Ubuntu-24.04",
+                unavailable_runner,
+            ),
+            command_builder=lambda *_args, **_kwargs: [],
+            health_command_builder=lambda *_args: [],
+            runner=unavailable_runner,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=Path(directory) / "config.yaml",
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                optional_policy_environments=optional,
+            )
+
+            supervisor.run_once()
+            public = supervisor.host.snapshot()
+
+        self.assertGreater(public["revision"], 0)
+        desired = public["settings"]["desired"]
+        self.assertIn("workspace_scale", desired)
+        self.assertEqual(calls, [])
+
     def test_backend_output_publishes_truthful_session_quality(self):
         with tempfile.TemporaryDirectory() as directory:
             supervisor, _launches = self._supervisor(directory)
@@ -671,6 +717,32 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "starting")
             self.assertIs(camera.start_callback.__self__, supervisor)
             self.assertIs(camera.event_sink.__self__, supervisor)
+
+    def test_camera_assignment_cancel_aborts_admitted_start_and_releases_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            camera = _Camera()
+            supervisor, launches = self._supervisor(directory, no_cameras=False, camera=camera)
+            start = supervisor.dispatch_command("start", self._command("start-1", "start-1"))
+            self.assertEqual(start["status"], "accepted")
+            supervisor.run_once()
+            self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "starting")
+            self.assertIsNotNone(camera.state.pending_start)
+
+            cancel = supervisor.dispatch_command(
+                "camera.assignment.cancel",
+                {
+                    "command_id": "cancel-1",
+                    "payload": {"launch_id": "launch-1"},
+                },
+            )
+            self.assertEqual(cancel["status"], "accepted")
+            supervisor.run_once()
+
+            self.assertIsNone(camera.state.pending_start)
+            self.assertEqual(camera.cancel_calls, [("launch-1", True)])
+            self.assertEqual(supervisor.backend.lifecycle.snapshot()["status"], "idle")
+            self.assertFalse(supervisor.backend._cancelled_start_stop_pending)
+            self.assertEqual(launches, [])
 
     def test_failed_admitted_camera_event_aborts_lifecycle_and_allows_retry(self):
         for event_type in ("camera_scan_finished", "camera_probe_finished"):

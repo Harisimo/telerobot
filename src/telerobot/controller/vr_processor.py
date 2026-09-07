@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import time
+from collections.abc import Callable, Mapping
 
 from lerobot.configs.types import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.model.kinematics import RobotKinematics
@@ -315,9 +316,27 @@ def build_vr_to_arm_processor(
     gripper_trigger_mode: str = "Press Trigger to Open",
     motion_smoothing: str = "Balanced",
     gripper_speed_scale: float = 1.0,
+    ee_observer: Callable[[str, RobotAction], None] | None = None,
     **_ignored,
 ) -> RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]:
     """Build pipeline to convert VR action to ee pose action to joint action."""
+    # LeRobot invokes these hooks around every existing processor step.  Keep
+    # the native step list unchanged and observe only EEBoundsAndSafety at its
+    # stable position after EEReferenceAndDelta.
+    safety_step_index = 2
+
+    def observe_step(phase: str):
+        def hook(index: int, transition) -> None:
+            if ee_observer is None or index != safety_step_index:
+                return
+            action = transition.get("action") if isinstance(transition, Mapping) else None
+            if isinstance(action, Mapping):
+                ee_observer(phase, action)
+
+        return hook
+
+    before_step_hooks = [observe_step("before")] if ee_observer is not None else []
+    after_step_hooks = [observe_step("after")] if ee_observer is not None else []
     return RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
         steps=[
             MapVRActionToRobotAction(
@@ -349,6 +368,8 @@ def build_vr_to_arm_processor(
                 initial_guess_current_joints=True,
             ),
         ],
+        before_step_hooks=before_step_hooks,
+        after_step_hooks=after_step_hooks,
         to_transition=robot_action_observation_to_transition,
         to_output=transition_to_robot_action,
     )

@@ -747,6 +747,10 @@ class OptionalPolicyEnvironmentService:
         self._progress: dict[str, PolicyEnvironmentStatus] = {}
         self._failures: dict[str, str] = {}
         self._healthy_identity: dict[str, str] = {}
+        # Dashboard observations run on the supervisor owner thread.  Keep
+        # the last background-computed projection there so an unavailable WSL
+        # service cannot block or abort publication of unrelated state.
+        self._snapshot_cache: dict[str, dict[str, object]] = {}
 
     @property
     def families(self) -> tuple[str, ...]:
@@ -816,7 +820,28 @@ class OptionalPolicyEnvironmentService:
         )
 
     def snapshot(self, *, refresh: bool = False) -> dict[str, dict[str, object]]:
-        return {family: self.status_for(family, refresh=refresh).as_dict() for family in self._targets}
+        if not refresh:
+            return {
+                family: self.status_for(family, refresh=False).as_dict()
+                for family in self._targets
+            }
+        snapshot = {
+            family: self.status_for(family, refresh=True).as_dict()
+            for family in self._targets
+        }
+        with self._lock:
+            self._snapshot_cache = {
+                family: dict(status) for family, status in snapshot.items()
+            }
+        return snapshot
+
+    def snapshot_cached(self) -> dict[str, dict[str, object]]:
+        """Return the latest background projection without touching WSL."""
+        with self._lock:
+            return {
+                family: dict(status)
+                for family, status in self._snapshot_cache.items()
+            }
 
     def resolve(self, family: str, *, refresh: bool = True) -> dict[str, object]:
         status = self.status_for(family, refresh=refresh)

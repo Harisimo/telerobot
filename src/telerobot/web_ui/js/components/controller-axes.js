@@ -25,6 +25,7 @@ AFRAME.registerComponent('controller-axes', {
     
     // Determine which hand this controller is
     this.hand = this.el.id === 'right-hand' ? 'right' : 'left';
+    window.telerobotHaptics?.registerController(this.hand, this);
     
     // Joystick X value (thumbstick left/right)
     this.joystickX = 0;
@@ -461,6 +462,7 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   remove: function() {
+    window.telerobotHaptics?.unregisterController(this.hand, this);
     // Remove event listeners
     this.el.removeEventListener('gripdown', this.onGripDown);
     this.el.removeEventListener('gripup', this.onGripUp);

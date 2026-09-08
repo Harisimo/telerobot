@@ -178,6 +178,10 @@ class WebSocketManager {
               this._notifyDatasetState(message);
               return;
             }
+            if (message && message.type === 'haptic_event') {
+              window.telerobotHaptics?.handleEvent(message);
+              return;
+            }
             if (message && message.type === 'controller_rearm_required') {
               // Policy takeover/release can force a re-arm while this socket
               // remains open. Preserve the current sequence namespace; only a

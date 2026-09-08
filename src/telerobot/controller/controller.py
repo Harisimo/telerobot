@@ -79,6 +79,10 @@ class Controller(ABC):
         self._last_sent_action = None
         self._ee_clamp_observations: dict[str, dict] = {}
         self._ee_clamp_event_count = 0
+        # Optional browser feedback only. The sink is outside the motion
+        # pipeline so unavailable/failed haptics cannot affect control.
+        self._haptic_event_sink = None
+        self._last_haptic_event_at: dict[str, float] = {}
 
     def last_teleop_timing_ns(self):
         """Return (robot_read, processor, robot_send) durations in nanoseconds."""
@@ -140,12 +144,89 @@ class Controller(ABC):
         }
         if clamped:
             self._ee_clamp_event_count += 1
+            cfg = getattr(self, "cfg", None)
+            arm_cfg = getattr(cfg, "arms", {}).get(side)
+            max_step = getattr(arm_cfg, "max_ee_step_m", float("inf"))
+            ee_mode = getattr(cfg, "end_effector_movement_clamp", None)
+            # The existing before/after comparison has already removed pure
+            # workspace clipping. A finite configured step is the remaining
+            # proof that this was the B2 step clamp.
+            try:
+                step_enabled = ee_mode != "Off" and math.isfinite(float(max_step))
+            except (TypeError, ValueError, OverflowError):
+                step_enabled = False
+            if step_enabled:
+                self._publish_haptic_event(
+                    {
+                        "event": "ee_clamp",
+                        "kind": "step",
+                        "depth_m": round(distance, 6),
+                        "intensity": min(0.45, max(0.18, distance / 0.20)),
+                        "hand": side,
+                    },
+                    key=f"ee_clamp:{side}",
+                )
 
     def last_ee_clamp_observations(self) -> dict[str, dict]:
         return {side: dict(value) for side, value in self._ee_clamp_observations.items()}
 
     def ee_clamp_event_count(self) -> int:
         return self._ee_clamp_event_count
+
+    def set_haptic_event_sink(self, sink) -> None:
+        """Attach an optional best-effort sink for actual clamp events."""
+        self._haptic_event_sink = sink if callable(sink) else None
+
+    def _publish_haptic_event(self, event: dict, *, key: str, interval_s: float = 0.25) -> None:
+        """Publish one rate-limited diagnostic event without affecting motion."""
+        sink = getattr(self, "_haptic_event_sink", None)
+        if not callable(sink) or not isinstance(event, dict):
+            return
+        now = time.monotonic()
+        last = getattr(self, "_last_haptic_event_at", {}).get(key, -float("inf"))
+        if now - last < interval_s:
+            return
+        self._last_haptic_event_at[key] = now
+        try:
+            sink(event)
+        except Exception:
+            # Browser feedback is a convenience channel, never a control
+            # dependency.
+            pass
+
+    def _joint_clamp_feedback_enabled(self) -> bool:
+        mode = getattr(getattr(self, "cfg", None), "joint_movement_clamp", None)
+        return mode != "Off"
+
+    def _publish_joint_clamp_feedback(
+        self, requested: Mapping, sent: Mapping, *, hand: str | None = None
+    ) -> None:
+        """Report only a proven requested-versus-sent native clamp."""
+        if not self._joint_clamp_feedback_enabled():
+            return
+        if not isinstance(requested, Mapping) or not isinstance(sent, Mapping):
+            return
+        changed = []
+        max_delta = 0.0
+        for key, value in requested.items():
+            actual = sent.get(key)
+            if not _is_number(value) or not _is_number(actual):
+                continue
+            delta = abs(float(value) - float(actual))
+            if delta > 1e-6:
+                changed.append(str(key))
+                max_delta = max(max_delta, delta)
+        if not changed:
+            return
+        self._publish_haptic_event(
+            {
+                "event": "joint_clamp",
+                "intensity": min(0.45, max(0.18, max_delta / 40.0)),
+                "joints": changed[:12],
+                "hand": hand,
+            },
+            key=f"joint_clamp:{hand or 'all'}",
+        )
 
     def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig, arm_name: str):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
@@ -482,6 +563,9 @@ class SingleController(Controller):
         joint_action = self._apply_base_button_control(joint_action, obs, controller_obs)
         send_started = time.perf_counter_ns()
         self._last_sent_action = self.robot.send_action(joint_action)
+        self._publish_joint_clamp_feedback(
+            joint_action, self._last_sent_action, hand=self.arm_name
+        )
         send_finished = time.perf_counter_ns()
         self._last_teleop_timing_ns = (
             read_finished - read_started,
@@ -702,10 +786,12 @@ class BiController(Controller):
             if not is_unified:
                 returned_action = arm.send_action(joint_action)
                 if isinstance(returned_action, Mapping):
-                    sent_action.update(
-                        self._align_legacy_sent_action(
-                            side, joint_action, returned_action
-                        )
+                    aligned = self._align_legacy_sent_action(
+                        side, joint_action, returned_action
+                    )
+                    sent_action.update(aligned)
+                    self._publish_joint_clamp_feedback(
+                        joint_action, aligned, hand=side
                     )
 
             combined_action.update(joint_action)
@@ -714,6 +800,22 @@ class BiController(Controller):
         send_started = processor_finished
         if is_unified:
             self._last_sent_action = self.robot.send_action(combined_action)
+            if isinstance(self._last_sent_action, Mapping):
+                for side in ("right", "left"):
+                    prefix = f"{side}_"
+                    requested_side = {
+                        key: value
+                        for key, value in combined_action.items()
+                        if isinstance(key, str) and key.startswith(prefix)
+                    }
+                    sent_side = {
+                        key: value
+                        for key, value in self._last_sent_action.items()
+                        if isinstance(key, str) and key.startswith(prefix)
+                    }
+                    self._publish_joint_clamp_feedback(
+                        requested_side, sent_side, hand=side
+                    )
         else:
             self._last_sent_action = sent_action
         send_finished = time.perf_counter_ns()

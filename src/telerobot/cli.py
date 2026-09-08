@@ -515,6 +515,10 @@ def main():
         )
 
         controller = build_controller(duo_robot, cfg)
+        # Haptics are a best-effort browser notification channel. The
+        # controller remains fully functional when the channel is absent.
+        if hasattr(controller, "set_haptic_event_sink"):
+            controller.set_haptic_event_sink(teleop_device.publish_haptic_event)
         quest_capture = QuestMotionCapture(PROJECT_ROOT)
         teleop_device.configure_reset(
             controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,

@@ -8,6 +8,7 @@ import re
 import ssl
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 try:
@@ -174,6 +175,10 @@ class WebSocketServer:
             "finalized": False,
             "auto_return": True,
         }
+        # Bounded, best-effort browser feedback. Events carry no motor
+        # authority and are dropped on disconnect or queue pressure.
+        self._haptic_event_lock = threading.Lock()
+        self._haptic_events = deque(maxlen=32)
         self.robot = robot
         self.camera_readers = camera_readers if camera_readers is not None else {}
         self._configured_local_only = bool(local_only)
@@ -252,6 +257,58 @@ class WebSocketServer:
     def get_dataset_state(self):
         with self._dataset_state_lock:
             return dict(self._dataset_state)
+
+    def publish_haptic_event(self, event) -> None:
+        """Queue one optional browser haptic event for the active owner."""
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            return
+        safe = {"event": event["event"][:32]}
+        for key in ("kind", "hand", "intensity", "depth_m", "joints"):
+            value = event.get(key)
+            if key in ("kind", "hand"):
+                if isinstance(value, str):
+                    safe[key] = value[:32]
+            elif key == "intensity":
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                ):
+                    continue
+                safe[key] = min(1.0, max(0.0, float(value)))
+            elif key == "depth_m":
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                ):
+                    continue
+                safe[key] = min(10.0, max(0.0, float(value)))
+            elif key == "joints" and isinstance(value, (list, tuple)):
+                safe[key] = [str(item)[:64] for item in value[:12]]
+        # Capture the owner token and queue atomically. This prevents an
+        # owner change between the check and append from leaking stale pulses
+        # to a later claimant.
+        with self._observation_lock:
+            owner = self._observation_owner
+            if owner is None:
+                return
+            with self._haptic_event_lock:
+                self._haptic_events.append((owner, safe))
+
+    def _drain_haptic_events(self, websocket):
+        with self._observation_lock:
+            if self._observation_owner is not websocket:
+                return []
+            with self._haptic_event_lock:
+                # Clear all queued entries: anything not owned by the current
+                # claimant is stale and must not survive into a later claim.
+                events = [
+                    event for owner, event in self._haptic_events
+                    if owner is websocket
+                ]
+                self._haptic_events.clear()
+        return events
 
     def configure_reset(self, callback, target_provider):
         """Attach the existing controller reset without transferring robot ownership."""
@@ -420,6 +477,8 @@ class WebSocketServer:
         self._last_consumed_sequence = None
         self._observation_owner = None
         self._teleop_rearm_required = require_rearm
+        with self._haptic_event_lock:
+            self._haptic_events.clear()
         if require_rearm:
             self._controller_rearm_generation += 1
         if notify_loss and had_input:
@@ -1368,6 +1427,11 @@ class WebSocketServer:
                     continue
 
                 accepted = self._store_controller_observation(data, websocket)
+                if accepted:
+                    for haptic_event in self._drain_haptic_events(websocket):
+                        await websocket.send(
+                            json.dumps({"type": "haptic_event", **haptic_event})
+                        )
                 if (
                     not accepted
                     and self._is_controller_observation(data)

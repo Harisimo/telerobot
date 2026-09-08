@@ -40,7 +40,12 @@ class WindowsLauncherBatchTests(unittest.TestCase):
         self.assertNotIn('pyw -3.12 -c', text)
         self.assertNotIn('pythonw -c', text)
         self.assertIn("Setup_TeLeRobot.bat", text)
-        self.assertIn("windows_preflight.py", text)
+        self.assertEqual(
+            text.count("-m launcher.windows_preflight"),
+            3,
+            "Run_UI must invoke preflight as a package module so relative imports work",
+        )
+        self.assertNotIn("launcher\\windows_preflight.py", text)
         self.assertIn("if errorlevel 1", text)
         self.assertIn(
             "-m launcher.headless_windows_main",

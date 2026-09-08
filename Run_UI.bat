@@ -39,7 +39,7 @@ echo Repair the installation by running Setup_TeLeRobot.bat, then retry.
 goto :launch_failed
 
 :run_project_venv
-"%TELEROBOT_WIN_PY%" "%~dp0launcher\windows_preflight.py"
+"%TELEROBOT_WIN_PY%" -m launcher.windows_preflight
 if errorlevel 1 (
     echo [ERROR] TeLeRobot Windows preflight failed in the project environment.
     goto :launch_failed
@@ -52,7 +52,7 @@ if errorlevel 1 (
 exit /b 0
 
 :run_py_launcher
-py -3.12 "%~dp0launcher\windows_preflight.py"
+py -3.12 -m launcher.windows_preflight
 if errorlevel 1 (
     echo [ERROR] TeLeRobot Windows preflight failed with system Python 3.12.
     goto :launch_failed
@@ -65,7 +65,7 @@ if errorlevel 1 (
 exit /b 0
 
 :run_python_launcher
-python "%~dp0launcher\windows_preflight.py"
+python -m launcher.windows_preflight
 if errorlevel 1 (
     echo [ERROR] TeLeRobot Windows preflight failed with python.exe.
     goto :launch_failed

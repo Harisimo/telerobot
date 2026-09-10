@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 import subprocess
 import tempfile
@@ -36,7 +37,7 @@ from launcher.runtime_telemetry import RuntimeTelemetry  # noqa: E402
 class SettingsAndPresentationTests(unittest.TestCase):
     def test_default_and_options_are_exact(self):
         self.assertEqual(JOINT_MOVEMENT_CLAMP_OPTIONS, ("Off", "Low", "Medium", "High", "Custom"))
-        self.assertEqual(LauncherSettings().joint_movement_clamp, "Off")
+        self.assertEqual(LauncherSettings().joint_movement_clamp, "High")
 
     def test_warning_dump_is_statefully_hidden_without_orphans(self):
         compactor = NormalModeLogCompactor()
@@ -71,9 +72,9 @@ class SettingsAndPresentationTests(unittest.TestCase):
         telemetry.begin_session(recording_enabled=False)
         self.assertEqual(telemetry.as_dict()["clamp_events"], 0)
 
-    def test_runtime_settings_contract_excludes_joint_clamp_and_ui_has_only_two_choices(self):
+    def test_runtime_settings_contract_includes_live_joint_clamp_and_ui_options(self):
         runtime_writer = (ROOT / "launcher" / "headless_browser_supervisor.py").read_text(encoding="utf-8")
-        self.assertNotIn("joint_movement_clamp", runtime_writer.split("def _write_runtime_settings_file", 1)[1].split("def _reset_session_teleop_settings", 1)[0])
+        self.assertIn("joint_movement_clamp", runtime_writer.split("def _write_runtime_settings_file", 1)[1].split("def _reset_session_teleop_settings", 1)[0])
         snapshot = (ROOT / "launcher" / "supervisor_snapshot.py").read_text(encoding="utf-8")
         self.assertIn("JOINT_MOVEMENT_CLAMP_OPTIONS", snapshot)
         html = (ROOT / "launcher" / "web_dashboard" / "index.html").read_text(encoding="utf-8")
@@ -119,7 +120,7 @@ class SettingsAndPresentationTests(unittest.TestCase):
                 {"version": 1, "settings": values}
             )
             self.assertIsNotNone(settings, sorted(keys))
-            self.assertEqual(settings.joint_movement_clamp, "Off")
+            self.assertEqual(settings.joint_movement_clamp, "High")
             self.assertEqual(settings.end_effector_movement_clamp, "High")
 
         custom = dict(base)
@@ -174,7 +175,7 @@ class SettingsAndPresentationTests(unittest.TestCase):
             last_error=None,
         )
         desired = observation["settings"]["desired"]
-        self.assertEqual(desired["joint_movement_clamp"], "Off")
+        self.assertEqual(desired["joint_movement_clamp"], "High")
         self.assertEqual(desired["teleop_options"]["joint_movement_clamp"], ["Off", "Low", "Medium", "High", "Custom"])
 
     def test_clamp_change_is_accepted_stopped_and_rejected_running(self):
@@ -221,8 +222,25 @@ class SettingsAndPresentationTests(unittest.TestCase):
             supervisor.backend.lifecycle.snapshot = lambda: {"status": "running"}
             payload["joint_movement_clamp"] = "Off"
             result = supervisor._set_teleop_settings(payload)
-            self.assertEqual(result["reason_code"], "joint_movement_clamp_restart_required")
+            self.assertEqual(result["status"], "succeeded")
+            self.assertEqual(result["apply_status"], "pending")
             self.assertEqual(repository.value.joint_movement_clamp, "Medium")
+            applied = {
+                key: getattr(supervisor.settings, key)
+                for key in (
+                    "workspace_scale", "gripper_trigger_mode", "motion_smoothing",
+                    "gripper_speed_mode", "joint_movement_clamp",
+                    "joint_movement_clamp_custom_deg", "end_effector_movement_clamp",
+                    "end_effector_movement_clamp_custom_cm",
+                )
+            }
+            applied["joint_movement_clamp"] = "Off"
+            Path(directory, ".runtime_settings_applied.json").write_text(
+                json.dumps({"generation": result["generation"], "status": "applied", "settings": applied}),
+                encoding="utf-8",
+            )
+            supervisor.run_once()
+            self.assertEqual(repository.value.joint_movement_clamp, "Off")
 
 
 @unittest.skipUnless(available("yaml"), "B1 persistence tests require PyYAML")
@@ -239,7 +257,7 @@ class PersistenceTests(unittest.TestCase):
             repository.save(LauncherSettings(joint_movement_clamp="Medium"), detected_port="dummy")
             self.assertEqual(repository.load().joint_movement_clamp, "Medium")
             path.write_text("robot:\n  fps: 30\ncameras: {}\narms:\n  right:\n    port: dummy\n", encoding="utf-8")
-            self.assertEqual(repository.load().joint_movement_clamp, "Off")
+            self.assertEqual(repository.load().joint_movement_clamp, "High")
 
     def test_linux_state_and_backend_config_round_trip(self):
         from launcher.linux_settings_repository import LinuxLauncherSettingsRepository
@@ -277,7 +295,7 @@ class PersistenceTests(unittest.TestCase):
                 yaml.safe_dump({"version": 1, "settings": legacy}, sort_keys=False),
                 encoding="utf-8",
             )
-            self.assertEqual(repository.load().joint_movement_clamp, "Off")
+            self.assertEqual(repository.load().joint_movement_clamp, "High")
 
             legacy["joint_movement_clamp"] = "Unsafe"
             state.write_text(
@@ -430,35 +448,16 @@ class DashboardClampWiringTests(unittest.TestCase):
         return re.findall(r'"([^"]+)"', source)
 
     def test_clamp_change_listener_registered_with_teleop_save(self):
-        import re
-
         app = self._read("app.js")
-        match = re.search(
-            r'for \(const id of \[(.*?)\]\) byId\(id\)\.addEventListener\("change", \(',
-            app,
-        )
-        self.assertIsNotNone(match, "teleopChanged change-listener registration not found")
-        listener_ids = self._ids_in_brackets(match.group(1))
-        expected = [
-            "teleop-workspace-scale",
-            "teleop-gripper-trigger",
-            "teleop-motion-smoothing",
-            "teleop-gripper-speed",
-            "teleop-joint-movement-clamp",
-            "teleop-frequency",
-        ]
-        self.assertEqual(listener_ids, expected)
-        self.assertEqual(listener_ids.count("teleop-joint-movement-clamp"), 1)
-        safety_match = re.search(
-            r'for \(const id of SAFETY_CUSTOM_IDS\) byId\(id\)\.addEventListener\("change", \(event\) => \{.*?\n\}\);',
-            app,
-            re.S,
-        )
-        self.assertIsNotNone(safety_match, "Custom clamp change-listener registration not found")
-        self.assertIn("teleopChanged(event)", safety_match.group(0))
-        teleop_ids = re.search(r"const TELEOP_IDS = \[(.*?)\]", app)
-        self.assertIsNotNone(teleop_ids, "TELEOP_IDS declaration not found")
-        self.assertTrue(set(listener_ids).issubset(set(self._ids_in_brackets(teleop_ids.group(1)))))
+        # The current dashboard uses one delegated listener so the same
+        # edit-guard/save path covers the legacy controls and B4 clamp fields.
+        self.assertIn('document.addEventListener("change", (event) =>', app)
+        self.assertIn("TELEOP_IDS.includes(target.id)", app)
+        self.assertIn("teleopChanged(event)", app)
+        self.assertIn('"teleop-joint-movement-clamp"', app)
+        self.assertIn('"teleop-end-effector-movement-clamp"', app)
+        self.assertIn('"teleop-joint-custom-deg"', app)
+        self.assertIn('"teleop-end-effector-custom-cm"', app)
 
     def test_clamp_value_reaches_teleop_settings_post_payload(self):
         app = self._read("app.js")
@@ -466,19 +465,17 @@ class DashboardClampWiringTests(unittest.TestCase):
         self.assertIn('joint_movement_clamp: values["teleop-joint-movement-clamp"]', save_teleop)
         self.assertIn("elements: TELEOP_IDS", save_teleop)
 
-    def test_clamp_select_gated_on_stopped_state(self):
+    def test_clamp_select_supports_live_apply_capability(self):
         import re
 
         view = self._read("dashboard_view.js")
-        self.assertRegex(
-            view,
-            re.compile(r'key === "joint_movement_clamp"\s*\?\s*!serverIsStopped\(state\.serverStatus\)'),
-        )
+        self.assertIn('key === "joint_movement_clamp"', view)
+        self.assertIn('supportsFeature("teleop_live")', view)
 
     def test_clamp_render_uses_persisted_value(self):
         view = self._read("dashboard_view.js")
         self.assertIn('["teleop-joint-movement-clamp", "joint_movement_clamp"]', view)
-        self.assertIn('desired.joint_movement_clamp || "Off"', view)
+        self.assertIn('desired.joint_movement_clamp || "High"', view)
 
     def test_custom_clamp_rows_are_hidden_by_default_and_compact(self):
         import re
@@ -495,11 +492,11 @@ class DashboardClampWiringTests(unittest.TestCase):
     def test_custom_clamp_rows_toggle_without_changing_save_wiring(self):
         view = self._read("dashboard_view.js")
         app = self._read("app.js")
-        self.assertIn("function syncClampCustomVisibility()", view)
-        self.assertIn('jointRow.hidden = !joint || joint.value !== "Custom"', view)
-        self.assertIn('eeRow.hidden = !ee || ee.value !== "Custom"', view)
-        self.assertIn('if (id === "teleop-joint-movement-clamp") syncClampCustomVisibility()', app)
-        self.assertIn('if (id === "teleop-end-effector-movement-clamp") syncClampCustomVisibility()', app)
+        self.assertIn("function syncClampCustomVisibility()", app)
+        self.assertIn('jointRow.hidden = !joint || joint.value !== "Custom"', app)
+        self.assertIn('eeRow.hidden = !ee || ee.value !== "Custom"', app)
+        self.assertIn('target.id === "teleop-joint-movement-clamp"', app)
+        self.assertIn('target.id === "teleop-end-effector-movement-clamp"', app)
         self.assertIn('elements: TELEOP_IDS', app)
 
 
@@ -555,7 +552,7 @@ byIdStub("teleop-joint-custom-row").hidden = true;
 seedTeleop("teleop-joint-custom-deg", "7.5", "number");
 seedTeleop("teleop-end-effector-movement-clamp", "High");
 byIdStub("teleop-ee-custom-row").hidden = true;
-seedTeleop("teleop-end-effector-custom-cm", "10", "number");
+seedTeleop("teleop-end-effector-custom-cm", "100", "number");
 seedTeleop("teleop-frequency", "30", "number");
 await import("./app.js");
 posts.length = 0;
@@ -591,10 +588,10 @@ for (const mode of ["Off", "Low", "Medium", "High", "Custom"]) {
 let payload = await sendChange(byIdStub("teleop-joint-custom-deg"), "7.5");
 if (payload?.joint_movement_clamp_custom_deg !== 7.5) fail(`joint Custom value missing/wrong: ${JSON.stringify(payload)}`);
 if (byIdStub("teleop-joint-custom-deg").value !== "7.5") fail("joint Custom value was not preserved");
-eeCustom.value = "2.5";
-payload = await sendChange(eeCustom, "2.5");
-if (payload?.end_effector_movement_clamp_custom_cm !== 2.5) fail(`EE Custom value missing/wrong: ${JSON.stringify(payload)}`);
-if (eeCustom.value !== "2.5") fail("EE Custom value was not preserved");
+eeCustom.value = "25";
+payload = await sendChange(eeCustom, "25");
+if (payload?.end_effector_movement_clamp_custom_cm !== 2.5) fail(`EE Custom mm->cm conversion missing/wrong: ${JSON.stringify(payload)}`);
+if (eeCustom.value !== "25") fail("EE Custom mm value was not preserved");
 console.log(`CLAMP-EVENT PASS joint+ee Off-Low-Medium-High-Custom plus custom values posts=${posts.length}`);
 '''
 

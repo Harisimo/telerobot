@@ -364,6 +364,24 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
                 debug_enabled=False,
             )
         )
+        mismatch_warning = (
+            "⚠️ Windows camera roles require confirmation before server launch."
+        )
+        self.assertFalse(should_hide_log_line(mismatch_warning, debug_enabled=False))
+        self.assertTrue(
+            should_hide_log_line(
+                "[camera-identities] Windows camera availability changed. "
+                "Capturing previews for role confirmation.",
+                debug_enabled=False,
+            )
+        )
+        self.assertFalse(
+            should_hide_log_line(
+                "[camera-identities] Windows camera availability changed. "
+                "Capturing previews for role confirmation.",
+                debug_enabled=True,
+            )
+        )
 
     """The real logger output must satisfy the real launcher filters."""
 

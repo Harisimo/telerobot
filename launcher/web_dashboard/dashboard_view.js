@@ -22,6 +22,22 @@ function renderSnapshot(snapshot) {
   operation("supervisor", { status: "running", rows: [["Schema", snapshot.schema_version], ["Snapshot", formatTime(snapshot.generated_at)]] });
   const interlocks = snapshot.interlocks || [];
   const desired = snapshot.settings?.desired || {};
+  // Desired values may be admitted before the WSL controller confirms that
+  // the live process applied them.  The applied projection is authoritative
+  // for the controls while a live update is pending or rejected.
+  const applied = snapshot.settings?.applied || {};
+  const teleop = { ...desired, ...applied };
+  const teleopApply = snapshot.settings?.revisions?.teleop || {};
+  if (teleopApply.status === "rejected") {
+    const teleopControls = [
+      "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing",
+      "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-joint-custom-deg",
+      "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
+    ].map((id) => byId(id)).filter(Boolean);
+    if (teleopControls.some((control) => guard.groupFor(control))) {
+      guard.noteSubmitFailed(teleopControls);
+    }
+  }
   // A live dataset fusion owns the same volumes training and deep validation
   // write to (the server enforces this symmetric gate with the
   // dataset_fusion_active reason).  The polled fusion snapshot is the only
@@ -55,11 +71,11 @@ function renderSnapshot(snapshot) {
   // latest user intent adopts the server values in this same cycle. Anything
   // older keeps bridging inside the guard, so a stale snapshot can never
   // visually undo a newer command.
-  const confirmResult = guard.confirmPendingGroup(collectGuardConfirmValues(desired, snapshot), snapshot.revision);
+  const confirmResult = guard.confirmPendingGroup(collectGuardConfirmValues(teleop, snapshot), snapshot.revision);
   renderLauncherToggles(desired.launcher_toggles || {}, server.status, snapshot.revision);
   renderCameraProfile(desired.camera_profile || {}, server.status, snapshot.revision);
   renderCameraRoles(desired.camera_assignment || {}, server.status, snapshot.revision);
-  renderTeleop(desired, desired.teleop_options || {}, snapshot.revision);
+  renderTeleop(teleop, desired.teleop_options || {}, snapshot.revision);
   renderTeleopPerformance(desired.runtime_telemetry || {}, server.status);
   state.recordingTarget = desired.recording_target || {};
   state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
@@ -101,10 +117,10 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-trigger"] = desired.gripper_trigger_mode || "";
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
-  values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "Off";
+  values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "High";
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
   values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "High";
-  values["teleop-end-effector-custom-cm"] = Number(desired.end_effector_movement_clamp_custom_cm) || 10;
+  values["teleop-end-effector-custom-cm"] = (Number(desired.end_effector_movement_clamp_custom_cm) || 10) * 10;
   values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
   const recording = desired.recording_config || {};
   values["recording-enabled"] = Boolean(recording.enabled);
@@ -345,18 +361,18 @@ function renderTeleop(settings, options, revision = state.revision) {
     applyServerControl(select, settings[key] || "", revision);
     select.disabled = state.teleopPending || (
       key === "joint_movement_clamp"
-        ? !serverIsStopped(state.serverStatus)
+        ? (state.serverStatus === "running" && !supportsFeature("teleop_live"))
         : key === "end_effector_movement_clamp"
-          ? !serverIsStopped(state.serverStatus)
+          ? (state.serverStatus === "running" && !supportsFeature("teleop_live"))
           : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
     );
   }
   const custom = byId("teleop-end-effector-custom-cm");
-  applyServerControl(custom, String(Number(settings.end_effector_movement_clamp_custom_cm) || 10), revision);
-  custom.disabled = state.teleopPending || !serverIsStopped(state.serverStatus) || settings.end_effector_movement_clamp !== "Custom";
+  applyServerControl(custom, String((Number(settings.end_effector_movement_clamp_custom_cm) || 10) * 10), revision);
+  custom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || settings.end_effector_movement_clamp !== "Custom";
   const jointCustom = byId("teleop-joint-custom-deg");
   applyServerControl(jointCustom, String(Number(settings.joint_movement_clamp_custom_deg) || 10), revision);
-  jointCustom.disabled = state.teleopPending || !serverIsStopped(state.serverStatus) || settings.joint_movement_clamp !== "Custom";
+  jointCustom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || settings.joint_movement_clamp !== "Custom";
   syncClampCustomVisibility();
   const frequency = byId("teleop-frequency");
   applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
@@ -372,15 +388,18 @@ function syncClampCustomVisibility() {
   if (eeRow) eeRow.hidden = !ee || ee.value !== "Custom";
 }
 function renderTeleopPerformance(telemetry, serverStatus) {
-  const metrics = telemetry.teleop_metrics || null;
+  const active = telemetry && telemetry.session_active;
+  const last = telemetry && telemetry.last_session;
+  const metrics = (active ? telemetry.teleop_metrics : last?.teleop_metrics) || null;
   const list = byId("teleop-performance-list");
   const value = (key, suffix = "") => {
     const raw = metrics && metrics[key];
     return typeof raw === "number" && Number.isFinite(raw) ? `${raw.toFixed(1)}${suffix}` : "unavailable";
   };
   const rows = [
+    ["Session", active ? "Current session" : (last ? `${last.recording_status === "failed" ? "Last session (failed)" : "Last session (completed)"}${telemetry.last_session_ended_at ? ` — ${new Date(Number(telemetry.last_session_ended_at) * 1000).toLocaleString()}` : ""}` : "No completed session")],
     ["Target", value("target", " Hz")],
-    ["Clamp events", telemetry && Number.isFinite(Number(telemetry.clamp_events)) ? text(telemetry.clamp_events) : "0"],
+    ["Clamp events", active ? (telemetry && Number.isFinite(Number(telemetry.clamp_events)) ? text(telemetry.clamp_events) : "0") : (last && Number.isFinite(Number(last.clamp_events)) ? text(last.clamp_events) : "0")],
     ["EE clamp events", metrics && Number.isFinite(Number(metrics.ee_clamp_events)) ? text(metrics.ee_clamp_events) : "0"],
     ["Actual", value("actual", " Hz")],
     ["Work", value("work", " ms")],

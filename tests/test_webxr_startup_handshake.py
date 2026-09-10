@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests.support import module_available, skip_unless_modules
+from launcher.log_filters import should_hide_log_line
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -88,7 +89,7 @@ class WebXRStartupHandshakeTests(unittest.TestCase):
 
         self.assertFalse(server._thread.is_alive())
 
-    def test_setup_logs_access_details_only_after_handshake(self):
+    def test_setup_logs_concise_ready_line_and_keeps_details_for_debug(self):
         camera_server = Mock()
         robot = SimpleNamespace(cameras={"workspace": object()})
         logger = Mock()
@@ -108,8 +109,18 @@ class WebXRStartupHandshakeTests(unittest.TestCase):
             logger.info.call_args_list,
             [
                 unittest.mock.call("🔒 HTTPS WebXR server started"),
+                unittest.mock.call("🌐 WebXR ready: https://192.168.1.2:8765"),
                 unittest.mock.call("🌐 Access address: https://192.168.1.2:8765"),
             ],
+        )
+        emitted = [call.args[0] for call in logger.info.call_args_list]
+        self.assertEqual(
+            [line for line in emitted if not should_hide_log_line(line)],
+            ["🌐 WebXR ready: https://192.168.1.2:8765"],
+        )
+        self.assertEqual(
+            [line for line in emitted if not should_hide_log_line(line, debug_enabled=True)],
+            emitted,
         )
 
     def test_headset_terminal_collapses_recording_timing_line(self):
@@ -166,6 +177,19 @@ class WebXRHeadsetLogCollapseSourceTests(unittest.TestCase):
         # Neither site may regress to the old case-sensitive form.
         self.assertNotIn('"Loop" in last[:20]', source)
         self.assertNotIn('"Loop" in line[:20]', source)
+
+    def test_http_webxr_ready_uses_network_emoji(self):
+        source = (
+            PROJECT_ROOT / "src" / "telerobot" / "server" / "webxr_server.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'log_message(logger, f"🌐 WebXR ready: http://{local_ip}:8765")',
+            source,
+        )
+        self.assertNotIn(
+            'log_message(logger, f"🔒 WebXR ready: http://{local_ip}:8765")',
+            source,
+        )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import math
 import sys
 import builtins
@@ -258,6 +259,7 @@ def _move_controller_to_dataset_pose(controller, target_state):
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
 RUNTIME_SETTINGS_PATH = PROJECT_ROOT / "runtime_settings.yaml"
+RUNTIME_SETTINGS_RESULT_PATH = PROJECT_ROOT / ".runtime_settings_applied.json"
 SSL_CERT_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.crt")
 SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
 WINDOWS_NATIVE_ENV = "TELEROBOT_WINDOWS_NATIVE"
@@ -371,6 +373,51 @@ def load_runtime_settings(path: Path) -> dict:
         return data
     except Exception:
         return {}
+
+
+def write_runtime_settings_result(
+    settings: dict,
+    *,
+    applied: bool,
+    error: str | None = None,
+    source: str = "desktop",
+    path: Path | None = None,
+) -> None:
+    """Publish the controller's authoritative result for one runtime file."""
+    if not isinstance(settings, dict):
+        return
+    path = RUNTIME_SETTINGS_RESULT_PATH if path is None else Path(path)
+    result = {
+        "generation": settings.get("runtime_settings_generation", 0),
+        "source": source,
+        "status": "applied" if applied else "rejected",
+        "settings": {
+            key: settings[key]
+            for key in (
+                "workspace_scale",
+                "gripper_trigger_mode",
+                "motion_smoothing",
+                "gripper_speed_mode",
+                "joint_movement_clamp",
+                "joint_movement_clamp_custom_deg",
+                "end_effector_movement_clamp",
+                "end_effector_movement_clamp_custom_cm",
+            )
+            if key in settings
+        },
+    }
+    if error:
+        result["error"] = str(error)[:256]
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def auto_accept_existing_calibration(prompt=""):
@@ -515,6 +562,19 @@ def main():
         )
 
         controller = build_controller(duo_robot, cfg)
+        if hasattr(teleop_device, "set_runtime_settings_defaults"):
+            teleop_device.set_runtime_settings_defaults(
+                {
+                    "workspace_scale": cfg.teleop.workspace_scale,
+                    "gripper_trigger_mode": cfg.teleop.gripper_trigger_mode,
+                    "motion_smoothing": cfg.teleop.motion_smoothing,
+                    "gripper_speed_mode": cfg.teleop.gripper_speed_mode,
+                    "joint_movement_clamp": cfg.joint_movement_clamp,
+                    "joint_movement_clamp_custom_deg": cfg.joint_movement_clamp_custom_deg,
+                    "end_effector_movement_clamp": cfg.end_effector_movement_clamp,
+                    "end_effector_movement_clamp_custom_cm": cfg.end_effector_movement_clamp_custom_cm,
+                }
+            )
         # Haptics are a best-effort browser notification channel. The
         # controller remains fully functional when the channel is absent.
         if hasattr(controller, "set_haptic_event_sink"):
@@ -658,7 +718,7 @@ def main():
                 configured=dataset is not None,
                 recording=recording,
                 finalized=finalized_dataset,
-                auto_return=bool(cfg.dataset and cfg.dataset.reset_after_recording),
+                auto_return=bool(cfg.dataset.reset_after_recording) if cfg.dataset is not None else True,
             )
 
         _publish_dataset_state()
@@ -825,9 +885,17 @@ def main():
             else runtime_settings_file_mtime(RUNTIME_SETTINGS_PATH)
         )
         last_runtime_settings_check = 0.0
+        last_desktop_runtime_generation = None
+        baseline_runtime = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+        if baseline_runtime.get("runtime_settings_source", "desktop") == "desktop":
+            last_desktop_runtime_generation = baseline_runtime.get(
+                "runtime_settings_generation", 0
+            )
         last_capture_command_check = 0.0
         capture_sample_id = 0
         last_vr_runtime_settings = None
+        last_vr_runtime_owner = None
+        blocked_vr_runtime_marker = None
         robot_io_failures = 0
         robot_io_failure_limit = 5
         controller_input_active = False
@@ -959,6 +1027,12 @@ def main():
                 ):
                     runtime_settings_mtime = current_mtime
                     runtime_settings = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    runtime_generation = runtime_settings.get(
+                        "runtime_settings_generation", 0
+                    )
+                    runtime_source = runtime_settings.get(
+                        "runtime_settings_source", "desktop"
+                    )
 
                     workspace_scale = runtime_settings.get(
                         "workspace_scale",
@@ -983,13 +1057,61 @@ def main():
                     )
                     gripper_speed_scale = 0.25 if gripper_speed_mode == "Slow" else 1.0
 
-                    if controller.update_runtime_settings(
-                        position_scale=position_scale,
-                        rotation_scale=rotation_scale,
-                        gripper_trigger_mode=gripper_trigger_mode,
-                        motion_smoothing=motion_smoothing,
-                        gripper_speed_scale=gripper_speed_scale,
-                    ):
+                    with robot_action_lock:
+                        clamp_changed = False
+                        clamp_error = None
+                        if hasattr(controller, "update_runtime_clamps"):
+                            try:
+                                clamp_changed = controller.update_runtime_clamps(
+                                    joint_movement_clamp=runtime_settings.get(
+                                        "joint_movement_clamp"
+                                    ),
+                                    joint_movement_clamp_custom_deg=runtime_settings.get(
+                                        "joint_movement_clamp_custom_deg"
+                                    ),
+                                    end_effector_movement_clamp=runtime_settings.get(
+                                        "end_effector_movement_clamp"
+                                    ),
+                                    end_effector_movement_clamp_custom_cm=runtime_settings.get(
+                                        "end_effector_movement_clamp_custom_cm"
+                                    ),
+                                )
+                            except (TypeError, ValueError, OverflowError) as error:
+                                clamp_error = error
+                        runtime_changed = False
+                        if clamp_error is None:
+                            runtime_changed = controller.update_runtime_settings(
+                                position_scale=position_scale,
+                                rotation_scale=rotation_scale,
+                                gripper_trigger_mode=gripper_trigger_mode,
+                                motion_smoothing=motion_smoothing,
+                                gripper_speed_scale=gripper_speed_scale,
+                            )
+                        elif os.getenv("TELEROBOT_DEBUG", "0") == "1":
+                            log_message(
+                                logger,
+                                f"⚠️ Ignored invalid live clamp settings: {type(clamp_error).__name__}: {clamp_error}",
+                            )
+                    apply_succeeded = clamp_error is None
+                    write_runtime_settings_result(
+                        runtime_settings,
+                        applied=apply_succeeded,
+                        source=runtime_source if runtime_source in ("desktop", "vr") else "desktop",
+                        error=(
+                            f"{type(clamp_error).__name__}: {clamp_error}"
+                            if clamp_error is not None else None
+                        ),
+                    )
+                    if runtime_source == "desktop":
+                        last_desktop_runtime_generation = runtime_generation
+                    if apply_succeeded and hasattr(teleop_device, "set_runtime_settings_defaults"):
+                        teleop_device.set_runtime_settings_defaults(runtime_settings)
+                        publish_state = getattr(
+                            teleop_device, "publish_runtime_settings_state", None
+                        )
+                        if callable(publish_state):
+                            publish_state(increment_revision=True)
+                    if runtime_changed or clamp_changed:
                         log_message(
                             logger,
                             f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}",
@@ -1003,9 +1125,51 @@ def main():
                     vr_runtime_settings.get("gripper_trigger_mode"),
                     vr_runtime_settings.get("motion_smoothing"),
                     vr_runtime_settings.get("gripper_speed_mode"),
+                    vr_runtime_settings.get("joint_movement_clamp"),
+                    vr_runtime_settings.get("joint_movement_clamp_custom_deg"),
+                    vr_runtime_settings.get("end_effector_movement_clamp"),
+                    vr_runtime_settings.get("end_effector_movement_clamp_custom_cm"),
                 )
-
-                if vr_runtime_tuple != last_vr_runtime_settings:
+                channel_conflict = False
+                vr_owner = getattr(teleop_device, "_observation_owner", None)
+                if (
+                    vr_runtime_tuple != last_vr_runtime_settings
+                    or vr_owner is not last_vr_runtime_owner
+                ):
+                    channel_runtime = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    channel_source = channel_runtime.get("runtime_settings_source", "desktop")
+                    channel_generation = channel_runtime.get("runtime_settings_generation", 0)
+                    channel_conflict = (
+                        channel_source == "desktop"
+                        and channel_generation != last_desktop_runtime_generation
+                    )
+                    if channel_conflict:
+                        # A desktop transaction owns the shared file/result
+                        # channel until its apply result is published. Do not
+                        # let an older VR packet overwrite that transaction.
+                        marker = (id(vr_owner), vr_runtime_tuple, channel_generation)
+                        if marker != blocked_vr_runtime_marker and hasattr(
+                            teleop_device, "acknowledge_runtime_settings"
+                        ):
+                            teleop_device.acknowledge_runtime_settings(
+                                websocket=vr_owner,
+                                applied=False,
+                                expected_settings=vr_runtime_settings,
+                                reason="desktop_runtime_settings_pending",
+                            )
+                        blocked_vr_runtime_marker = marker
+                # A rejected packet is intentionally not recorded as applied.
+                # Keep retry eligibility tied to the owner as well as the
+                # values, so a same-value packet from a new claimant is not
+                # suppressed by the previous owner's observation.
+                if (
+                    (
+                        vr_runtime_tuple != last_vr_runtime_settings
+                        or vr_owner is not last_vr_runtime_owner
+                    )
+                    and not channel_conflict
+                ):
+                    blocked_vr_runtime_marker = None
                     workspace_scale = vr_runtime_settings.get(
                         "workspace_scale",
                         getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"),
@@ -1042,7 +1206,65 @@ def main():
                         )
                         controller_kwargs["gripper_speed_scale"] = gripper_speed_scale
 
-                    if controller.update_runtime_settings(**controller_kwargs):
+                    with robot_action_lock:
+                        # Capture rollback objects only after taking the same
+                        # lock used by reset/process, so a rebuild cannot
+                        # detach the objects referenced by the snapshot.
+                        clamp_snapshot = (
+                            controller.runtime_clamp_snapshot()
+                            if hasattr(controller, "runtime_clamp_snapshot")
+                            else None
+                        )
+                        runtime_snapshot = (
+                            controller.runtime_settings_snapshot()
+                            if hasattr(controller, "runtime_settings_snapshot")
+                            else None
+                        )
+                        clamp_changed = False
+                        clamp_error = None
+                        if hasattr(controller, "update_runtime_clamps"):
+                            try:
+                                clamp_changed = controller.update_runtime_clamps(
+                                    joint_movement_clamp=vr_runtime_settings.get(
+                                        "joint_movement_clamp"
+                                    ),
+                                    joint_movement_clamp_custom_deg=vr_runtime_settings.get(
+                                        "joint_movement_clamp_custom_deg"
+                                    ),
+                                    end_effector_movement_clamp=vr_runtime_settings.get(
+                                        "end_effector_movement_clamp"
+                                    ),
+                                    end_effector_movement_clamp_custom_cm=vr_runtime_settings.get(
+                                        "end_effector_movement_clamp_custom_cm"
+                                    ),
+                                )
+                            except (TypeError, ValueError, OverflowError) as error:
+                                clamp_error = error
+                        runtime_changed = False
+                        if clamp_error is None:
+                            runtime_changed = controller.update_runtime_settings(**controller_kwargs)
+                        apply_succeeded = clamp_error is None
+                        ack_succeeded = True
+                        if hasattr(teleop_device, "acknowledge_runtime_settings"):
+                            ack_succeeded = teleop_device.acknowledge_runtime_settings(
+                                websocket=getattr(teleop_device, "_observation_owner", None),
+                                applied=apply_succeeded,
+                                expected_settings=vr_runtime_settings,
+                                reason=(
+                                    f"{type(clamp_error).__name__}: {clamp_error}"
+                                    if clamp_error is not None else None
+                                ),
+                            )
+                        if not apply_succeeded or not ack_succeeded:
+                            if clamp_snapshot is not None:
+                                controller.restore_runtime_clamps(clamp_snapshot)
+                            if runtime_snapshot is not None and hasattr(
+                                controller, "restore_runtime_settings"
+                            ):
+                                controller.restore_runtime_settings(runtime_snapshot)
+                            if not ack_succeeded:
+                                apply_succeeded = False
+                    if apply_succeeded and (runtime_changed or clamp_changed):
                         log_message(
                             logger,
                             f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode or '(unchanged)'}",
@@ -1050,16 +1272,65 @@ def main():
 
                     # Keep runtime_settings.yaml in sync so launcher/server state agrees.
                     try:
+                        if not apply_succeeded:
+                            raise ValueError("live clamp settings were rejected")
+                        existing_runtime = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                        runtime_generation = existing_runtime.get(
+                            "runtime_settings_generation", 0
+                        )
+                        if (
+                            isinstance(runtime_generation, int)
+                            and not isinstance(runtime_generation, bool)
+                        ):
+                            runtime_generation += 1
+                        else:
+                            runtime_generation = 1
                         lines = (
                             "# Runtime teleop settings generated by VR/web UI\n"
+                            f"runtime_settings_generation: {runtime_generation}\n"
+                            "runtime_settings_source: vr\n"
                             f'workspace_scale: "{workspace_scale}"\n'
                             f'gripper_trigger_mode: "{gripper_trigger_mode}"\n'
                             f'motion_smoothing: "{motion_smoothing}"\n'
                         )
                         if gripper_speed_mode is not None:
                             lines += f'gripper_speed_mode: "{gripper_speed_mode}"\n'
+                        for key in (
+                            "joint_movement_clamp",
+                            "joint_movement_clamp_custom_deg",
+                            "end_effector_movement_clamp",
+                            "end_effector_movement_clamp_custom_cm",
+                        ):
+                            if key in vr_runtime_settings:
+                                value = vr_runtime_settings[key]
+                                if isinstance(value, str):
+                                    lines += f'{key}: "{value}"\n'
+                                else:
+                                    lines += f"{key}: {value}\n"
                         RUNTIME_SETTINGS_PATH.write_text(lines, encoding="utf-8")
                         runtime_settings_mtime = RUNTIME_SETTINGS_PATH.stat().st_mtime
+                        result_settings = {
+                            "runtime_settings_generation": runtime_generation,
+                            "workspace_scale": workspace_scale,
+                            "gripper_trigger_mode": gripper_trigger_mode,
+                            "motion_smoothing": motion_smoothing,
+                            "gripper_speed_mode": gripper_speed_mode,
+                            "joint_movement_clamp": vr_runtime_settings.get(
+                                "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "High")
+                            ),
+                            "joint_movement_clamp_custom_deg": vr_runtime_settings.get(
+                                "joint_movement_clamp_custom_deg", getattr(cfg, "joint_movement_clamp_custom_deg", 10.0)
+                            ),
+                            "end_effector_movement_clamp": vr_runtime_settings.get(
+                                "end_effector_movement_clamp", getattr(cfg, "end_effector_movement_clamp", "High")
+                            ),
+                            "end_effector_movement_clamp_custom_cm": vr_runtime_settings.get(
+                                "end_effector_movement_clamp_custom_cm", getattr(cfg, "end_effector_movement_clamp_custom_cm", 10.0)
+                            ),
+                        }
+                        write_runtime_settings_result(
+                            result_settings, applied=True, source="vr"
+                        )
                     except Exception as e:
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -1067,7 +1338,23 @@ def main():
                                 f"Failed to sync VR runtime settings file: {type(e).__name__}: {e}",
                             )
 
-                    last_vr_runtime_settings = vr_runtime_tuple
+                    if apply_succeeded:
+                        last_vr_runtime_settings = vr_runtime_tuple
+                        last_vr_runtime_owner = vr_owner
+                elif not channel_conflict:
+                    # Duplicate of the last applied packet from the same
+                    # owner: nothing to mutate, but the server armed its
+                    # one-in-flight guard on accept, so acknowledge the
+                    # duplicate truthfully (it IS the applied state) to pop
+                    # the guard. Skipping this ack latches the guard and the
+                    # next distinct packet is rejected until disconnect.
+                    if hasattr(teleop_device, "acknowledge_runtime_settings"):
+                        teleop_device.acknowledge_runtime_settings(
+                            websocket=vr_owner,
+                            applied=True,
+                            expected_settings=vr_runtime_settings,
+                            reason=None,
+                        )
 
             # Capture commands are one-shot files written by the desktop
             # supervisor.  Polling this management path does not touch the

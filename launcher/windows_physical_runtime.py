@@ -198,7 +198,7 @@ class WindowsPhysicalRuntime:
     def write_runtime_settings(
         self, settings: LauncherSettings, *, quiet: bool = False, backend_running: bool = False
     ) -> None:
-        """Write the exact four live teleoperation settings consumed by the backend."""
+        """Write live teleoperation settings consumed by the backend."""
         self._require_settings(settings)
         try:
             content = (
@@ -207,6 +207,10 @@ class WindowsPhysicalRuntime:
                 f'gripper_trigger_mode: "{settings.gripper_trigger_mode}"\n'
                 f'motion_smoothing: "{settings.motion_smoothing}"\n'
                 f'gripper_speed_mode: "{settings.gripper_speed_mode}"\n'
+                f'joint_movement_clamp: "{settings.joint_movement_clamp}"\n'
+                f'joint_movement_clamp_custom_deg: {settings.joint_movement_clamp_custom_deg}\n'
+                f'end_effector_movement_clamp: "{settings.end_effector_movement_clamp}"\n'
+                f'end_effector_movement_clamp_custom_cm: {settings.end_effector_movement_clamp_custom_cm}\n'
             )
             self.runtime_settings_path.write_text(content, encoding="utf-8")
             if not quiet and backend_running:

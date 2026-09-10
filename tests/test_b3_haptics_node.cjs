@@ -18,6 +18,9 @@ const component = {
 const context = vm.createContext({
   window: {},
   performance: { now: () => now },
+  // B3 focuses on primary pulse gating; B4 separately verifies delayed cue
+  // components with a deterministic timer queue.
+  setTimeout: () => 0,
   console,
 });
 vm.runInContext(

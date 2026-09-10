@@ -411,17 +411,27 @@ class WebDashboardAssetTests(unittest.TestCase):
         self.assertIn("goToConnectionPage", script)
         self.assertIn("/api/v1/webxr-link", script)
 
-    def test_dashboard_has_local_qr_handoff_and_service_readiness(self):
+    def test_dashboard_has_local_qr_handoff_without_redundant_connection_help(self):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         script = _dashboard_script()
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
-        for element_id in ("dashboard-qr", "webxr-qr"):
+        for element_id in (
+            "dashboard-connect-card", "dashboard-qr", "dashboard-url",
+            "dashboard-copy-address", "dashboard-go-page",
+            "webxr-connect-card", "webxr-qr", "webxr-url",
+            "webxr-copy-address", "webxr-go-page",
+            "connection-guide-status", "health-refresh", "health-repair",
+            "health-certificates",
+        ):
             self.assertIn(f'id="{element_id}"', index)
         self.assertIn("/api/v1/qr/dashboard.svg", script)
         self.assertIn("/api/v1/qr/webxr.svg", script)
         self.assertNotIn("Dashboard: Connected", index)
         self.assertNotIn("renderConnectionReadiness", script)
-        self.assertIn("same non-guest Wi-Fi", index)
+        self.assertNotIn('class="connection-help"', index)
+        self.assertNotIn("Keep the laptop and headset on the same non-guest Wi-Fi.", index)
+        self.assertIn(">System Health and Repair<", index)
+        self.assertIn("Check setup, certificates, calibration, WSL, firewall, and USB here.", index)
         self.assertIn(".qr-grid", styles)
 
     def test_health_repair_wording_matches_its_bounded_operation(self):

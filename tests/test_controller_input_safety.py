@@ -1,4 +1,5 @@
 import sys
+import json
 import unittest
 from importlib import import_module
 from pathlib import Path
@@ -632,6 +633,84 @@ class MapperInputSafetyTests(unittest.TestCase):
             after_reset = mapper.action(self.action(enabled=True, joystick_x=0.0))
 
         self.assertEqual(after_reset["target_wz"], 0.0)
+
+
+class _ControllerStateSocket:
+    """Minimal async-iteration socket driving on_observation_received."""
+
+    def __init__(self, messages, *, fail_send=False):
+        self._messages = iter(messages)
+        self.responses = []
+        self.send_attempts = 0
+        self.fail_send = fail_send
+        self.remote_address = ("127.0.0.1", 12345)
+        self.close_calls = []
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._messages)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+    async def send(self, message):
+        self.send_attempts += 1
+        if self.fail_send:
+            raise RuntimeError("closing socket refused send")
+        self.responses.append(json.loads(message))
+
+    async def close(self, **kwargs):
+        self.close_calls.append(kwargs)
+
+
+class ControllerStateSignalTests(unittest.IsolatedAsyncioTestCase):
+    """Authoritative ownership signal: grant/revoke emits controller_state."""
+
+    def make_server(self, clock=None):
+        return WebSocketServer(use_ssl=False, monotonic_clock=clock or FakeClock())
+
+    def controller_states(self, socket):
+        return [
+            message for message in socket.responses
+            if isinstance(message, dict) and message.get("type") == "controller_state"
+        ]
+
+    async def test_ownership_grant_sends_owner_true_once_on_transition(self):
+        server = self.make_server()
+        first = controller_frame(enabled=False, sequence=101)
+        second = controller_frame(enabled=False, sequence=102)
+        socket = _ControllerStateSocket([json.dumps(first), json.dumps(second)])
+        await server.on_observation_received(socket)
+        grants = [m for m in self.controller_states(socket) if m.get("owner") is True]
+        self.assertEqual(len(grants), 1,
+                         "only the ownership TRANSITION sends owner:true")
+        self.assertIs(server._observation_owner, None,
+                      "socket close at end of stream releases ownership")
+
+    async def test_disconnect_marker_releases_with_owner_false(self):
+        server = self.make_server()
+        frame = controller_frame(enabled=False, sequence=201)
+        socket = _ControllerStateSocket([
+            json.dumps(frame),
+            json.dumps({"type": "disconnect"}),
+        ])
+        await server.on_observation_received(socket)
+        states = self.controller_states(socket)
+        self.assertIn({"type": "controller_state", "owner": True}, states)
+        self.assertIn({"type": "controller_state", "owner": False}, states)
+        self.assertLess(states.index({"type": "controller_state", "owner": True}),
+                        states.index({"type": "controller_state", "owner": False}))
+
+    async def test_release_send_failure_is_best_effort(self):
+        server = self.make_server()
+        frame = controller_frame(enabled=False, sequence=301)
+        socket = _ControllerStateSocket([json.dumps(frame)], fail_send=True)
+        await server.on_observation_received(socket)
+        self.assertGreaterEqual(socket.send_attempts, 1,
+                                "the grant signal was attempted even though it raised")
+        self.assertIsNone(server._observation_owner)
 
 
 if __name__ == "__main__":

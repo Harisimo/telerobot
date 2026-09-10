@@ -7,6 +7,7 @@ from unittest.mock import Mock
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 from launcher.launcher_settings import LauncherSettings  # noqa: E402
+from launcher.log_filters import should_hide_log_line  # noqa: E402
 from launcher.windows_camera_runtime import WindowsCameraRuntime  # noqa: E402
 from launcher.windows_native_camera_setup import WindowsNativeCameraSetup  # noqa: E402
 
@@ -73,6 +74,36 @@ class WindowsNativeCameraSetupTests(unittest.TestCase):
             result.detected_cameras[1]["index"],
             "http://127.0.0.1:8767/video.mjpg?token=two",
         )
+
+    def test_service_status_is_debug_only_but_camera_ready_is_normal(self):
+        result, _start = self._setup(
+            assignments=[{"role": "workspace", "windows_index": 0}],
+            urls={"workspace": "http://127.0.0.1:8766/video.mjpg"},
+        )
+
+        self.assertTrue(result.ready)
+        service_status = (
+            "✅ Windows Native Camera Service Active: cameras remain on Windows."
+        )
+        camera_ready = (
+            "✅ Windows-native cameras ready: workspace (960x720@30)."
+        )
+        self.assertEqual(
+            [line.rstrip("\n") for line in self.logs],
+            [service_status, camera_ready],
+        )
+        self.assertTrue(should_hide_log_line(service_status, debug_enabled=False))
+        self.assertFalse(should_hide_log_line(service_status, debug_enabled=True))
+        self.assertFalse(should_hide_log_line(camera_ready, debug_enabled=False))
+
+    def test_genuine_camera_startup_failure_remains_visible_in_normal_mode(self):
+        assignments = [{"role": "workspace", "windows_index": 0}]
+        result, _start = self._setup(assignments=assignments, urls={})
+
+        self.assertFalse(result.ready)
+        failure = self.abort.call_args.args[0]
+        self.assertIn("did not provide live frames", failure)
+        self.assertFalse(should_hide_log_line(failure, debug_enabled=False))
 
     def test_positional_assignments_abort_when_a_required_role_is_missing(self):
         assignments = [

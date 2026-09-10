@@ -129,7 +129,7 @@ def build_linux_config_document(
                     "min": [-1.0, -1.0, -1.0],
                     "max": [1.0, 1.0, 1.0],
                 },
-                "max_ee_step_m": 0.20,
+                "max_ee_step_m": 0.020,
                 "gripper_speed_factor": 20.0,
             }
         },

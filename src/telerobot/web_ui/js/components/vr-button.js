@@ -13,6 +13,12 @@ AFRAME.registerComponent('vr-button', {
     text: { type: 'string', default: 'Button' },
     textColor: { type: 'color', default: '#ffffff' },
     textWidth: { type: 'number', default: 0.3 },
+    // Optional a-text wrap-count applied SYNCHRONOUSLY at creation.
+    // 0 (default) leaves the A-Frame default untouched. A post-insertion
+    // setAttribute would race A-Frame's async component init (the text
+    // entity does not exist yet when the caller appends the button), so the
+    // wrap must travel with the creation data instead of a later lookup.
+    textWrapCount: { type: 'number', default: 0 },
     disabled: { type: 'boolean', default: false }
   },
 
@@ -38,7 +44,7 @@ AFRAME.registerComponent('vr-button', {
   },
 
   createButton: function() {
-    const { width, height, color, text, textColor, textWidth } = this.data;
+    const { width, height, color, text, textColor, textWidth, textWrapCount } = this.data;
     
     // Button background
     this.el.setAttribute('geometry', {
@@ -60,6 +66,12 @@ AFRAME.registerComponent('vr-button', {
     this.buttonText.setAttribute('position', '0 0 0.005');
     this.buttonText.setAttribute('width', textWidth);
     this.buttonText.setAttribute('color', textColor);
+    if (textWrapCount > 0) {
+      // Set at creation so the text entity exists: A-Frame 1.5.0 sizes an
+      // a-text glyph cell as width/(wrapCount+0.5). Set post-insertion this
+      // re-layouts, but only if the entity already exists.
+      this.buttonText.setAttribute('wrap-count', String(textWrapCount));
+    }
     this.el.appendChild(this.buttonText);
   },
 

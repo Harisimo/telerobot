@@ -1,4 +1,5 @@
 import subprocess
+import json
 import sys
 import tempfile
 import threading
@@ -548,6 +549,26 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 line,
             )
 
+    def test_camera_probe_mismatch_stays_quiet_if_rescan_auto_resumes(self):
+        for scan_result, should_warn in (("resumed", False), ("awaiting_roles", True)):
+            with self.subTest(scan_result=scan_result), tempfile.TemporaryDirectory() as directory:
+                camera = _Camera()
+                camera.state.pending_start = {"launch_id": "launch-1"}
+                camera.apply_probe_event = Mock(return_value="scan_started")
+                camera.apply_scan_event = Mock(return_value=scan_result)
+                supervisor, _launches = self._supervisor(
+                    directory, no_cameras=False, camera=camera
+                )
+
+                supervisor._apply_event({"type": "camera_probe_finished"})
+                supervisor._apply_event({"type": "camera_scan_finished"})
+                entries = supervisor.host.log_buffer.read(after=0, limit=20)["entries"]
+                warning_lines = [
+                    entry["line"] for entry in entries
+                    if "camera roles require confirmation" in entry["line"]
+                ]
+                self.assertEqual(bool(warning_lines), should_warn)
+
     def test_observation_reports_platform_camera_state(self):
         with tempfile.TemporaryDirectory() as directory:
             cameras = [{"role": "right_wrist", "status": "ready"}]
@@ -911,7 +932,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(desired["capabilities"]["version"], 1)
             self.assertIn("server.start", desired["capabilities"]["commands"])
             self.assertNotIn("launcher.exit", desired["capabilities"]["commands"])
-            self.assertFalse(desired["capabilities"]["features"]["teleop_live"])
+            self.assertTrue(desired["capabilities"]["features"]["teleop_live"])
             self.assertEqual(
                 desired["launcher_toggles"]["no_cameras_mode"], False
             )
@@ -1031,6 +1052,58 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(
                 fresh.settings.gripper_trigger_mode, "Press Trigger to Open"
             )
+            self.assertEqual(fresh.settings.motion_smoothing, "Balanced")
+            self.assertEqual(fresh.settings.gripper_speed_mode, "Normal")
+
+    def test_applied_vr_clamps_are_promoted_durably_but_session_controls_reset(self):
+        from launcher.launcher_settings import LauncherSettings
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.yaml"
+            class Repository:
+                def __init__(self):
+                    self.value = LauncherSettings()
+                def load(self):
+                    return self.value
+                def save(self, value):
+                    self.value = value
+            repository = Repository()
+            supervisor = HeadlessBrowserSupervisor(
+                config_path=config,
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                settings_repository=repository,
+            )
+            result = Path(directory) / ".runtime_settings_applied.json"
+            result.write_text(json.dumps({
+                "generation": 1,
+                "status": "applied",
+                "settings": {
+                    "workspace_scale": "2:1 (Delicate)",
+                    "gripper_trigger_mode": "Press Trigger to Close",
+                    "motion_smoothing": "Smooth",
+                    "gripper_speed_mode": "Slow",
+                    "joint_movement_clamp": "High",
+                    "joint_movement_clamp_custom_deg": 8.0,
+                    "end_effector_movement_clamp": "Low",
+                    "end_effector_movement_clamp_custom_cm": 3.0,
+                },
+            }), encoding="utf-8")
+            supervisor.run_once()
+            persisted = repository.load()
+            self.assertEqual(persisted.joint_movement_clamp, "High")
+            self.assertEqual(persisted.end_effector_movement_clamp, "Low")
+            self.assertEqual(persisted.end_effector_movement_clamp_custom_cm, 3.0)
+            fresh = HeadlessBrowserSupervisor(
+                config_path=config,
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                settings_repository=repository,
+            )
+            self.assertEqual(fresh.settings.joint_movement_clamp, "High")
+            self.assertEqual(fresh.settings.end_effector_movement_clamp, "Low")
+            self.assertEqual(fresh.settings.workspace_scale, "1:1 (Normal)")
+            self.assertEqual(fresh.settings.gripper_trigger_mode, "Press Trigger to Open")
             self.assertEqual(fresh.settings.motion_smoothing, "Balanced")
             self.assertEqual(fresh.settings.gripper_speed_mode, "Normal")
 

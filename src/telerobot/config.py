@@ -18,7 +18,7 @@ from lerobot.robots.bi_so_follower.bi_so_follower import BiSOFollower
 
 
 _JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
-_JOINT_MOVEMENT_CLAMP_DEFAULT = "Off"
+_JOINT_MOVEMENT_CLAMP_DEFAULT = "High"
 JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG = 10.0
 JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG = 0.1
 JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG = 100.0
@@ -74,7 +74,7 @@ class ArmConfig:
     end_effector_bounds: dict[str, list[float]] = field(
         default_factory=lambda: {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}
     )
-    max_ee_step_m: float = 0.20
+    max_ee_step_m: float = 0.020
     gripper_speed_factor: float = 20.0
     cameras: list[str] = field(default_factory=list)
 
@@ -111,7 +111,7 @@ class RobotConfig:
     joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
     end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
     end_effector_movement_clamp_custom_cm: float = END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM
-    resolved_max_ee_step_m: float = 0.20
+    resolved_max_ee_step_m: float = 0.020
     max_relative_target: dict[str, float] | None = None
     teleop: TeleopConfig = field(default_factory=TeleopConfig)
     dataset: DatasetConfig | None = None
@@ -130,11 +130,11 @@ def resolve_max_ee_step_m(mode: str, custom_cm: float, fps: float = 30.0) -> flo
     if mode == "Off":
         return math.inf
     elif mode == "Low":
-        reference_cm = 5.0
+        reference_mm = 5.0
     elif mode == "Medium":
-        reference_cm = 10.0
+        reference_mm = 10.0
     elif mode == "High":
-        reference_cm = 20.0
+        reference_mm = 20.0
     elif mode == "Custom":
         if (
             isinstance(custom_cm, bool)
@@ -145,10 +145,12 @@ def resolve_max_ee_step_m(mode: str, custom_cm: float, fps: float = 30.0) -> flo
             raise ValueError(
                 "end_effector_movement_clamp_custom_cm must be between 0.1 and 100 cm at 30 Hz"
             )
-        reference_cm = float(custom_cm)
+        # Persisted/API custom values intentionally remain centimetres for
+        # compatibility. Convert once at this explicit mm boundary.
+        reference_mm = float(custom_cm) * 10.0
     elif mode != "Off":
         raise ValueError(f"Unsupported end_effector_movement_clamp: {mode!r}")
-    return resolve_reference_per_tick(reference_cm, fps) / 100.0
+    return resolve_reference_per_tick(reference_mm, fps) / 1000.0
 
 
 def resolve_max_relative_target(mode: str, custom_deg: float, fps: float) -> dict[str, float] | None:

@@ -86,7 +86,7 @@ class B2SettingsTests(unittest.TestCase):
         self.assertIn("key === \"end_effector_movement_clamp\"", view)
         runtime = (ROOT / "launcher" / "headless_browser_supervisor.py").read_text(encoding="utf-8")
         runtime_writer = runtime.split("def _write_runtime_settings_file", 1)[1].split("def _reset_session_teleop_settings", 1)[0]
-        self.assertNotIn("end_effector_movement_clamp", runtime_writer)
+        self.assertIn("end_effector_movement_clamp", runtime_writer)
         self.assertNotIn("end_effector_movement_clamp", (ROOT / "src" / "telerobot" / "server" / "webxr_server.py").read_text(encoding="utf-8"))
 
     def test_stopped_save_running_rejection_and_reload(self):
@@ -126,11 +126,25 @@ class B2SettingsTests(unittest.TestCase):
             self.assertEqual(repository.load().end_effector_movement_clamp_custom_cm, 2.5)
             supervisor.backend.lifecycle.begin()
             changed = dict(payload, end_effector_movement_clamp="Low")
-            self.assertEqual(
-                supervisor._set_teleop_settings(changed)["reason_code"],
-                "end_effector_movement_clamp_restart_required",
-            )
+            result = supervisor._set_teleop_settings(changed)
+            self.assertEqual(result["status"], "succeeded")
+            self.assertEqual(result["apply_status"], "pending")
             self.assertEqual(repository.load().end_effector_movement_clamp, "Custom")
+            applied = {
+                key: getattr(supervisor.settings, key)
+                for key in (
+                    "workspace_scale", "gripper_trigger_mode", "motion_smoothing",
+                    "gripper_speed_mode", "joint_movement_clamp",
+                    "joint_movement_clamp_custom_deg", "end_effector_movement_clamp",
+                    "end_effector_movement_clamp_custom_cm",
+                )
+            }
+            Path(directory, ".runtime_settings_applied.json").write_text(
+                json.dumps({"generation": result["generation"], "status": "applied", "settings": applied}),
+                encoding="utf-8",
+            )
+            supervisor.run_once()
+            self.assertEqual(repository.load().end_effector_movement_clamp, "Low")
 
 
 @unittest.skipUnless(importlib.util.find_spec("lerobot"), "LeRobot is required for production config construction")
@@ -148,9 +162,9 @@ class B2ProductionTests(unittest.TestCase):
         from telerobot.config import load_config, resolve_max_ee_step_m
 
         self.assertTrue(math.isinf(resolve_max_ee_step_m("Off", 10.0)))
-        self.assertEqual(resolve_max_ee_step_m("Low", 10.0), 0.05)
-        self.assertEqual(resolve_max_ee_step_m("Medium", 10.0), 0.10)
-        self.assertEqual(resolve_max_ee_step_m("High", 10.0), 0.20)
+        self.assertEqual(resolve_max_ee_step_m("Low", 10.0), 0.005)
+        self.assertEqual(resolve_max_ee_step_m("Medium", 10.0), 0.010)
+        self.assertEqual(resolve_max_ee_step_m("High", 10.0), 0.020)
         self.assertEqual(resolve_max_ee_step_m("Custom", 2.5), 0.025)
         cfg = load_config(self._config("Off"))
         self.assertTrue(math.isinf(cfg.arms["right"].max_ee_step_m))
@@ -158,7 +172,7 @@ class B2ProductionTests(unittest.TestCase):
     def test_load_config_all_modes_and_b1_target_are_independent(self):
         from telerobot.config import load_config
 
-        expected = {"Off": math.inf, "Low": 0.05, "Medium": 0.10, "High": 0.20, "Custom": 0.025}
+        expected = {"Off": math.inf, "Low": 0.005, "Medium": 0.010, "High": 0.020, "Custom": 0.025}
         for fps in (30, 50, 60):
             for mode, value in expected.items():
                 cfg = load_config(self._config(mode, 2.5, fps=fps))
@@ -176,13 +190,13 @@ class B2ProductionTests(unittest.TestCase):
         path.write_text(text.replace('  end_effector_movement_clamp: "High"\n', ""), encoding="utf-8")
         cfg = load_config(path)
         self.assertEqual(cfg.end_effector_movement_clamp, "High")
-        self.assertEqual(cfg.arms["right"].max_ee_step_m, 0.20)
+        self.assertEqual(cfg.arms["right"].max_ee_step_m, 0.020)
 
     def test_native_processor_accepts_off_and_all_finite_mappings(self):
         from telerobot.controller.vr_processor import EEBoundsAndSafety
 
         bounds = {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}
-        for mode, expected in (("Off", math.inf), ("Low", 0.05), ("Medium", 0.10), ("High", 0.20), ("Custom", 0.025)):
+        for mode, expected in (("Off", math.inf), ("Low", 0.005), ("Medium", 0.010), ("High", 0.020), ("Custom", 0.025)):
             value = __import__("telerobot.config", fromlist=["resolve_max_ee_step_m"]).resolve_max_ee_step_m(mode, 2.5)
             processor = EEBoundsAndSafety(end_effector_bounds=bounds, max_ee_step_m=value, raise_on_jump=False)
             self.assertEqual(processor.max_ee_step_m, expected)
@@ -395,17 +409,25 @@ class B2ProductionTests(unittest.TestCase):
         self.assertIsNone(context["arms"]["right"]["max_ee_step_m"])
         self.assertIsNone(context["safety"]["resolved_max_ee_step_m"])
         self.assertEqual(context["safety"]["end_effector_movement_clamp"], "Off")
-        self.assertEqual(context["safety"]["joint_movement_clamp"], "Off")
+        self.assertEqual(context["safety"]["joint_movement_clamp"], "High")
         self.assertEqual(context["safety"]["configured_hz"], 30)
         json.dumps(context, allow_nan=False)
 
         high_cfg = load_config(self._config("High"))
         high_context = capture_context(high_cfg, controller)
-        self.assertEqual(high_context["safety"]["resolved_max_ee_step_m"], 0.20)
+        self.assertEqual(high_context["safety"]["resolved_max_ee_step_m"], 0.020)
+        self.assertEqual(high_context["safety"]["end_effector_reference_mm_at_30hz"], 20.0)
         self.assertEqual(high_context["safety"]["end_effector_movement_clamp"], "High")
 
+        custom_cfg = load_config(self._config("Custom", custom=10.0))
+        custom_context = capture_context(custom_cfg, controller)
+        self.assertEqual(custom_context["safety"]["end_effector_reference_mm_at_30hz"], 100.0)
+        self.assertEqual(custom_context["safety"]["resolved_max_ee_step_m"], 0.1)
+
         _robot, b1_cfg = load_robot(self._config("High"))
-        self.assertIsNone(b1_cfg.max_relative_target)
+        self.assertEqual(b1_cfg.joint_movement_clamp, "High")
+        self.assertEqual(b1_cfg.max_relative_target["shoulder_pan"], 20.0)
+        self.assertEqual(b1_cfg.max_relative_target["gripper"], 100.0)
         medium_path = self._config("High")
         medium_path.write_text(
             medium_path.read_text(encoding="utf-8").replace(

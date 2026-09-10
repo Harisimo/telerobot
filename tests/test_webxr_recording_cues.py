@@ -7,14 +7,15 @@ WEB_UI = PROJECT_ROOT / "src" / "telerobot" / "web_ui"
 
 
 class WebXRRecordingCueAssetTests(unittest.TestCase):
-    def test_webxr_loads_asset_free_recording_cues_before_dataset_controls(self):
+    def test_webxr_loads_asset_free_recording_cues_before_unified_recording_controls(self):
         index = (WEB_UI / "index.html").read_text(encoding="utf-8")
         self.assertIn('src="js/recording-cues.js?v=2"', index)
         self.assertLess(
             index.index('src="js/recording-cues.js?v=2"'),
-            index.index('src="js/components/dataset-panel.js'),
+            index.index('src="js/components/websocket-panel.js'),
         )
-        self.assertIn('src="js/components/dataset-panel.js?v=7"', index)
+        self.assertNotIn('src="js/components/dataset-panel.js', index)
+        self.assertNotIn('id="dataset-panel"', index)
 
     def test_recording_cues_use_web_audio_and_do_not_require_media_assets(self):
         script = (WEB_UI / "js" / "recording-cues.js").read_text(encoding="utf-8")
@@ -25,8 +26,8 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("recordingStopped()", script)
         self.assertNotIn("new Audio(", script)
 
-    def test_dataset_controls_play_countdown_start_and_stop_cues(self):
-        panel = (WEB_UI / "js" / "components" / "dataset-panel.js").read_text(
+    def test_unified_recording_controls_play_countdown_start_and_stop_cues(self):
+        panel = (WEB_UI / "js" / "components" / "websocket-panel.js").read_text(
             encoding="utf-8"
         )
         self.assertIn("telerobotRecordingCues?.countdown(this.countdownValue)", panel)
@@ -42,9 +43,7 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("this.requestDatasetState()", websocket)
         self.assertIn("auto_return", websocket)
         self.assertIn("Auto-return", panel)
-        # Auto-return is help/status text and must remain below the action
-        # buttons, not in the Start/Stop button's hit area.
-        self.assertIn("-height * 0.43", panel)
+        self.assertIn("recordingGroup", panel)
 
     def test_disconnect_protocol_neutralizes_trigger_before_normal_close(self):
         manager = (WEB_UI / "js" / "websocket-manager.js").read_text(

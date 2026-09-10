@@ -3,7 +3,7 @@ AFRAME.registerComponent('terminal-panel', {
   schema: {
     width: { type: 'number', default: 0.82 },
     height: { type: 'number', default: 0.8 },
-    position: { type: 'vec3', default: { x: 0, y: 0.4, z: -1.5 } }
+    position: { type: 'vec3', default: { x: 1.35, y: 1.5, z: -1.5 } }
   },
 
   init: function() {

@@ -119,7 +119,7 @@ class WindowsNativeCameraSetup:
             for role, url in urls.items()
         )
         log(
-            f"✨ Windows-native cameras ready: {', '.join(urls)} "
+            f"✅ Windows-native cameras ready: {', '.join(urls)} "
             f"({width}x{height}@{fps}).\n"
         )
         return WindowsNativeCameraSetupResult(True, cameras)

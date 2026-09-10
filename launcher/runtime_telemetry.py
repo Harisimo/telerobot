@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,6 +67,10 @@ class RuntimeTelemetry:
     total_frames: int | None = None
     last_saved_camera_fps: dict[str, float] = field(default_factory=dict)
     teleop_metrics: dict[str, Any] | None = None
+    # Retained after stop so the dashboard can inspect the completed session
+    # without presenting its samples as live current-session state.
+    last_session: dict[str, Any] | None = None
+    last_session_ended_at: float | None = None
     capture: dict[str, Any] = field(
         default_factory=lambda: {"status": "stopped", "samples": 0, "last_path": None}
     )
@@ -83,16 +88,35 @@ class RuntimeTelemetry:
         self.teleop_metrics = None
         self.capture = {"status": "stopped", "samples": 0, "last_path": None}
 
-    def end_session(self) -> None:
+    def end_session(self, *, failed: bool = False) -> None:
+        if failed or self.recording_status == "recording":
+            self.recording_status = "failed"
+        self.last_session = self._current_dict()
+        self.last_session_ended_at = time.time()
         self.session_active = False
         # An idle snapshot must not keep serving the previous session's last
         # loop/camera samples as if they were current.
         self.loop_count = None
         self.camera_distinct_fps.clear()
-        if self.recording_status == "recording":
-            self.recording_status = "failed"
         self.teleop_metrics = None
         self.capture = {"status": "stopped", "samples": 0, "last_path": None}
+
+    def _current_dict(self) -> dict[str, Any]:
+        return {
+            "control_target_hz": self.control_target_hz,
+            "clamp_events": self.clamp_events,
+            "control_cadence_kind": "fixed_scheduler_target",
+            "session_active": self.session_active,
+            "loop_count": self.loop_count,
+            "camera_distinct_fps": dict(self.camera_distinct_fps),
+            "recording_status": self.recording_status,
+            "episode_index": self.episode_index,
+            "saved_episodes": self.saved_episodes,
+            "total_frames": self.total_frames,
+            "last_saved_camera_fps": dict(self.last_saved_camera_fps),
+            "teleop_metrics": dict(self.teleop_metrics) if self.teleop_metrics else None,
+            "capture": dict(self.capture),
+        }
 
     def consume(self, line: str) -> None:
         """Consume one existing user log line without changing its presentation."""
@@ -180,18 +204,7 @@ class RuntimeTelemetry:
             self.saved_episodes = int(total.group(1))
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "control_target_hz": self.control_target_hz,
-            "clamp_events": self.clamp_events,
-            "control_cadence_kind": "fixed_scheduler_target",
-            "session_active": self.session_active,
-            "loop_count": self.loop_count,
-            "camera_distinct_fps": dict(self.camera_distinct_fps),
-            "recording_status": self.recording_status,
-            "episode_index": self.episode_index,
-            "saved_episodes": self.saved_episodes,
-            "total_frames": self.total_frames,
-            "last_saved_camera_fps": dict(self.last_saved_camera_fps),
-            "teleop_metrics": dict(self.teleop_metrics) if self.teleop_metrics else None,
-            "capture": dict(self.capture),
-        }
+        current = self._current_dict()
+        current["last_session"] = dict(self.last_session) if self.last_session else None
+        current["last_session_ended_at"] = self.last_session_ended_at
+        return current

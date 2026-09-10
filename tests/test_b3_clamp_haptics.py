@@ -271,6 +271,7 @@ class HapticTransportTests(unittest.TestCase):
         self.assertEqual(server._drain_haptic_events(object()), [])
         events = server._drain_haptic_events(owner)
         self.assertEqual(events[0]["event"], "ee_clamp")
+        self.assertNotIn("pattern", events[0])
         self.assertEqual(events[0]["intensity"], 1.0)
         self.assertEqual(events[0]["depth_m"], 10.0)
         self.assertEqual(len(events[0]["joints"]), 12)
@@ -310,11 +311,11 @@ class WebXRHapticAssetTests(unittest.TestCase):
         axes = (ROOT / "src" / "telerobot" / "web_ui" / "js" / "components" / "controller-axes.js").read_text(
             encoding="utf-8"
         )
-        self.assertIn('src="js/haptics.js?v=1"', index)
+        self.assertIn('src="js/haptics.js?v=2"', index)
         self.assertIn("hapticActuators", haptics)
         self.assertIn("catch(function() {})", haptics)
         self.assertIn("MIN_INTERVAL_MS = 250", haptics)
-        self.assertIn("pulse(message.hand || 'all', intensity, 28, 'clamp')", haptics)
+        self.assertIn("pulsePattern(hand, intensity, [[28, 'clamp'], [22, 'clamp-ee-second']])", haptics)
         for event in ("ee_clamp", "joint_clamp"):
             self.assertIn("'" + event + "'", haptics)
         self.assertIn("haptic_event", manager)

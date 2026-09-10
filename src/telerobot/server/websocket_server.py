@@ -9,6 +9,7 @@ import ssl
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 
 try:
@@ -57,6 +58,9 @@ CONTROLLER_TRIGGER_NEUTRAL_TOLERANCE = 0.05
 MAX_PREPARED_STATE_CHANGE = 1.0
 REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 WEBSOCKET_STARTUP_TIMEOUT_SECONDS = 10.0
+_CLAMP_MODES = ("Off", "Low", "Medium", "High", "Custom")
+_CUSTOM_DEG_MIN, _CUSTOM_DEG_MAX = 0.1, 100.0
+_CUSTOM_CM_MIN, _CUSTOM_CM_MAX = 0.1, 100.0
 
 
 
@@ -165,9 +169,12 @@ class WebSocketServer:
         self._intentional_disconnects = set()
         self._observation_clock = monotonic_clock or time.monotonic
         self.last_runtime_settings = None
+        self.runtime_settings_revision = 0
+        self.runtime_settings_defaults = None
         # Settings sent before ownership is established are staged per socket;
         # they become authoritative only when that same socket claims/rearms.
         self._pending_runtime_settings = {}
+        self._runtime_settings_previous = {}
         self._dataset_state_lock = threading.Lock()
         self._dataset_state = {
             "configured": False,
@@ -263,9 +270,9 @@ class WebSocketServer:
         if not isinstance(event, dict) or not isinstance(event.get("event"), str):
             return
         safe = {"event": event["event"][:32]}
-        for key in ("kind", "hand", "intensity", "depth_m", "joints"):
+        for key in ("kind", "pattern", "hand", "intensity", "depth_m", "joints"):
             value = event.get(key)
-            if key in ("kind", "hand"):
+            if key in ("kind", "pattern", "hand"):
                 if isinstance(value, str):
                     safe[key] = value[:32]
             elif key == "intensity":
@@ -475,7 +482,12 @@ class WebSocketServer:
         self._observation_received_at = None
         self._last_consumed_input_metadata = None
         self._last_consumed_sequence = None
+        self._runtime_settings_previous.pop(self._observation_owner, None)
         self._observation_owner = None
+        # Runtime settings belong to the current session. Never restore a
+        # prior owner's packet after release: a later claimant must provide a
+        # fresh packet before any live setting can be applied.
+        self.last_runtime_settings = None
         self._teleop_rearm_required = require_rearm
         with self._haptic_event_lock:
             self._haptic_events.clear()
@@ -544,6 +556,7 @@ class WebSocketServer:
 
                 pending_settings = self._pending_runtime_settings.pop(websocket, None)
                 if pending_settings is not None:
+                    self._runtime_settings_previous[websocket] = self.last_runtime_settings
                     self.last_runtime_settings = pending_settings
                 self._controller_sequences[websocket] = sequence
                 self._controller_rearm_notified.pop(websocket, None)
@@ -622,6 +635,7 @@ class WebSocketServer:
             # A socket that never claimed ownership may still have staged
             # startup preferences; discard them when its lifecycle ends.
             self._pending_runtime_settings.pop(websocket, None)
+            self._runtime_settings_previous.pop(websocket, None)
             # Final transport close, including a socket whose ownership was
             # already cleared by timeout, ends this sequence namespace.
             self._controller_sequences.pop(websocket, None)
@@ -635,6 +649,54 @@ class WebSocketServer:
                 require_rearm=True, notify_loss=not intentional
             )
             return True
+
+    def set_runtime_settings_defaults(self, settings) -> None:
+        """Publish authoritative live settings to newly joined WebXR clients."""
+        if not isinstance(settings, Mapping):
+            return
+        with self._observation_lock:
+            self._merge_runtime_settings_defaults_locked(settings)
+
+    def publish_runtime_settings_state(self, *, increment_revision: bool = False) -> None:
+        """Broadcast authoritative runtime clamps to the current owner."""
+        with self._observation_lock:
+            if increment_revision:
+                self.runtime_settings_revision += 1
+            revision = self.runtime_settings_revision
+            authoritative = dict(self.runtime_settings_defaults or {})
+            websocket = self._observation_owner
+        if websocket is None:
+            return
+        message = {
+            "type": "runtime_settings_state",
+            "revision": revision,
+            **authoritative,
+        }
+        loop = self._loop
+        send = getattr(websocket, "send", None)
+        if loop is not None and loop.is_running() and callable(send):
+            asyncio.run_coroutine_threadsafe(send(json.dumps(message)), loop)
+
+    def _merge_runtime_settings_defaults_locked(self, settings) -> None:
+        """Merge authoritative live fields; caller holds observation lock."""
+        if not isinstance(settings, Mapping):
+            return
+        defaults = dict(self.runtime_settings_defaults or {})
+        for key in (
+            "workspace_scale",
+            "gripper_trigger_mode",
+            "motion_smoothing",
+            "gripper_speed_mode",
+            "joint_movement_clamp",
+            "joint_movement_clamp_custom_deg",
+            "end_effector_movement_clamp",
+            "end_effector_movement_clamp_custom_cm",
+        ):
+            if key in settings:
+                defaults[key] = settings[key]
+        self.runtime_settings_defaults = defaults or None
+
+    _merge_runtime_clamp_defaults_locked = _merge_runtime_settings_defaults_locked
 
     def _accept_runtime_settings(self, data, websocket) -> bool:
         """Validate settings and restrict them to the active teleop owner.
@@ -668,6 +730,22 @@ class WebSocketServer:
             print(f"⚠️ Ignored invalid runtime settings message: {data}")
             return False
 
+        # Clamp values are optional for backwards-compatible WebXR clients,
+        # but when present they travel with the same owner-scoped packet.
+        for key in ("joint_movement_clamp", "end_effector_movement_clamp"):
+            if key in data and data[key] not in _CLAMP_MODES:
+                return False
+        for key, lower, upper in (
+            ("joint_movement_clamp_custom_deg", _CUSTOM_DEG_MIN, _CUSTOM_DEG_MAX),
+            ("end_effector_movement_clamp_custom_cm", _CUSTOM_CM_MIN, _CUSTOM_CM_MAX),
+        ):
+            if key in data:
+                value = data[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return False
+                if not math.isfinite(float(value)) or not lower <= float(value) <= upper:
+                    return False
+
         runtime_dict = {
             "workspace_scale": workspace_scale,
             "gripper_trigger_mode": gripper_trigger_mode,
@@ -675,13 +753,66 @@ class WebSocketServer:
         }
         if gripper_speed_mode is not None:
             runtime_dict["gripper_speed_mode"] = gripper_speed_mode
+        for key in (
+            "joint_movement_clamp",
+            "joint_movement_clamp_custom_deg",
+            "end_effector_movement_clamp",
+            "end_effector_movement_clamp_custom_cm",
+        ):
+            if key in data:
+                runtime_dict[key] = data[key]
         with self._observation_lock:
             if self._observation_owner is not None and self._observation_owner is not websocket:
                 return False
             if self._observation_owner is websocket:
+                # One in-flight update per owner keeps ACK ordering explicit;
+                # the prior applied packet remains available for rollback.
+                if websocket in self._runtime_settings_previous:
+                    return False
+                self._runtime_settings_previous[websocket] = self.last_runtime_settings
                 self.last_runtime_settings = runtime_dict
             else:
                 self._pending_runtime_settings[websocket] = runtime_dict
+        return True
+
+    def acknowledge_runtime_settings(
+        self, websocket, *, applied: bool, reason=None, expected_settings=None
+    ) -> bool:
+        """Finalize one owner-scoped settings update after controller apply."""
+        with self._observation_lock:
+            if self._observation_owner is not websocket:
+                return False
+            if websocket not in self._runtime_settings_previous:
+                return False
+            if isinstance(expected_settings, Mapping):
+                current = self.last_runtime_settings or {}
+                for key in (
+                    "workspace_scale", "gripper_trigger_mode", "motion_smoothing",
+                    "gripper_speed_mode", "joint_movement_clamp",
+                    "joint_movement_clamp_custom_deg", "end_effector_movement_clamp",
+                    "end_effector_movement_clamp_custom_cm",
+                ):
+                    if key in expected_settings and current.get(key) != expected_settings[key]:
+                        return False
+            previous = self._runtime_settings_previous.pop(websocket)
+            if applied:
+                self._merge_runtime_clamp_defaults_locked(self.last_runtime_settings)
+                self.runtime_settings_revision += 1
+            else:
+                self.last_runtime_settings = previous
+            revision = self.runtime_settings_revision
+            authoritative = dict(self.runtime_settings_defaults or {})
+        message = {
+            "type": "runtime_settings_ack",
+            "accepted": bool(applied),
+            "revision": revision,
+            "reason": None if applied else (reason or "runtime_settings_apply_failed"),
+            **authoritative,
+        }
+        loop = self._loop
+        send = getattr(websocket, "send", None)
+        if loop is not None and loop.is_running() and callable(send):
+            asyncio.run_coroutine_threadsafe(send(json.dumps(message)), loop)
         return True
 
     @staticmethod
@@ -1280,6 +1411,12 @@ class WebSocketServer:
                 code=1008, reason="Remote control disabled during inference"
             )
             return
+        if isinstance(self.runtime_settings_defaults, dict):
+            await websocket.send(json.dumps({
+                "type": "runtime_settings_state",
+                "revision": self.runtime_settings_revision,
+                **self.runtime_settings_defaults,
+            }))
         try:
             async for message in self._policy_messages(websocket):
                 if not remote_is_allowed():
@@ -1294,7 +1431,16 @@ class WebSocketServer:
                 # an unexpected controller loss; abnormal close/timeout still
                 # use the existing fail-safe path in finally/get_fresh_observation.
                 if isinstance(data, dict) and data.get("type") == "disconnect":
-                    self._release_controller_input(websocket, intentional=True)
+                    if self._release_controller_input(websocket, intentional=True):
+                        # Authoritative ownership signal only: the UI derives
+                        # its Connect button/status from this, not the raw
+                        # transport. Best-effort; the socket may be closing.
+                        try:
+                            await websocket.send(json.dumps(
+                                {"type": "controller_state", "owner": False}
+                            ))
+                        except Exception:
+                            pass
                     return
 
                 # Handle get_observation requests from TeLeRobot inference clients
@@ -1423,10 +1569,32 @@ class WebSocketServer:
                 # Runtime settings messages come from the VR/web UI.
                 # They are handled separately from controller pose frames.
                 if isinstance(data, dict) and data.get("type") == "runtime_settings":
-                    self._accept_runtime_settings(data, websocket)
+                    accepted = self._accept_runtime_settings(data, websocket)
+                    if not accepted:
+                        with self._observation_lock:
+                            authoritative_clamps = dict(self.runtime_settings_defaults or {})
+                            revision = self.runtime_settings_revision
+                        await websocket.send(json.dumps({
+                            "type": "runtime_settings_ack",
+                            "accepted": False,
+                            "revision": revision,
+                            "reason": "runtime_settings_rejected",
+                            **authoritative_clamps,
+                        }))
                     continue
 
+                was_owner = self._observation_owner is websocket
                 accepted = self._store_controller_observation(data, websocket)
+                if accepted and not was_owner and self._observation_owner is websocket:
+                    # Ownership TRANSITION only: the grant signal that lets the
+                    # UI show Connected even if the transport open was missed.
+                    # Best-effort; ownership itself is already recorded above.
+                    try:
+                        await websocket.send(json.dumps(
+                            {"type": "controller_state", "owner": True}
+                        ))
+                    except Exception:
+                        pass
                 if accepted:
                     for haptic_event in self._drain_haptic_events(websocket):
                         await websocket.send(
@@ -1458,7 +1626,15 @@ class WebSocketServer:
         finally:
             with self._robot_action_lock:
                 self._release_policy_session_locked(websocket)
-            self._release_controller_input(websocket)
+            if self._release_controller_input(websocket):
+                # The owner went away with the socket: revoke the UI signal.
+                # Best-effort; a closing socket may refuse the send.
+                try:
+                    await websocket.send(json.dumps(
+                        {"type": "controller_state", "owner": False}
+                    ))
+                except Exception:
+                    pass
             with self._observation_lock:
                 self._intentional_disconnects.discard(websocket)
 

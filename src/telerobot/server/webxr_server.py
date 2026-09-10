@@ -25,6 +25,21 @@ from telerobot.logger import log_message
 
 WEBXR_STARTUP_TIMEOUT_SECONDS = 10.0
 
+
+@web.middleware
+async def _no_cache_bundles_middleware(request, handler):
+    """Force revalidation of versioned /js/ bundles.
+
+    The shell (index.html) carries its own ``Cache-Control: no-cache``
+    header (see ``WebXRServer.index``); this hook covers the ``/js/``
+    static responses so a new ``?v=`` tag is always revalidated and a
+    headset never runs a stale cached bundle.
+    """
+    response = await handler(request)
+    if request.path.startswith("/js/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
 def get_local_ip():
     configured = os.environ.get("TELEROBOT_LAN_IP", "").strip()
     if configured:
@@ -148,6 +163,8 @@ class WebXRServer:
                 )
         })
         
+        self.app.middlewares.append(_no_cache_bundles_middleware)
+
         self.app.router.add_get("/", self.index)
         self.app.router.add_post("/offer", self.offer)
         self.app.router.add_get("/cameras", self.get_cameras)
@@ -192,7 +209,11 @@ class WebXRServer:
                 config_script + r'    <script src="js/websocket-manager.js\1"></script>',
                 html_content,
             )
-            return web.Response(text=html_content, content_type='text/html')
+            # Always revalidate the shell so the browser sees new ?v= bundle
+            # tags instead of serving a heuristically cached index.html.
+            response = web.Response(text=html_content, content_type='text/html')
+            response.headers["Cache-Control"] = "no-cache"
+            return response
         except FileNotFoundError:
             return web.Response(
                 text="<h1>Error: web-ui/index.html not found</h1>", 
@@ -513,9 +534,11 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
         log_message(logger, "🔒 Inference-only backend: remote WebXR access disabled")
     elif use_https:
         log_message(logger, "🔒 HTTPS WebXR server started")
+        log_message(logger, f"🌐 WebXR ready: https://{local_ip}:8765")
         log_message(logger, f"🌐 Access address: https://{local_ip}:8765")
     else:
         log_message(logger, "🎥 HTTP WebXR server started")
+        log_message(logger, f"🌐 WebXR ready: http://{local_ip}:8765")
         log_message(logger, f"🌐 Access address: http://{local_ip}:8765")
 
     return camera_server

@@ -10,8 +10,17 @@ from abc import ABC, abstractmethod
 from lerobot.processor import RobotAction, RobotObservation
 from lerobot.robots.robot import Robot  # Unified Robot interface in v0.5+
 
-from telerobot.config import ArmConfig, RobotConfig
-from telerobot.controller.vr_processor import MapVRActionToRobotAction, build_vr_to_arm_processor
+from telerobot.config import (
+    ArmConfig,
+    RobotConfig,
+    resolve_max_ee_step_m,
+    resolve_max_relative_target,
+)
+from telerobot.controller.vr_processor import (
+    EEBoundsAndSafety,
+    MapVRActionToRobotAction,
+    build_vr_to_arm_processor,
+)
 from telerobot.controller.kinematics import build_kinematics
 
 
@@ -83,6 +92,8 @@ class Controller(ABC):
         # pipeline so unavailable/failed haptics cannot affect control.
         self._haptic_event_sink = None
         self._last_haptic_event_at: dict[str, float] = {}
+        self._haptic_cycle_active = False
+        self._pending_haptic_events: dict[str, dict[str, dict]] = {}
 
     def last_teleop_timing_ns(self):
         """Return (robot_read, processor, robot_send) durations in nanoseconds."""
@@ -156,16 +167,18 @@ class Controller(ABC):
             except (TypeError, ValueError, OverflowError):
                 step_enabled = False
             if step_enabled:
-                self._publish_haptic_event(
-                    {
-                        "event": "ee_clamp",
-                        "kind": "step",
-                        "depth_m": round(distance, 6),
-                        "intensity": min(0.45, max(0.18, distance / 0.20)),
-                        "hand": side,
-                    },
-                    key=f"ee_clamp:{side}",
-                )
+                event = {
+                    "event": "ee_clamp",
+                    "kind": "step",
+                    "pattern": "ee",
+                    "depth_m": round(distance, 6),
+                    "intensity": min(0.45, max(0.18, distance / 0.20)),
+                    "hand": side,
+                }
+                if getattr(self, "_haptic_cycle_active", False):
+                    getattr(self, "_pending_haptic_events", {}).setdefault(side, {})["ee"] = event
+                else:
+                    self._publish_haptic_event(event, key=f"ee_clamp:{side}")
 
     def last_ee_clamp_observations(self) -> dict[str, dict]:
         return {side: dict(value) for side, value in self._ee_clamp_observations.items()}
@@ -177,22 +190,50 @@ class Controller(ABC):
         """Attach an optional best-effort sink for actual clamp events."""
         self._haptic_event_sink = sink if callable(sink) else None
 
-    def _publish_haptic_event(self, event: dict, *, key: str, interval_s: float = 0.25) -> None:
+    def _publish_haptic_event(self, event: dict, *, key: str, interval_s: float = 0.25) -> bool:
         """Publish one rate-limited diagnostic event without affecting motion."""
         sink = getattr(self, "_haptic_event_sink", None)
         if not callable(sink) or not isinstance(event, dict):
-            return
+            return False
         now = time.monotonic()
         last = getattr(self, "_last_haptic_event_at", {}).get(key, -float("inf"))
         if now - last < interval_s:
-            return
+            return False
         self._last_haptic_event_at[key] = now
         try:
             sink(event)
+            return True
         except Exception:
             # Browser feedback is a convenience channel, never a control
             # dependency.
             pass
+            return False
+
+    def _begin_haptic_cycle(self) -> None:
+        self._haptic_cycle_active = True
+        self._pending_haptic_events = {}
+
+    def _flush_haptic_cycle(self) -> None:
+        pending = self._pending_haptic_events
+        self._pending_haptic_events = {}
+        self._haptic_cycle_active = False
+        for hand, events in pending.items():
+            joint = events.get("joint")
+            ee = events.get("ee")
+            if joint is not None and ee is not None:
+                self._publish_haptic_event(
+                    {
+                        "event": "clamp",
+                        "pattern": "combined",
+                        "intensity": max(joint.get("intensity", 0.22), ee.get("intensity", 0.22)),
+                        "hand": hand,
+                    },
+                    key=f"clamp:{hand}",
+                )
+            elif joint is not None:
+                self._publish_haptic_event(joint, key=f"joint_clamp:{hand}")
+            elif ee is not None:
+                self._publish_haptic_event(ee, key=f"ee_clamp:{hand}")
 
     def _joint_clamp_feedback_enabled(self) -> bool:
         mode = getattr(getattr(self, "cfg", None), "joint_movement_clamp", None)
@@ -200,12 +241,12 @@ class Controller(ABC):
 
     def _publish_joint_clamp_feedback(
         self, requested: Mapping, sent: Mapping, *, hand: str | None = None
-    ) -> None:
+    ) -> bool:
         """Report only a proven requested-versus-sent native clamp."""
         if not self._joint_clamp_feedback_enabled():
-            return
+            return False
         if not isinstance(requested, Mapping) or not isinstance(sent, Mapping):
-            return
+            return False
         changed = []
         max_delta = 0.0
         for key, value in requested.items():
@@ -217,16 +258,18 @@ class Controller(ABC):
                 changed.append(str(key))
                 max_delta = max(max_delta, delta)
         if not changed:
-            return
-        self._publish_haptic_event(
-            {
-                "event": "joint_clamp",
-                "intensity": min(0.45, max(0.18, max_delta / 40.0)),
-                "joints": changed[:12],
-                "hand": hand,
-            },
-            key=f"joint_clamp:{hand or 'all'}",
-        )
+            return False
+        event = {
+            "event": "joint_clamp",
+            "pattern": "joint",
+            "intensity": min(0.45, max(0.18, max_delta / 40.0)),
+            "joints": changed[:12],
+            "hand": hand,
+        }
+        if getattr(self, "_haptic_cycle_active", False):
+            getattr(self, "_pending_haptic_events", {}).setdefault(hand or "all", {})["joint"] = event
+            return True
+        return self._publish_haptic_event(event, key=f"joint_clamp:{hand or 'all'}")
 
     def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig, arm_name: str):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
@@ -306,6 +349,147 @@ class Controller(ABC):
                     any_changed = any_changed or changed
 
         return any_changed
+
+    def runtime_settings_snapshot(self):
+        """Capture live mapping state for an apply transaction rollback."""
+        return {
+            "controller": {
+                key: getattr(self, key)
+                for key in (
+                    "_runtime_position_scale", "_runtime_rotation_scale",
+                    "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
+                    "_runtime_gripper_speed_scale",
+                )
+            },
+            "processors": [
+                (step, copy.deepcopy(vars(step)))
+                for processor in self._iter_vr_processors()
+                for step in getattr(processor, "steps", [])
+                if isinstance(step, MapVRActionToRobotAction)
+            ],
+        }
+
+    def restore_runtime_settings(self, snapshot) -> None:
+        """Restore a prior live mapping transaction without rebuilding state."""
+        if not isinstance(snapshot, dict):
+            return
+        for key, value in snapshot.get("controller", {}).items():
+            setattr(self, key, value)
+        for step, state in snapshot.get("processors", []):
+            if isinstance(state, dict):
+                step.__dict__.clear()
+                step.__dict__.update(copy.deepcopy(state))
+
+    def update_runtime_clamps(
+        self,
+        *,
+        joint_movement_clamp: str | None = None,
+        joint_movement_clamp_custom_deg: float | None = None,
+        end_effector_movement_clamp: str | None = None,
+        end_effector_movement_clamp_custom_cm: float | None = None,
+    ) -> bool:
+        """Atomically update existing clamp state without rebuilding processors.
+
+        The caller holds the shared robot-action lock.  All derived limits are
+        validated before any live object is mutated; processor state such as
+        ``EEBoundsAndSafety._last_pos`` therefore survives the update.
+        """
+        cfg = self.cfg
+        joint_mode = joint_movement_clamp if joint_movement_clamp is not None else cfg.joint_movement_clamp
+        joint_custom = (
+            float(joint_movement_clamp_custom_deg)
+            if joint_movement_clamp_custom_deg is not None
+            else float(cfg.joint_movement_clamp_custom_deg)
+        )
+        ee_mode = (
+            end_effector_movement_clamp
+            if end_effector_movement_clamp is not None
+            else cfg.end_effector_movement_clamp
+        )
+        ee_custom = (
+            float(end_effector_movement_clamp_custom_cm)
+            if end_effector_movement_clamp_custom_cm is not None
+            else float(cfg.end_effector_movement_clamp_custom_cm)
+        )
+        if joint_mode != "Off" and any(
+            not bool(getattr(arm_cfg, "use_degrees", True))
+            for arm_cfg in cfg.arms.values()
+        ):
+            raise ValueError(
+                "joint_movement_clamp requires use_degrees: true for every arm"
+            )
+        # Resolve the complete candidate first.  These functions enforce the
+        # existing modes/ranges and frequency normalization without changing
+        # any active processor or robot state.
+        new_relative_target = resolve_max_relative_target(
+            joint_mode, joint_custom, float(cfg.fps)
+        )
+        new_ee_step = resolve_max_ee_step_m(ee_mode, ee_custom, float(cfg.fps))
+
+        changed = (
+            joint_mode != cfg.joint_movement_clamp
+            or joint_custom != cfg.joint_movement_clamp_custom_deg
+            or ee_mode != cfg.end_effector_movement_clamp
+            or ee_custom != cfg.end_effector_movement_clamp_custom_cm
+        )
+        if not changed:
+            return False
+
+        # LeRobot reads this field at every send. Replace the mapping as one
+        # assignment; never mutate the existing dict in place. Bi robots keep
+        # the active limits on their child arm configs.
+        arm_objects = []
+        has_child_arms = any(
+            getattr(self.robot, f"{side}_arm", None) is not None
+            for side in ("left", "right")
+        )
+        if not has_child_arms and hasattr(self.robot, "config"):
+            arm_objects.append(self.robot)
+        for side in ("left", "right"):
+            arm = getattr(self.robot, f"{side}_arm", None)
+            if arm is not None and hasattr(arm, "config"):
+                arm_objects.append(arm)
+        for arm in arm_objects:
+            arm.config.max_relative_target = (
+                dict(new_relative_target) if new_relative_target is not None else None
+            )
+
+        cfg.max_relative_target = (
+            dict(new_relative_target) if new_relative_target is not None else None
+        )
+        cfg.joint_movement_clamp = joint_mode
+        cfg.joint_movement_clamp_custom_deg = joint_custom
+        cfg.end_effector_movement_clamp = ee_mode
+        cfg.end_effector_movement_clamp_custom_cm = ee_custom
+        cfg.resolved_max_ee_step_m = new_ee_step
+        for arm_cfg in cfg.arms.values():
+            arm_cfg.max_ee_step_m = new_ee_step
+        for processor in self._iter_vr_processors():
+            for step in getattr(processor, "steps", ()):
+                if isinstance(step, EEBoundsAndSafety):
+                    step.max_ee_step_m = new_ee_step
+        return True
+
+    def runtime_clamp_snapshot(self) -> dict:
+        """Capture live clamp state for rollback if owner ACK is lost."""
+        cfg = self.cfg
+        return {
+            "joint_movement_clamp": cfg.joint_movement_clamp,
+            "joint_movement_clamp_custom_deg": cfg.joint_movement_clamp_custom_deg,
+            "end_effector_movement_clamp": cfg.end_effector_movement_clamp,
+            "end_effector_movement_clamp_custom_cm": cfg.end_effector_movement_clamp_custom_cm,
+        }
+
+    def restore_runtime_clamps(self, snapshot: Mapping) -> bool:
+        """Restore a previously applied clamp tuple without rebuilding state."""
+        if not isinstance(snapshot, Mapping):
+            return False
+        return self.update_runtime_clamps(
+            joint_movement_clamp=snapshot.get("joint_movement_clamp"),
+            joint_movement_clamp_custom_deg=snapshot.get("joint_movement_clamp_custom_deg"),
+            end_effector_movement_clamp=snapshot.get("end_effector_movement_clamp"),
+            end_effector_movement_clamp_custom_cm=snapshot.get("end_effector_movement_clamp_custom_cm"),
+        )
 
     def release_teleop_input(self) -> None:
         """Clear controller-only latches while preserving robot connections."""
@@ -551,6 +735,7 @@ class SingleController(Controller):
         if controller_obs is None:
             return None
 
+        self._begin_haptic_cycle()
         if controller_obs["enabled"]:
             self.has_initial_position = False
 
@@ -566,6 +751,7 @@ class SingleController(Controller):
         self._publish_joint_clamp_feedback(
             joint_action, self._last_sent_action, hand=self.arm_name
         )
+        self._flush_haptic_cycle()
         send_finished = time.perf_counter_ns()
         self._last_teleop_timing_ns = (
             read_finished - read_started,
@@ -747,6 +933,7 @@ class BiController(Controller):
         if controller_observations is None:
             return None
 
+        self._begin_haptic_cycle()
         combined_obs: RobotObservation = {}
         combined_action: RobotAction = {}
         sent_action: RobotAction = {}
@@ -836,6 +1023,7 @@ class BiController(Controller):
             if is_unified
             else None
         )
+        self._flush_haptic_cycle()
         return combined_obs, combined_action
 
 

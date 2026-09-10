@@ -97,6 +97,7 @@ def project_supervisor_observation(
     training_resume_available: bool = False,
     inference_config: Mapping[str, Any] | None = None,
     dataset_fusion: Mapping[str, Any] | None = None,
+    runtime_settings_state: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Build one dashboard observation without mutating supervisor state."""
     desired = {
@@ -105,7 +106,7 @@ def project_supervisor_observation(
             "version": 1,
             "commands": sorted(supported_commands),
             "reads": sorted(supported_reads),
-            "features": {"teleop_live": False},
+            "features": {"teleop_live": True},
         },
         "launcher_toggles": {
             "dummy_mode": settings.dummy_mode,
@@ -248,7 +249,11 @@ def project_supervisor_observation(
             ),
             "reset_status": policy_snapshot.reset_state if policy_snapshot else "idle",
         },
-        "settings": {"desired": desired, "applied": {}, "revisions": {}},
+        "settings": {
+            "desired": desired,
+            "applied": dict((runtime_settings_state or {}).get("applied", {})),
+            "revisions": dict((runtime_settings_state or {}).get("revisions", {})),
+        },
         "cameras": [dict(camera) for camera in cameras],
         "interlocks": ([{"code": last_error}] if last_error else []),
     }

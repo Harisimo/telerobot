@@ -125,6 +125,11 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "extraneous bytes before marker",
 
     # Server/network internals.
+    # The concise WebXR-ready milestone is the normal-mode presentation. Keep
+    # the protocol/address breakdown available in Technical/Debug logs.
+    "🔒 HTTPS WebXR server started",
+    "🎥 HTTP WebXR server started",
+    "🌐 Access address:",
     "✅ SSL enabled with",
     "✅ SSL enabled for WebSocket server",
     "🚀 Starting websocket server thread",
@@ -137,6 +142,10 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
     "ICE gathering state",
     "aioice.ice",
     "Check CandidatePair",
+
+    # The native camera service is an implementation detail; camera readiness
+    # and genuine startup failures remain visible in normal mode.
+    "✅ Windows Native Camera Service Active: cameras remain on Windows.",
 
     # Encoder noise from video streams.
     "[libvpx @",

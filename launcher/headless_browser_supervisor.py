@@ -14,6 +14,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .browser_camera_coordinator import BrowserCameraCoordinator
 from .browser_recording_target import BrowserRecordingTargetService
 from .dataset_validation_controller import DatasetValidationController
@@ -35,6 +37,12 @@ from .log_filters import NormalModeLogCompactor, should_hide_log_line
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
+    END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS,
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM,
+    END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM,
+    JOINT_MOVEMENT_CLAMP_OPTIONS,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
+    JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
     TELEOP_SETTING_OPTIONS,
 )
 from .teleop_settings_contract import (
@@ -51,9 +59,18 @@ _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
 _OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews", "calibration-export"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
 _SESSION_TELEOP_FIELDS = frozenset(TELEOP_SETTING_OPTIONS)
+_RUNTIME_CLAMP_FIELDS = frozenset(
+    {
+        "joint_movement_clamp",
+        "joint_movement_clamp_custom_deg",
+        "end_effector_movement_clamp",
+        "end_effector_movement_clamp_custom_cm",
+    }
+)
 _TELEOP_SETTINGS_STOPPED_STATUSES = frozenset(
     {"idle", "failed", "succeeded", "cancelled"}
 )
+_RUNTIME_SETTINGS_RESULT_NAME = ".runtime_settings_applied.json"
 
 
 class HeadlessBrowserSupervisor:
@@ -159,6 +176,16 @@ class HeadlessBrowserSupervisor:
         self._runtime_telemetry = RuntimeTelemetry(
             control_target_hz=self._settings.teleop_frequency
         )
+        self._runtime_settings_generation = 0
+        self._runtime_settings_applied_generation = 0
+        self._runtime_settings_result_fingerprint: str | None = None
+        self._runtime_settings_pending: dict[str, Any] | None = None
+        self._runtime_settings_apply_state = "applied"
+        self._runtime_settings_apply_error: str | None = None
+        self._applied_teleop_settings = {
+            key: getattr(self._settings, key)
+            for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
+        }
         self._normal_log_compactor = NormalModeLogCompactor()
         lifecycle = (
             backend_process.lifecycle
@@ -302,7 +329,104 @@ class HeadlessBrowserSupervisor:
         return self.host.join(timeout)
 
     def run_once(self) -> bool:
+        self._consume_runtime_settings_result()
         return self.host.run_once()
+
+    @property
+    def _runtime_settings_result_path(self) -> Path:
+        return self.recording_target.config_path.resolve().parent / _RUNTIME_SETTINGS_RESULT_NAME
+
+    def _consume_runtime_settings_result(self) -> None:
+        """Consume only an explicit CLI apply result, never desired YAML alone."""
+        path = self._runtime_settings_result_path
+        try:
+            raw = path.read_text(encoding="utf-8")
+            fingerprint = raw
+            document = json.loads(raw)
+        except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if fingerprint == self._runtime_settings_result_fingerprint:
+            return
+        self._runtime_settings_result_fingerprint = fingerprint
+        if not isinstance(document, Mapping):
+            return
+        generation = document.get("generation", 0)
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            return
+        applied = document.get("settings")
+        if not isinstance(applied, Mapping):
+            return
+        status = document.get("status")
+        source = document.get("source", "desktop")
+        if source not in {"desktop", "vr"}:
+            return
+        pending = self._runtime_settings_pending
+        if pending is not None and (
+            source != "desktop" or generation != pending["generation"]
+        ):
+            # A newer VR-owned transaction can only appear if an older
+            # controller loop raced the desktop request. Resolve the desktop
+            # request as rejected rather than leaving the dashboard pending;
+            # never treat the VR result as its acknowledgement.
+            if source == "vr" and generation >= pending["generation"]:
+                self._settings = pending["previous"]
+                self._write_runtime_settings_file()
+                self._runtime_settings_pending = None
+                self._runtime_settings_apply_state = "rejected"
+                self._runtime_settings_apply_error = "runtime_settings_channel_conflict"
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return
+        if status != "applied":
+            if pending is not None:
+                self._settings = pending["previous"]
+                self._write_runtime_settings_file()
+                self._runtime_settings_pending = None
+            self._runtime_settings_apply_state = "rejected"
+            self._runtime_settings_apply_error = str(document.get("error") or "runtime_settings_apply_failed")
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        candidate = {
+            key: applied[key]
+            for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
+            if key in applied
+        }
+        if len(candidate) != len(_SESSION_TELEOP_FIELDS | _RUNTIME_CLAMP_FIELDS):
+            return
+        if pending is not None and candidate != {
+            key: pending["desired"][key]
+            for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
+        }:
+            return
+        try:
+            # ``LauncherSettingsRepository.save`` intentionally strips the
+            # four session controls while retaining confirmed clamp values.
+            if pending is None:
+                changes = {
+                    key: candidate[key]
+                    for key in _RUNTIME_CLAMP_FIELDS
+                    if getattr(self._settings, key) != candidate[key]
+                }
+                if changes:
+                    self._settings = self._settings.updated(**changes)
+            self.settings_repository.save(self._settings)
+        except Exception as exc:
+            self._log(f"Failed to persist applied runtime settings: {exc}")
+            return
+        self._applied_teleop_settings = dict(candidate)
+        self._runtime_settings_applied_generation = generation
+        self._runtime_settings_pending = None
+        self._runtime_settings_apply_state = "applied"
+        self._runtime_settings_apply_error = None
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def queue_event(self, event: Mapping[str, Any]) -> None:
         self.host.queue_event(event)
@@ -827,8 +951,9 @@ class HeadlessBrowserSupervisor:
         # different target or publish misleading telemetry while the backend
         # owns the runtime.  The stopped path remains the durable one-shot
         # configuration for the next launch.
+        lifecycle_status = self.backend.lifecycle.snapshot()["status"]
         if (
-            self.backend.lifecycle.snapshot()["status"] != "idle"
+            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
             and payload["teleop_frequency"] != self._settings.teleop_frequency
         ):
             return {
@@ -849,44 +974,46 @@ class HeadlessBrowserSupervisor:
             "joint_movement_clamp_custom_deg",
             self._settings.joint_movement_clamp_custom_deg,
         ))
-        lifecycle_status = self.backend.lifecycle.snapshot()["status"]
-        if (
-            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
-            and requested_clamp != self._settings.joint_movement_clamp
-        ):
-            return {
-                "status": "rejected",
-                "reason_code": "joint_movement_clamp_restart_required",
-            }
-        if (
-            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
-            and requested_joint_custom_deg != self._settings.joint_movement_clamp_custom_deg
-        ):
-            return {
-                "status": "rejected",
-                "reason_code": "joint_movement_clamp_restart_required",
-            }
-        if (
-            lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES
-            and (
-                requested_ee_clamp != self._settings.end_effector_movement_clamp
-                or requested_custom_cm != self._settings.end_effector_movement_clamp_custom_cm
-            )
-        ):
-            return {
-                "status": "rejected",
-                "reason_code": "end_effector_movement_clamp_restart_required",
-            }
         # The legacy dashboard validates the exact key set at its HTTP edge.
-        # Preserve its owner-side option validation here, then persist only the
-        # four immutable settings it actually consumes.
+        # Preserve its owner-side option validation here. Clamp changes are
+        # durable and are also published to the running backend's atomic live
+        # settings channel; frequency remains desktop-restart-only above.
         changes = {key: payload[key] for key in TELEOP_SETTING_OPTIONS}
         changes["teleop_frequency"] = payload["teleop_frequency"]
         changes["joint_movement_clamp"] = requested_clamp
         changes["joint_movement_clamp_custom_deg"] = requested_joint_custom_deg
         changes["end_effector_movement_clamp"] = requested_ee_clamp
         changes["end_effector_movement_clamp_custom_cm"] = requested_custom_cm
+        if lifecycle_status not in _TELEOP_SETTINGS_STOPPED_STATUSES:
+            if self._runtime_settings_pending is not None:
+                return {"status": "rejected", "reason_code": "teleop_apply_pending"}
+            previous = self._settings
+            self._settings = self._settings.updated(**changes)
+            generation = self._runtime_settings_generation + 1
+            self._runtime_settings_pending = {
+                "generation": generation,
+                "previous": previous,
+                "desired": dict(self._applied_teleop_settings) | {
+                    key: getattr(self._settings, key)
+                    for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
+                },
+            }
+            self._runtime_settings_apply_state = "pending"
+            self._runtime_settings_apply_error = None
+            self._write_runtime_settings_file()
+            self._runtime_telemetry.control_target_hz = payload["teleop_frequency"]
+            return {
+                "status": "succeeded",
+                "apply_status": "pending",
+                "generation": generation,
+            }
         self._persist_settings(**changes)
+        self._applied_teleop_settings = {
+            key: getattr(self._settings, key)
+            for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
+        }
+        self._runtime_settings_apply_state = "applied"
+        self._runtime_settings_apply_error = None
         self._runtime_telemetry.control_target_hz = payload["teleop_frequency"]
         return {"status": "succeeded"}
 
@@ -952,7 +1079,7 @@ class HeadlessBrowserSupervisor:
 
     def _persist_settings(self, **changes: Any) -> LauncherSettings:
         self._settings = self._settings.updated(**changes)
-        if _SESSION_TELEOP_FIELDS.intersection(changes):
+        if (_SESSION_TELEOP_FIELDS | _RUNTIME_CLAMP_FIELDS).intersection(changes):
             self._write_runtime_settings_file()
         self.settings_repository.save(self._settings)
         return self._settings
@@ -960,12 +1087,19 @@ class HeadlessBrowserSupervisor:
     def _write_runtime_settings_file(self) -> None:
         """Publish current-session teleop controls without durable config."""
         path = self.recording_target.config_path.resolve().parent / "runtime_settings.yaml"
+        self._runtime_settings_generation += 1
         content = (
             "# Runtime teleop settings generated by the dashboard supervisor\n"
+            f"runtime_settings_generation: {self._runtime_settings_generation}\n"
+            "runtime_settings_source: desktop\n"
             f'workspace_scale: "{self._settings.workspace_scale}"\n'
             f'gripper_trigger_mode: "{self._settings.gripper_trigger_mode}"\n'
             f'motion_smoothing: "{self._settings.motion_smoothing}"\n'
             f'gripper_speed_mode: "{self._settings.gripper_speed_mode}"\n'
+            f'joint_movement_clamp: "{self._settings.joint_movement_clamp}"\n'
+            f'joint_movement_clamp_custom_deg: {self._settings.joint_movement_clamp_custom_deg}\n'
+            f'end_effector_movement_clamp: "{self._settings.end_effector_movement_clamp}"\n'
+            f'end_effector_movement_clamp_custom_cm: {self._settings.end_effector_movement_clamp_custom_cm}\n'
         )
         temporary = path.with_suffix(".tmp")
         try:
@@ -1069,7 +1203,7 @@ class HeadlessBrowserSupervisor:
         payload = {**dict(decision), "camera_assignments": [dict(item) for item in assignments]}
         result = self.backend.execute_command({"type": "server.start", "payload": payload})
         if result.get("status") != "succeeded":
-            self._runtime_telemetry.end_session()
+            self._runtime_telemetry.end_session(failed=True)
             self._reset_session_teleop_settings()
         return result
 
@@ -1086,7 +1220,12 @@ class HeadlessBrowserSupervisor:
         if event_type == "camera_scan_finished" and self._camera is not None:
             pending = self._camera.state.pending_start
             result = self._camera.apply_scan_event(event)
-            if result == "failed" and pending is not None:
+            if result == "awaiting_roles" and pending is not None:
+                self._log(
+                    "⚠️ Windows camera roles require confirmation before "
+                    "server launch.\n"
+                )
+            elif result == "failed" and pending is not None:
                 self.backend.reject_admitted_start("camera_scan_failed")
                 if event.get("timed_out") or event.get("exit_code") not in (None, 0):
                     message = "Windows camera scan failed."
@@ -1136,7 +1275,7 @@ class HeadlessBrowserSupervisor:
                     self._log("Server connection ended; Windows camera cleanup needs attention.\n")
                 else:
                     self._log("Server connection ended; Windows cameras were released.\n")
-            self._runtime_telemetry.end_session()
+            self._runtime_telemetry.end_session(failed=exit_code not in (None, 0))
             self._reset_session_teleop_settings()
             # The long-lived host buffer outlives this backend; drop only the
             # replaceable live status line so the next launch (and new headset
@@ -1305,6 +1444,21 @@ class HeadlessBrowserSupervisor:
                 )
                 if self._optional_policy_environments is not None else None
             ),
+            runtime_settings_state={
+                "applied": dict(self._applied_teleop_settings),
+                "revisions": {
+                    "teleop": {
+                        "desired_generation": (
+                            self._runtime_settings_pending["generation"]
+                            if self._runtime_settings_pending is not None
+                            else self._runtime_settings_generation
+                        ),
+                        "applied_generation": self._runtime_settings_applied_generation,
+                        "status": self._runtime_settings_apply_state,
+                        "error": self._runtime_settings_apply_error,
+                    }
+                },
+            },
             inference_config={
                 "task_instruction": self._policy_task_instruction,
                 "action_smoothing": self._policy_action_smoothing,

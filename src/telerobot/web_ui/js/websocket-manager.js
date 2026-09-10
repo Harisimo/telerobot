@@ -38,6 +38,17 @@ class WebSocketManager {
     // than a boolean so overlapping/cancelled button interactions cannot
     // accidentally re-enable the trigger while another button is pressed.
     this._uiButtonInteractions = new Set();
+    // AR is mandatory for teleop. If the runtime falls back to a non-AR
+    // session, neutralize and close the controller channel immediately.
+    window.addEventListener('telerobot-ar-unsupported', () => {
+      this.handleUnsupportedAr();
+    });
+    // An already-active immersive session ending (including headset/session
+    // loss outside the page) is a control-session boundary.  Reuse the same
+    // neutral/rearm handshake as an unsupported AR request.
+    window.addEventListener('telerobot-ar-session-lost', () => {
+      this.handleArSessionLoss();
+    });
   }
 
   /** @returns {boolean} Whether the connection is currently established */
@@ -121,6 +132,9 @@ class WebSocketManager {
     return new Promise((resolve, reject) => {
       if (this.isConnected && this.socket) {
         console.log('🔌 WebSocket already connected');
+        // Re-emit so a stale panel that missed the transition resyncs
+        // when the user presses Connect again.
+        this._setConnectionStatus(this.connectionStatus);
         resolve(true);
         return;
       }
@@ -174,12 +188,33 @@ class WebSocketManager {
           if (this.socket !== socket) return;
           try {
             const message = JSON.parse(event.data);
+            if (message && message.type === 'controller_state') {
+              // Authoritative backend ownership signal: the single source of
+              // truth for the Connect button/status. Reuses the existing
+              // funnel + observers; no new state store. owner === true
+              // connects even if the transport onopen was missed; owner ===
+              // false disconnects while the socket stays open.
+              if (message.owner === true) {
+                this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
+              } else if (message.owner === false) {
+                this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
+              }
+              return;
+            }
             if (message && message.type === 'dataset_state') {
               this._notifyDatasetState(message);
               return;
             }
             if (message && message.type === 'haptic_event') {
               window.telerobotHaptics?.handleEvent(message);
+              return;
+            }
+            if (message && message.type === 'runtime_settings_state') {
+              window.dispatchEvent(new CustomEvent('telerobot-runtime-settings', { detail: message }));
+              return;
+            }
+            if (message && message.type === 'runtime_settings_ack') {
+              window.dispatchEvent(new CustomEvent('telerobot-runtime-settings-ack', { detail: message }));
               return;
             }
             if (message && message.type === 'controller_rearm_required') {
@@ -234,6 +269,19 @@ class WebSocketManager {
   prepareIntentionalDisconnect() {
     this.controllerInputSuppressed = true;
     this.neutralizeControllerData();
+  }
+
+  handleUnsupportedAr() {
+    this.handleArSessionLoss();
+  }
+
+  handleArSessionLoss() {
+    this.prepareIntentionalDisconnect();
+    if (!this.isConnected) return;
+    // Reuse the established neutral/rearm frame before the intentional
+    // disconnect marker so the backend never sees a stale enabled pose.
+    this.sendNeutralControllerHandshake({ resetSequence: false });
+    this.disconnect();
   }
 
   /**
@@ -365,7 +413,7 @@ class WebSocketManager {
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal') {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}) {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
@@ -378,6 +426,13 @@ class WebSocketManager {
       motion_smoothing: motionSmoothing,
       gripper_speed_mode: gripperSpeedMode
     };
+    if (clamps && typeof clamps.joint_movement_clamp === 'string') {
+      payload.joint_movement_clamp = clamps.joint_movement_clamp;
+      payload.joint_movement_clamp_custom_deg = Number(clamps.joint_movement_clamp_custom_deg);
+      payload.end_effector_movement_clamp = clamps.end_effector_movement_clamp;
+      // WebXR displays millimetres; the shared runtime contract remains cm.
+      payload.end_effector_movement_clamp_custom_cm = Number(clamps.end_effector_movement_clamp_custom_mm) / 10;
+    }
 
     try {
       this.socket.send(JSON.stringify(payload));

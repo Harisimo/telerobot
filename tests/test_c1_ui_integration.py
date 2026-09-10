@@ -82,7 +82,8 @@ _TELEOP_SEMANTICS = {
     "Joint Movement Clamp": ("joint_movement_clamp", "Medium", "Off"),
     "Custom Joint Step (deg/tick @ 30 Hz)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
     "End-Effector Movement Clamp": ("end_effector_movement_clamp", "Low", "High"),
-    "Custom End-Effector Step (cm/tick @ 30 Hz)": ("end_effector_movement_clamp_custom_cm", "7.5", "10"),
+    # The UI deliberately displays mm while preserving the cm payload key.
+    "Custom End-Effector Step (mm/tick @ 30 Hz)": ("end_effector_movement_clamp_custom_cm", "75", "100"),
     "Target Robot Control Frequency (Hz)": ("teleop_frequency", "45", "30"),
 }
 
@@ -154,7 +155,9 @@ for (const item of controls) {
   const post = posts.at(-1);
   if (post.url !== "/api/v1/teleop/settings") fail(`${item.id} posted to ${post.url}`);
   const envelope = post.body;
-  const expectedValue = item.type === "number" ? Number(requestedValue) : requestedValue;
+  const expectedValue = item.type === "number"
+    ? (payloadKey === "end_effector_movement_clamp_custom_cm" ? Number(requestedValue) / 10 : Number(requestedValue))
+    : requestedValue;
   if (envelope.payload?.[payloadKey] !== expectedValue) fail(`${item.id} wrong payload ${JSON.stringify(envelope.payload)}`);
   // Simulate the authoritative owner snapshot after the admitted command.
   const confirmation = valuesById();
@@ -317,7 +320,10 @@ class SupervisorRoundTripIntegrationTests(unittest.TestCase):
         self.assertTrue(expected_keys <= desired.keys())
         self.assertEqual(desired["teleop_frequency"], 45)
         self.assertEqual(desired["joint_movement_clamp"], "Low")
-        self.assertEqual(after["settings"]["revisions"], {})
+        teleop_revision = after["settings"]["revisions"]["teleop"]
+        self.assertEqual(teleop_revision["status"], "applied")
+        self.assertGreaterEqual(teleop_revision["desired_generation"], teleop_revision["applied_generation"])
+        self.assertEqual(after["settings"]["applied"]["joint_movement_clamp"], "Low")
 
         stale_status, stale_body, _ = self._post(
             self._valid_payload(teleop_frequency=46),

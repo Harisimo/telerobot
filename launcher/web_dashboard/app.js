@@ -514,7 +514,8 @@ async function saveTeleop() {
         joint_movement_clamp: values["teleop-joint-movement-clamp"],
         joint_movement_clamp_custom_deg: Number(values["teleop-joint-custom-deg"]),
         end_effector_movement_clamp: values["teleop-end-effector-movement-clamp"],
-        end_effector_movement_clamp_custom_cm: Number(values["teleop-end-effector-custom-cm"]),
+        // Present millimetres to the user while retaining the cm API/config key.
+        end_effector_movement_clamp_custom_cm: Number(values["teleop-end-effector-custom-cm"]) / 10,
         teleop_frequency: values["teleop-frequency"],
       }, () => true),
       onConfirmed: () => {

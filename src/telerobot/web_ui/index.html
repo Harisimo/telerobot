@@ -12,20 +12,19 @@
     <script src="https://cdn.jsdelivr.net/gh/donmccurdy/aframe-extras@v6.1.1/dist/aframe-extras.misc.min.js"></script>
     <script src="https://unpkg.com/super-hands@3.0.5/dist/super-hands.min.js"></script>
     
-    <!-- Application modules -->
-    <script src="js/haptics.js?v=1"></script>
-    <script src="js/websocket-manager.js?v=dataset-state-3"></script>
+    <!-- Application modules (bump the ?v= version whenever the file changes so headsets fetch the fresh bundle) -->
+    <script src="js/haptics.js?v=2"></script>
+    <script src="js/websocket-manager.js?v=5"></script>
     <script src="js/recording-cues.js?v=2"></script>
     <script src="js/webrtc-manager.js?v=2"></script>
     <script src="js/components/laser-visibility.js"></script>
     <script src="js/components/look-at-headset.js"></script>
     <script src="js/components/video-panel.js?v=6"></script>
     <script src="js/components/controller-axes.js"></script>
-    <script src="js/components/vr-button.js?v=2"></script>
-    <script src="js/components/websocket-panel.js?v=9"></script>
-    <script src="js/components/dataset-panel.js?v=7"></script>
-    <script src="js/components/terminal-panel.js?v=4"></script>
-    <script src="js/components/passthrough-manager.js"></script>
+    <script src="js/components/vr-button.js?v=3"></script>
+    <script src="js/components/websocket-panel.js?v=17"></script>
+    <script src="js/components/terminal-panel.js?v=5"></script>
+    <script src="js/components/passthrough-manager.js?v=2"></script>
   </head>
   <body>
     <a-scene 
@@ -41,11 +40,8 @@
       <!-- Container for dynamically created panels -->
       <a-entity id="panel-container" video-panel></a-entity>
 
-      <!-- WebSocket connection panel -->
+      <!-- Unified teleoperation settings panel -->
       <a-entity id="websocket-panel" websocket-panel></a-entity>
-
-      <!-- Dataset recording panel -->
-      <a-entity id="dataset-panel" dataset-panel></a-entity>
 
       <!-- Read-only mirror of the filtered TeLeRobot activity log -->
       <a-entity id="terminal-panel" terminal-panel></a-entity>

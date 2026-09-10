@@ -392,9 +392,12 @@ class BrowserCameraCoordinator:
         expected = list(event["expected"])
         assignments = [dict(item) for item in event["assignments"]]
         if available != expected:
+            # This is a technical transition detail. The supervisor emits a
+            # concise actionable warning for normal mode when the topology
+            # actually changed, while Debug Logs retain this full trace.
             self.log(
-                "Windows camera availability changed. Capturing previews "
-                "for role confirmation.\n"
+                "[camera-identities] Windows camera availability changed. "
+                "Capturing previews for role confirmation.\n"
             )
             if self.scan_starter():
                 return "scan_started"

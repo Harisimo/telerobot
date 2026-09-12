@@ -244,6 +244,10 @@ def _move_controller_to_dataset_pose(controller, target_state):
     max_delta = max(deltas, default=0.0)
     steps = max(2, min(60, math.ceil(max_delta / 0.5)))
     print(
+        f"reset.requested trigger=dataset_pose max_delta={max_delta:.3f} steps={steps}",
+        flush=True,
+    )
+    print(
         "Dataset-derived pose move: "
         f"max delta {max_delta:.3f}, {steps} steps over 5 seconds.",
         flush=True,
@@ -580,8 +584,16 @@ def main():
         if hasattr(controller, "set_haptic_event_sink"):
             controller.set_haptic_event_sink(teleop_device.publish_haptic_event)
         quest_capture = QuestMotionCapture(PROJECT_ROOT)
+        if hasattr(controller, "soft_reset"):
+            _reset_callback = controller.soft_reset
+        else:
+            def _reset_callback() -> None:
+                print(
+                    "soft reset unavailable; skipping Start-Pose reset (fail closed).",
+                    flush=True,
+                )
         teleop_device.configure_reset(
-            controller.soft_reset if hasattr(controller, "soft_reset") else controller.reset,
+            _reset_callback,
             lambda: getattr(controller, "initial_obs", None),
         )
 
@@ -726,13 +738,17 @@ def main():
         def _reset_after_recording() -> None:
             if args.dummy:
                 return
+            log_message(logger, "reset.requested trigger=auto_after_episode")
 
             def reset_robot() -> None:
                 with robot_action_lock:
                     if hasattr(controller, "soft_reset"):
                         controller.soft_reset()
                     else:
-                        controller.reset()
+                        print(
+                            "soft reset unavailable; skipping Start-Pose reset (fail closed).",
+                            flush=True,
+                        )
 
             _run_intentional_reset(teleop_device, reset_robot)
 
@@ -898,6 +914,9 @@ def main():
         blocked_vr_runtime_marker = None
         robot_io_failures = 0
         robot_io_failure_limit = 5
+        robot_link_first_failure_t = None
+        last_command_before_resume = None
+        pending_first_command_diagnostic = False
         controller_input_active = False
         teleop_loop_started = True
 
@@ -1423,6 +1442,23 @@ def main():
                     # Start a fresh compatible window when input resumes;
                     # startup/no-fresh iterations are not control samples.
                     loop_timing.reset()
+                    first_sequence = (
+                        vr_obs.get("sequence")
+                        if isinstance(vr_obs, dict)
+                        else "unknown"
+                    )
+                    log_message(
+                        logger,
+                        f"control.resume first_sequence={first_sequence}",
+                    )
+                    sent_reader = getattr(controller, "last_sent_action", None)
+                    try:
+                        last_command_before_resume = (
+                            sent_reader() if callable(sent_reader) else None
+                        )
+                    except Exception:
+                        last_command_before_resume = None
+                    pending_first_command_diagnostic = True
                 controller_input_active = True
                 action_str = vr_obs.get("action", "none")
 
@@ -1470,6 +1506,10 @@ def main():
 
                     if reset_allowed:
                         last_reset_time = now_reset
+                        log_message(
+                            logger,
+                            f"reset.requested trigger=vr_action recording={recording}",
+                        )
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(logger, "🔄 Reset action accepted.")
                         if not args.dummy:
@@ -1478,7 +1518,10 @@ def main():
                                     if hasattr(controller, "soft_reset"):
                                         controller.soft_reset()
                                     else:
-                                        controller.reset()
+                                        print(
+                                            "soft reset unavailable; skipping Start-Pose reset (fail closed).",
+                                            flush=True,
+                                        )
 
                             _run_intentional_reset(teleop_device, reset_robot)
                             # Reset work is a session boundary, not a normal
@@ -1595,9 +1638,10 @@ def main():
                         except (ConnectionError, TimeoutError) as error:
                             robot_io_failures += 1
                             if robot_io_failures == 1:
+                                robot_link_first_failure_t = time.perf_counter()
                                 log_message(
                                     logger,
-                                    "Robot communication interrupted; motor commands are paused while the backend retries.",
+                                    f"Robot communication interrupted (error={type(error).__name__} new_outage=true failures={robot_io_failures}); motor commands are paused while the backend retries.",
                                 )
 
                             if recording:
@@ -1618,7 +1662,7 @@ def main():
                             if robot_io_failures >= robot_io_failure_limit:
                                 log_message(
                                     logger,
-                                    "Robot communication did not recover after 5 attempts. Stopping the backend safely; check arm power and USB before restarting.",
+                                    f"Robot communication did not recover after 5 attempts (failures={robot_io_failures}). Stopping the backend safely; check arm power and USB before restarting.",
                                 )
                                 loop_timing.note(
                                     work_s=time.perf_counter() - t0,
@@ -1640,8 +1684,18 @@ def main():
                             continue
                         else:
                             if robot_io_failures:
-                                log_message(logger, "Robot communication restored.")
+                                if robot_link_first_failure_t is not None:
+                                    outage_s = (
+                                        time.perf_counter() - robot_link_first_failure_t
+                                    )
+                                    log_message(
+                                        logger,
+                                        f"Robot communication restored (outage_s={outage_s:.2f}).",
+                                    )
+                                else:
+                                    log_message(logger, "Robot communication restored.")
                                 robot_io_failures = 0
+                                robot_link_first_failure_t = None
                         t_control = time.perf_counter()
                         timing_reader = getattr(
                             controller, "last_teleop_timing_ns", None
@@ -1659,6 +1713,61 @@ def main():
                         if result is not None:
                             control_completed = True
                             obs, action = result
+                            if pending_first_command_diagnostic:
+                                pending_first_command_diagnostic = False
+                                try:
+                                    per_joint_delta = None
+                                    if isinstance(action, dict) and isinstance(
+                                        last_command_before_resume, dict
+                                    ):
+                                        per_joint_delta = {}
+                                        for key in action:
+                                            if key in last_command_before_resume:
+                                                try:
+                                                    per_joint_delta[key] = float(
+                                                        action[key]
+                                                    ) - float(
+                                                        last_command_before_resume[key]
+                                                    )
+                                                except (TypeError, ValueError):
+                                                    continue
+                                        if not per_joint_delta:
+                                            per_joint_delta = None
+                                    diag_sent_reader = getattr(
+                                        controller, "last_sent_action", None
+                                    )
+                                    diag_sent = (
+                                        diag_sent_reader()
+                                        if callable(diag_sent_reader)
+                                        else None
+                                    )
+                                    diag_clamped, diag_clamped_joints = (
+                                        action_clamp_summary(action, diag_sent)
+                                    )
+                                    diag_ee_reader = getattr(
+                                        controller,
+                                        "last_ee_clamp_observations",
+                                        None,
+                                    )
+                                    diag_ee_obs = (
+                                        diag_ee_reader()
+                                        if callable(diag_ee_reader)
+                                        else {}
+                                    )
+                                    diag_ee_clamped = "unknown"
+                                    if isinstance(diag_ee_obs, dict):
+                                        for info in diag_ee_obs.values():
+                                            if isinstance(info, dict) and isinstance(
+                                                info.get("ee_clamped"), bool
+                                            ):
+                                                diag_ee_clamped = info.get("ee_clamped")
+                                                break
+                                    log_message(
+                                        logger,
+                                        f"control.first_command_after_rearm per_joint_delta={per_joint_delta} clamped={diag_clamped} clamped_joints={diag_clamped_joints} ee_clamped={diag_ee_clamped}",
+                                    )
+                                except Exception:
+                                    pass
                             if quest_capture is not None and quest_capture.active:
                                 sent_action_reader = getattr(
                                     controller, "last_sent_action", None

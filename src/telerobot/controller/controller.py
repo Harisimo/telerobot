@@ -497,6 +497,11 @@ class Controller(ABC):
             for step in getattr(processor, "steps", []):
                 if isinstance(step, MapVRActionToRobotAction):
                     step.reset_input_state()
+                elif hasattr(step, "reset") and callable(step.reset):
+                    # B5.1 — invalidate stateful downstream references on
+                    # continuity loss so the first post-rearm frame re-latches
+                    # from the CURRENT robot/EE state.
+                    step.reset()
         self._clear_ee_clamp_diagnostics()
 
     @staticmethod
@@ -588,7 +593,7 @@ class Controller(ABC):
 
     @abstractmethod
     def reset(self) -> None:
-        """Reset the robot to its initial position and rebuild processors."""
+        """Controlled soft reset only; hard one-shot removed in B5."""
 
     @abstractmethod
     def get_arm_observations(self) -> dict[str, RobotObservation]:
@@ -722,10 +727,8 @@ class SingleController(Controller):
         self.has_initial_position = True
 
     def reset(self) -> None:
-        print("Resetting robot to initial position...")
-        self.robot.send_action(self.initial_obs)
-        self._build_processors()
-        self.has_initial_position = True
+        """Controlled soft reset only; hard one-shot removed in B5."""
+        self.soft_reset()
 
     def get_arm_observations(self) -> dict[str, RobotObservation]:
         return {self.arm_name: self.robot.get_observation()}
@@ -807,9 +810,7 @@ class BiController(Controller):
         print("Soft resetting robot to initial position...")
 
         if not hasattr(self, "initial_obs"):
-            # Legacy dual-arm fallback: keep old behavior for now.
-            print("Soft reset fallback: no unified initial observation found.")
-            self.reset()
+            print("Soft reset skipped: no initial observation captured.")
             return
 
         try:
@@ -888,14 +889,8 @@ class BiController(Controller):
         self.has_initial_position = True
 
     def reset(self) -> None:
-        print("Resetting robot to initial position...")
-        if hasattr(self, "initial_obs"):
-            self.robot.send_action(self.initial_obs)
-        else:
-            self.robot.right_arm.send_action(self.initial_right_obs)
-            self.robot.left_arm.send_action(self.initial_left_obs)
-        self._build_processors()
-        self.has_initial_position = True
+        """Controlled soft reset only; hard one-shot removed in B5."""
+        self.soft_reset()
 
     def get_arm_observations(self) -> dict[str, RobotObservation]:
         if hasattr(self.robot, "get_observation"):

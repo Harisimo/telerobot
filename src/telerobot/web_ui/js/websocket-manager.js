@@ -18,6 +18,21 @@ class WebSocketManager {
     this.serverUrl = `${wsProtocol}//${origin.hostname}:8080`;
     this.currentAction = 'none'; // Current action pulse sent with controller frames
     this.actionLocked = false; // Prevents multiple actions within 500ms
+    // B5 TEMPORARY TEST TOOL (remove after B5 physical validation) — STUTTER-TEST-TOOL
+    this._stutterActive = false; // Toggle state: true from ON until stop/failure
+    this._stutterStopping = false; // Mid-cycle stop requested; finishes reconnect, then stops
+    this._stutterPhase = 'idle'; // 'idle'|'countdown'|'dropping'|'reconnecting'|'between'
+    this._stutterTimers = []; // Every timer owned by the tool; all cancelled on stop
+    this._stutterCountdownLeft = 0; // Seconds remaining in the 5 s pre-cycle countdown
+    this._stutterReconnectPolls = 0; // Reconnect-wait polls elapsed for the current cycle
+    this._stutterCountdownTotalS = 5; // Countdown before the first drop (user starts teleop)
+    this._stutterDropWaitMs = 1000; // Socket stays closed ~1.0 s (> 0.3 s server staleness)
+    this._stutterReconnectCapMs = 3000; // Reconnect-wait cap before permanent fail-stop
+    this._stutterReconnectPollMs = 250; // Poll interval while waiting for reconnect
+    this._stutterBetweenCyclesMs = 2000; // Idle gap between completed cycle and next drop
+    // STUTTER-TEST-TOOL:end
+    this._pendingActionTimer = null; // Timer id for the active action pulse
+    this._pendingActionResolve = null; // Settle function for the active pulse promise
     this._connectionObservers = []; // Observers for connection state changes
     this._datasetStateObservers = [];
     this.datasetState = { configured: false, recording: false, finalized: false, auto_return: true };
@@ -141,6 +156,7 @@ class WebSocketManager {
 
       console.log(`🔌 Connecting to WebSocket server at ${this.serverUrl}...`);
       this.clearUiButtonInteractions();
+      this.clearPendingAction();
       this.controllerInputSuppressed = false;
       this.controllerSequence = 0;
       this._setConnectionStatus(WebSocketManager.STATUS_CONNECTING);
@@ -173,6 +189,8 @@ class WebSocketManager {
           if (this.socket !== socket) return;
           console.log(`🔌 WebSocket disconnected (code: ${event.code})`);
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
+          // B5 audit hardening: drop a live pulse on unexpected close.
+          this.clearPendingAction();
           this._stopDatasetStatePolling();
           this.socket = null;
         };
@@ -181,6 +199,8 @@ class WebSocketManager {
           if (this.socket !== socket) return;
           console.error('❌ WebSocket error:', error);
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
+          // B5 audit hardening: drop a live pulse on socket error.
+          this.clearPendingAction();
           reject(error);
         };
 
@@ -198,6 +218,8 @@ class WebSocketManager {
                 this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
               } else if (message.owner === false) {
                 this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
+                // B5 audit hardening: drop a live pulse when ownership is lost on the open socket.
+                this.clearPendingAction();
               }
               return;
             }
@@ -221,6 +243,7 @@ class WebSocketManager {
               // Policy takeover/release can force a re-arm while this socket
               // remains open. Preserve the current sequence namespace; only a
               // brand-new connection starts at zero.
+              this.clearPendingAction();
               this.sendNeutralControllerHandshake({ resetSequence: false });
               return;
             }
@@ -268,6 +291,7 @@ class WebSocketManager {
    */
   prepareIntentionalDisconnect() {
     this.controllerInputSuppressed = true;
+    this.clearPendingAction();
     this.neutralizeControllerData();
   }
 
@@ -276,6 +300,7 @@ class WebSocketManager {
   }
 
   handleArSessionLoss() {
+    this.clearPendingAction();
     this.prepareIntentionalDisconnect();
     if (!this.isConnected) return;
     // Reuse the established neutral/rearm frame before the intentional
@@ -445,6 +470,183 @@ class WebSocketManager {
   }
 
   /**
+   * Clear any pending action pulse (defense-in-depth against stale pulses
+   * surviving a continuity-loss / rearm boundary). Does not alter normal
+   * pulse timing when no clearing occurs.
+   */
+  clearPendingAction() {
+    if (this._pendingActionTimer !== null && this._pendingActionTimer !== undefined) {
+      clearTimeout(this._pendingActionTimer);
+      this._pendingActionTimer = null;
+    }
+    const resolve = this._pendingActionResolve;
+    this._pendingActionResolve = null;
+    this.currentAction = 'none';
+    this.actionLocked = false;
+    // Settle a cleared pulse promptly so awaiters (e.g. the Reset button
+    // path) re-enable via finally instead of hanging until reload. Resolve
+    // (not reject): fire-and-forget callers only attach .catch(), so a
+    // resolution triggers no action side effects and no unhandled rejection.
+    if (typeof resolve === 'function') {
+      resolve({ cleared: true });
+    }
+  }
+
+  // B5 TEMPORARY TEST TOOL (remove after B5 physical validation) — STUTTER-TEST-TOOL
+  /**
+   * Temporary stutter toggle: 5 s countdown, then repeated ~1 s abnormal
+   * controller-socket drops (raw close, no disconnect marker) each followed
+   * by a reconnect through the normal connect() path. Physical validation
+   * only; sends no action and never touches AR/recording/settings.
+   * @returns {boolean} - Whether the tool is still active after this press
+   */
+  toggleStutterTest() {
+    if (this._stutterActive) {
+      // Countdown cancel and between-cycle stop are immediate (nothing is in
+      // flight). A mid-cycle press finishes the current reconnect safely,
+      // then stops with no further cycles.
+      if (this._stutterPhase === 'countdown' || this._stutterPhase === 'between') {
+        this._stutterStopAll('Stutter test: stopped');
+      } else {
+        this._stutterStopping = true;
+        this._stutterEmitStatus('Stutter test: stopping after this cycle...');
+      }
+      return this._stutterActive;
+    }
+    if (!this.isConnected) {
+      this._stutterEmitStatus('Stutter test: not connected');
+      return false;
+    }
+    this._stutterActive = true;
+    this._stutterStopping = false;
+    this._stutterPhase = 'countdown';
+    this._stutterCountdownLeft = this._stutterCountdownTotalS;
+      this._stutterEmitStatus(`Stutter starts in ${this._stutterCountdownLeft}...`);
+    this._stutterLater(() => this._stutterCountdownTick(), 1000);
+    return true;
+  }
+
+  /** @returns {boolean} Whether the temporary stutter loop is currently active */
+  isStutterTestActive() {
+    return this._stutterActive === true;
+  }
+
+  /** Schedule a tool-owned timer; every id is tracked for one-shot cancel. */
+  _stutterLater(fn, ms) {
+    const id = setTimeout(() => {
+      this._stutterTimers = this._stutterTimers.filter((timer) => timer !== id);
+      fn();
+    }, ms);
+    this._stutterTimers.push(id);
+    return id;
+  }
+
+  /** Cancel every tool-owned timer without touching any other timer. */
+  _stutterClearTimers() {
+    for (const id of this._stutterTimers) {
+      try { clearTimeout(id); } catch (error) { /* best-effort cancel */ }
+    }
+    this._stutterTimers = [];
+  }
+
+  /** Publish tool status for the panel; the ONLY event this tool dispatches. */
+  _stutterEmitStatus(text) {
+    try {
+      window.dispatchEvent(new CustomEvent('telerobot-stutter-test-status', { detail: text }));
+    } catch (error) { /* status is best-effort; the loop state is authoritative */ }
+  }
+
+  /** One 1 s countdown step; the drop cycle begins after the fifth tick. */
+  _stutterCountdownTick() {
+    if (!this._stutterActive || this._stutterStopping) return;
+    if (!this.isConnected) {
+      this._stutterStopAll('Stutter test: not connected — stopped');
+      return;
+    }
+    this._stutterCountdownLeft -= 1;
+    if (this._stutterCountdownLeft > 0) {
+    this._stutterEmitStatus(`Stutter starts in ${this._stutterCountdownLeft}...`);
+      this._stutterLater(() => this._stutterCountdownTick(), 1000);
+      return;
+    }
+    this._stutterBeginCycle();
+  }
+
+  /** Drop the controller socket with a RAW close (abnormal-loss path). */
+  _stutterBeginCycle() {
+    if (!this._stutterActive) return;
+    if (this._stutterStopping) {
+      this._stutterStopAll('Stutter test: stopped');
+      return;
+    }
+    const socket = this.socket;
+    if (!this.isConnected || !socket) {
+      this._stutterStopAll('Stutter test: not connected — stopped');
+      return;
+    }
+    this._stutterPhase = 'dropping';
+    // Clear a live pulse first so no stale action can ride the loss boundary.
+    this.clearPendingAction();
+    // Raw transport close ONLY: no {type:"disconnect"} marker is sent and
+    // prepareIntentionalDisconnect is never called (so the server releases
+    // with notify_loss=True and controllerInputSuppressed stays false).
+    try {
+      socket.close();
+    } catch (error) { /* a failed close still proceeds to the reconnect wait */ }
+    this._stutterEmitStatus('Simulated outage...');
+    this._stutterLater(() => this._stutterReconnect(), this._stutterDropWaitMs);
+  }
+
+  /** Reconnect through the NORMAL connect() path (reset + neutral handshake). */
+  _stutterReconnect() {
+    if (!this._stutterActive) return;
+    this._stutterPhase = 'reconnecting';
+    this._stutterEmitStatus('Reconnecting...');
+    try {
+      const attempt = this.connect();
+      if (attempt && typeof attempt.catch === 'function') {
+        attempt.catch(() => { /* failure surfaces via the poll cap below */ });
+      }
+    } catch (error) { /* failure surfaces via the poll cap below */ }
+    this._stutterReconnectPolls = 0;
+    this._stutterLater(() => this._stutterPollReconnect(), this._stutterReconnectPollMs);
+  }
+
+  /** Wait (poll, capped) for the reconnect; fail-stop permanently on timeout. */
+  _stutterPollReconnect() {
+    if (!this._stutterActive) return;
+    if (this.isConnected) {
+      if (this._stutterStopping) {
+        this._stutterStopAll('Stutter test: stopped');
+        return;
+      }
+      this._stutterPhase = 'between';
+      this._stutterEmitStatus('TEST: Stutter — ON — connected interval');
+      this._stutterLater(() => this._stutterBeginCycle(), this._stutterBetweenCyclesMs);
+      return;
+    }
+    this._stutterReconnectPolls += 1;
+    if (this._stutterReconnectPolls * this._stutterReconnectPollMs >= this._stutterReconnectCapMs) {
+      // NO aggressive retry: stay safely disconnected for a manual reconnect.
+      this._stutterStopAll('Stutter test: reconnect failed — stopped; reconnect manually.');
+      return;
+    }
+    this._stutterLater(() => this._stutterPollReconnect(), this._stutterReconnectPollMs);
+  }
+
+  /** Permanent stop: cancel all tool timers, return to idle, report status. */
+  _stutterStopAll(text) {
+    this._stutterClearTimers();
+    this._stutterActive = false;
+    this._stutterStopping = false;
+    this._stutterPhase = 'idle';
+    this._stutterCountdownLeft = 0;
+    this._stutterReconnectPolls = 0;
+    this._stutterEmitStatus(text);
+  }
+  // STUTTER-TEST-TOOL:end
+
+  /**
    * Trigger an action for a specified duration
    * @param {string} action - One of the supported backend action pulses
    * @param {number} durationMs - Duration in milliseconds to keep action active
@@ -471,8 +673,11 @@ class WebSocketManager {
         window.dispatchEvent(new CustomEvent('telerobot-recording-stop-requested'));
       }
       console.log(`🎬 Action triggered: ${action}`);
-      
-      setTimeout(() => {
+
+      this._pendingActionResolve = resolve;
+      this._pendingActionTimer = setTimeout(() => {
+        this._pendingActionTimer = null;
+        this._pendingActionResolve = null;
         this.currentAction = 'none';
         this.actionLocked = false;
         this.requestDatasetState();

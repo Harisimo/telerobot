@@ -163,6 +163,14 @@ class WebSocketServer:
         self._controller_rearm_notified = {}
         self._teleop_rearm_required = False
         self._input_loss_pending = False
+        # B5 stale-action suppression: armed on every continuity-loss path
+        # that sets require_rearm=True; while armed, stored owned frames have
+        # their action pulse forced to 'none' at STORE time until an
+        # action-free owned frame is observed.
+        self._stale_action_suppressed = False
+        self._stale_actions_suppressed_count = 0
+        self._stale_action_suppress_announced = False
+        self._rearm_reject_announced_generation = -1
         # WebSocket clients can explicitly end a normal UI session. Keep that
         # lifecycle state separate from a transport failure so intentional
         # release does not generate the controller-loss transition.
@@ -473,11 +481,22 @@ class WebSocketServer:
                 return False
         return True
 
-    def _clear_controller_input_locked(self, *, require_rearm, notify_loss):
+    def _clear_controller_input_locked(self, *, require_rearm, notify_loss, cause="unspecified"):
         had_input = (
             self.last_observation is not None
             or self._observation_owner is not None
         )
+        # Capture loss-transition diagnostics BEFORE nulling the frame.
+        if isinstance(self.last_observation, dict):
+            last_sequence = self.last_observation.get("sequence")
+        else:
+            last_sequence = None
+        frame_age_s = None
+        if self._observation_received_at is not None:
+            try:
+                frame_age_s = self._observation_clock() - self._observation_received_at
+            except Exception:
+                frame_age_s = None
         self.last_observation = None
         self._observation_received_at = None
         self._last_consumed_input_metadata = None
@@ -493,13 +512,26 @@ class WebSocketServer:
             self._haptic_events.clear()
         if require_rearm:
             self._controller_rearm_generation += 1
+            # Any continuity loss arms stale-action suppression; it clears
+            # only when an action-free owned frame is stored.
+            self._stale_action_suppressed = True
+            self._stale_action_suppress_announced = False
         if notify_loss and had_input:
             self._input_loss_pending = True
+            seq_str = last_sequence if last_sequence is not None else "unknown"
+            if isinstance(frame_age_s, (int, float)):
+                age_str = f"{frame_age_s:.3f}"
+            else:
+                age_str = "unknown"
+            print(
+                f"input_loss.transition cause={cause} last_sequence={seq_str} "
+                f"frame_age_s={age_str} rearm_required=true"
+            )
 
     def clear_controller_input(self):
         """Clear teleoperation input without touching robot or camera state."""
         with self._observation_lock:
-            self._clear_controller_input_locked(require_rearm=True, notify_loss=False)
+            self._clear_controller_input_locked(require_rearm=True, notify_loss=False, cause="teardown_clear")
             self._input_loss_pending = False
             self._reset_suppression_until = None
 
@@ -536,7 +568,7 @@ class WebSocketServer:
                 ):
                     if not self._reset_loss_suppressed_locked(now):
                         self._clear_controller_input_locked(
-                            require_rearm=True, notify_loss=True
+                            require_rearm=True, notify_loss=True, cause="owner_frame_timeout"
                         )
 
                 previous = self._controller_sequences.get(websocket)
@@ -546,7 +578,15 @@ class WebSocketServer:
 
                 if self._teleop_rearm_required:
                     if not self._is_neutral_controller_observation(data):
+                        if self._rearm_reject_announced_generation != self._controller_rearm_generation:
+                            print(
+                                f"rearm.gate decision=rejected_non_neutral generation={self._controller_rearm_generation}"
+                            )
+                            self._rearm_reject_announced_generation = self._controller_rearm_generation
                         return False
+                    print(
+                        f"rearm.gate decision=neutral_accepted generation={self._controller_rearm_generation}"
+                    )
                     self._observation_owner = websocket
                     self._teleop_rearm_required = False
                 elif self._observation_owner is None:
@@ -560,6 +600,32 @@ class WebSocketServer:
                     self.last_runtime_settings = pending_settings
                 self._controller_sequences[websocket] = sequence
                 self._controller_rearm_notified.pop(websocket, None)
+
+                # B5: while stale-action suppression is armed, strip any
+                # action pulse at STORE time (copy, never mutate in place).
+                # Teleop is unaffected; only the discrete action is gated.
+                # Suppression clears on the first stored action-free frame.
+                action_value = data.get("action", "none") if isinstance(data, dict) else "none"
+                if self._stale_action_suppressed:
+                    if action_value in (None, "none"):
+                        cleared_count = self._stale_actions_suppressed_count
+                        self._stale_action_suppressed = False
+                        self._stale_actions_suppressed_count = 0
+                        print(
+                            "rearm.gate decision=action_clear observed_action_free_frame=true "
+                            f"stale_actions_suppressed={cleared_count} fresh_actions_enabled=true"
+                        )
+                    else:
+                        original_action = action_value
+                        data = dict(data)
+                        data["action"] = "none"
+                        self._stale_actions_suppressed_count += 1
+                        if not self._stale_action_suppress_announced:
+                            print(
+                                "rearm.gate decision=stale_action_suppressed "
+                                f"action={original_action} stale_actions_suppressed=1"
+                            )
+                            self._stale_action_suppress_announced = True
 
                 self.last_observation = data
                 self._observation_received_at = now
@@ -595,7 +661,7 @@ class WebSocketServer:
                 if self._reset_loss_suppressed_locked(now):
                     return None
                 self._clear_controller_input_locked(
-                    require_rearm=True, notify_loss=True
+                    require_rearm=True, notify_loss=True, cause="fresh_frame_timeout"
                 )
                 return None
             sequence = self.last_observation.get("sequence")
@@ -646,7 +712,7 @@ class WebSocketServer:
                 self._intentional_disconnects.add(websocket)
                 self._input_loss_pending = False
             self._clear_controller_input_locked(
-                require_rearm=True, notify_loss=not intentional
+                require_rearm=True, notify_loss=not intentional, cause="socket_release"
             )
             return True
 
@@ -837,7 +903,7 @@ class WebSocketServer:
         self.local_only = self._configured_local_only
         # Never resume teleoperation from the last pose packet seen before policy mode.
         with self._observation_lock:
-            self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
+            self._clear_controller_input_locked(require_rearm=True, notify_loss=True, cause="policy_handoff")
         return True
 
     def _expire_policy_session_locked(self, websocket=None):
@@ -916,7 +982,7 @@ class WebSocketServer:
             self._last_policy_timeout_session = None
             self.local_only = True
             with self._observation_lock:
-                self._clear_controller_input_locked(require_rearm=True, notify_loss=True)
+                self._clear_controller_input_locked(require_rearm=True, notify_loss=True, cause="policy_handoff")
         return {
             "type": "policy_started",
             "status": "ok",
@@ -1343,6 +1409,10 @@ class WebSocketServer:
                 )
             self._used_reset_requests[request_id] = now
             self.begin_reset_suppression()
+            print(
+                f"reset.requested trigger=server_execute_reset request_id={request_id or 'unknown'} "
+                f"recording={self.get_dataset_state().get('recording')}"
+            )
             try:
                 self._reset_callback()
                 after = self._fresh_robot_state(self.robot.get_observation())

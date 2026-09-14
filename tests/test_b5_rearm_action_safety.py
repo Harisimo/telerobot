@@ -12,6 +12,7 @@ Stdlib only; mirrors tests/test_controller_input_safety.py harness
 """
 import contextlib
 import io
+import logging
 import sys
 import unittest
 from importlib import import_module
@@ -308,7 +309,11 @@ class B5RearmActionSafetyTests(unittest.TestCase):
             controller_frame(enabled=True, sequence=7, action="reset"), owner
         )
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        # Successful re-arm/action-clear diagnostics are opt-in DEBUG logs;
+        # lifecycle loss remains a normal stdout warning.
+        with contextlib.redirect_stdout(buf), self.assertLogs(
+            "telerobot.cli", level=logging.DEBUG
+        ) as debug_logs:
             clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
             self.assertIsNone(server.get_fresh_observation())
             reconnect = object()
@@ -326,7 +331,11 @@ class B5RearmActionSafetyTests(unittest.TestCase):
                 )
             )
             server.get_fresh_observation()
-        out = buf.getvalue()
+        normal_out = buf.getvalue()
+        self.assertNotIn("rearm.gate decision=neutral_accepted", normal_out)
+        self.assertNotIn("rearm.gate decision=action_clear", normal_out)
+        self.assertIn("rearm.gate decision=stale_action_suppressed", normal_out)
+        out = normal_out + "\n".join(debug_logs.output)
         self.assertIn("input_loss.transition", out)
         self.assertIn("cause=fresh_frame_timeout", out)
         self.assertIn("last_sequence=7", out)
@@ -340,8 +349,7 @@ class B5RearmActionSafetyTests(unittest.TestCase):
         server, _clock = loss_then_rearm_server()
         generation = server._controller_rearm_generation
         intruder = object()
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with self.assertLogs("telerobot.cli", level=logging.DEBUG) as debug_logs:
             for seq in (0, 1, 2):
                 self.assertFalse(
                     server._store_controller_observation(
@@ -349,11 +357,84 @@ class B5RearmActionSafetyTests(unittest.TestCase):
                         intruder,
                     )
                 )
-        out = buf.getvalue()
+        out = "\n".join(debug_logs.output)
         self.assertEqual(
             out.count("rearm.gate decision=rejected_non_neutral"), 1
         )
         self.assertIn(f"generation={generation}", out)
+
+    def test_calibration_suspension_requires_current_owner(self):
+        server = self.make_server()
+        owner = object()
+        intruder = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        rejected = server._set_calibration_suspension(intruder, True)
+        self.assertFalse(rejected["accepted"])
+        self.assertIs(server._observation_owner, owner)
+        self.assertNotIn(intruder, server._calibration_suspension_sockets)
+
+    def test_calibration_timeout_is_quiet_but_still_rearms(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        self.assertTrue(server._set_calibration_suspension(owner, True)["accepted"])
+        # The one explicit neutral release frame is safe and reclaims the
+        # owner under the ordinary B5 re-arm gate.
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, sequence=1), owner
+        ))
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertFalse(server.consume_input_loss_transition())
+        self.assertTrue(server._teleop_rearm_required)
+        self.assertTrue(server._stale_action_suppressed)
+
+    def test_unexpected_release_during_suspension_is_still_a_loss(self):
+        server = self.make_server()
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        self.assertTrue(server._set_calibration_suspension(owner, True)["accepted"])
+        self.assertFalse(server._release_controller_input(owner, intentional=False))
+        self.assertTrue(server.consume_input_loss_transition())
+
+    def test_timeout_race_is_quiet_only_for_validated_suspension_owner(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        intruder = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        # A stale/non-owner lifecycle message cannot mark the owner as
+        # intentionally suspended.
+        self.assertFalse(server._set_calibration_suspension(intruder, True)["accepted"])
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertTrue(server.consume_input_loss_transition())
+
+    def test_suspended_old_owner_cannot_authorize_after_new_rearm_owner(self):
+        server = self.make_server()
+        old_owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), old_owner
+        ))
+        self.assertTrue(server._set_calibration_suspension(old_owner, True)["accepted"])
+        new_owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, sequence=0), new_owner
+        ))
+        self.assertIs(server._observation_owner, new_owner)
+        self.assertFalse(server._calibration_owner_allowed(old_owner))
+        self.assertFalse(server._solve_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
+        self.assertFalse(server._save_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
+        self.assertFalse(server._clear_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
 
     def test_d6_repeated_connect_disconnect_cycles_rearm_each_time(self):
         # D6: suppression re-arms on every connect/disconnect cycle and the

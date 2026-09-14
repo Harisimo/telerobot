@@ -311,7 +311,7 @@ class WebXRHapticAssetTests(unittest.TestCase):
         axes = (ROOT / "src" / "telerobot" / "web_ui" / "js" / "components" / "controller-axes.js").read_text(
             encoding="utf-8"
         )
-        self.assertIn('src="js/haptics.js?v=2"', index)
+        self.assertIn('src="js/haptics.js?v=8"', index)
         self.assertIn("hapticActuators", haptics)
         self.assertIn("catch(function() {})", haptics)
         self.assertIn("MIN_INTERVAL_MS = 250", haptics)

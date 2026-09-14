@@ -42,6 +42,8 @@ class Element {
 const componentDefinitions = {};
 const windowListeners = new Map();
 const sent = [];
+let calibrationGateActive = false;
+const calibrationGateCalls = [];
 const window = {
   panelsLocked: true,
   _panelElements: [],
@@ -56,6 +58,13 @@ const window = {
     addConnectionChangeListener: () => {},
     removeConnectionChangeListener: () => {},
     sendRuntimeSettings: (...args) => { sent.push(args); },
+    setWristPivotCalibrationActive: (active) => {
+      calibrationGateActive = active;
+      calibrationGateCalls.push(active);
+    },
+    cancelWristPivotCapture: () => {},
+    beginWristPivotCapture: () => true,
+    readyWristPivotCapture: () => true,
   },
 };
 const document = {
@@ -68,6 +77,7 @@ const document = {
 const context = vm.createContext({
   AFRAME: { registerComponent: (name, definition) => { componentDefinitions[name] = definition; } },
   window, document, console, setTimeout: (fn) => fn(), clearTimeout,
+  setInterval: () => 1, clearInterval,
 });
 vm.runInContext(fs.readFileSync('src/telerobot/web_ui/js/components/websocket-panel.js', 'utf8'), context);
 
@@ -88,7 +98,8 @@ assert.equal(panel.panel.getAttribute('width'), 0.86);
 assert.equal(Number(panel.panel.getAttribute('height')), 0.84);
 assert.equal(panel.panel.getAttribute('depth'), '0.02');
 assert.equal(panel.panel.getAttribute('color'), '#1a1a2e');
-assert.equal(panel.panel.getAttribute('opacity'), '0.94');
+assert.equal(panel.panel.getAttribute('opacity'), '1');
+assert.equal(panel.panel.getAttribute('transparent'), 'false');
 assert.equal(panel.panel.getAttribute('class'), 'draggable');
 assert.ok(panel.panel.getAttribute('grabbable') !== undefined, 'root keeps grabbable');
 assert.ok(panel.panel.getAttribute('draggable') !== undefined, 'root keeps draggable');
@@ -113,9 +124,126 @@ assert.equal(panel.endEffectorClampMode, 'High', 'EE clamp defaults to High');
 assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: High',
   'joint button label shows the High default');
 assert.equal(panel.controlGroup.children.length, 11, 'six settings plus two conditional custom controls plus three shared custom help lines');
-assert.equal(panel.generalGroup.children.length, 6, 'connection, display, refresh, lock and reset controls');
+assert.equal(panel.generalGroup.children.length, 7, 'connection, display, refresh, lock, reset, and wrist-pivot controls');
 assert.equal(panel.recordingGroup.children.length, 5, 'recording status, auto-return, and three dataset actions');
 assert.equal(panel.tabRecordingButton.getAttribute('vr-button').text, 'Recording');
+
+// Before authoritative runtime state arrives, do not send the panel's
+// default HIGH clamps over persisted user values. Once hydrated, include the
+// authoritative displayed tuple with general settings updates.
+const sendsBeforeHydration = sent.length;
+panel.sendCurrentRuntimeSettings();
+assert.equal(Object.keys(sent.at(-1)[4]).length, 0, 'pre-hydration packet omits stale clamp defaults');
+assert.equal(sent.length, sendsBeforeHydration + 1);
+windowListeners.get('telerobot-runtime-settings')[0]({ detail: {
+  revision: 1,
+  joint_movement_clamp: 'Off',
+  joint_movement_clamp_custom_deg: 17.5,
+  end_effector_movement_clamp: 'Custom',
+  end_effector_movement_clamp_custom_cm: 2.5,
+} });
+panel.sendCurrentRuntimeSettings();
+assert.equal(sent.at(-1)[4].joint_movement_clamp, 'Off', 'hydrated settings include persisted joint clamp');
+assert.equal(sent.at(-1)[4].end_effector_movement_clamp, 'Custom', 'hydrated settings include persisted EE clamp');
+// Restore the fixture's original controls for the remainder of this layout
+// suite; the assertions above cover the hydration behavior in isolation.
+windowListeners.get('telerobot-runtime-settings')[0]({ detail: {
+  revision: 2,
+  joint_movement_clamp: 'High',
+  joint_movement_clamp_custom_deg: 10,
+  end_effector_movement_clamp: 'High',
+  end_effector_movement_clamp_custom_cm: 10,
+} });
+
+// B6.1 wizard keeps the intro screen (and enabled Start) while the hand is
+// toggled; it then exposes distinct instruction/countdown/GO/capture states.
+panel.onWristPivotButtonAction();
+assert.match(panel.calibrationInstructionText.getAttribute('value'), /Keep your hand in roughly one place/);
+assert.match(panel.calibrationStatusText.getAttribute('value'), /3 small movements/);
+assert.match(panel.calibrationMetricText.getAttribute('value'), /TWIST.*UP \/ DOWN.*LEFT \/ RIGHT/);
+assert.match(panel.calibrationDetailText.getAttribute('value'), /three motions/);
+assert.doesNotMatch(panel.calibrationDetailText.getAttribute('value'), /\b(above|below)\b/i);
+assert.equal(panel.calibrationCrossGroup.getAttribute('visible'), true, 'geometric cross is visible on intro');
+assert.equal(panel.calibrationCrossHorizontal.getAttribute('geometry').primitive, 'box');
+assert.equal(panel.calibrationCrossVertical.getAttribute('geometry').primitive, 'box');
+assert.equal(panel.calibrationCrossCenter.getAttribute('geometry').primitive, 'sphere');
+const yOf = (entity) => Number(String(entity.getAttribute('position')).split(' ')[1]);
+const crossCenterY = yOf(panel.calibrationCrossGroup);
+const crossHalfHeight = panel.calibrationCrossVertical.getAttribute('geometry').height / 2;
+const crossBounds = [crossCenterY - crossHalfHeight, crossCenterY + crossHalfHeight];
+const textBand = (entity, halfHeight = 0.022) => {
+  const center = yOf(entity); return [center - halfHeight, center + halfHeight];
+};
+const intersects = (a, b) => a[0] < b[1] && b[0] < a[1];
+assert.equal(intersects(crossBounds, textBand(panel.calibrationInstructionText)), false);
+assert.equal(intersects(crossBounds, textBand(panel.calibrationStatusText)), false);
+assert.equal(intersects(crossBounds, textBand(panel.calibrationMetricText)), false);
+assert.equal(intersects(crossBounds, textBand(panel.calibrationDetailText)), false);
+const buttonBand = textBand(panel.calibrationStartButton, panel.layout.buttonHeight / 2);
+assert.equal(intersects(crossBounds, buttonBand), false, 'cross does not overlap intro controls');
+const withinPanel = (band) => band[0] > -panel.currentHeight / 2 && band[1] < panel.currentHeight / 2;
+assert.equal(withinPanel(crossBounds), true, 'cross remains within fitted calibration panel');
+[
+  textBand(panel.calibrationInstructionText), textBand(panel.calibrationStatusText),
+  textBand(panel.calibrationMetricText), textBand(panel.calibrationDetailText), buttonBand
+].forEach((band) => assert.equal(withinPanel(band), true, 'calibration content remains within fitted panel'));
+panel.onCalibrationHandAction();
+assert.equal(panel.calibrationPhase, 'intro');
+assert.equal(panel.calibrationStartButton.getAttribute('visible'), true);
+assert.equal(panel.calibrationCountdownText.getAttribute('wrap-count'), '6');
+assert.equal(panel.calibrationCountdownText.getAttribute('font'), 'roboto');
+assert.equal(panel.calibrationCountdownText.getAttribute('scale'), '2.4 2.4 2.4');
+assert.equal(panel.calibrationCountdownText.getAttribute('align'), 'center');
+assert.equal(panel.calibrationCountdownText.getAttribute('anchor'), 'center');
+assert.equal(panel.calibrationCountdownText.getAttribute('baseline'), 'center');
+assert.equal(panel.calibrationCountdownText.getAttribute('position'), '0 0.04 0.022');
+assert.equal(panel.calibrationInstructionText.getAttribute('wrap-count'), '52');
+panel.onWristPivotCaptureStarted({ detail: { phase: 1, totalPhases: 3, stage: 'instruction', remainingMs: 3000 } });
+assert.equal(panel.calibrationTitleText.getAttribute('value'), 'STEP 1 / 3');
+assert.match(panel.calibrationMetricText.getAttribute('value'), /TURN A DOORKNOB/);
+assert.match(panel.calibrationDetailText.getAttribute('value'), /Twist the controller left and right/);
+assert.match(panel.calibrationInstructionText.getAttribute('value'), /blue HOME box/);
+assert.equal(panel.calibrationReadyButton.getAttribute('visible'), false);
+panel.onWristPivotCapturePhase({ detail: { phase: 2, totalPhases: 3, stage: 'instruction', remainingMs: 2500 } });
+assert.match(panel.calibrationMetricText.getAttribute('value'), /NOD UP AND DOWN/);
+assert.match(panel.calibrationDetailText.getAttribute('value'), /up and down/);
+panel.onWristPivotCapturePhase({ detail: { phase: 3, totalPhases: 3, stage: 'instruction', remainingMs: 3000 } });
+assert.match(panel.calibrationMetricText.getAttribute('value'), /SWEEP LEFT AND RIGHT/);
+assert.match(panel.calibrationDetailText.getAttribute('value'), /left and right/);
+panel.onWristPivotCaptureCountdown({ detail: { phase: 3, totalPhases: 3, value: 3, remainingMs: 1000 } });
+assert.equal(panel.calibrationCountdownText.getAttribute('value'), '3');
+assert.doesNotMatch(panel.calibrationCountdownText.getAttribute('value'), /Tilt/);
+assert.equal(panel.calibrationInstructionText.getAttribute('visible'), false, 'countdown hides instruction body');
+assert.equal(panel.calibrationStatusText.getAttribute('visible'), false, 'countdown hides status body');
+assert.equal(panel.calibrationMetricText.getAttribute('visible'), false, 'countdown hides motion text');
+assert.equal(panel.calibrationDetailText.getAttribute('visible'), false, 'countdown hides detail text');
+assert.equal(panel.calibrationCrossGroup.getAttribute('visible'), false, 'countdown hides cross');
+assert.equal(panel.calibrationCancelButton.getAttribute('visible'), false, 'countdown hides buttons');
+panel.onWristPivotCaptureGo({ detail: { phase: 3, totalPhases: 3, remainingMs: 1000 } });
+assert.equal(panel.calibrationCountdownText.getAttribute('value'), 'GO!');
+assert.equal(panel.calibrationPhase, 'countdown', 'GO remains a countdown presentation');
+assert.equal(panel.calibrationCaptureRemainingMs, 1000, 'GO carries only its countdown duration');
+assert.equal(panel.calibrationInstructionText.getAttribute('visible'), false, 'GO keeps instruction body hidden');
+assert.equal(panel.calibrationProgressTrack.getAttribute('visible'), false, 'GO keeps progress hidden');
+panel.onWristPivotCaptureProgress({ detail: { phase: 3, totalPhases: 3, stage: 'capture', remainingMs: 5000 } });
+assert.equal(panel.calibrationCaptureRemainingMs, 5000, 'capture progress begins at the full five-second window');
+assert.equal(panel.calibrationInstructionText.getAttribute('value'), 'MOVE NOW');
+assert.equal(panel.calibrationInstructionText.getAttribute('visible'), true, 'MOVE NOW restores capture layout');
+assert.equal(panel.calibrationCountdownText.getAttribute('visible'), false, 'GO is hidden during capture');
+assert.equal(panel.calibrationProgressTrack.getAttribute('visible'), true, 'progress appears only during capture');
+panel.calibrationOpen = false;
+
+// Retry must re-enable the transport gate before the guided overview;
+// the failed-capture handler has already released it.
+panel.calibrationOpen = true;
+panel.onWristPivotCaptureFailed({ detail: { reason: 'tracking lost' } });
+assert.equal(calibrationGateActive, false);
+panel.onCalibrationStartAction();
+assert.equal(panel.calibrationPhase, 'instruction');
+assert.equal(calibrationGateActive, true);
+assert.deepEqual(calibrationGateCalls.slice(-2), [false, true]);
+panel.onCalibrationCancelAction();
+panel.calibrationOpen = false;
 
 panel.tabControlButton.emit('button-action');
 assert.equal(panel.activeTab, 'control');

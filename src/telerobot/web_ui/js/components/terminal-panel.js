@@ -23,7 +23,8 @@ AFRAME.registerComponent('terminal-panel', {
     this.panel.setAttribute('height', height);
     this.panel.setAttribute('depth', '0.02');
     this.panel.setAttribute('color', '#111820');
-    this.panel.setAttribute('opacity', '0.94');
+    this.panel.setAttribute('opacity', '1');
+    this.panel.setAttribute('transparent', 'false');
     this.panel.setAttribute('draggable', '');
     this.panel.setAttribute('look-at-headset', 'smoothing: 0.05');
     this.panel.setAttribute(

@@ -25,6 +25,9 @@ AFRAME.registerComponent('controller-axes', {
     
     // Determine which hand this controller is
     this.hand = this.el.id === 'right-hand' ? 'right' : 'left';
+    // A-Frame retains the last Object3D pose after a controller disconnects.
+    // Calibration must never sample that retained pose.
+    this.controllerTracked = false;
     window.telerobotHaptics?.registerController(this.hand, this);
     
     // Joystick X value (thumbstick left/right)
@@ -37,6 +40,7 @@ AFRAME.registerComponent('controller-axes', {
     this.triggerValue = 0;
     this.buttonA = false;
     this.buttonB = false;
+    this.primaryButtonWasPressed = false;
     this.buttonsRaw = [];
 
     // Right thumbstick click-hold reset.
@@ -63,6 +67,8 @@ AFRAME.registerComponent('controller-axes', {
     this.onAButtonUp = this.onAButtonUp.bind(this);
     this.onBButtonDown = this.onBButtonDown.bind(this);
     this.onBButtonUp = this.onBButtonUp.bind(this);
+    this.onControllerConnected = this.onControllerConnected.bind(this);
+    this.onControllerDisconnected = this.onControllerDisconnected.bind(this);
     
     // Listen for grip/squeeze button events
     this.el.addEventListener('gripdown', this.onGripDown);
@@ -78,8 +84,15 @@ AFRAME.registerComponent('controller-axes', {
     this.el.addEventListener('triggerchanged', this.onTriggerChanged);
     this.el.addEventListener('abuttondown', this.onAButtonDown);
     this.el.addEventListener('abuttonup', this.onAButtonUp);
+    // Quest exposes the left primary face button as X.  Keep the same
+    // selected-controller path for A/X so calibration cannot depend on the
+    // controller library choosing one event spelling.
+    this.el.addEventListener('xbuttondown', this.onAButtonDown);
+    this.el.addEventListener('xbuttonup', this.onAButtonUp);
     this.el.addEventListener('bbuttondown', this.onBButtonDown);
     this.el.addEventListener('bbuttonup', this.onBButtonUp);
+    this.el.addEventListener('controllerconnected', this.onControllerConnected);
+    this.el.addEventListener('controllerdisconnected', this.onControllerDisconnected);
     
     this.createAxes();
     this.tick = AFRAME.utils.throttleTick(this.tick, 16, this); // ~60fps for smooth rotation
@@ -103,10 +116,24 @@ AFRAME.registerComponent('controller-axes', {
 
   onAButtonDown: function() {
     this.buttonA = true;
+    // A (right) / X (left) is the WebXR primary face button. During the
+    // calibration suspension it is consumed by the wizard only; the manager
+    // deliberately suppresses ordinary controller packets and robot actions.
+    if (typeof window.webSocketManager?.handleWristPivotPrimaryButton === 'function') {
+      window.webSocketManager.handleWristPivotPrimaryButton(this.hand, this.getCurrentLiveWorldPose());
+    }
+    this.primaryButtonWasPressed = true;
+    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
+      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, true);
+    }
   },
 
   onAButtonUp: function() {
     this.buttonA = false;
+    this.primaryButtonWasPressed = false;
+    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
+      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
+    }
   },
 
   onBButtonDown: function() {
@@ -117,7 +144,70 @@ AFRAME.registerComponent('controller-axes', {
     this.buttonB = false;
   },
 
+  onControllerConnected: function() {
+    this.controllerTracked = true;
+  },
+
+  onControllerDisconnected: function() {
+    this.controllerTracked = false;
+    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
+      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
+    }
+    if (typeof window.webSocketManager?.abortWristPivotCapture === 'function') {
+      window.webSocketManager.abortWristPivotCapture(this.hand, 'controller disconnected');
+    }
+  },
+
+  getActiveXRSession: function() {
+    const xr = this.el.sceneEl?.renderer?.xr;
+    if (!xr || typeof xr.getSession !== 'function') return null;
+    return xr.getSession() || null;
+  },
+
+  hasXRSessionSource: function() {
+    return !!this.getActiveXRSession();
+  },
+
+  getControllerInputSource: function() {
+    const session = this.getActiveXRSession();
+    if (session) {
+      const sources = Array.from(session.inputSources || []);
+      return sources.find((source) => source && source.handedness === this.hand) || null;
+    }
+
+    // Before an XR session is exposed by the renderer, A-Frame controller
+    // components may already hold the current XRInputSource.  Honour its
+    // handedness so the left/right haptics and pose cannot cross wires.
+    const preferredComponents = [
+      'tracked-controls',
+      'oculus-touch-controls',
+      'meta-touch-controls',
+      'laser-controls'
+    ];
+    for (const name of preferredComponents) {
+      const component = this.el.components && this.el.components[name];
+      if (!component) continue;
+      const candidates = [component.inputSource, component.controller];
+      for (const candidate of candidates) {
+        if (!candidate || candidate.handedness && candidate.handedness !== this.hand) continue;
+        if (candidate.gamepad || candidate.targetRaySpace || candidate.gripSpace) return candidate;
+      }
+    }
+    return null;
+  },
+
   getControllerGamepad: function() {
+    // During an active WebXR session, inputSources is authoritative.  The
+    // older A-Frame component cache can outlive a source replacement or point
+    // at the opposite hand, which was the physical Quest haptics failure.
+    if (this.hasXRSessionSource()) {
+      const source = this.getControllerInputSource();
+      return source && source.gamepad ? source.gamepad : null;
+    }
+
+    const inputSource = this.getControllerInputSource();
+    if (inputSource && inputSource.gamepad) return inputSource.gamepad;
+
     // Different A-Frame controller components expose the underlying WebXR
     // gamepad in slightly different places. Try several known locations.
     const preferredComponents = [
@@ -130,6 +220,9 @@ AFRAME.registerComponent('controller-axes', {
     for (const name of preferredComponents) {
       const component = this.el.components && this.el.components[name];
       if (!component) continue;
+
+      const hand = component.data?.hand || component.hand || component.controller?.handedness;
+      if (hand && hand !== this.hand) continue;
 
       if (component.controller && component.controller.gamepad) {
         return component.controller.gamepad;
@@ -145,6 +238,9 @@ AFRAME.registerComponent('controller-axes', {
       for (const name of Object.keys(this.el.components)) {
         const component = this.el.components[name];
 
+        const hand = component?.data?.hand || component?.hand || component?.controller?.handedness;
+        if (hand && hand !== this.hand) continue;
+
         if (component && component.controller && component.controller.gamepad) {
           return component.controller.gamepad;
         }
@@ -156,6 +252,84 @@ AFRAME.registerComponent('controller-axes', {
     }
 
     return null;
+  },
+
+  getCurrentXRTrackingPose: function(source) {
+    // inputSources can retain a selected controller while its pose is absent.
+    // The current XRFrame is therefore the authoritative press-time tracking
+    // read, not the controller Object3D retained by A-Frame.
+    const frame = this.el.sceneEl?.frame;
+    const xr = this.el.sceneEl?.renderer?.xr;
+    const getReferenceSpace = xr && xr.getReferenceSpace;
+    const space = source && (source.gripSpace || source.targetRaySpace);
+    if (!frame || typeof frame.getPose !== 'function'
+      || typeof getReferenceSpace !== 'function' || !space) return null;
+    let referenceSpace;
+    try {
+      referenceSpace = getReferenceSpace.call(xr);
+      if (!referenceSpace) return null;
+      return frame.getPose(space, referenceSpace);
+    } catch (_) {
+      return null;
+    }
+  },
+
+  hasCurrentXRTrackingPose: function(source) {
+    return this.getCurrentXRTrackingPose(source) !== null;
+  },
+
+  _sceneWorldPoseFromXRFrame: function(xrPose) {
+    const transform = xrPose?.transform;
+    if (!transform || !transform.position || !transform.orientation
+      || typeof THREE?.Vector3 !== 'function' || typeof THREE?.Quaternion !== 'function') return null;
+    const position = new THREE.Vector3(
+      Number(transform.position.x), Number(transform.position.y), Number(transform.position.z)
+    );
+    const quaternion = new THREE.Quaternion(
+      Number(transform.orientation.x), Number(transform.orientation.y),
+      Number(transform.orientation.z), Number(transform.orientation.w)
+    );
+    if (![position.x, position.y, position.z, quaternion.x, quaternion.y, quaternion.z, quaternion.w].every(Number.isFinite)) return null;
+
+    // WebXR returns a grip pose in the renderer's reference space. The HOME
+    // guide is a direct scene child, so explicitly convert that reference-space
+    // pose through the scene root into scene/world coordinates before passing
+    // it to the manager. In this scene the root is normally identity, but the
+    // conversion remains correct if A-Frame applies a non-identity root pose.
+    const sceneObject = this.el.sceneEl?.object3D;
+    if (sceneObject && typeof sceneObject.localToWorld === 'function') {
+      sceneObject.localToWorld(position);
+    } else if (sceneObject?.matrixWorld && typeof position.applyMatrix4 === 'function') {
+      position.applyMatrix4(sceneObject.matrixWorld);
+    }
+    if (sceneObject && typeof sceneObject.getWorldQuaternion === 'function') {
+      const sceneQuaternion = new THREE.Quaternion();
+      sceneObject.getWorldQuaternion(sceneQuaternion);
+      if (typeof quaternion.premultiply === 'function') quaternion.premultiply(sceneQuaternion);
+      else if (typeof quaternion.multiplyQuaternions === 'function') quaternion.multiplyQuaternions(sceneQuaternion, quaternion);
+    }
+    return { position, quaternion };
+  },
+
+  getCurrentLiveWorldPose: function() {
+    const rawTrackedPose = this.getRawTrackedPose();
+    if (!rawTrackedPose) return null;
+    let currentWorldPose = null;
+    if (this.hasXRSessionSource()) {
+      const source = this.getControllerInputSource();
+      const xrPose = source ? this.getCurrentXRTrackingPose(source) : null;
+      if (!xrPose) return null;
+      currentWorldPose = this._sceneWorldPoseFromXRFrame(xrPose);
+      if (!currentWorldPose) return null;
+    } else {
+      currentWorldPose = this.getWorldTrackedPose(rawTrackedPose);
+    }
+    return {
+      position: [currentWorldPose.position.x, currentWorldPose.position.y, currentWorldPose.position.z],
+      rotation: [currentWorldPose.quaternion.x, currentWorldPose.quaternion.y,
+        currentWorldPose.quaternion.z, currentWorldPose.quaternion.w],
+      capturedAt: performance.now()
+    };
   },
 
   pollGamepadInputs: function() {
@@ -195,14 +369,30 @@ AFRAME.registerComponent('controller-axes', {
     // Right controller usually maps 4/5 to A/B.
     // Left controller usually maps 4/5 to X/Y, but we still expose them as
     // buttonA/buttonB because the backend currently uses the right hand.
-    this.buttonA = getButtonPressed(4);
+    const primaryPressed = getButtonPressed(4);
+    this.buttonA = primaryPressed;
     this.buttonB = getButtonPressed(5);
+
+    if (primaryPressed && !this.primaryButtonWasPressed
+      && typeof window.webSocketManager?.handleWristPivotPrimaryButton === 'function') {
+      window.webSocketManager.handleWristPivotPrimaryButton(this.hand, this.getCurrentLiveWorldPose());
+    }
+    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
+      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, primaryPressed);
+    }
+    this.primaryButtonWasPressed = primaryPressed;
 
     // Common WebXR mapping: index 3 = thumbstick click.
     this.thumbstickButtonPressed = getButtonPressed(3);
   },
 
   handleThumbstickReset: function() {
+    // Calibration owns controller buttons for the duration of the wizard;
+    // never even attempt a reset action from a simultaneous stick hold.
+    if (window.webSocketManager?.wristPivotCalibrationActive) {
+      this.thumbstickResetHoldStart = null;
+      return;
+    }
     // Only the right controller should trigger reset.
     if (this.hand !== 'right') {
       return;
@@ -241,6 +431,59 @@ AFRAME.registerComponent('controller-axes', {
         this.thumbstickResetHoldStart = now;
       }
     }
+  },
+
+  getRawTrackedPose: function() {
+    // The controller entity's tracked pose is the source of truth used by the
+    // existing teleop path. Capture it before clutch-relative deltas, axis
+    // remapping, smoothing, or EE construction. Do not use getWorldPosition:
+    // a parent rig transform would turn this into a different reference frame
+    // than the controller pose consumed by B6.0.
+    const object3D = this.el.object3D;
+    if (!object3D || !object3D.position || !object3D.quaternion) return null;
+    // Once the renderer exposes WebXR session state, require the current
+    // selected-hand XRInputSource on every sample.  A-Frame retains the last
+    // Object3D transform after source removal, so controllerTracked alone is
+    // not sufficient to prove that a pose is live.
+    if (this.hasXRSessionSource()) {
+      const source = this.getControllerInputSource();
+      if (!source) {
+        this.controllerTracked = false;
+        return null;
+      }
+      const poseAvailable = this.hasCurrentXRTrackingPose(source);
+      if (poseAvailable === false) {
+        this.controllerTracked = false;
+        return null;
+      }
+      this.controllerTracked = true;
+    }
+    if (!this.controllerTracked) {
+      const tracked = this.el.components?.['tracked-controls'] || this.el.components?.['meta-touch-controls'];
+      if (tracked?.controller || tracked?.gamepad) this.controllerTracked = true;
+    }
+    if (!this.controllerTracked || object3D.visible === false || this.el.getAttribute?.('visible') === false || this.el.getAttribute?.('visible') === 'false') return null;
+    return {
+      position: object3D.position.clone ? object3D.position.clone() : object3D.position,
+      quaternion: object3D.quaternion.clone ? object3D.quaternion.clone() : object3D.quaternion
+    };
+  },
+
+  getWorldTrackedPose: function(rawTrackedPose) {
+    // HOME is rendered as a direct child of the scene, so its visual guide
+    // needs the controller's world pose. Keep the raw/local pose above for
+    // the B6.0 solver sample contract; this conversion is visual-only.
+    const object3D = this.el.object3D;
+    if (!rawTrackedPose || !object3D
+      || typeof object3D.getWorldPosition !== 'function'
+      || typeof object3D.getWorldQuaternion !== 'function'
+      || typeof THREE?.Vector3 !== 'function'
+      || typeof THREE?.Quaternion !== 'function') return rawTrackedPose;
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    object3D.getWorldPosition(position);
+    object3D.getWorldQuaternion(quaternion);
+    return { position, quaternion };
   },
 
   onGripDown: function() {
@@ -345,6 +588,36 @@ AFRAME.registerComponent('controller-axes', {
 
   tick: function() {
     if (!this.el.object3D) return;
+    const rawTrackedPose = this.getRawTrackedPose();
+    let worldTrackedPose = rawTrackedPose ? this.getWorldTrackedPose(rawTrackedPose) : null;
+    if (rawTrackedPose && this.hasXRSessionSource()) {
+      // Keep the guide/readiness feed on the same current XRFrame -> scene
+      // world conversion that the press-time gate uses.
+      const liveWorldPose = this.getCurrentLiveWorldPose();
+      worldTrackedPose = liveWorldPose ? {
+        position: { x: liveWorldPose.position[0], y: liveWorldPose.position[1], z: liveWorldPose.position[2] },
+        quaternion: { x: liveWorldPose.rotation[0], y: liveWorldPose.rotation[1], z: liveWorldPose.rotation[2], w: liveWorldPose.rotation[3] }
+      } : null;
+    }
+    if (worldTrackedPose && typeof window.webSocketManager?.updateWristPivotWorldPose === 'function') {
+      window.webSocketManager.updateWristPivotWorldPose(this.hand,
+        [worldTrackedPose.position.x, worldTrackedPose.position.y, worldTrackedPose.position.z],
+        [worldTrackedPose.quaternion.x, worldTrackedPose.quaternion.y, worldTrackedPose.quaternion.z, worldTrackedPose.quaternion.w]);
+    } else if (worldTrackedPose && typeof window.webSocketManager?.updateWristPivotHomePose === 'function') {
+      // Compatibility with focused B6.1 harnesses and older page bundles.
+      window.webSocketManager.updateWristPivotHomePose(this.hand,
+        [worldTrackedPose.position.x, worldTrackedPose.position.y, worldTrackedPose.position.z],
+        [worldTrackedPose.quaternion.x, worldTrackedPose.quaternion.y, worldTrackedPose.quaternion.z, worldTrackedPose.quaternion.w]);
+    } else if (typeof window.webSocketManager?.clearWristPivotCurrentWorldPose === 'function') {
+      // A retained Object3D pose is not a current tracking reading; make the
+      // pre-gesture HOME sanity check show RETURN TO HOME instead of reusing it.
+      window.webSocketManager.clearWristPivotCurrentWorldPose(this.hand);
+    }
+    if (rawTrackedPose && typeof window.webSocketManager?.collectWristPivotPose === 'function') {
+      window.webSocketManager.collectWristPivotPose(this.hand,
+        [rawTrackedPose.position.x, rawTrackedPose.position.y, rawTrackedPose.position.z],
+        [rawTrackedPose.quaternion.x, rawTrackedPose.quaternion.y, rawTrackedPose.quaternion.z, rawTrackedPose.quaternion.w]);
+    }
 
     const position = this.el.object3D.position;
     const rotation = this.el.object3D.rotation;
@@ -462,6 +735,12 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   remove: function() {
+    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
+      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
+    }
+    if (typeof window.webSocketManager?.abortWristPivotCapture === 'function') {
+      window.webSocketManager.abortWristPivotCapture(this.hand, 'controller removed');
+    }
     window.telerobotHaptics?.unregisterController(this.hand, this);
     // Remove event listeners
     this.el.removeEventListener('gripdown', this.onGripDown);
@@ -473,8 +752,12 @@ AFRAME.registerComponent('controller-axes', {
     this.el.removeEventListener('triggerchanged', this.onTriggerChanged);
     this.el.removeEventListener('abuttondown', this.onAButtonDown);
     this.el.removeEventListener('abuttonup', this.onAButtonUp);
+    this.el.removeEventListener('xbuttondown', this.onAButtonDown);
+    this.el.removeEventListener('xbuttonup', this.onAButtonUp);
     this.el.removeEventListener('bbuttondown', this.onBButtonDown);
     this.el.removeEventListener('bbuttonup', this.onBButtonUp);
+    this.el.removeEventListener('controllerconnected', this.onControllerConnected);
+    this.el.removeEventListener('controllerdisconnected', this.onControllerDisconnected);
     
     if (this.axesContainer && this.axesContainer.parentNode) {
       this.axesContainer.parentNode.removeChild(this.axesContainer);

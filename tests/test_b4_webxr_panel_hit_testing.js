@@ -130,6 +130,11 @@ const window = {
     },
     requestDatasetState: () => true,
     triggerAction: async (action) => { recordingActions.push(action); },
+    beginWristPivotCapture: () => true,
+    cancelWristPivotCapture: () => true,
+    saveWristPivotCalibration: (hand) => { window._savedCalibrationHand = hand; return true; },
+    clearWristPivotCalibration: (hand) => { window._clearedCalibrationHand = hand; return true; },
+    wristPivotCalibrations: { right: { sample_count: 7 } },
   },
 };
 const document = {
@@ -251,7 +256,8 @@ assert.equal(panel.panel.tagName, 'a-box', 'root is the meshed panel box');
 assert.equal(panel.panel.getAttribute('width'), 0.86);
 assert.equal(panel.panel.getAttribute('depth'), '0.02');
 assert.equal(panel.panel.getAttribute('color'), '#1a1a2e');
-assert.equal(panel.panel.getAttribute('opacity'), '0.94');
+assert.equal(panel.panel.getAttribute('opacity'), '1');
+assert.equal(panel.panel.getAttribute('transparent'), 'false');
 assert.equal(panel.panel.getAttribute('class'), 'draggable');
 assert.ok(panel.panel.getAttribute('grabbable') !== undefined, 'root keeps grabbable');
 assert.ok(panel.panel.getAttribute('draggable') !== undefined, 'root keeps draggable');
@@ -265,7 +271,7 @@ assert.equal(panel.panel.getAttribute('position'), '-1.35 1.5 -1.5',
 assert.ok(Math.abs(panel.topAnchor - 1.92) < 1e-9, 'topAnchor = 1.5 + 0.42');
 assert.equal(panel.generalGroup.getAttribute('visible'), true);
 assert.equal(interactiveTargets(panel.controlGroup).length, 0);
-assert.equal(interactiveTargets(panel.generalGroup).length, 5);
+assert.equal(interactiveTargets(panel.generalGroup).length, 6);
 assert.equal(toggles, 0);
 const initialRefreshes = raycaster.components.raycaster.refreshes;
 const statusWidth = panel.statusText.getAttribute('width');
@@ -286,7 +292,7 @@ assert.equal(panel.workspaceScale, '2:1 (Delicate)');
 raycastClick(panel.tabGeneralButton);
 assert.equal(panel.activeTab, 'general');
 assert.equal(interactiveTargets(panel.controlGroup).length, 0);
-assert.equal(interactiveTargets(panel.generalGroup).length, 5, 'disabled Reset is not a ray target');
+assert.equal(interactiveTargets(panel.generalGroup).length, 6, 'disabled Reset is not a ray target');
 const generalHeight = panelHeight();
 assert.ok(Math.abs(generalHeight - 0.84) < 1e-9, 'General uses the compact common height');
 assertTopAnchored(generalHeight, 'General');
@@ -879,4 +885,74 @@ probeD.restore();
 hostileD.remove();
 assert.equal((hostileD.panel.listeners.get('grab-end') || []).length, 0,
   'remove() detaches the grab-end listener');
+
+// B6.1: the launcher is a real General row, included in layout and raycast
+// targets, and the modal replaces the tab content without overlap.
+panel.onConnectionChange('connected');
+panel._setActiveTab('general');
+assert.ok(panel.generalRows.includes(panel.wristPivotButton));
+assert.ok(interactiveTargets(panel.generalGroup).includes(panel.wristPivotButton));
+for (const row of panel.generalRows) assertInsidePanel(row, 0.066 / 2, panelHeight(), 'B6.1 General row');
+panel.onWristPivotButtonAction();
+assert.equal(panel.calibrationOpen, true);
+assert.equal(panel.calibrationGroup.getAttribute('visible'), true);
+assert.equal(panel.generalGroup.getAttribute('visible'), false);
+for (const button of [panel.calibrationHandButton, panel.calibrationStartButton,
+  panel.calibrationReadyButton, panel.calibrationSaveButton, panel.calibrationRetryButton,
+  panel.calibrationClearButton, panel.calibrationCancelButton]) {
+  assertInsidePanel(button, 0.066 / 2, panelHeight(), 'B6.1 modal button');
+}
+assert.equal(interactiveTargets(panel.calibrationGroup).length, 3,
+  'only hand/start/cancel are active on the intro screen');
+panel.onWristPivotCaptureStarted({ detail: { hand: 'right', phase: 0, totalPhases: 3, stage: 'set_home_wait', home: true } });
+assert.match(panel.calibrationInstructionText.getAttribute('value'), /normal teleop position/);
+panel.onWristPivotHomeCaptured({ detail: { hand: 'right', position: [1, 2, 3], rotation: [0, 0, 0, 1] } });
+assert.equal(panel.calibrationHomeGuide.getAttribute('position'), '1 2 3');
+const homeGuide = panel.calibrationHomeGuide;
+panel.onWristPivotCapturePhase({ detail: { hand: 'right', phase: 1, totalPhases: 3, stage: 'instruction' } });
+assert.match(panel.calibrationInstructionText.getAttribute('value'), /blue HOME box/);
+assert.equal(homeGuide.getAttribute('position'), '1 2 3', 'HOME guide remains world locked');
+assert.equal(homeGuide.parentNode !== null, true);
+panel.onWristPivotCaptureProcessing();
+panel.onWristPivotResult({ detail: {
+  hand: 'right', valid: true, offset_m: [0.01, 0.02, 0.03], sample_count: 40,
+  matrix_rank: 6, condition_indicator: 12.5, residual_rms_m: 0.001, residual_max_m: 0.002,
+} });
+assert.match(panel.calibrationTitleText.getAttribute('value'), /CALIBRATION COMPLETE/);
+assert.match(panel.calibrationInstructionText.getAttribute('value'), /Offset/);
+assert.match(panel.calibrationStatusText.getAttribute('value'), /RMS error/);
+assert.match(panel.calibrationMetricText.getAttribute('value'), /Max error/);
+assert.match(panel.calibrationDetailText.getAttribute('value'), /Samples/);
+assert.ok(interactiveTargets(panel.calibrationGroup).includes(panel.calibrationSaveButton));
+assert.ok(interactiveTargets(panel.calibrationGroup).includes(panel.calibrationRetryButton));
+panel.onCalibrationSaveAction();
+assert.equal(window._savedCalibrationHand, 'right');
+panel.onCalibrationClearAction();
+assert.equal(window._clearedCalibrationHand, 'right');
+panel.onCalibrationCancelAction();
+assert.equal(panel.calibrationOpen, false);
+assert.equal(panel.generalGroup.getAttribute('visible'), true);
+assert.equal(interactiveTargets(panel.calibrationGroup).length, 0,
+  'wizard buttons are not stale raycast targets after Cancel');
+panel.onWristPivotButtonAction();
+panel.calibrationPhase = 'result';
+panel.calibrationResult = { valid: true };
+panel.onCalibrationSaveAction();
+panel.onCalibrationCancelAction();
+panel.onWristPivotButtonAction();
+panel.onWristPivotSaved({ detail: { hand: 'right', valid: true, calibration: { offset_m: [9, 9, 9] } } });
+assert.equal(panel.calibrationPhase, 'intro', 'late Save response cannot close or overwrite a reopened wizard');
+panel.onWristPivotResult({ detail: {
+  hand: 'right', valid: true, offset_m: [0.9, 0.9, 0.9], sample_count: 99,
+} });
+assert.equal(panel.calibrationPhase, 'intro', 'delayed result cannot replace a reopened intro');
+panel.onWristPivotHomeCaptured({ detail: { hand: 'right', position: [4, 5, 6], rotation: [0, 0, 0, 1] } });
+assert.ok(panel.calibrationHomeGuide, 'HOME guide exists before disconnect');
+panel.calibrationHomeCaptured = true;
+panel.onConnectionChange('disconnected');
+assert.equal(panel.calibrationPhase, 'error');
+assert.match(panel.calibrationInstructionText.getAttribute('value'), /WebSocket disconnected/);
+assert.equal(panel.calibrationHomeGuide, null, 'disconnect removes scene-root HOME guide');
+assert.equal(panel.calibrationHomeCaptured, false, 'disconnect resets HOME guide state');
+panel.onCalibrationCancelAction();
 console.log('B4 WebXR panel raycast/layout behavior passed');

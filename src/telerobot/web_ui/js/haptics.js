@@ -8,6 +8,7 @@
 (function() {
   const controllers = new Map();
   const lastPatternAt = new Map();
+  const actuatorAvailability = new Map();
   const MIN_INTERVAL_MS = 250;
   const PATTERN_GAP_MS = 42;
 
@@ -19,12 +20,34 @@
     if (controllers.get(hand) === component) controllers.delete(hand);
   }
 
+  function reportActuatorAvailability(component, available) {
+    const hand = component && (component.hand || 'controller');
+    if (actuatorAvailability.get(hand) === available) return;
+    actuatorAvailability.set(hand, available);
+    try {
+      console.debug(`[haptics] hand=${hand} actuator=${available ? 'available' : 'unavailable'}`);
+    } catch (_) { /* optional debug output */ }
+  }
+
   function pulseComponent(component, intensity, durationMs, key, rateLimit) {
     try {
-      if (!component || typeof component.getControllerGamepad !== 'function') return;
+      if (!component || typeof component.getControllerGamepad !== 'function') {
+        reportActuatorAvailability(component, false);
+        return false;
+      }
       const gamepad = component.getControllerGamepad();
-      const actuator = gamepad && gamepad.hapticActuators && gamepad.hapticActuators[0];
-      if (!actuator || typeof actuator.pulse !== 'function') return;
+      // Chromium/WebXR has exposed both the older hapticActuators array and
+      // the standard singular vibrationActuator. Quest builds differ here;
+      // use whichever actuator the selected XRInputSource actually supplies.
+      const actuator = gamepad && (
+        gamepad.hapticActuators && gamepad.hapticActuators[0]
+          || gamepad.vibrationActuator
+      );
+      if (!actuator || (typeof actuator.pulse !== 'function' && typeof actuator.playEffect !== 'function')) {
+        reportActuatorAvailability(component, false);
+        return false;
+      }
+      reportActuatorAvailability(component, true);
 
       if (rateLimit) {
         const now = performance.now();
@@ -33,10 +56,15 @@
         lastPatternAt.set(pulseKey, now);
       }
 
-      const result = actuator.pulse(
-        Math.max(0, Math.min(1, Number(intensity) || 0)),
-        Math.max(10, Math.min(90, Number(durationMs) || 20))
-      );
+      const magnitude = Math.max(0, Math.min(1, Number(intensity) || 0));
+      const duration = Math.max(10, Math.min(90, Number(durationMs) || 20));
+      const result = typeof actuator.pulse === 'function'
+        ? actuator.pulse(magnitude, duration)
+        : actuator.playEffect('dual-rumble', {
+          duration,
+          strongMagnitude: magnitude,
+          weakMagnitude: magnitude
+        });
       if (result && typeof result.catch === 'function') result.catch(function() {});
       return true;
     } catch (_) {
@@ -52,7 +80,7 @@
     return Array.from(controllers.entries());
   }
 
-  function pulsePattern(hand, intensity, pulses) {
+  function pulsePattern(hand, intensity, pulses, namespace = 'pattern') {
     // Gate the complete cue once per controller. Delayed components share
     // this decision, so they cannot bypass the cooldown or outlive a
     // suppressed primary pulse.
@@ -61,14 +89,14 @@
     selectedControllers(hand).forEach(function(entry) {
       const controllerHand = entry[0];
       const component = entry[1];
-      const patternKey = 'pattern:' + controllerHand;
+      const patternKey = namespace + ':' + controllerHand;
       if (now - (lastPatternAt.get(patternKey) ?? -Infinity) < MIN_INTERVAL_MS) return;
       if (pulseComponent(component, intensity, pulses[0][0], pulses[0][1], false)) {
         lastPatternAt.set(patternKey, now);
         accepted.push({ hand: controllerHand, component });
       }
     });
-    if (!accepted.length) return;
+    if (!accepted.length) return false;
     pulses.slice(1).forEach(function(spec, index) {
       setTimeout(function() {
         accepted.forEach(function(entry) {
@@ -79,6 +107,7 @@
         });
       }, PATTERN_GAP_MS * (index + 1));
     });
+    return true;
   }
 
   function handleEvent(message) {
@@ -99,9 +128,17 @@
     }
   }
 
+  // Calibration-only local cue.  It deliberately reuses the same best-effort
+  // Gamepad primitive as B3, but never goes through the server haptic-event
+  // protocol or the robot control path.
+  function pulseCalibrationHome(hand) {
+    return pulsePattern(hand, 0.18, [[55, 'calibration-home']], 'calibration');
+  }
+
   window.telerobotHaptics = {
     registerController: registerController,
     unregisterController: unregisterController,
-    handleEvent: handleEvent
+    handleEvent: handleEvent,
+    pulseCalibrationHome: pulseCalibrationHome
   };
 })();

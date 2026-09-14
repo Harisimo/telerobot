@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 
@@ -76,7 +77,24 @@ class WebXRRecordingCueAssetTests(unittest.TestCase):
         self.assertIn("this.controllerSequence = 0;", manager)
         self.assertIn("sequence: this.controllerSequence", manager)
         self.assertIn("this.neutralizeControllerData();", manager)
-        self.assertIn("return this.sendControllerData();", manager)
+        # Calibration owns the controller stream while the modal is active,
+        # so the explicit reconnect handshake must opt into exactly one
+        # neutral frame. Keep this scoped to the handshake body: it proves
+        # sequence reset + neutralization + the calibration-safe send, rather
+        # than merely accepting any occurrence of the option elsewhere.
+        handshake = re.search(
+            r"sendNeutralControllerHandshake\(\{ resetSequence = true \} = \{\}\)\s*\{(?P<body>.*?)\n  \}",
+            manager,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(handshake)
+        body = handshake.group("body")
+        self.assertIn("if (resetSequence) this.controllerSequence = 0;", body)
+        self.assertIn("this.neutralizeControllerData();", body)
+        self.assertIn(
+            "return this.sendControllerData({ allowCalibrationNeutral: true });",
+            body,
+        )
 
     def test_reconnect_and_policy_rearm_preserve_socket_and_sequence_identity(self):
         manager = (WEB_UI / "js" / "websocket-manager.js").read_text(

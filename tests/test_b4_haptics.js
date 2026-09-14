@@ -50,5 +50,11 @@ if (rightActuator.calls.length !== 7) throw new Error('combined cue did not prod
 const unsupported = controller('left', null);
 context.window.telerobotHaptics.registerController('left', unsupported);
 context.window.telerobotHaptics.handleEvent({ event: 'joint_clamp', pattern: 'joint', hand: 'left' });
+context.window.telerobotHaptics.pulseCalibrationHome('left');
 if (timers.length !== 0 || rightActuator.calls.length !== 7) throw new Error('unsupported haptics were not a no-op');
+advance(251);
+context.window.telerobotHaptics.pulseCalibrationHome('right');
+if (rightActuator.calls.length !== 8 || rightActuator.calls[7][0] !== 0.18 || rightActuator.calls[7][1] !== 55) {
+  throw new Error('calibration HOME cue did not use the subtle local pulse');
+}
 console.log('B4 haptics behavioral checks passed');

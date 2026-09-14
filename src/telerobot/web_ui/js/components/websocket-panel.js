@@ -39,6 +39,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.jointCustomDeg = 10;
     this.endEffectorCustomMm = 100;
     this.clampSettingsDirty = false;
+    this.runtimeSettingsHydrated = false;
     this.runtimeSettingsRevision = -1;
     // In-scene numeric keypad for Custom clamp entry. The keypad modal is
     // created once in createPanel and reused; typing into it never sends
@@ -46,6 +47,31 @@ AFRAME.registerComponent('websocket-panel', {
     this.keypadOpen = false;
     this.keypadField = null;
     this.keypadText = '';
+
+    // Wrist-pivot calibration is a bounded, UI-only workflow.  It never
+    // enters the controller action pipeline and never changes live mapping.
+    this.calibrationOpen = false;
+    this.calibrationHand = 'right';
+    this.calibrationPhase = 'idle';
+    this.calibrationResult = null;
+    this.calibrationExpectedResult = false;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this.calibrationState = (window.webSocketManager && window.webSocketManager.wristPivotCalibrations) || {};
+    this.calibrationCountdownTimer = null;
+    this.calibrationCountdownValue = 0;
+    this.calibrationCapturePhase = 0;
+    this.calibrationCaptureTotalPhases = 3;
+    this.calibrationCaptureRemainingMs = 0;
+    this.calibrationHomeGuide = null;
+    this.calibrationHomeCaptured = false;
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    this.calibrationMotionCues = [
+      { title: 'TURN A DOORKNOB', line1: 'Twist the controller left and right like a doorknob.', line2: 'Stay close to the HOME box. Small movement is normal.', capture: 'Twist left and right.' },
+      { title: 'NOD UP AND DOWN', line1: 'Point the controller up and down with your wrist.', line2: 'Stay close to the HOME box. Small movement is normal.', capture: 'Point up and down.' },
+      { title: 'SWEEP LEFT AND RIGHT', line1: 'Sweep the controller left and right with your wrist.', line2: 'Stay close to the HOME box. Small movement is normal.', capture: 'Sweep left and right.' }
+    ];
 
     // Recording state and lifecycle are intentionally owned by this one
     // component now that the former dataset panel is folded into Recording.
@@ -88,6 +114,27 @@ AFRAME.registerComponent('websocket-panel', {
     this.onConnectionChange = this.onConnectionChange.bind(this);
     this.onRuntimeSettingsState = this.onRuntimeSettingsState.bind(this);
     this.onRuntimeSettingsAck = this.onRuntimeSettingsAck.bind(this);
+    this.onWristPivotResult = this.onWristPivotResult.bind(this);
+    this.onWristPivotSaved = this.onWristPivotSaved.bind(this);
+    this.onWristPivotCleared = this.onWristPivotCleared.bind(this);
+    this.onWristPivotCaptureFailed = this.onWristPivotCaptureFailed.bind(this);
+    this.onWristPivotCaptureStarted = this.onWristPivotCaptureStarted.bind(this);
+    this.onWristPivotCapturePhase = this.onWristPivotCapturePhase.bind(this);
+    this.onWristPivotCaptureCountdown = this.onWristPivotCaptureCountdown.bind(this);
+    this.onWristPivotCaptureGo = this.onWristPivotCaptureGo.bind(this);
+    this.onWristPivotCaptureProcessing = this.onWristPivotCaptureProcessing.bind(this);
+    this.onWristPivotCaptureProgress = this.onWristPivotCaptureProgress.bind(this);
+    this.onWristPivotHomeCaptured = this.onWristPivotHomeCaptured.bind(this);
+    this.onWristPivotHomeReadiness = this.onWristPivotHomeReadiness.bind(this);
+    this.onWristPivotState = this.onWristPivotState.bind(this);
+    this.onWristPivotButtonAction = this.onWristPivotButtonAction.bind(this);
+    this.onCalibrationHandAction = this.onCalibrationHandAction.bind(this);
+    this.onCalibrationStartAction = this.onCalibrationStartAction.bind(this);
+    this.onCalibrationReadyAction = this.onCalibrationReadyAction.bind(this);
+    this.onCalibrationSaveAction = this.onCalibrationSaveAction.bind(this);
+    this.onCalibrationRetryAction = this.onCalibrationRetryAction.bind(this);
+    this.onCalibrationCancelAction = this.onCalibrationCancelAction.bind(this);
+    this.onCalibrationClearAction = this.onCalibrationClearAction.bind(this);
     this.onPanelGrabEnd = this.onPanelGrabEnd.bind(this);
     this.onControlTabAction = this.onControlTabAction.bind(this);
     this.onGeneralTabAction = this.onGeneralTabAction.bind(this);
@@ -121,6 +168,19 @@ AFRAME.registerComponent('websocket-panel', {
     }
     window.addEventListener('telerobot-runtime-settings', this.onRuntimeSettingsState);
     window.addEventListener('telerobot-runtime-settings-ack', this.onRuntimeSettingsAck);
+    window.addEventListener('telerobot-wrist-pivot-state', this.onWristPivotState);
+    window.addEventListener('telerobot-wrist-pivot-result', this.onWristPivotResult);
+    window.addEventListener('telerobot-wrist-pivot-saved', this.onWristPivotSaved);
+    window.addEventListener('telerobot-wrist-pivot-cleared', this.onWristPivotCleared);
+    window.addEventListener('telerobot-wrist-pivot-capture-failed', this.onWristPivotCaptureFailed);
+    window.addEventListener('telerobot-wrist-pivot-capture-started', this.onWristPivotCaptureStarted);
+    window.addEventListener('telerobot-wrist-pivot-capture-phase', this.onWristPivotCapturePhase);
+    window.addEventListener('telerobot-wrist-pivot-capture-countdown', this.onWristPivotCaptureCountdown);
+    window.addEventListener('telerobot-wrist-pivot-capture-go', this.onWristPivotCaptureGo);
+    window.addEventListener('telerobot-wrist-pivot-capture-processing', this.onWristPivotCaptureProcessing);
+    window.addEventListener('telerobot-wrist-pivot-capture-progress', this.onWristPivotCaptureProgress);
+    window.addEventListener('telerobot-wrist-pivot-home-captured', this.onWristPivotHomeCaptured);
+    window.addEventListener('telerobot-wrist-pivot-home-readiness', this.onWristPivotHomeReadiness);
     window.addEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.addEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     this.refreshRecordingUi();
@@ -145,6 +205,10 @@ AFRAME.registerComponent('websocket-panel', {
     if (Number.isFinite(Number(settings.joint_movement_clamp_custom_deg))) this.jointCustomDeg = Number(settings.joint_movement_clamp_custom_deg);
     if (typeof settings.end_effector_movement_clamp === 'string') this.endEffectorClampMode = settings.end_effector_movement_clamp;
     if (Number.isFinite(Number(settings.end_effector_movement_clamp_custom_cm))) this.endEffectorCustomMm = Number(settings.end_effector_movement_clamp_custom_cm) * 10;
+    if (typeof settings.joint_movement_clamp === 'string'
+      || typeof settings.end_effector_movement_clamp === 'string') {
+      this.runtimeSettingsHydrated = true;
+    }
     this.updateControlControls();
   },
 
@@ -180,6 +244,193 @@ AFRAME.registerComponent('websocket-panel', {
     }
   },
 
+  onWristPivotState: function(event) {
+    const state = event?.detail || {};
+    const calibrations = state.calibrations;
+    if (calibrations && typeof calibrations === 'object') {
+      this.calibrationState = calibrations;
+      this._updateCalibrationUi();
+    }
+  },
+
+  onWristPivotResult: function(event) {
+    if (!this.calibrationOpen || this.calibrationPhase !== 'processing' || !this.calibrationExpectedResult) return;
+    const result = event?.detail || {};
+    this.calibrationExpectedResult = false;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this.calibrationPhase = result.valid ? 'result' : 'error';
+    this.calibrationResult = result;
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotSaved: function(event) {
+    const result = event?.detail || {};
+    if (!this.calibrationOpen || this.calibrationPhase !== 'result' || !this.calibrationExpectedSave
+      || (result.hand && result.hand !== this.calibrationHand)) return;
+    this.calibrationExpectedSave = false;
+    if (result.valid) {
+      this.calibrationState = this.calibrationState || {};
+      this.calibrationState[result.hand] = result.calibration;
+      this.calibrationPhase = 'saved';
+      this.calibrationResult = null;
+      // Saving is the successful exit path: release the suspension and
+      // restore the exact tab/layout/raycast state that opened the wizard.
+      this.onCalibrationCancelAction();
+      return;
+    } else {
+      this.calibrationPhase = 'error';
+      this.calibrationResult = result;
+    }
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCleared: function(event) {
+    const result = event?.detail || {};
+    if (!this.calibrationOpen || !['result', 'cleared'].includes(this.calibrationPhase)
+      || !this.calibrationExpectedClear
+      || (result.hand && result.hand !== this.calibrationHand)) return;
+    this.calibrationExpectedClear = false;
+    if (result.valid) {
+      this.calibrationState = this.calibrationState || {};
+      delete this.calibrationState[result.hand];
+      this.calibrationPhase = 'cleared';
+      this.calibrationResult = null;
+    } else {
+      this.calibrationPhase = 'error';
+      this.calibrationResult = result;
+    }
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCaptureFailed: function(event) {
+    this._removeCalibrationHomeGuide();
+    this.calibrationHomeCaptured = false;
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    this._stopCalibrationCountdown();
+    if (typeof window.webSocketManager?.setWristPivotCalibrationActive === 'function') {
+      window.webSocketManager.setWristPivotCalibrationActive(false);
+    }
+    this.calibrationCapturePhase = 0;
+    this.calibrationCaptureRemainingMs = 0;
+    this.calibrationExpectedResult = false;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this.calibrationPhase = 'error';
+    this.calibrationResult = { valid: false, reason: event?.detail?.reason || 'capture failed' };
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCaptureStarted: function(event) {
+    const detail = event?.detail || {};
+    this.calibrationCapturePhase = Number(detail.phase) || 0;
+    this.calibrationCaptureTotalPhases = Number(detail.totalPhases) || 3;
+    this.calibrationCaptureRemainingMs = Number.isFinite(Number(detail.remainingMs)) ? Number(detail.remainingMs) : 0;
+    this.calibrationHomeCaptured = false;
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    this.calibrationPhase = detail.home ? 'set_home_wait' : 'instruction';
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCapturePhase: function(event) {
+    const detail = event?.detail || {};
+    this.calibrationCapturePhase = Number(detail.phase) || this.calibrationCapturePhase;
+    this.calibrationCaptureTotalPhases = Number(detail.totalPhases) || this.calibrationCaptureTotalPhases;
+    this.calibrationCaptureRemainingMs = Number.isFinite(Number(detail.remainingMs)) ? Number(detail.remainingMs) : 0;
+    if (detail.stage === 'set_home_wait') this.calibrationPhase = 'set_home_wait';
+    else if (detail.stage === 'instruction') {
+      this.calibrationPhase = 'instruction';
+      this.calibrationHomeReady = true;
+      this.calibrationHomeWarning = '';
+    }
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCaptureCountdown: function(event) {
+    const detail = event?.detail || {};
+    this.calibrationCapturePhase = Number(detail.phase) || this.calibrationCapturePhase;
+    this.calibrationCaptureTotalPhases = Number(detail.totalPhases) || this.calibrationCaptureTotalPhases;
+    this.calibrationCountdownValue = detail.value ?? 0;
+    this.calibrationCaptureRemainingMs = Number(detail.remainingMs) || 1000;
+    this.calibrationPhase = detail.home ? 'home_countdown' : 'countdown';
+    this.calibrationHomeWarning = '';
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCaptureGo: function(event) {
+    const detail = event?.detail || {};
+    this.calibrationCapturePhase = Number(detail.phase) || this.calibrationCapturePhase;
+    this.calibrationCaptureTotalPhases = Number(detail.totalPhases) || this.calibrationCaptureTotalPhases;
+    this.calibrationCaptureRemainingMs = Number(detail.remainingMs) || 1000;
+    this.calibrationCountdownValue = 'GO!';
+    // GO is a countdown presentation. The manager does not enter CAPTURE
+    // until this state is gone, so sampling/progress cannot overlap GO.
+    this.calibrationPhase = 'countdown';
+    this.calibrationHomeWarning = '';
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCaptureProcessing: function() {
+    this._stopCalibrationCountdown();
+    this.calibrationPhase = 'processing';
+    this.calibrationExpectedResult = true;
+    this.calibrationCaptureRemainingMs = 0;
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotCaptureProgress: function(event) {
+    const detail = event?.detail || {};
+    if (Number.isFinite(Number(detail.remainingMs))) {
+      this.calibrationCaptureRemainingMs = Math.max(0, Number(detail.remainingMs));
+      if (detail.stage === 'instruction') this.calibrationPhase = 'instruction';
+      else if (detail.stage === 'capture') {
+        this.calibrationPhase = 'capturing';
+        // CAPTURE progress is emitted only after GO has been hidden.
+      }
+      this._updateCalibrationUi();
+    }
+  },
+
+  onWristPivotHomeCaptured: function(event) {
+    const detail = event?.detail || {};
+    if (!this.calibrationOpen || detail.hand !== this.calibrationHand) return;
+    this.calibrationHomeCaptured = true;
+    this._removeCalibrationHomeGuide();
+    const scene = document.querySelector('a-scene');
+    if (!scene || !Array.isArray(detail.position) || detail.position.length !== 3
+      || !Array.isArray(detail.rotation) || detail.rotation.length !== 4) return;
+    const guide = document.createElement('a-box');
+    guide.setAttribute('class', 'calibration-home-guide');
+    guide.setAttribute('geometry', { primitive: 'box', width: 0.12, height: 0.22, depth: 0.07 });
+    guide.setAttribute('material', { color: '#42A5F5', opacity: 0.20, transparent: true, wireframe: true, depthWrite: false });
+    guide.setAttribute('position', detail.position.join(' '));
+    scene.appendChild(guide);
+    // The guide is a direct scene child and is never parented to the
+    // controller, so its world-space pose remains fixed during gestures.
+    if (guide.object3D?.quaternion?.set) {
+      guide.object3D.quaternion.set(...detail.rotation);
+    } else {
+      guide.setAttribute('quaternion', detail.rotation.join(' '));
+    }
+    this.calibrationHomeGuide = guide;
+    this._updateCalibrationUi();
+  },
+
+  onWristPivotHomeReadiness: function(event) {
+    const detail = event?.detail || {};
+    if (!this.calibrationOpen || detail.hand !== this.calibrationHand) return;
+    this.calibrationHomeReady = detail.ready !== false;
+    this.calibrationHomeWarning = this.calibrationHomeReady ? '' : 'MOVE BACK INTO THE BLUE BOX';
+    this._updateCalibrationUi();
+  },
+
+  _removeCalibrationHomeGuide: function() {
+    if (this.calibrationHomeGuide?.parentNode) this.calibrationHomeGuide.parentNode.removeChild(this.calibrationHomeGuide);
+    this.calibrationHomeGuide = null;
+  },
+
   createPanel: function() {
     const { width, height, position } = this.data;
     // All content uses these fixed local coordinates inside the content
@@ -206,7 +457,8 @@ AFRAME.registerComponent('websocket-panel', {
     this.panel.setAttribute('height', height);
     this.panel.setAttribute('depth', '0.02');
     this.panel.setAttribute('color', '#1a1a2e');
-    this.panel.setAttribute('opacity', '0.94');
+    this.panel.setAttribute('opacity', '1');
+    this.panel.setAttribute('transparent', 'false');
     this.panel.setAttribute('grabbable', window.panelsLocked
       ? 'startButtons: none; endButtons: none'
       : 'startButtons: triggerdown; endButtons: triggerup');
@@ -243,7 +495,7 @@ AFRAME.registerComponent('websocket-panel', {
     };
     // Keep the panel identity task-oriented; transport details live in the
     // compact connection status row below it.
-    text('Teleoperation', 0, this.layout.top - 0.045, { width: width * 0.98 });
+    this.panelTitleText = text('Teleoperation', 0, this.layout.top - 0.045, { width: width * 0.98 });
 
     this.statusIndicator = document.createElement('a-circle');
     this.statusIndicator.setAttribute('radius', '0.018');
@@ -341,6 +593,114 @@ AFRAME.registerComponent('websocket-panel', {
     this.cameraRefreshButton = generalButton('Refresh Cameras', -0.14, this.onCameraRefresh);
     this.lockButton = generalButton('Panels: Locked', -0.25, this.onLockButtonAction, '#795548');
     this.resetButton = generalButton('Reset: Hold Right Stick', -0.36, this.onResetButtonAction, '#FF9800', true);
+    this.wristPivotButton = generalButton('Wrist Pivot Calibration', -0.47, this.onWristPivotButtonAction, '#5E35B1');
+
+    // Calibration modal. It uses the same VR-button primitives and replaces
+    // the tab content while active, just like the existing numeric keypad.
+    this.calibrationGroup = document.createElement('a-entity');
+    this.calibrationGroup.setAttribute('visible', false);
+    this.contentWrapper.appendChild(this.calibrationGroup);
+    const calibrationText = (value, y, color = '#ffffff') => {
+      const item = document.createElement('a-text');
+      item.setAttribute('value', value);
+      item.setAttribute('align', 'center');
+      item.setAttribute('anchor', 'center');
+      item.setAttribute('baseline', 'center');
+      item.setAttribute('position', `0 ${y} 0.015`);
+      item.setAttribute('width', this.layout.textWidth);
+      item.setAttribute('color', color);
+      this.calibrationGroup.appendChild(item);
+      return item;
+    };
+    this.calibrationTitleText = calibrationText('Wrist Pivot Calibration', 0.30);
+    this.calibrationTitleText.setAttribute('scale', '1.35 1.35 1.35');
+    this.calibrationTitleText.setAttribute('width', width * 0.90);
+    this.calibrationTitleText.setAttribute('wrap-count', '28');
+    this.calibrationTitleText.setAttribute('font', 'roboto');
+    this.calibrationInstructionText = calibrationText('', 0.19, '#ffffff');
+    this.calibrationInstructionText.setAttribute('scale', '1.22 1.22 1.22');
+    this.calibrationInstructionText.setAttribute('width', width * 0.90);
+    this.calibrationInstructionText.setAttribute('wrap-count', '52');
+    this.calibrationInstructionText.setAttribute('font', 'roboto');
+    this.calibrationStatusText = calibrationText('', 0.09, '#FFFFFF');
+    this.calibrationStatusText.setAttribute('scale', '1.18 1.18 1.18');
+    this.calibrationStatusText.setAttribute('width', width * 0.90);
+    this.calibrationStatusText.setAttribute('wrap-count', '46');
+    this.calibrationStatusText.setAttribute('font', 'roboto');
+    this.calibrationMetricText = calibrationText('', 0.01, '#E0F7FA');
+    this.calibrationMetricText.setAttribute('scale', '1.05 1.05 1.05');
+    this.calibrationMetricText.setAttribute('width', width * 0.90);
+    this.calibrationMetricText.setAttribute('wrap-count', '46');
+    this.calibrationMetricText.setAttribute('font', 'roboto');
+    this.calibrationDetailText = calibrationText('', -0.255, '#CFD8DC');
+    this.calibrationDetailText.setAttribute('scale', '0.98 0.98 0.98');
+    this.calibrationDetailText.setAttribute('width', width * 0.90);
+    this.calibrationDetailText.setAttribute('wrap-count', '46');
+    this.calibrationDetailText.setAttribute('font', 'roboto');
+    // Large dependency-free geometric cross.  It replaces the old tiny ASCII
+    // glyph and stays in the same panel coordinate space as the instructions.
+    this.calibrationCrossGroup = document.createElement('a-entity');
+    this.calibrationCrossGroup.setAttribute('class', 'calibration-cross-guide');
+    // Dedicated lower band: the cross never shares a baseline with the
+    // instruction/metric text above or the calibration controls below.
+    this.calibrationCrossGroup.setAttribute('position', '0 -0.12 0.018');
+    const crossPart = (tag, geometry, color = '#FFFFFF') => {
+      const part = document.createElement(tag);
+      part.setAttribute('class', 'calibration-cross-guide-part');
+      part.setAttribute('geometry', geometry);
+      part.setAttribute('material', { color, opacity: 1, transparent: false });
+      this.calibrationCrossGroup.appendChild(part);
+      return part;
+    };
+    this.calibrationCrossHorizontal = crossPart('a-box', { primitive: 'box', width: 0.36, height: 0.014, depth: 0.012 }, '#FFFFFF');
+    this.calibrationCrossVertical = crossPart('a-box', { primitive: 'box', width: 0.014, height: 0.19, depth: 0.012 }, '#FFFFFF');
+    this.calibrationCrossCenter = crossPart('a-sphere', { primitive: 'sphere', radius: 0.030 }, '#00E5FF');
+    this.calibrationCrossCenter.setAttribute('position', '0 0 0.008');
+    this.calibrationGroup.appendChild(this.calibrationCrossGroup);
+    this.calibrationHomeWarningText = calibrationText('', -0.245, '#FF5252');
+    this.calibrationHomeWarningText.setAttribute('class', 'calibration-home-warning');
+    this.calibrationHomeWarningText.setAttribute('scale', '1.25 1.25 1.25');
+    this.calibrationHomeWarningText.setAttribute('width', width * 0.88);
+    this.calibrationHomeWarningText.setAttribute('wrap-count', '30');
+    this.calibrationHomeWarningText.setAttribute('font', 'roboto');
+    setTimeout(() => this.calibrationHomeWarningText?.setAttribute('visible', false), 0);
+    this.calibrationCountdownText = calibrationText('', 0.04, '#FFD54F');
+    // Keep every countdown glyph on the same true panel-center anchor. The
+    // moderate scale remains prominent without dominating the modal.
+    this.calibrationCountdownText.setAttribute('position', '0 0.04 0.022');
+    this.calibrationCountdownText.setAttribute('align', 'center');
+    this.calibrationCountdownText.setAttribute('anchor', 'center');
+    this.calibrationCountdownText.setAttribute('baseline', 'center');
+    this.calibrationCountdownText.setAttribute('scale', '2.4 2.4 2.4');
+    this.calibrationCountdownText.setAttribute('width', width * 0.76);
+    this.calibrationCountdownText.setAttribute('wrap-count', '6');
+    this.calibrationCountdownText.setAttribute('font', 'roboto');
+    this.calibrationProgressTrack = document.createElement('a-box');
+    this.calibrationProgressTrack.setAttribute('position', '0 -0.18 0.015');
+    this.calibrationProgressTrack.setAttribute('width', width * 0.72);
+    this.calibrationProgressTrack.setAttribute('height', '0.035');
+    this.calibrationProgressTrack.setAttribute('depth', '0.008');
+    this.calibrationProgressTrack.setAttribute('color', '#37474F');
+    this.calibrationGroup.appendChild(this.calibrationProgressTrack);
+    this.calibrationProgressFill = document.createElement('a-box');
+    this.calibrationProgressFill.setAttribute('position', `${-width * 0.36} -0.18 0.022`);
+    this.calibrationProgressFill.setAttribute('width', '0');
+    this.calibrationProgressFill.setAttribute('height', '0.035');
+    this.calibrationProgressFill.setAttribute('depth', '0.010');
+    this.calibrationProgressFill.setAttribute('color', '#66BB6A');
+    this.calibrationGroup.appendChild(this.calibrationProgressFill);
+    const calibrationButton = (label, x, y, callback, color = '#455A64') => {
+      const button = this._makeButton(label, x, y, callback, color, false, width * 0.37, width * 0.34, 14);
+      this.calibrationGroup.appendChild(button);
+      return button;
+    };
+    this.calibrationHandButton = calibrationButton('Hand: Right', -width * 0.20, -0.35, this.onCalibrationHandAction, '#3949AB');
+    this.calibrationStartButton = calibrationButton('Start', width * 0.20, -0.35, this.onCalibrationStartAction, '#4CAF50');
+    this.calibrationReadyButton = calibrationButton('READY', 0, -0.35, this.onCalibrationReadyAction, '#4CAF50');
+    this.calibrationSaveButton = calibrationButton('Save', -width * 0.20, -0.35, this.onCalibrationSaveAction, '#2196F3');
+    this.calibrationRetryButton = calibrationButton('Retry', width * 0.20, -0.35, this.onCalibrationRetryAction, '#FF9800');
+    this.calibrationClearButton = calibrationButton('Clear Calibration', -width * 0.20, -0.45, this.onCalibrationClearAction, '#795548');
+    this.calibrationCancelButton = calibrationButton('Cancel', width * 0.20, -0.45, this.onCalibrationCancelAction, '#f44336');
     this.recordingStatusText = text('not recording', 0, 0.11, {
       width: width * 0.92, color: '#FFD54F'
     });
@@ -364,7 +724,7 @@ AFRAME.registerComponent('websocket-panel', {
     ];
     this.generalRows = [
       this.connectButton, this.cameraVisibilityButton, this.terminalVisibilityButton,
-      this.cameraRefreshButton, this.lockButton, this.resetButton
+      this.cameraRefreshButton, this.lockButton, this.resetButton, this.wristPivotButton
     ];
     this.recordingRows = [this.recordButton, this.discardButton, this.finalizeButton];
     // In-scene numeric keypad modal for Custom clamp entry. There is no
@@ -479,6 +839,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.controlGroup?.setAttribute('visible', this.activeTab === 'control');
     this.generalGroup?.setAttribute('visible', this.activeTab === 'general');
     this.recordingGroup?.setAttribute('visible', this.activeTab === 'recording');
+    this.wristPivotButton?.setAttribute('visible', this.activeTab === 'general');
     this._layoutContent();
     this._syncInteractiveTargets();
     this.tabControlButton?.components['vr-button']?.setColor(
@@ -495,6 +856,242 @@ AFRAME.registerComponent('websocket-panel', {
   onControlTabAction: function() { this._setActiveTab('control'); },
   onGeneralTabAction: function() { this._setActiveTab('general'); },
   onRecordingTabAction: function() { this._setActiveTab('recording'); },
+
+  onWristPivotButtonAction: function() {
+    this.calibrationOpen = true;
+    if (typeof window.webSocketManager?.setWristPivotCalibrationActive === 'function') {
+      window.webSocketManager.setWristPivotCalibrationActive(true);
+    }
+    this.calibrationPhase = 'intro';
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    this.calibrationExpectedResult = false;
+    this.calibrationResult = null;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this._updateCalibrationUi();
+  },
+
+  onCalibrationHandAction: function() {
+    if (this.calibrationPhase !== 'intro') return;
+    this.calibrationHand = this.calibrationHand === 'right' ? 'left' : 'right';
+    this.calibrationResult = null;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this.calibrationPhase = 'intro';
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    this._updateCalibrationUi();
+  },
+
+  onCalibrationStartAction: function() {
+    if (!this.calibrationOpen || !window.webSocketManager?.isConnected) return;
+    if (!['intro', 'result', 'error', 'saved', 'cleared'].includes(this.calibrationPhase)) return;
+    // A failed capture releases the transport gate; re-arm it before the
+    // retry preparation countdown so no live controller packet can slip
+    // through while the user gets ready again.
+    if (typeof window.webSocketManager.setWristPivotCalibrationActive === 'function') {
+      window.webSocketManager.setWristPivotCalibrationActive(true);
+    }
+    this._stopCalibrationCountdown();
+    this._removeCalibrationHomeGuide();
+    this.calibrationHomeCaptured = false;
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    if (typeof window.webSocketManager.cancelWristPivotCapture === 'function') {
+      window.webSocketManager.cancelWristPivotCapture();
+    }
+    this.calibrationResult = null;
+    this.calibrationExpectedResult = false;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this.calibrationCapturePhase = 0;
+    this.calibrationCaptureRemainingMs = 0;
+    this.calibrationCountdownValue = 0;
+    this.calibrationPhase = 'instruction';
+    this._updateCalibrationUi();
+    const started = typeof window.webSocketManager.beginWristPivotCapture === 'function'
+      && window.webSocketManager.beginWristPivotCapture(this.calibrationHand);
+    if (!started) this.onWristPivotCaptureFailed({ detail: { reason: 'WebSocket is not connected' } });
+  },
+
+  onCalibrationReadyAction: function() {
+    if (!this.calibrationOpen || this.calibrationPhase !== 'instruction') return;
+    // Kept as a harmless compatibility callback for older panel bundles. The
+    // panel READY control is never a production transition: only the selected
+    // controller's fresh A/X rising edge may enter countdown, after the
+    // manager validates its current XRFrame HOME pose.
+    this.calibrationHomeReady = false;
+    this.calibrationHomeWarning = 'PRESS A/X ON THE SELECTED CONTROLLER';
+    this._updateCalibrationUi();
+  },
+
+  onCalibrationSaveAction: function() {
+    if (this.calibrationPhase !== 'result' || !this.calibrationResult?.valid) return;
+    if (typeof window.webSocketManager?.saveWristPivotCalibration === 'function') {
+      this.calibrationExpectedSave = true;
+      window.webSocketManager.saveWristPivotCalibration(this.calibrationHand);
+    }
+  },
+
+  onCalibrationRetryAction: function() {
+    this.onCalibrationStartAction();
+  },
+
+  onCalibrationCancelAction: function() {
+    this._stopCalibrationCountdown();
+    this._removeCalibrationHomeGuide();
+    this.calibrationHomeCaptured = false;
+    this.calibrationHomeReady = true;
+    this.calibrationHomeWarning = '';
+    if (typeof window.webSocketManager?.cancelWristPivotCapture === 'function') {
+      window.webSocketManager.cancelWristPivotCapture('user cancelled');
+    }
+    if (typeof window.webSocketManager?.setWristPivotCalibrationActive === 'function') {
+      window.webSocketManager.setWristPivotCalibrationActive(false);
+    }
+    this.calibrationOpen = false;
+    this.calibrationExpectedResult = false;
+    this.calibrationExpectedSave = false;
+    this.calibrationExpectedClear = false;
+    this.calibrationPhase = 'idle';
+    this.calibrationResult = null;
+    this.calibrationCapturePhase = 0;
+    this.calibrationCaptureRemainingMs = 0;
+    this.updateControlControls();
+  },
+
+  onCalibrationClearAction: function() {
+    if (!window.webSocketManager?.isConnected) return;
+    if (typeof window.webSocketManager.clearWristPivotCalibration === 'function') {
+      this.calibrationExpectedClear = true;
+      window.webSocketManager.clearWristPivotCalibration(this.calibrationHand);
+    }
+  },
+
+  _stopCalibrationCountdown: function() {
+    if (this.calibrationCountdownTimer !== null) clearInterval(this.calibrationCountdownTimer);
+    this.calibrationCountdownTimer = null;
+    this.calibrationCountdownValue = 0;
+  },
+
+  _updateCalibrationUi: function() {
+    if (!this.calibrationGroup) return;
+    const handLabel = this.calibrationHand === 'right' ? 'Right' : 'Left';
+    const result = this.calibrationResult;
+    const phase = Math.max(1, Math.min(this.calibrationMotionCues.length, this.calibrationCapturePhase || 1));
+    const cue = this.calibrationMotionCues[phase - 1];
+    const activeCapture = ['set_home_wait', 'home_countdown', 'instruction', 'countdown', 'capturing', 'processing'].includes(this.calibrationPhase);
+    const dedicatedCountdown = ['home_countdown', 'countdown'].includes(this.calibrationPhase);
+    const setVisible = (entity, visible) => entity?.setAttribute('visible', !!visible);
+    const offset = result?.valid ? (result.offset_m || []).map((v) => (Number(v) * 1000).toFixed(1)) : [];
+
+    this.calibrationHandButton?.components['vr-button']?.setText(`Hand: ${handLabel}`);
+    this.calibrationTitleText?.setAttribute('value', this.calibrationPhase === 'intro' ? 'Wrist Pivot Calibration' : (cue?.title || 'Wrist Pivot Calibration'));
+    this.calibrationInstructionText?.setAttribute('value', '');
+    this.calibrationStatusText?.setAttribute('value', '');
+    this.calibrationMetricText?.setAttribute('value', '');
+    this.calibrationDetailText?.setAttribute('value', '');
+    this.calibrationCountdownText?.setAttribute('value', '');
+    this.calibrationHomeWarningText?.setAttribute('value', '');
+    setVisible(this.calibrationInstructionText, !dedicatedCountdown);
+    setVisible(this.calibrationStatusText, !dedicatedCountdown);
+    setVisible(this.calibrationMetricText, !dedicatedCountdown);
+    setVisible(this.calibrationCountdownText, false);
+    setVisible(this.calibrationDetailText, !dedicatedCountdown);
+    setVisible(this.calibrationCrossGroup, ['intro', 'instruction'].includes(this.calibrationPhase) && !dedicatedCountdown);
+    setVisible(this.calibrationHomeWarningText, false);
+    setVisible(this.calibrationProgressTrack, false);
+    setVisible(this.calibrationProgressFill, false);
+    setVisible(this.calibrationHandButton, this.calibrationPhase === 'intro');
+    setVisible(this.calibrationStartButton, ['intro'].includes(this.calibrationPhase));
+    // READY is intentionally not a ray-click. The selected controller's
+    // primary face button (A/X) advances each gesture after HOME.
+    setVisible(this.calibrationReadyButton, false);
+    setVisible(this.calibrationSaveButton, this.calibrationPhase === 'result' && !!result?.valid);
+    setVisible(this.calibrationRetryButton, ['result', 'error', 'saved', 'cleared'].includes(this.calibrationPhase));
+    // Keep cancellation available while waiting/capturing, but make the
+    // dedicated countdown/GO state visually clean and non-interactive.
+    setVisible(this.calibrationCancelButton, !dedicatedCountdown);
+    setVisible(this.calibrationClearButton, false);
+
+    if (this.calibrationPhase === 'intro') {
+      this.calibrationTitleText?.setAttribute('value', 'WRIST CALIBRATION');
+      this.calibrationInstructionText?.setAttribute('value', 'Keep your hand in roughly one place.');
+      this.calibrationStatusText?.setAttribute('value', 'You will do 3 small movements:');
+      this.calibrationMetricText?.setAttribute('value', 'TWIST   UP / DOWN   LEFT / RIGHT');
+      this.calibrationDetailText?.setAttribute('value', 'The cross shows the three motions.');
+    } else if (this.calibrationPhase === 'set_home_wait') {
+      this.calibrationTitleText?.setAttribute('value', 'SET HOME');
+      this.calibrationInstructionText?.setAttribute('value', 'Hold the controller in your normal teleop position.');
+      this.calibrationStatusText?.setAttribute('value', `Press ${this.calibrationHand === 'right' ? 'A' : 'X'} when ready.`);
+      this.calibrationMetricText?.setAttribute('value', 'The blue box will mark this position.');
+      this.calibrationDetailText?.setAttribute('value', '');
+    } else if (this.calibrationPhase === 'home_countdown') {
+      this.calibrationTitleText?.setAttribute('value', 'SET HOME');
+      this.calibrationInstructionText?.setAttribute('value', '');
+      this.calibrationStatusText?.setAttribute('value', '');
+      this.calibrationMetricText?.setAttribute('value', '');
+      this.calibrationDetailText?.setAttribute('value', '');
+      this.calibrationCountdownText?.setAttribute('value', String(this.calibrationCountdownValue || ''));
+      setVisible(this.calibrationCountdownText, true);
+    } else if (this.calibrationPhase === 'instruction') {
+      this.calibrationTitleText?.setAttribute('value', `STEP ${phase} / ${this.calibrationCaptureTotalPhases}`);
+      this.calibrationInstructionText?.setAttribute('value', 'Put the controller back in the blue HOME box.');
+      this.calibrationStatusText?.setAttribute('value', this.calibrationHomeWarning || `PRESS ${this.calibrationHand === 'right' ? 'A' : 'X'} WHEN READY`);
+      this.calibrationMetricText?.setAttribute('value', cue.title);
+      this.calibrationDetailText?.setAttribute('value', `${cue.line1} ${cue.line2}`);
+      if (this.calibrationHomeWarning) {
+        this.calibrationHomeWarningText?.setAttribute('value', this.calibrationHomeWarning);
+        setVisible(this.calibrationHomeWarningText, true);
+        setVisible(this.calibrationStatusText, false);
+        setVisible(this.calibrationDetailText, false);
+        setVisible(this.calibrationCrossGroup, false);
+      }
+    } else if (this.calibrationPhase === 'countdown') {
+      this.calibrationTitleText?.setAttribute('value', cue.title);
+      this.calibrationInstructionText?.setAttribute('value', '');
+      this.calibrationStatusText?.setAttribute('value', '');
+      this.calibrationMetricText?.setAttribute('value', '');
+      this.calibrationDetailText?.setAttribute('value', '');
+      this.calibrationCountdownText?.setAttribute('value', String(this.calibrationCountdownValue || ''));
+      setVisible(this.calibrationCountdownText, true);
+    } else if (this.calibrationPhase === 'capturing') {
+      const fraction = Math.max(0, Math.min(1, 1 - this.calibrationCaptureRemainingMs / 5000));
+      const barWidth = this.data.width * 0.72 * fraction;
+      this.calibrationInstructionText?.setAttribute('value', 'MOVE NOW');
+      this.calibrationStatusText?.setAttribute('value', cue.capture);
+      this.calibrationMetricText?.setAttribute('value', 'Stay close to HOME.');
+      this.calibrationDetailText?.setAttribute('value', `${Math.ceil(this.calibrationCaptureRemainingMs / 1000)} seconds`);
+      setVisible(this.calibrationCountdownText, false);
+      setVisible(this.calibrationProgressTrack, true);
+      setVisible(this.calibrationProgressFill, true);
+      this.calibrationProgressFill?.setAttribute('width', Math.max(0.001, barWidth));
+      this.calibrationProgressFill?.setAttribute('position', `${-this.data.width * 0.36 + barWidth / 2} -0.18 0.022`);
+    } else if (this.calibrationPhase === 'processing') {
+      this.calibrationInstructionText?.setAttribute('value', 'CALCULATING...');
+    } else if (this.calibrationPhase === 'result' && result?.valid) {
+      this.calibrationTitleText?.setAttribute('value', 'CALIBRATION COMPLETE');
+      this.calibrationInstructionText?.setAttribute('value', `Offset  X: ${offset[0] || '--'} mm   Y: ${offset[1] || '--'} mm   Z: ${offset[2] || '--'} mm`);
+      this.calibrationStatusText?.setAttribute('value', `RMS error: ${(Number(result.residual_rms_m) * 1000).toFixed(1)} mm`);
+      this.calibrationMetricText?.setAttribute('value', `Max error: ${(Number(result.residual_max_m) * 1000).toFixed(1)} mm`);
+      this.calibrationDetailText?.setAttribute('value', `Samples: ${result.sample_count ?? '--'}`);
+    } else if (this.calibrationPhase === 'error') {
+      this.calibrationTitleText?.setAttribute('value', 'CALIBRATION FAILED');
+      this.calibrationInstructionText?.setAttribute('value', result?.reason || 'Invalid capture');
+    } else if (this.calibrationPhase === 'saved') {
+      this.calibrationTitleText?.setAttribute('value', 'CALIBRATION SAVED');
+      this.calibrationInstructionText?.setAttribute('value', `Saved for ${handLabel}`);
+    }
+    this.setButtonDisabled(this.calibrationHandButton, this.calibrationPhase !== 'intro');
+    this.setButtonDisabled(this.calibrationStartButton, !window.webSocketManager?.isConnected);
+    this.setButtonDisabled(this.calibrationReadyButton, !window.webSocketManager?.isConnected);
+    this.setButtonDisabled(this.calibrationSaveButton, this.calibrationPhase !== 'result' || !result?.valid);
+    this.setButtonDisabled(this.calibrationRetryButton, !['result', 'error', 'saved', 'cleared'].includes(this.calibrationPhase));
+    this.setButtonDisabled(this.calibrationCancelButton, false);
+    this._layoutContent();
+    this._syncInteractiveTargets();
+  },
 
   // ONE shared fit for every layout state (normal tabs + keypad modal).
   // SHARED_MIN = 0.84 is the common footprint of Control compact, General,
@@ -527,6 +1124,23 @@ AFRAME.registerComponent('websocket-panel', {
 
   _layoutContent: function() {
     if (!this.layout || !this.panel) return;
+    if (this.calibrationOpen && this.calibrationGroup) {
+      this.panelTitleText?.setAttribute('visible', false);
+      this.statusIndicator?.setAttribute('visible', false);
+      this.statusText?.setAttribute('visible', false);
+      this.tabControlButton?.setAttribute('visible', false);
+      this.tabGeneralButton?.setAttribute('visible', false);
+      this.tabRecordingButton?.setAttribute('visible', false);
+      this.controlGroup?.setAttribute('visible', false);
+      this.generalGroup?.setAttribute('visible', false);
+      this.recordingGroup?.setAttribute('visible', false);
+      this.wristPivotButton?.setAttribute('visible', false);
+      this.keypadGroup?.setAttribute('visible', false);
+      this.calibrationGroup.setAttribute('visible', true);
+      const bottom = -0.45 - this.layout.buttonHeight - this.layout.bottomPadding;
+      this._fitPanelToContent(bottom);
+      return;
+    }
     if (this.keypadOpen && this.keypadGroup) {
       // The keypad modal replaces every tab's content without reserving
       // space for the hidden Custom rows underneath. The active tab is left
@@ -534,6 +1148,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.controlGroup?.setAttribute('visible', false);
       this.generalGroup?.setAttribute('visible', false);
       this.recordingGroup?.setAttribute('visible', false);
+      this.wristPivotButton?.setAttribute('visible', false);
       this.customHelpLine1?.setAttribute('visible', false);
       this.customHelpLine2?.setAttribute('visible', false);
       this.customHelpLine3?.setAttribute('visible', false);
@@ -556,11 +1171,19 @@ AFRAME.registerComponent('websocket-panel', {
       return;
     }
     this.keypadGroup?.setAttribute('visible', false);
+    this.calibrationGroup?.setAttribute('visible', false);
+    this.panelTitleText?.setAttribute('visible', true);
+    this.statusIndicator?.setAttribute('visible', true);
+    this.statusText?.setAttribute('visible', true);
+    this.tabControlButton?.setAttribute('visible', true);
+    this.tabGeneralButton?.setAttribute('visible', true);
+    this.tabRecordingButton?.setAttribute('visible', true);
     // Restore tab-group visibility without switching tabs (keypad close path).
     if (['control', 'general', 'recording'].includes(this.activeTab)) {
       this.controlGroup?.setAttribute('visible', this.activeTab === 'control');
       this.generalGroup?.setAttribute('visible', this.activeTab === 'general');
       this.recordingGroup?.setAttribute('visible', this.activeTab === 'recording');
+      this.wristPivotButton?.setAttribute('visible', this.activeTab === 'general');
     }
     const controlVisible = [
       this.scaleButton, this.triggerModeButton, this.smoothingButton,
@@ -576,9 +1199,11 @@ AFRAME.registerComponent('websocket-panel', {
       ? this.layout.firstRowY - 0.020
       : this.layout.firstRowY;
     rows.forEach((button, index) => {
-      button.setAttribute('position', `0 ${rowOrigin - index * this.layout.rowStep} 0.015`);
+      const rowStep = this.activeTab === 'general' ? 0.068 : this.layout.rowStep;
+      button.setAttribute('position', `0 ${rowOrigin - index * rowStep} 0.015`);
     });
-    const lastY = this.layout.firstRowY - Math.max(rows.length - 1, 0) * this.layout.rowStep;
+    const rowStep = this.activeTab === 'general' ? 0.068 : this.layout.rowStep;
+    const lastY = this.layout.firstRowY - Math.max(rows.length - 1, 0) * rowStep;
     let bottom = lastY - this.layout.bottomPadding;
     // ONE shared per-tick reference block seated after the last Control
     // row. It takes no space when no Custom row is shown, and the Custom
@@ -622,6 +1247,29 @@ AFRAME.registerComponent('websocket-panel', {
   },
 
   _syncInteractiveTargets: function() {
+    if (this.calibrationOpen) {
+      (this.controlRows || []).forEach((button) => this._setButtonInteractive(button, false));
+      (this.generalRows || []).forEach((button) => this._setButtonInteractive(button, false));
+      this._setButtonInteractive(this.wristPivotButton, false);
+      (this.recordingRows || []).forEach((button) => this._setButtonInteractive(button, false));
+      this._setButtonInteractive(this.tabControlButton, false);
+      this._setButtonInteractive(this.tabGeneralButton, false);
+      this._setButtonInteractive(this.tabRecordingButton, false);
+      [this.calibrationHandButton, this.calibrationStartButton, this.calibrationReadyButton,
+        this.calibrationSaveButton, this.calibrationRetryButton, this.calibrationClearButton, this.calibrationCancelButton]
+        .forEach((button) => {
+          const component = button?.components && button.components['vr-button'];
+          const visible = button?.getAttribute('visible') !== false && button?.getAttribute('visible') !== 'false';
+          this._setButtonInteractive(button, visible && !(component && component.data && component.data.disabled));
+        });
+      this._refreshRaycasters();
+      return;
+    }
+    // Explicitly clear every wizard target on exit.  Hidden A-Frame entities
+    // can otherwise retain a stale clickable class until the next modal open.
+    [this.calibrationHandButton, this.calibrationStartButton, this.calibrationReadyButton,
+      this.calibrationSaveButton, this.calibrationRetryButton, this.calibrationClearButton,
+      this.calibrationCancelButton].forEach((button) => this._setButtonInteractive(button, false));
     if (this.keypadOpen) {
       // Modal exclusivity: every panel button outside the modal loses its
       // raycast class (with the existing stale-hover/press clearing) and
@@ -649,6 +1297,7 @@ AFRAME.registerComponent('websocket-panel', {
       const component = button.components && button.components['vr-button'];
       this._setButtonInteractive(button, generalActive && !(component && component.data && component.data.disabled));
     });
+    this._setButtonInteractive(this.wristPivotButton, generalActive);
     (this.recordingRows || []).forEach((button) => {
       const component = button.components && button.components['vr-button'];
       this._setButtonInteractive(button, recordingActive && !(component && component.data && component.data.disabled));
@@ -944,17 +1593,22 @@ AFRAME.registerComponent('websocket-panel', {
       return;
     }
 
+    // Once authoritative state has arrived, include the displayed clamp
+    // tuple with every update. Before hydration, keep the packet partial so
+    // default UI values cannot overwrite persisted clamps; the backend/CLI
+    // preserves omitted clamp fields during that startup race.
+    const clamps = (this.clampSettingsDirty || this.runtimeSettingsHydrated) ? {
+      joint_movement_clamp: this.jointClampMode,
+      joint_movement_clamp_custom_deg: this.jointCustomDeg,
+      end_effector_movement_clamp: this.endEffectorClampMode,
+      end_effector_movement_clamp_custom_mm: this.endEffectorCustomMm
+    } : {};
     window.webSocketManager.sendRuntimeSettings(
       this.workspaceScale,
       this.gripperTriggerMode,
       this.motionSmoothing,
       this.gripperSpeedMode,
-      this.clampSettingsDirty ? {
-        joint_movement_clamp: this.jointClampMode,
-        joint_movement_clamp_custom_deg: this.jointCustomDeg,
-        end_effector_movement_clamp: this.endEffectorClampMode,
-        end_effector_movement_clamp_custom_mm: this.endEffectorCustomMm
-      } : {}
+      clamps
     );
   },
 
@@ -1233,6 +1887,23 @@ AFRAME.registerComponent('websocket-panel', {
       resetButtonComponent.setText('Reset: Hold Right Stick');
     }
     if (status !== 'connected') {
+      this._stopCalibrationCountdown();
+      // A disconnect can arrive after the manager has already cleared its
+      // capture object (or while processing a result). Always remove the
+      // scene-root HOME aid and reset its UI state on this lifecycle boundary.
+      this._removeCalibrationHomeGuide();
+      this.calibrationHomeCaptured = false;
+      if (this.calibrationOpen) {
+        if (typeof window.webSocketManager?.cancelWristPivotCapture === 'function') {
+          window.webSocketManager.cancelWristPivotCapture('connection lost');
+        }
+        if (typeof window.webSocketManager?.setWristPivotCalibrationActive === 'function') {
+          window.webSocketManager.setWristPivotCalibrationActive(false);
+        }
+        this.calibrationPhase = 'error';
+        this.calibrationResult = { valid: false, reason: 'WebSocket disconnected' };
+        this._updateCalibrationUi();
+      }
       if (this.countdownTimer) clearInterval(this.countdownTimer);
       this.countdownTimer = null;
       this.isCountingDown = false;
@@ -1274,10 +1945,23 @@ AFRAME.registerComponent('websocket-panel', {
     removeAction(this.endEffectorClampButton, this.onEndEffectorClampButtonAction);
     removeAction(this.jointCustomButton, this.onJointCustomButtonAction);
     removeAction(this.endEffectorCustomButton, this.onEndEffectorCustomButtonAction);
+    removeAction(this.wristPivotButton, this.onWristPivotButtonAction);
+    [this.calibrationHandButton, this.calibrationStartButton, this.calibrationReadyButton, this.calibrationSaveButton,
+      this.calibrationRetryButton, this.calibrationClearButton, this.calibrationCancelButton]
+      .forEach((button) => removeAction(button));
     (this.keypadButtons || []).forEach((button) => {
       if (button) button.removeEventListener('button-action', button._websocketPanelActionHandler);
     });
     this.keypadOpen = false;
+    this.calibrationOpen = false;
+    this._removeCalibrationHomeGuide();
+    this._stopCalibrationCountdown();
+    if (typeof window.webSocketManager?.cancelWristPivotCapture === 'function') {
+      window.webSocketManager.cancelWristPivotCapture('panel removed');
+    }
+    if (typeof window.webSocketManager?.setWristPivotCalibrationActive === 'function') {
+      window.webSocketManager.setWristPivotCalibrationActive(false);
+    }
     // Reset virtual button has no action listener; reset uses thumbstick hold.
     if (this.lockButton) {
       removeAction(this.lockButton, this.onLockButtonAction);
@@ -1299,6 +1983,18 @@ AFRAME.registerComponent('websocket-panel', {
     }
     window.removeEventListener('telerobot-runtime-settings', this.onRuntimeSettingsState);
     window.removeEventListener('telerobot-runtime-settings-ack', this.onRuntimeSettingsAck);
+    window.removeEventListener('telerobot-wrist-pivot-state', this.onWristPivotState);
+    window.removeEventListener('telerobot-wrist-pivot-result', this.onWristPivotResult);
+    window.removeEventListener('telerobot-wrist-pivot-saved', this.onWristPivotSaved);
+    window.removeEventListener('telerobot-wrist-pivot-cleared', this.onWristPivotCleared);
+    window.removeEventListener('telerobot-wrist-pivot-capture-failed', this.onWristPivotCaptureFailed);
+    window.removeEventListener('telerobot-wrist-pivot-capture-started', this.onWristPivotCaptureStarted);
+    window.removeEventListener('telerobot-wrist-pivot-capture-phase', this.onWristPivotCapturePhase);
+    window.removeEventListener('telerobot-wrist-pivot-capture-countdown', this.onWristPivotCaptureCountdown);
+    window.removeEventListener('telerobot-wrist-pivot-capture-go', this.onWristPivotCaptureGo);
+    window.removeEventListener('telerobot-wrist-pivot-capture-processing', this.onWristPivotCaptureProcessing);
+    window.removeEventListener('telerobot-wrist-pivot-capture-progress', this.onWristPivotCaptureProgress);
+    window.removeEventListener('telerobot-wrist-pivot-home-captured', this.onWristPivotHomeCaptured);
     window.removeEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     if (this.panel && this.onPanelGrabEnd) {

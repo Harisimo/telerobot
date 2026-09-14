@@ -16,6 +16,8 @@ try:
     import websockets as _websockets
 except ModuleNotFoundError:  # pragma: no cover - exercised by minimal hosts
     _websockets = None
+from telerobot.controller.wrist_pivot_calibration import calibration_record, load_calibrations, save_calibrations, solve_pose_samples
+from telerobot.logger import get_logger
 
 
 JOINT_ORDER = (
@@ -179,6 +181,14 @@ class WebSocketServer:
         self.last_runtime_settings = None
         self.runtime_settings_revision = 0
         self.runtime_settings_defaults = None
+        self.wrist_pivot_calibration_path = None
+        self.wrist_pivot_calibrations = {}
+        self._pending_wrist_pivot_calibrations = {}
+        # Sockets that have explicitly entered the UI-only B6.1 workflow.
+        # This never keeps controller input alive; it only lets timeout
+        # handling distinguish an intentional calibration pause from a real
+        # unexpected controller loss.
+        self._calibration_suspension_sockets = set()
         # Settings sent before ownership is established are staged per socket;
         # they become authoritative only when that same socket claims/rearms.
         self._pending_runtime_settings = {}
@@ -523,7 +533,7 @@ class WebSocketServer:
                 age_str = f"{frame_age_s:.3f}"
             else:
                 age_str = "unknown"
-            print(
+            get_logger().debug(
                 f"input_loss.transition cause={cause} last_sequence={seq_str} "
                 f"frame_age_s={age_str} rearm_required=true"
             )
@@ -566,9 +576,15 @@ class WebSocketServer:
                     and self._observation_received_at is not None
                     and now - self._observation_received_at >= CONTROLLER_INPUT_TIMEOUT_SECONDS
                 ):
+                    calibration_suspended = (
+                        self._observation_owner is websocket
+                        and websocket in self._calibration_suspension_sockets
+                    )
                     if not self._reset_loss_suppressed_locked(now):
                         self._clear_controller_input_locked(
-                            require_rearm=True, notify_loss=True, cause="owner_frame_timeout"
+                            require_rearm=True,
+                            notify_loss=not calibration_suspended,
+                            cause="owner_frame_timeout",
                         )
 
                 previous = self._controller_sequences.get(websocket)
@@ -579,13 +595,14 @@ class WebSocketServer:
                 if self._teleop_rearm_required:
                     if not self._is_neutral_controller_observation(data):
                         if self._rearm_reject_announced_generation != self._controller_rearm_generation:
-                            print(
+                            get_logger().debug(
                                 f"rearm.gate decision=rejected_non_neutral generation={self._controller_rearm_generation}"
                             )
                             self._rearm_reject_announced_generation = self._controller_rearm_generation
                         return False
-                    print(
-                        f"rearm.gate decision=neutral_accepted generation={self._controller_rearm_generation}"
+                    get_logger().debug(
+                        "rearm.gate decision=neutral_accepted "
+                        f"generation={self._controller_rearm_generation}"
                     )
                     self._observation_owner = websocket
                     self._teleop_rearm_required = False
@@ -611,9 +628,10 @@ class WebSocketServer:
                         cleared_count = self._stale_actions_suppressed_count
                         self._stale_action_suppressed = False
                         self._stale_actions_suppressed_count = 0
-                        print(
+                        get_logger().debug(
                             "rearm.gate decision=action_clear observed_action_free_frame=true "
-                            f"stale_actions_suppressed={cleared_count} fresh_actions_enabled=true"
+                            f"stale_actions_suppressed={cleared_count} "
+                            "fresh_actions_enabled=true"
                         )
                     else:
                         original_action = action_value
@@ -660,8 +678,13 @@ class WebSocketServer:
             ):
                 if self._reset_loss_suppressed_locked(now):
                     return None
+                calibration_suspended = (
+                    self._observation_owner in self._calibration_suspension_sockets
+                )
                 self._clear_controller_input_locked(
-                    require_rearm=True, notify_loss=True, cause="fresh_frame_timeout"
+                    require_rearm=True,
+                    notify_loss=not calibration_suspended,
+                    cause="fresh_frame_timeout",
                 )
                 return None
             sequence = self.last_observation.get("sequence")
@@ -701,18 +724,29 @@ class WebSocketServer:
             # A socket that never claimed ownership may still have staged
             # startup preferences; discard them when its lifecycle ends.
             self._pending_runtime_settings.pop(websocket, None)
+            self._pending_wrist_pivot_calibrations.pop(websocket, None)
+            was_calibration_suspended = websocket in self._calibration_suspension_sockets
+            self._calibration_suspension_sockets.discard(websocket)
             self._runtime_settings_previous.pop(websocket, None)
             # Final transport close, including a socket whose ownership was
             # already cleared by timeout, ends this sequence namespace.
             self._controller_sequences.pop(websocket, None)
             self._controller_rearm_notified.pop(websocket, None)
             if self._observation_owner is not websocket:
+                if was_calibration_suspended and not intentional:
+                    # A real transport failure while the UI was in the
+                    # calibration workflow is still a genuine loss.  The
+                    # timeout warning was suppressed only for the explicit
+                    # suspension, not for an unexpected socket disappearance.
+                    self._input_loss_pending = True
                 return False
             if intentional:
                 self._intentional_disconnects.add(websocket)
                 self._input_loss_pending = False
             self._clear_controller_input_locked(
-                require_rearm=True, notify_loss=not intentional, cause="socket_release"
+                require_rearm=True,
+                notify_loss=not intentional,
+                cause="socket_release",
             )
             return True
 
@@ -722,6 +756,135 @@ class WebSocketServer:
             return
         with self._observation_lock:
             self._merge_runtime_settings_defaults_locked(settings)
+
+    def configure_wrist_pivot_calibration(self, path, calibrations=None):
+        self.wrist_pivot_calibration_path = Path(path) if path else None
+        if calibrations is None and self.wrist_pivot_calibration_path:
+            calibrations = load_calibrations(self.wrist_pivot_calibration_path)
+        with self._observation_lock:
+            self.wrist_pivot_calibrations = {h: dict(v) for h, v in (calibrations or {}).items()}
+
+    def _wrist_pivot_calibration_state(self):
+        """Return calibration metadata without involving live settings."""
+        with self._observation_lock:
+            calibrations = {
+                hand: dict(record)
+                for hand, record in self.wrist_pivot_calibrations.items()
+                if hand in ("left", "right")
+            }
+        return {"type": "wrist_pivot_calibration_state", "calibrations": calibrations}
+
+    def _calibration_owner_allowed(self, websocket):
+        # Policy owns the robot exclusively; even a stale observation-owner
+        # reference must not authorize calibration during that handoff.
+        with self._robot_action_lock:
+            if self._active_policy_session is not None:
+                return False
+            with self._observation_lock:
+                owner = self._observation_owner
+                return owner is websocket or (
+                    owner is None
+                    and websocket in self._calibration_suspension_sockets
+                )
+
+    def _set_calibration_suspension(self, websocket, active):
+        """Record the explicit UI-only calibration lifecycle for a socket.
+
+        Entering calibration deliberately clears the live observation with
+        B5's normal re-arm requirement.  The timeout is not extended and no
+        fresh teleop frame is fabricated.  The marker only suppresses the
+        normal human-facing loss transition for this expected pause.
+        """
+        with self._robot_action_lock:
+            with self._observation_lock:
+                if active:
+                    if (
+                        self._active_policy_session is not None
+                        or self._observation_owner is not websocket
+                    ):
+                        return {
+                            "type": "wrist_pivot_calibration_suspension",
+                            "active": False,
+                            "accepted": False,
+                            "reason": "calibration requires the active WebXR observation owner",
+                        }
+                    self._calibration_suspension_sockets.add(websocket)
+                    self._clear_controller_input_locked(
+                        require_rearm=True,
+                        notify_loss=False,
+                        cause="calibration_suspension",
+                    )
+                else:
+                    self._calibration_suspension_sockets.discard(websocket)
+        return {"type": "wrist_pivot_calibration_suspension", "active": bool(active), "accepted": True}
+
+    def _solve_wrist_pivot_request(self, data, websocket):
+        if not self._calibration_owner_allowed(websocket):
+            return {"type": "wrist_pivot_calibration_result", "hand": data.get("hand") if isinstance(data, Mapping) else None, "valid": False, "reason": "calibration requires the active WebXR observation owner"}
+        try:
+            result = solve_pose_samples(data)
+        except Exception as exc:
+            response = {"type": "wrist_pivot_calibration_result", "hand": data.get("hand") if isinstance(data, Mapping) else None, "valid": False, "reason": str(exc)}
+            metrics = getattr(exc, "metrics", None)
+            if metrics is not None:
+                finite = lambda value: value if math.isfinite(float(value)) else None
+                response.update(sample_count=metrics.sample_count, matrix_rank=metrics.matrix_rank,
+                                condition_indicator=finite(metrics.condition_indicator), residual_rms_m=finite(metrics.residual_rms_m), residual_max_m=finite(metrics.residual_max_m))
+            return response
+        self._pending_wrist_pivot_calibrations.setdefault(websocket, {})[result["hand"]] = result
+        return {"type": "wrist_pivot_calibration_result", **result}
+
+    def _save_wrist_pivot_request(self, data, websocket):
+        hand = data.get("hand") if isinstance(data, Mapping) else None
+        if not self._calibration_owner_allowed(websocket):
+            return {"type": "wrist_pivot_calibration_saved", "hand": hand, "valid": False, "reason": "calibration requires the active WebXR observation owner"}
+        if hand not in ("left", "right"):
+            return {"type": "wrist_pivot_calibration_saved", "hand": hand if isinstance(hand, str) else None, "valid": False, "reason": "hand must be left or right"}
+        pending = self._pending_wrist_pivot_calibrations.get(websocket, {}).get(hand)
+        if pending is None: return {"type": "wrist_pivot_calibration_saved", "valid": False, "reason": "no pending calibration"}
+        try:
+            record = calibration_record(pending)
+        except (TypeError, ValueError) as exc: return {"type": "wrist_pivot_calibration_saved", "valid": False, "reason": str(exc)}
+        with self._observation_lock:
+            previous = dict(self.wrist_pivot_calibrations)
+            updated = dict(previous); updated[hand] = record; self.wrist_pivot_calibrations = updated
+        try:
+            if self.wrist_pivot_calibration_path:
+                save_calibrations(self.wrist_pivot_calibration_path, updated)
+        except (OSError, TypeError, ValueError) as exc:
+            with self._observation_lock:
+                self.wrist_pivot_calibrations = previous
+            return {"type": "wrist_pivot_calibration_saved", "valid": False, "hand": hand, "reason": f"could not persist calibration: {exc}"}
+        self._pending_wrist_pivot_calibrations.get(websocket, {}).pop(hand, None)
+        offset_mm = [float(value) * 1000.0 for value in record["offset_m"]]
+        magnitude_mm = math.sqrt(sum(value * value for value in offset_mm))
+        print(
+            f"wrist_pivot.calibration_saved hand={hand} "
+            f"offset_mm=[{offset_mm[0]:.3f},{offset_mm[1]:.3f},{offset_mm[2]:.3f}] "
+            f"magnitude_mm={magnitude_mm:.3f} samples={record['sample_count']} "
+            f"rms_mm={record['residual_rms_m'] * 1000.0:.3f} "
+            f"max_mm={record['residual_max_m'] * 1000.0:.3f} "
+            f"condition={record['condition_indicator']:.3g}"
+        )
+        return {"type": "wrist_pivot_calibration_saved", "valid": True, "hand": hand, "calibration": record}
+
+    def _clear_wrist_pivot_request(self, data, websocket):
+        hand = data.get("hand") if isinstance(data, Mapping) else None
+        if not self._calibration_owner_allowed(websocket):
+            return {"type": "wrist_pivot_calibration_cleared", "hand": hand if isinstance(hand, str) else None, "valid": False, "reason": "calibration requires the active WebXR observation owner"}
+        if hand not in ("left", "right"): return {"type": "wrist_pivot_calibration_cleared", "valid": False, "reason": "hand must be left or right"}
+        with self._observation_lock:
+            previous = dict(self.wrist_pivot_calibrations)
+            updated = dict(previous); updated.pop(hand, None); self.wrist_pivot_calibrations = updated
+        try:
+            if self.wrist_pivot_calibration_path:
+                save_calibrations(self.wrist_pivot_calibration_path, updated)
+        except (OSError, TypeError, ValueError) as exc:
+            with self._observation_lock:
+                self.wrist_pivot_calibrations = previous
+            return {"type": "wrist_pivot_calibration_cleared", "valid": False, "hand": hand, "reason": f"could not persist calibration: {exc}"}
+        self._pending_wrist_pivot_calibrations.get(websocket, {}).pop(hand, None)
+        return {"type": "wrist_pivot_calibration_cleared", "valid": True, "hand": hand}
 
     def publish_runtime_settings_state(self, *, increment_revision: bool = False) -> None:
         """Broadcast authoritative runtime clamps to the current owner."""
@@ -1487,6 +1650,15 @@ class WebSocketServer:
                 "revision": self.runtime_settings_revision,
                 **self.runtime_settings_defaults,
             }))
+        # Keep the legacy WebSocket handshake byte-for-byte unchanged unless
+        # the TeLeRobot process has explicitly configured B6.1 persistence.
+        # This avoids adding a message to clients/tests that do not opt into
+        # the calibration feature while production still gets reload state.
+        if self.wrist_pivot_calibration_path is not None:
+            try:
+                await websocket.send(json.dumps(self._wrist_pivot_calibration_state(), allow_nan=False))
+            except Exception:
+                pass
         try:
             async for message in self._policy_messages(websocket):
                 if not remote_is_allowed():
@@ -1574,6 +1746,27 @@ class WebSocketServer:
                             {"type": "dataset_state", **self.get_dataset_state()}
                         )
                     )
+                    continue
+
+                if isinstance(data, dict) and data.get("type") == "wrist_pivot_calibrate":
+                    response = self._solve_wrist_pivot_request(data, websocket)
+                    await websocket.send(json.dumps(response, allow_nan=False))
+                    continue
+                if isinstance(data, dict) and data.get("type") == "wrist_pivot_calibration_active":
+                    response = self._set_calibration_suspension(websocket, True)
+                    await websocket.send(json.dumps(response, allow_nan=False))
+                    continue
+                if isinstance(data, dict) and data.get("type") == "wrist_pivot_calibration_inactive":
+                    response = self._set_calibration_suspension(websocket, False)
+                    await websocket.send(json.dumps(response, allow_nan=False))
+                    continue
+                if isinstance(data, dict) and data.get("type") == "wrist_pivot_calibration_save":
+                    response = self._save_wrist_pivot_request(data, websocket)
+                    await websocket.send(json.dumps(response, allow_nan=False))
+                    continue
+                if isinstance(data, dict) and data.get("type") == "wrist_pivot_calibration_clear":
+                    response = self._clear_wrist_pivot_request(data, websocket)
+                    await websocket.send(json.dumps(response, allow_nan=False))
                     continue
 
                 if isinstance(data, dict) and data.get("type") == "get_reset_preview":

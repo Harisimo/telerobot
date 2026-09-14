@@ -34,6 +34,7 @@ from telerobot.logger import (
     maybe_log_loop_timing,
 )
 from telerobot.server import setup_webxr_server, setup_websocket_server
+from telerobot.controller.wrist_pivot_calibration import load_calibrations
 from telerobot.quest_motion_capture import (
     QuestMotionCapture,
     action_clamp_summary,
@@ -85,6 +86,11 @@ def configure_logging_verbosity(debug_logs: bool) -> None:
         level=logging.INFO if debug_logs else logging.WARNING,
         format="%(levelname)s:%(name)s:%(message)s",
         force=True,
+    )
+    # Keep lifecycle INFO messages visible while allowing the established
+    # TELEROBOT_DEBUG mode to expose opt-in diagnostics on the same logger.
+    logging.getLogger("telerobot.cli").setLevel(
+        logging.DEBUG if debug_logs else logging.INFO
     )
 
     if not debug_logs:
@@ -263,6 +269,7 @@ def _move_controller_to_dataset_pose(controller, target_state):
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
 RUNTIME_SETTINGS_PATH = PROJECT_ROOT / "runtime_settings.yaml"
+WRIST_PIVOT_CALIBRATION_PATH = PROJECT_ROOT / "wrist_pivot_calibration.yaml"
 RUNTIME_SETTINGS_RESULT_PATH = PROJECT_ROOT / ".runtime_settings_applied.json"
 SSL_CERT_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.crt")
 SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
@@ -377,6 +384,163 @@ def load_runtime_settings(path: Path) -> dict:
         return data
     except Exception:
         return {}
+
+
+_RUNTIME_SETTING_OPTIONS = {
+    "workspace_scale": ("1:1 (Normal)", "2:1 (Delicate)"),
+    "gripper_trigger_mode": ("Press Trigger to Close", "Press Trigger to Open"),
+    "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
+    "gripper_speed_mode": ("Normal", "Slow"),
+    "joint_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
+    "end_effector_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
+}
+_RUNTIME_CLAMP_CUSTOM_BOUNDS = {
+    "joint_movement_clamp_custom_deg": (0.1, 100.0, 10.0),
+    "end_effector_movement_clamp_custom_cm": (0.1, 100.0, 10.0),
+}
+_RUNTIME_CLAMP_KEYS = (
+    "joint_movement_clamp",
+    "joint_movement_clamp_custom_deg",
+    "end_effector_movement_clamp",
+    "end_effector_movement_clamp_custom_cm",
+)
+
+
+def runtime_settings_defaults_from_config(cfg) -> dict:
+    """Return the durable config values used when no runtime value is saved."""
+    teleop = getattr(cfg, "teleop", None)
+    return {
+        "workspace_scale": getattr(teleop, "workspace_scale", "1:1 (Normal)"),
+        "gripper_trigger_mode": getattr(
+            teleop, "gripper_trigger_mode", "Press Trigger to Open"
+        ),
+        "motion_smoothing": getattr(teleop, "motion_smoothing", "Balanced"),
+        "gripper_speed_mode": getattr(teleop, "gripper_speed_mode", "Normal"),
+        # Runtime clamp defaults are intentionally independent of the robot
+        # config.  The generated config may contain a legacy ``Off`` value,
+        # but an absent runtime-settings key must fail safe to HIGH.  A value
+        # explicitly persisted in runtime_settings.yaml is merged below and
+        # remains authoritative (including an explicit Off).
+        "joint_movement_clamp": "High",
+        "joint_movement_clamp_custom_deg": getattr(
+            cfg, "joint_movement_clamp_custom_deg", 10.0
+        ),
+        "end_effector_movement_clamp": "High",
+        "end_effector_movement_clamp_custom_cm": getattr(
+            cfg, "end_effector_movement_clamp_custom_cm", 10.0
+        ),
+    }
+
+
+def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
+    """Merge and validate persisted runtime values before robot connection.
+
+    The runtime file is the current-session authority. Config values are only
+    fallbacks for missing/invalid entries, so an explicit persisted Off/Low/
+    Medium/High selection cannot be replaced by connect-time defaults.
+    """
+    defaults = runtime_settings_defaults_from_config(cfg)
+    saved = saved if isinstance(saved, dict) else {}
+    effective = dict(defaults)
+    source = "persisted" if saved else "defaults"
+
+    for key, options in _RUNTIME_SETTING_OPTIONS.items():
+        value = saved.get(key, defaults[key])
+        if value is False and key in {
+            "joint_movement_clamp", "end_effector_movement_clamp"
+        }:
+            value = "Off"
+        if value in options:
+            effective[key] = value
+
+    invalid_custom = set()
+    for key, (lower, upper, fallback) in _RUNTIME_CLAMP_CUSTOM_BOUNDS.items():
+        value = saved.get(key, defaults[key])
+        try:
+            value = float(value)
+            if not math.isfinite(value) or not lower <= value <= upper:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            invalid_custom.add(key)
+            value = float(defaults[key]) if defaults.get(key) is not None else fallback
+        effective[key] = value
+
+    # A Custom preset with an unusable custom value is incompatible. Fall back
+    # to the validated config preset rather than constructing a partial clamp.
+    for mode_key, custom_key in (
+        ("joint_movement_clamp", "joint_movement_clamp_custom_deg"),
+        ("end_effector_movement_clamp", "end_effector_movement_clamp_custom_cm"),
+    ):
+        if effective[mode_key] == "Custom" and (
+            custom_key not in saved or custom_key in invalid_custom
+        ):
+            # Config's custom value is already validated by load_config.
+            effective[custom_key] = float(defaults[custom_key])
+            if custom_key in invalid_custom:
+                effective[mode_key] = (
+                    defaults[mode_key]
+                    if defaults[mode_key] != "Custom"
+                    else "High"
+                )
+
+    # A non-degree arm cannot accept a non-Off joint clamp. load_robot has the
+    # same compatibility rule for config.yaml; apply it to persisted runtime
+    # values before the controller is constructed so connect cannot fail late.
+    if effective["joint_movement_clamp"] != "Off" and any(
+        not bool(getattr(arm_cfg, "use_degrees", True))
+        for arm_cfg in getattr(cfg, "arms", {}).values()
+    ):
+        effective["joint_movement_clamp"] = "Off"
+
+    return effective, source
+
+
+def merge_runtime_settings_preserving_clamps(
+    settings: dict, existing: dict, cfg
+) -> dict:
+    """Complete a partial VR packet without discarding durable clamp state."""
+    merged = dict(settings) if isinstance(settings, dict) else {}
+    existing = existing if isinstance(existing, dict) else {}
+    defaults = runtime_settings_defaults_from_config(cfg)
+    for key in _RUNTIME_CLAMP_KEYS:
+        if key not in merged:
+            if key in existing:
+                merged[key] = existing[key]
+            else:
+                merged[key] = defaults[key]
+    return merged
+
+
+def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: str = "startup") -> bool:
+    """Apply the effective runtime tuple without rebuilding controller state."""
+    if not controller or not isinstance(settings, dict):
+        return False
+    workspace_scale = settings.get("workspace_scale", "1:1 (Normal)")
+    position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
+    clamp_changed = False
+    if hasattr(controller, "update_runtime_clamps"):
+        clamp_changed = controller.update_runtime_clamps(
+            joint_movement_clamp=settings.get("joint_movement_clamp"),
+            joint_movement_clamp_custom_deg=settings.get(
+                "joint_movement_clamp_custom_deg"
+            ),
+            end_effector_movement_clamp=settings.get("end_effector_movement_clamp"),
+            end_effector_movement_clamp_custom_cm=settings.get(
+                "end_effector_movement_clamp_custom_cm"
+            ),
+        )
+    runtime_changed = controller.update_runtime_settings(
+        position_scale=position_scale,
+        rotation_scale=rotation_scale,
+        gripper_trigger_mode=settings.get(
+            "gripper_trigger_mode", "Press Trigger to Open"
+        ),
+        motion_smoothing=settings.get("motion_smoothing", "Balanced"),
+        gripper_speed_scale=(
+            0.25 if settings.get("gripper_speed_mode", "Normal") == "Slow" else 1.0
+        ),
+    )
+    return bool(clamp_changed or runtime_changed)
 
 
 def write_runtime_settings_result(
@@ -515,6 +679,17 @@ def main():
     try:
         duo_robot, cfg = load_robot(args.config)
         validate_windows_native_camera_sources(getattr(duo_robot, "cameras", None))
+        persisted_runtime_settings = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+        startup_runtime_settings, startup_runtime_source = resolve_startup_runtime_settings(
+            persisted_runtime_settings, cfg
+        )
+        if debug_logs:
+            logger.debug(
+                "runtime settings loaded source=%s path=%s values=%s",
+                startup_runtime_source,
+                RUNTIME_SETTINGS_PATH,
+                startup_runtime_settings,
+            )
 
         if getattr(args, "calibrate_only", False):
             try:
@@ -564,21 +739,26 @@ def main():
             action_lock=robot_action_lock,
             local_only=inference_only,
         )
+        if hasattr(teleop_device, "configure_wrist_pivot_calibration"):
+            teleop_device.configure_wrist_pivot_calibration(WRIST_PIVOT_CALIBRATION_PATH, load_calibrations(WRIST_PIVOT_CALIBRATION_PATH))
 
         controller = build_controller(duo_robot, cfg)
-        if hasattr(teleop_device, "set_runtime_settings_defaults"):
-            teleop_device.set_runtime_settings_defaults(
-                {
-                    "workspace_scale": cfg.teleop.workspace_scale,
-                    "gripper_trigger_mode": cfg.teleop.gripper_trigger_mode,
-                    "motion_smoothing": cfg.teleop.motion_smoothing,
-                    "gripper_speed_mode": cfg.teleop.gripper_speed_mode,
-                    "joint_movement_clamp": cfg.joint_movement_clamp,
-                    "joint_movement_clamp_custom_deg": cfg.joint_movement_clamp_custom_deg,
-                    "end_effector_movement_clamp": cfg.end_effector_movement_clamp,
-                    "end_effector_movement_clamp_custom_cm": cfg.end_effector_movement_clamp_custom_cm,
-                }
+        # Apply the effective persisted tuple before any physical connect. The
+        # controller method updates cfg, arm limits, and processors atomically;
+        # this prevents the later robot handshake from resurrecting config
+        # defaults over the dashboard's current values.
+        startup_runtime_changed = apply_runtime_settings_to_controller(
+            controller, startup_runtime_settings, phase="pre-connect"
+        )
+        if debug_logs:
+            logger.debug(
+                "runtime settings applied phase=pre-connect source=%s changed=%s values=%s",
+                startup_runtime_source,
+                startup_runtime_changed,
+                startup_runtime_settings,
             )
+        if hasattr(teleop_device, "set_runtime_settings_defaults"):
+            teleop_device.set_runtime_settings_defaults(startup_runtime_settings)
         # Haptics are a best-effort browser notification channel. The
         # controller remains fully functional when the channel is absent.
         if hasattr(controller, "set_haptic_event_sink"):
@@ -659,6 +839,19 @@ def main():
                         )
 
                 duo_robot.connect()
+                # Re-apply the same current tuple at the connect boundary so
+                # a robot implementation that rebuilds arm state during its
+                # handshake still receives the persisted settings.
+                connected_runtime_changed = apply_runtime_settings_to_controller(
+                    controller, startup_runtime_settings, phase="post-connect"
+                )
+                if debug_logs:
+                    logger.debug(
+                        "runtime settings applied phase=post-connect source=%s changed=%s values=%s",
+                        startup_runtime_source,
+                        connected_runtime_changed,
+                        startup_runtime_settings,
+                    )
                 connect_completed = True
             finally:
                 # Keep Windows-native URL cameras out of duo_robot.cameras in real-arm mode.
@@ -890,11 +1083,10 @@ def main():
         )
         last_reset_time = 0.0
         reset_action_active = False
-        # The launcher writes the four live teleop fields before every backend
-        # start.  Treat that file as the current baseline; applying it once at
-        # loop start would resurrect a stale file from an older process and
-        # overwrite the durable config values loaded above.  Later mtime
-        # changes remain the explicit live-update mechanism.
+        # Startup runtime settings were validated and applied before the robot
+        # connect above. Treat the file as the current baseline here so the
+        # polling loop does not apply the same generation a second time;
+        # later mtime changes remain the explicit live-update mechanism.
         runtime_settings_mtime = (
             None
             if os.getenv(RUNTIME_SETTINGS_FRESH_ENV, "0") == "1"
@@ -1139,6 +1331,7 @@ def main():
             # Apply runtime settings sent from the VR/web UI.
             vr_runtime_settings = getattr(teleop_device, "last_runtime_settings", None)
             if isinstance(vr_runtime_settings, dict):
+                runtime_for_apply = vr_runtime_settings
                 vr_runtime_tuple = (
                     vr_runtime_settings.get("workspace_scale"),
                     vr_runtime_settings.get("gripper_trigger_mode"),
@@ -1156,6 +1349,13 @@ def main():
                     or vr_owner is not last_vr_runtime_owner
                 ):
                     channel_runtime = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    # Older/browser clients can send a partial packet.  Keep
+                    # the durable clamp tuple when applying and rewriting the
+                    # shared file; the raw packet remains the ACK expectation
+                    # so the server's one-in-flight handshake is unchanged.
+                    runtime_for_apply = merge_runtime_settings_preserving_clamps(
+                        vr_runtime_settings, channel_runtime, cfg
+                    )
                     channel_source = channel_runtime.get("runtime_settings_source", "desktop")
                     channel_generation = channel_runtime.get("runtime_settings_generation", 0)
                     channel_conflict = (
@@ -1189,21 +1389,21 @@ def main():
                     and not channel_conflict
                 ):
                     blocked_vr_runtime_marker = None
-                    workspace_scale = vr_runtime_settings.get(
+                    workspace_scale = runtime_for_apply.get(
                         "workspace_scale",
                         getattr(cfg.teleop, "workspace_scale", "1:1 (Normal)"),
                     )
-                    gripper_trigger_mode = vr_runtime_settings.get(
+                    gripper_trigger_mode = runtime_for_apply.get(
                         "gripper_trigger_mode",
                         getattr(
                             cfg.teleop, "gripper_trigger_mode", "Press Trigger to Open"
                         ),
                     )
-                    motion_smoothing = vr_runtime_settings.get(
+                    motion_smoothing = runtime_for_apply.get(
                         "motion_smoothing",
                         getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = vr_runtime_settings.get(
+                    gripper_speed_mode = runtime_for_apply.get(
                         "gripper_speed_mode",
                         getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
                     )
@@ -1244,16 +1444,16 @@ def main():
                         if hasattr(controller, "update_runtime_clamps"):
                             try:
                                 clamp_changed = controller.update_runtime_clamps(
-                                    joint_movement_clamp=vr_runtime_settings.get(
+                                    joint_movement_clamp=runtime_for_apply.get(
                                         "joint_movement_clamp"
                                     ),
-                                    joint_movement_clamp_custom_deg=vr_runtime_settings.get(
+                                    joint_movement_clamp_custom_deg=runtime_for_apply.get(
                                         "joint_movement_clamp_custom_deg"
                                     ),
-                                    end_effector_movement_clamp=vr_runtime_settings.get(
+                                    end_effector_movement_clamp=runtime_for_apply.get(
                                         "end_effector_movement_clamp"
                                     ),
-                                    end_effector_movement_clamp_custom_cm=vr_runtime_settings.get(
+                                    end_effector_movement_clamp_custom_cm=runtime_for_apply.get(
                                         "end_effector_movement_clamp_custom_cm"
                                     ),
                                 )
@@ -1320,8 +1520,8 @@ def main():
                             "end_effector_movement_clamp",
                             "end_effector_movement_clamp_custom_cm",
                         ):
-                            if key in vr_runtime_settings:
-                                value = vr_runtime_settings[key]
+                            if key in runtime_for_apply:
+                                value = runtime_for_apply[key]
                                 if isinstance(value, str):
                                     lines += f'{key}: "{value}"\n'
                                 else:
@@ -1334,16 +1534,16 @@ def main():
                             "gripper_trigger_mode": gripper_trigger_mode,
                             "motion_smoothing": motion_smoothing,
                             "gripper_speed_mode": gripper_speed_mode,
-                            "joint_movement_clamp": vr_runtime_settings.get(
+                            "joint_movement_clamp": runtime_for_apply.get(
                                 "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "High")
                             ),
-                            "joint_movement_clamp_custom_deg": vr_runtime_settings.get(
+                            "joint_movement_clamp_custom_deg": runtime_for_apply.get(
                                 "joint_movement_clamp_custom_deg", getattr(cfg, "joint_movement_clamp_custom_deg", 10.0)
                             ),
-                            "end_effector_movement_clamp": vr_runtime_settings.get(
+                            "end_effector_movement_clamp": runtime_for_apply.get(
                                 "end_effector_movement_clamp", getattr(cfg, "end_effector_movement_clamp", "High")
                             ),
-                            "end_effector_movement_clamp_custom_cm": vr_runtime_settings.get(
+                            "end_effector_movement_clamp_custom_cm": runtime_for_apply.get(
                                 "end_effector_movement_clamp_custom_cm", getattr(cfg, "end_effector_movement_clamp_custom_cm", 10.0)
                             ),
                         }
@@ -1447,10 +1647,7 @@ def main():
                         if isinstance(vr_obs, dict)
                         else "unknown"
                     )
-                    log_message(
-                        logger,
-                        f"control.resume first_sequence={first_sequence}",
-                    )
+                    logger.debug(f"control.resume first_sequence={first_sequence}")
                     sent_reader = getattr(controller, "last_sent_action", None)
                     try:
                         last_command_before_resume = (
@@ -1762,9 +1959,10 @@ def main():
                                             ):
                                                 diag_ee_clamped = info.get("ee_clamped")
                                                 break
-                                    log_message(
-                                        logger,
-                                        f"control.first_command_after_rearm per_joint_delta={per_joint_delta} clamped={diag_clamped} clamped_joints={diag_clamped_joints} ee_clamped={diag_ee_clamped}",
+                                    logger.debug(
+                                        "control.first_command_after_rearm "
+                                        f"per_joint_delta={per_joint_delta} clamped={diag_clamped} "
+                                        f"clamped_joints={diag_clamped_joints} ee_clamped={diag_ee_clamped}"
                                     )
                                 except Exception:
                                     pass

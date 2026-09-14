@@ -432,12 +432,12 @@ class Controller(ABC):
             or ee_mode != cfg.end_effector_movement_clamp
             or ee_custom != cfg.end_effector_movement_clamp_custom_cm
         )
-        if not changed:
-            return False
-
         # LeRobot reads this field at every send. Replace the mapping as one
         # assignment; never mutate the existing dict in place. Bi robots keep
-        # the active limits on their child arm configs.
+        # the active limits on their child arm configs. Re-apply even when the
+        # cfg tuple is unchanged: a robot reconnect may reconstruct its arm
+        # config, and the current persisted settings must be copied back onto
+        # that fresh object before control resumes.
         arm_objects = []
         has_child_arms = any(
             getattr(self.robot, f"{side}_arm", None) is not None
@@ -468,7 +468,7 @@ class Controller(ABC):
             for step in getattr(processor, "steps", ()):
                 if isinstance(step, EEBoundsAndSafety):
                     step.max_ee_step_m = new_ee_step
-        return True
+        return changed
 
     def runtime_clamp_snapshot(self) -> dict:
         """Capture live clamp state for rollback if owner ACK is lost."""

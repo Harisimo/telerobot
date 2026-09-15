@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import ssl
 import threading
@@ -184,6 +185,7 @@ class WebSocketServer:
         self.wrist_pivot_calibration_path = None
         self.wrist_pivot_calibrations = {}
         self._pending_wrist_pivot_calibrations = {}
+        self._wrist_pivot_calibration_sink = None
         # Sockets that have explicitly entered the UI-only B6.1 workflow.
         # This never keeps controller input alive; it only lets timeout
         # handling distinguish an intentional calibration pause from a real
@@ -764,6 +766,10 @@ class WebSocketServer:
         with self._observation_lock:
             self.wrist_pivot_calibrations = {h: dict(v) for h, v in (calibrations or {}).items()}
 
+    def set_wrist_pivot_calibration_sink(self, sink) -> None:
+        """Attach the live controller's authoritative calibration updater."""
+        self._wrist_pivot_calibration_sink = sink if callable(sink) else None
+
     def _wrist_pivot_calibration_state(self):
         """Return calibration metadata without involving live settings."""
         with self._observation_lock:
@@ -855,6 +861,12 @@ class WebSocketServer:
             with self._observation_lock:
                 self.wrist_pivot_calibrations = previous
             return {"type": "wrist_pivot_calibration_saved", "valid": False, "hand": hand, "reason": f"could not persist calibration: {exc}"}
+        if callable(self._wrist_pivot_calibration_sink):
+            with self._robot_action_lock:
+                try:
+                    self._wrist_pivot_calibration_sink(hand, record)
+                except Exception as exc:
+                    get_logger().debug("wrist_pivot calibration live update failed: %s", exc)
         self._pending_wrist_pivot_calibrations.get(websocket, {}).pop(hand, None)
         offset_mm = [float(value) * 1000.0 for value in record["offset_m"]]
         magnitude_mm = math.sqrt(sum(value * value for value in offset_mm))
@@ -883,8 +895,51 @@ class WebSocketServer:
             with self._observation_lock:
                 self.wrist_pivot_calibrations = previous
             return {"type": "wrist_pivot_calibration_cleared", "valid": False, "hand": hand, "reason": f"could not persist calibration: {exc}"}
+        if callable(self._wrist_pivot_calibration_sink):
+            with self._robot_action_lock:
+                try:
+                    self._wrist_pivot_calibration_sink(hand, None)
+                except Exception as exc:
+                    get_logger().debug("wrist_pivot calibration live clear failed: %s", exc)
         self._pending_wrist_pivot_calibrations.get(websocket, {}).pop(hand, None)
         return {"type": "wrist_pivot_calibration_cleared", "valid": True, "hand": hand}
+
+    def _handle_wrist_pivot_ab(self, data) -> bool:
+        """Emit one line for a B6.2 fixed-pivot A/B grip summary.
+
+        Diagnostic-only: no ownership gate, no robot/state interaction, no
+        ack. Malformed payloads produce no output (optional DEBUG) and no
+        state change. Returns True when a summary line was emitted.
+        """
+        hand = data.get("hand") if isinstance(data, Mapping) else None
+        if hand not in ("left", "right"):
+            get_logger().debug("wrist_pivot.ab ignored malformed hand=%r", hand)
+            return False
+        frames = data.get("frames") if isinstance(data, Mapping) else None
+        if isinstance(frames, bool) or not isinstance(frames, int) or frames <= 0:
+            get_logger().debug("wrist_pivot.ab ignored malformed frames=%r", frames)
+            return False
+        numerics = {}
+        for key in ("off_net_mm", "on_net_mm", "off_rms_mm", "on_rms_mm",
+                    "off_max_mm", "on_max_mm", "off_path_mm", "on_path_mm",
+                    "reduction_pct"):
+            value = data.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                get_logger().debug("wrist_pivot.ab ignored malformed %s=%r", key, value)
+                return False
+            numerics[key] = float(value)
+        mode = data.get("mode") if data.get("mode") in ("On", "Off") else "?"
+        line = (
+            f"wrist_pivot.ab hand={hand} mode={mode} frames={frames} "
+            f"off_rms_mm={numerics['off_rms_mm']:.3f} on_rms_mm={numerics['on_rms_mm']:.3f} "
+            f"off_max_mm={numerics['off_max_mm']:.3f} on_max_mm={numerics['on_max_mm']:.3f} "
+            f"reduction_pct={numerics['reduction_pct']:.1f} note=fixed-pivot wrist rotations only"
+        )
+        if os.getenv("TELEROBOT_PIVOT_AB") == "1":
+            print(line)
+        else:
+            get_logger().debug(line)
+        return True
 
     def publish_runtime_settings_state(self, *, increment_revision: bool = False) -> None:
         """Broadcast authoritative runtime clamps to the current owner."""
@@ -920,6 +975,7 @@ class WebSocketServer:
             "joint_movement_clamp_custom_deg",
             "end_effector_movement_clamp",
             "end_effector_movement_clamp_custom_cm",
+            "wrist_pivot_compensation",
         ):
             if key in settings:
                 defaults[key] = settings[key]
@@ -943,6 +999,10 @@ class WebSocketServer:
         gripper_trigger_mode = data.get("gripper_trigger_mode")
         motion_smoothing = data.get("motion_smoothing", "Off")
         gripper_speed_mode = data.get("gripper_speed_mode")
+        wrist_pivot_compensation = data.get(
+            "wrist_pivot_compensation",
+            (self.runtime_settings_defaults or {}).get("wrist_pivot_compensation", "Off"),
+        )
         valid_smoothing_presets = (
             "Off", "Light", "Balanced", "Smooth", "Very Smooth"
         )
@@ -955,6 +1015,7 @@ class WebSocketServer:
                 "Press Trigger to Close", "Press Trigger to Open"
             )
             or motion_smoothing not in valid_smoothing_presets
+            or wrist_pivot_compensation not in ("On", "Off")
         ):
             print(f"⚠️ Ignored invalid runtime settings message: {data}")
             return False
@@ -979,6 +1040,7 @@ class WebSocketServer:
             "workspace_scale": workspace_scale,
             "gripper_trigger_mode": gripper_trigger_mode,
             "motion_smoothing": motion_smoothing,
+            "wrist_pivot_compensation": wrist_pivot_compensation,
         }
         if gripper_speed_mode is not None:
             runtime_dict["gripper_speed_mode"] = gripper_speed_mode
@@ -1020,6 +1082,7 @@ class WebSocketServer:
                     "gripper_speed_mode", "joint_movement_clamp",
                     "joint_movement_clamp_custom_deg", "end_effector_movement_clamp",
                     "end_effector_movement_clamp_custom_cm",
+                    "wrist_pivot_compensation",
                 ):
                     if key in expected_settings and current.get(key) != expected_settings[key]:
                         return False
@@ -1572,7 +1635,7 @@ class WebSocketServer:
                 )
             self._used_reset_requests[request_id] = now
             self.begin_reset_suppression()
-            print(
+            get_logger().debug(
                 f"reset.requested trigger=server_execute_reset request_id={request_id or 'unknown'} "
                 f"recording={self.get_dataset_state().get('recording')}"
             )
@@ -1767,6 +1830,9 @@ class WebSocketServer:
                 if isinstance(data, dict) and data.get("type") == "wrist_pivot_calibration_clear":
                     response = self._clear_wrist_pivot_request(data, websocket)
                     await websocket.send(json.dumps(response, allow_nan=False))
+                    continue
+                if isinstance(data, dict) and data.get("type") == "wrist_pivot_ab":
+                    self._handle_wrist_pivot_ab(data)
                     continue
 
                 if isinstance(data, dict) and data.get("type") == "get_reset_preview":

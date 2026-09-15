@@ -23,6 +23,7 @@ def _base_payload():
         "gripper_trigger_mode": "Press Trigger to Open",
         "motion_smoothing": "Balanced",
         "gripper_speed_mode": "Normal",
+        "wrist_pivot_compensation": "Off",
         "teleop_frequency": 30,
     }
 
@@ -54,6 +55,7 @@ def _owner_accepts(payload):
         gripper_trigger_mode="Press Trigger to Open",
         motion_smoothing="Balanced",
         gripper_speed_mode="Normal",
+        wrist_pivot_compensation="Off",
         teleop_frequency=30,
         joint_movement_clamp="Off",
         joint_movement_clamp_custom_deg=10.0,
@@ -73,18 +75,24 @@ def _owner_accepts(payload):
 class TeleopSettingsContractTests(unittest.TestCase):
     def test_api_owner_and_shared_contract_agree_on_every_accepted_key_shape(self):
         for keys in TELEOP_SETTING_ACCEPTED_KEYS:
-            payload = _base_payload()
-            for key in keys - payload.keys():
-                payload[key] = 10.0 if key.endswith(("_deg", "_cm")) else "Off"
-            with self.subTest(keys=keys):
-                self.assertTrue(is_valid_teleop_settings_payload(payload))
-                self.assertEqual(_api_accepts(payload), (True, None))
-                self.assertEqual(_owner_accepts(payload), (True, None))
+            for pivot in (None, "Off", "On"):
+                payload = _base_payload()
+                if pivot is None:
+                    payload.pop("wrist_pivot_compensation")
+                else:
+                    payload["wrist_pivot_compensation"] = pivot
+                for key in keys - payload.keys():
+                    payload[key] = 10.0 if key.endswith(("_deg", "_cm")) else "Off"
+                with self.subTest(keys=keys, pivot=pivot):
+                    self.assertTrue(is_valid_teleop_settings_payload(payload))
+                    self.assertEqual(_api_accepts(payload), (True, None))
+                    self.assertEqual(_owner_accepts(payload), (True, None))
 
     def test_invalid_unknown_and_out_of_range_values_are_rejected_by_both_edges(self):
         invalid = (
             {**_base_payload(), "unexpected": True},
             {**_base_payload(), "motion_smoothing": "Unsafe"},
+            {**_base_payload(), "wrist_pivot_compensation": "Unsafe"},
             {**_base_payload(), "teleop_frequency": 61},
             {**_base_payload(), "teleop_frequency": True},
             {**_base_payload(), "joint_movement_clamp": "Off", "joint_movement_clamp_custom_deg": 0.09},

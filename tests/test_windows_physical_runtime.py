@@ -94,6 +94,9 @@ class WindowsPhysicalRuntimeTests(unittest.TestCase):
         text = self.runtime.runtime_settings_path.read_text(encoding="utf-8")
         self.assertIn('workspace_scale: "1:2 (Fine)"', text)
         self.assertIn('motion_smoothing: "Smooth"', text)
+        # Marker-aware writers stamp the post-migration schema so a stored
+        # Off is an explicit choice, never a legacy default.
+        self.assertIn("runtime_settings_schema: 2", text)
 
         writer = Mock()
         self.runtime._config_writer = writer

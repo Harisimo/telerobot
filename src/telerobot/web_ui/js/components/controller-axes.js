@@ -3,6 +3,53 @@
  * Displays 3D axis arrows (X, Y, Z) on top of controllers with value labels
  * When grab button is held, shows delta values from the grab start position
  */
+
+/**
+ * Pure grab-delta helper shared by the production teleop path and the
+ * B6.2 fixed-pivot A/B diagnostic, so OFF/ON semantics cannot drift.
+ *
+ * Convention: currentPivot = p + R*r, referencePivot = p0 + R0*r, then the
+ * existing grab-yaw transform. pivotOffset null is the exact B6.1 baseline
+ * path with no pivot math at all.
+ *
+ * @param {object} args - {position, quaternion, grabStartPosition,
+ *   grabStartQuaternion, grabYawQuaternion, pivotOffset}
+ * @param {Array<number>|null} args.pivotOffset - validated [x,y,z] metres or null
+ * @returns {Array<number>} [x, y, z] grab-relative delta in metres
+ */
+function computeGrabDelta(args) {
+  const position = args.position;
+  const quaternion = args.quaternion;
+  const grabStartPosition = args.grabStartPosition;
+  const grabStartQuaternion = args.grabStartQuaternion;
+  const grabYawQuaternion = args.grabYawQuaternion;
+  const pivotOffset = args.pivotOffset;
+  let deltaWorld;
+  if (pivotOffset) {
+    const offsetVec = new THREE.Vector3(pivotOffset[0], pivotOffset[1], pivotOffset[2]);
+    const currentPivot = new THREE.Vector3(position.x, position.y, position.z)
+      .add(offsetVec.clone().applyQuaternion(quaternion));
+    const referenceQuaternion = (grabStartQuaternion && typeof grabStartQuaternion.clone === 'function')
+      ? grabStartQuaternion
+      : quaternion;
+    const referencePivot = new THREE.Vector3(
+      grabStartPosition.x, grabStartPosition.y, grabStartPosition.z
+    ).add(offsetVec.clone().applyQuaternion(referenceQuaternion));
+    deltaWorld = currentPivot.sub(referencePivot);
+  } else {
+    deltaWorld = new THREE.Vector3(
+      position.x - grabStartPosition.x,
+      position.y - grabStartPosition.y,
+      position.z - grabStartPosition.z
+    );
+  }
+  // Rotate delta into grab-relative coordinate system
+  // Use inverse of grab yaw to transform world delta into grab-local delta
+  const inverseGrabYaw = grabYawQuaternion.clone().invert();
+  deltaWorld.applyQuaternion(inverseGrabYaw);
+  return [deltaWorld.x, deltaWorld.y, deltaWorld.z];
+}
+
 AFRAME.registerComponent('controller-axes', {
   schema: {
     arrowLength: { type: 'number', default: 0.05 },
@@ -20,8 +67,19 @@ AFRAME.registerComponent('controller-axes', {
     this.isGrabbing = false;
     this.grabStartPosition = new THREE.Vector3();
     this.grabStartRotation = new THREE.Euler();
+    this.grabStartQuaternion = new THREE.Quaternion();
+    // B5.1-style rearm key for the browser-side pivot correction:
+    // `requested|hand|offset`. Compared every grabbing tick; a mode/offset
+    // change while grabbing re-latches the reference (delta is exactly zero
+    // that frame) via the backend release_teleop_input path semantics.
+    this.grabPivotConfigKey = null;
     this.grabYawAngle = 0; // Y-axis rotation at grab time
     this.grabYawQuaternion = new THREE.Quaternion(); // For rotating axes to match grab direction
+    // B6.2 fixed-pivot A/B diagnostic: per-grip accumulator comparing the
+    // OFF (baseline) and ON (corrected pivot) hypothetical paths from the
+    // same raw poses. Never touches runtime mode or robot commands.
+    this.pivotAbRun = null;
+    this.pivotAbRef = null;
     
     // Determine which hand this controller is
     this.hand = this.el.id === 'right-hand' ? 'right' : 'left';
@@ -486,13 +544,202 @@ AFRAME.registerComponent('controller-axes', {
     return { position, quaternion };
   },
 
+  getEffectivePivotConfig: function() {
+    // Prefer the manager's single validated helper; fall back to the same
+    // rule (requested On AND valid per-hand offset) so focused harnesses
+    // with a partial manager stub keep exact baseline semantics.
+    const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+    if (manager && typeof manager.getEffectiveWristPivotConfig === 'function') {
+      try {
+        const config = manager.getEffectiveWristPivotConfig(this.hand);
+        if (config && Array.isArray(config.offset)) return { requested: !!config.requested, offset: config.offset.slice(), key: String(config.key) };
+        return { requested: !!(config && config.requested), offset: null, key: String((config && config.key) || 'fallback') };
+      } catch (_) { /* fall through to the manual read below */ }
+    }
+    const requested = !!(manager && manager.runtimeSettings
+      && manager.runtimeSettings.wrist_pivot_compensation === 'On');
+    let offset = null;
+    if (requested) {
+      const value = manager && manager.wristPivotCalibrations && manager.wristPivotCalibrations[this.hand]
+        && manager.wristPivotCalibrations[this.hand].offset_m;
+      if (Array.isArray(value) && value.length === 3) {
+        const parsed = value.map(Number);
+        if (parsed.every(Number.isFinite)) offset = parsed;
+      }
+    }
+    return { requested, offset, key: `${requested ? 'On' : 'Off'}|${this.hand}|${offset ? offset.join(',') : 'none'}` };
+  },
+
+  getDiagnosticPivotOffset: function() {
+    // Validated per-hand offset for the diagnostic ON path, read
+    // independently of the `requested` (On/Off) flag so the ON hypothesis
+    // is computable even when the selected mode is OFF. Strict per-hand:
+    // a missing/malformed record for THIS hand yields null, never a
+    // substitute from the other hand.
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      if (manager && typeof manager._validWristPivotOffset === 'function') {
+        const offset = manager._validWristPivotOffset(
+          (manager.wristPivotCalibrations || {})[this.hand]
+        );
+        return offset ? offset.slice() : null;
+      }
+      const value = manager && manager.wristPivotCalibrations && manager.wristPivotCalibrations[this.hand]
+        && manager.wristPivotCalibrations[this.hand].offset_m;
+      if (Array.isArray(value) && value.length === 3) {
+        const parsed = value.map(Number);
+        if (parsed.every(Number.isFinite)) return parsed;
+      }
+    } catch (_) { /* no diagnostic offset */ }
+    return null;
+  },
+
+  resetPivotAbRun: function() {
+    // Latch a diagnostic-fixed reference at grip-down and reset the
+    // position-only accumulator. Kept independent of the production
+    // mid-grip relatch so one grip window yields one comparable run.
+    try {
+      this.pivotAbRef = {
+        position: this.grabStartPosition.clone(),
+        quaternion: (this.grabStartQuaternion && typeof this.grabStartQuaternion.clone === 'function')
+          ? this.grabStartQuaternion.clone()
+          : this.el.object3D.quaternion.clone(),
+      };
+    } catch (_) {
+      this.pivotAbRef = null;
+    }
+    this.pivotAbRun = {
+      frames: 0,
+      offSumSq: 0, onSumSq: 0,
+      offMax: 0, onMax: 0,
+      offPath: 0, onPath: 0,
+      offStepMax: 0, onStepMax: 0,
+      offPrev: [0, 0, 0], onPrev: [0, 0, 0],
+      offLast: [0, 0, 0], onLast: [0, 0, 0],
+      onAvailable: true,
+    };
+  },
+
+  accumulatePivotAbSample: function(position, quaternion) {
+    const run = this.pivotAbRun;
+    if (!run || !this.pivotAbRef) return;
+    let offVec;
+    try {
+      offVec = computeGrabDelta({
+        position, quaternion,
+        grabStartPosition: this.pivotAbRef.position,
+        grabStartQuaternion: this.pivotAbRef.quaternion,
+        grabYawQuaternion: this.grabYawQuaternion,
+        pivotOffset: null,
+      });
+    } catch (_) {
+      return;
+    }
+    let onVec = null;
+    const diagOffset = this.getDiagnosticPivotOffset();
+    if (diagOffset) {
+      try {
+        onVec = computeGrabDelta({
+          position, quaternion,
+          grabStartPosition: this.pivotAbRef.position,
+          grabStartQuaternion: this.pivotAbRef.quaternion,
+          grabYawQuaternion: this.grabYawQuaternion,
+          pivotOffset: diagOffset,
+        });
+      } catch (_) {
+        onVec = null;
+      }
+    }
+    if (!onVec) run.onAvailable = false;
+    const accumulate = (key, vec, prevKey) => {
+      const mm = [vec[0] * 1000, vec[1] * 1000, vec[2] * 1000];
+      const norm = Math.sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+      run[key + 'SumSq'] += norm * norm;
+      if (norm > run[key + 'Max']) run[key + 'Max'] = norm;
+      const prev = run[prevKey];
+      const step = Math.sqrt(
+        (mm[0] - prev[0]) * (mm[0] - prev[0])
+        + (mm[1] - prev[1]) * (mm[1] - prev[1])
+        + (mm[2] - prev[2]) * (mm[2] - prev[2])
+      );
+      run[key + 'Path'] += step;
+      if (step > run[key + 'StepMax']) run[key + 'StepMax'] = step;
+      run[prevKey] = mm;
+      run[key + 'Last'] = mm;
+    };
+    accumulate('off', offVec, 'offPrev');
+    if (onVec) accumulate('on', onVec, 'onPrev');
+    run.frames += 1;
+  },
+
+  emitPivotAbSummary: function() {
+    // Exactly one summary per grip window, on release, only when the run
+    // holds enough frames. Guarded by the existing manager socket; never
+    // alters the selected runtime mode or the FramePacket stream.
+    const run = this.pivotAbRun;
+    if (!run || run.frames < 5) return;
+    const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+    if (!manager) return;
+    let socketOpen = false;
+    try {
+      const expectedOpen = (typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN !== 'undefined')
+        ? WebSocket.OPEN : 1;
+      socketOpen = !!(manager.isConnected && manager.socket && manager.socket.readyState === expectedOpen);
+    } catch (_) {
+      socketOpen = false;
+    }
+    if (!socketOpen) return;
+    const normOf = (v) => Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    const offRms = Math.sqrt(run.offSumSq / run.frames);
+    const onRms = run.onAvailable ? Math.sqrt(run.onSumSq / run.frames) : 0;
+    let mode = 'Off';
+    try {
+      mode = this.getEffectivePivotConfig().requested ? 'On' : 'Off';
+    } catch (_) { /* keep default */ }
+    const payload = {
+      type: 'wrist_pivot_ab',
+      hand: this.hand,
+      mode,
+      frames: run.frames,
+      off_net_mm: normOf(run.offLast),
+      on_net_mm: run.onAvailable ? normOf(run.onLast) : 0,
+      off_rms_mm: offRms,
+      on_rms_mm: onRms,
+      off_max_mm: run.offMax,
+      on_max_mm: run.onAvailable ? run.onMax : 0,
+      off_path_mm: run.offPath,
+      on_path_mm: run.onAvailable ? run.onPath : 0,
+      off_step_max_mm: run.offStepMax,
+      on_step_max_mm: run.onAvailable ? run.onStepMax : 0,
+      reduction_pct: (run.onAvailable && offRms > 0) ? ((offRms - onRms) / offRms) * 100 : 0,
+      on_available: run.onAvailable,
+    };
+    try {
+      manager.socket.send(JSON.stringify(payload));
+    } catch (_) { /* diagnostic must never break teleop */ }
+  },
+
   onGripDown: function() {
     if (!this.el.object3D) return;
-    
+
     this.isGrabbing = true;
     // Save current position and rotation as the reference point
     this.grabStartPosition.copy(this.el.object3D.position);
     this.grabStartRotation.copy(this.el.object3D.rotation);
+    if (this.grabStartQuaternion && typeof this.grabStartQuaternion.copy === 'function') {
+      this.grabStartQuaternion.copy(this.el.object3D.quaternion);
+    }
+    try {
+      this.grabPivotConfigKey = this.getEffectivePivotConfig().key;
+    } catch (_) {
+      this.grabPivotConfigKey = null;
+    }
+    try {
+      this.resetPivotAbRun();
+    } catch (_) {
+      this.pivotAbRun = null;
+      this.pivotAbRef = null;
+    }
     
     // Get the controller's backward direction (positive Z in local space)
     // This makes Z axis point where the back of the controller is facing
@@ -509,6 +756,11 @@ AFRAME.registerComponent('controller-axes', {
 
   onGripUp: function() {
     this.isGrabbing = false;
+    try {
+      this.emitPivotAbSummary();
+    } catch (_) { /* diagnostic must never break teleop */ }
+    this.pivotAbRun = null;
+    this.pivotAbRef = null;
   },
 
   createAxes: function() {
@@ -649,21 +901,55 @@ AFRAME.registerComponent('controller-axes', {
     if (this.isGrabbing) {
       prefix = 'Δ';
       if (this.data.showPosition) {
-        // Calculate delta position in world space
-        const deltaWorld = new THREE.Vector3(
-          position.x - this.grabStartPosition.x,
-          position.y - this.grabStartPosition.y,
-          position.z - this.grabStartPosition.z
-        );
-        
-        // Rotate delta into grab-relative coordinate system
-        // Use inverse of grab yaw to transform world delta into grab-local delta
-        const inverseGrabYaw = this.grabYawQuaternion.clone().invert();
-        deltaWorld.applyQuaternion(inverseGrabYaw);
-        
-        displayX = deltaWorld.x;
-        displayY = deltaWorld.y;
-        displayZ = deltaWorld.z;
+        // Browser-side wrist-pivot correction on absolute poses:
+        // currentPivot = p + R*r, referencePivot = p0 + R0*r, then the
+        // existing grab-yaw transform. OFF (or invalid offset) is the exact
+        // original delta path with no pivot math at all.
+        let pivotOffset = null;
+        let pivotKey = null;
+        try {
+          const config = this.getEffectivePivotConfig();
+          pivotOffset = config.offset;
+          pivotKey = config.key;
+        } catch (_) {
+          pivotOffset = null;
+          pivotKey = null;
+        }
+        if (pivotKey !== null && pivotKey !== this.grabPivotConfigKey) {
+          // B5.1-style rearm: a mode/offset change while grabbing resets the
+          // reference to the CURRENT absolute pose, so the toggle itself
+          // generates no motion. grabYawQuaternion is intentionally kept.
+          this.grabStartPosition.copy(position);
+          if (this.grabStartQuaternion && typeof this.grabStartQuaternion.copy === 'function') {
+            this.grabStartQuaternion.copy(this.el.object3D.quaternion);
+          }
+          this.grabPivotConfigKey = pivotKey;
+          pivotOffset = null;
+          const zeroDelta = new THREE.Vector3(0, 0, 0);
+          displayX = zeroDelta.x;
+          displayY = zeroDelta.y;
+          displayZ = zeroDelta.z;
+        } else {
+          // Both paths share the pure helper: OFF passes pivotOffset null
+          // (exact original delta), ON passes the validated offset.
+          const delta = computeGrabDelta({
+            position,
+            quaternion: this.el.object3D.quaternion,
+            grabStartPosition: this.grabStartPosition,
+            grabStartQuaternion: this.grabStartQuaternion,
+            grabYawQuaternion: this.grabYawQuaternion,
+            pivotOffset,
+          });
+          displayX = delta[0];
+          displayY = delta[1];
+          displayZ = delta[2];
+          // B6.2 diagnostic: accumulate BOTH hypothetical paths from this
+          // same raw pose. Uses its own grip-down reference; never alters
+          // the production delta above.
+          try {
+            this.accumulatePivotAbSample(position, this.el.object3D.quaternion);
+          } catch (_) { /* diagnostic must never break teleop */ }
+        }
       }
       if (this.data.showRotation) {
         // For rotation, show delta relative to grab start rotation

@@ -42,6 +42,11 @@ from telerobot.quest_motion_capture import (
     robot_state_observation,
 )
 from telerobot.quest_motion_capture import replay_capture
+from telerobot.outage_telemetry import (
+    FrameTelemetryRing,
+    build_frame_snapshot,
+    try_write_outage_dump_once,
+)
 from telerobot.camera_runtime import (
     LatestUrlCameraReader,
     camera_source_from_obj,
@@ -249,9 +254,8 @@ def _move_controller_to_dataset_pose(controller, target_state):
         raise RuntimeError("Current robot state is incomplete")
     max_delta = max(deltas, default=0.0)
     steps = max(2, min(60, math.ceil(max_delta / 0.5)))
-    print(
+    get_logger().debug(
         f"reset.requested trigger=dataset_pose max_delta={max_delta:.3f} steps={steps}",
-        flush=True,
     )
     print(
         "Dataset-derived pose move: "
@@ -391,6 +395,7 @@ _RUNTIME_SETTING_OPTIONS = {
     "gripper_trigger_mode": ("Press Trigger to Close", "Press Trigger to Open"),
     "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
     "gripper_speed_mode": ("Normal", "Slow"),
+    "wrist_pivot_compensation": ("Off", "On"),
     "joint_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
     "end_effector_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
 }
@@ -404,11 +409,62 @@ _RUNTIME_CLAMP_KEYS = (
     "end_effector_movement_clamp",
     "end_effector_movement_clamp_custom_cm",
 )
+# Settings schema version meaning "clamp modes are explicit user choices".
+# runtime_settings.yaml files without ``runtime_settings_schema`` (or with a
+# version < 2) are from the legacy default-Off era, where a stored "Off" is
+# the old default rather than an intentional choice. Mirrors
+# SETTINGS_SCHEMA_VERSION in launcher/launcher_options.py; writers emit
+# ``runtime_settings_schema: 2`` and readers migrate only marker-less/older
+# clamp "Off" values to "High".
+RUNTIME_SETTINGS_SCHEMA_VERSION = 2
+_LEGACY_CLAMP_MODE_KEYS = ("joint_movement_clamp", "end_effector_movement_clamp")
+
+
+def runtime_settings_schema_version(saved: object) -> int:
+    """Return the schema version of a loaded runtime-settings document."""
+    if not isinstance(saved, dict):
+        return 0
+    version = saved.get("runtime_settings_schema", 0)
+    if isinstance(version, bool):
+        return 0
+    try:
+        return int(version)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _is_legacy_runtime_settings(saved: object) -> bool:
+    return runtime_settings_schema_version(saved) < RUNTIME_SETTINGS_SCHEMA_VERSION
+
+
+def apply_legacy_runtime_schema_migration(settings: dict) -> dict:
+    """Map legacy default-Off clamp modes to High without mutating input.
+
+    Marker-gated (NOT value-only): only documents whose
+    ``runtime_settings_schema`` is missing or < 2 are migrated, and only the
+    two clamp mode keys with value "Off" (or YAML-1.1 ``False``). Marked
+    (>= 2) explicit Off/Low/Medium/High/Custom values pass through exactly.
+    """
+    if not isinstance(settings, dict):
+        return {}
+    if not _is_legacy_runtime_settings(settings):
+        return dict(settings)
+    migrated = dict(settings)
+    for key in _LEGACY_CLAMP_MODE_KEYS:
+        value = migrated.get(key, None)
+        if value is False:
+            value = "Off"
+        if value == "Off":
+            migrated[key] = "High"
+    return migrated
 
 
 def runtime_settings_defaults_from_config(cfg) -> dict:
     """Return the durable config values used when no runtime value is saved."""
     teleop = getattr(cfg, "teleop", None)
+    pivot_default = getattr(teleop, "wrist_pivot_compensation", "Off")
+    if pivot_default not in ("Off", "On"):
+        pivot_default = "Off"
     return {
         "workspace_scale": getattr(teleop, "workspace_scale", "1:1 (Normal)"),
         "gripper_trigger_mode": getattr(
@@ -416,6 +472,9 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         ),
         "motion_smoothing": getattr(teleop, "motion_smoothing", "Balanced"),
         "gripper_speed_mode": getattr(teleop, "gripper_speed_mode", "Normal"),
+        # B6.2 is intentionally opt-in by default, but an explicit durable
+        # launcher selection survives restart through config.yaml.
+        "wrist_pivot_compensation": pivot_default,
         # Runtime clamp defaults are intentionally independent of the robot
         # config.  The generated config may contain a legacy ``Off`` value,
         # but an absent runtime-settings key must fail safe to HIGH.  A value
@@ -443,6 +502,11 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
     saved = saved if isinstance(saved, dict) else {}
     effective = dict(defaults)
     source = "persisted" if saved else "defaults"
+    # Marker-gated legacy migration: a missing/older runtime_settings_schema
+    # means a stored "Off" is the legacy default, not an explicit user
+    # choice, so only those two clamp keys map "Off" -> "High". Marked
+    # (>= 2) explicit Off values are honored exactly below.
+    legacy_schema = _is_legacy_runtime_settings(saved)
 
     for key, options in _RUNTIME_SETTING_OPTIONS.items():
         value = saved.get(key, defaults[key])
@@ -450,6 +514,8 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
             "joint_movement_clamp", "end_effector_movement_clamp"
         }:
             value = "Off"
+        if legacy_schema and key in _LEGACY_CLAMP_MODE_KEYS and value == "Off":
+            value = "High"
         if value in options:
             effective[key] = value
 
@@ -499,15 +565,37 @@ def merge_runtime_settings_preserving_clamps(
     settings: dict, existing: dict, cfg
 ) -> dict:
     """Complete a partial VR packet without discarding durable clamp state."""
-    merged = dict(settings) if isinstance(settings, dict) else {}
+    packet = settings if isinstance(settings, dict) else {}
+    merged = dict(packet)
     existing = existing if isinstance(existing, dict) else {}
     defaults = runtime_settings_defaults_from_config(cfg)
+    # Propagate the provenance marker so a marked explicit Off survives the
+    # subsequent resolve instead of being re-migrated as legacy default-Off.
+    if "runtime_settings_schema" not in merged and "runtime_settings_schema" in existing:
+        merged["runtime_settings_schema"] = existing["runtime_settings_schema"]
+    legacy_existing = _is_legacy_runtime_settings(existing)
     for key in _RUNTIME_CLAMP_KEYS:
         if key not in merged:
             if key in existing:
-                merged[key] = existing[key]
+                value = existing[key]
+                if value is False and key in _LEGACY_CLAMP_MODE_KEYS:
+                    value = "Off"
+                # A marker-less legacy file must not re-apply its default Off
+                # after migration; a fresh VR packet clamp (present above) or
+                # a marker-present explicit Off still applies exactly.
+                if (
+                    legacy_existing
+                    and key in _LEGACY_CLAMP_MODE_KEYS
+                    and value == "Off"
+                ):
+                    value = "High"
+                merged[key] = value
             else:
                 merged[key] = defaults[key]
+    if "wrist_pivot_compensation" not in merged:
+        merged["wrist_pivot_compensation"] = existing.get(
+            "wrist_pivot_compensation", defaults["wrist_pivot_compensation"]
+        )
     return merged
 
 
@@ -539,6 +627,7 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         gripper_speed_scale=(
             0.25 if settings.get("gripper_speed_mode", "Normal") == "Slow" else 1.0
         ),
+        wrist_pivot_compensation=(settings.get("wrist_pivot_compensation", "Off") == "On"),
     )
     return bool(clamp_changed or runtime_changed)
 
@@ -566,6 +655,7 @@ def write_runtime_settings_result(
                 "gripper_trigger_mode",
                 "motion_smoothing",
                 "gripper_speed_mode",
+                "wrist_pivot_compensation",
                 "joint_movement_clamp",
                 "joint_movement_clamp_custom_deg",
                 "end_effector_movement_clamp",
@@ -743,6 +833,17 @@ def main():
             teleop_device.configure_wrist_pivot_calibration(WRIST_PIVOT_CALIBRATION_PATH, load_calibrations(WRIST_PIVOT_CALIBRATION_PATH))
 
         controller = build_controller(duo_robot, cfg)
+        # B6.2 uses the same B6.1 sidecar records as the calibration UI.  The
+        # server pushes live save/clear changes into this controller; each arm
+        # resolves only its own handedness and relatches safely on change.
+        if hasattr(controller, "configure_wrist_pivot_calibrations"):
+            controller.configure_wrist_pivot_calibrations(
+                load_calibrations(WRIST_PIVOT_CALIBRATION_PATH)
+            )
+        if hasattr(teleop_device, "set_wrist_pivot_calibration_sink"):
+            teleop_device.set_wrist_pivot_calibration_sink(
+                getattr(controller, "set_wrist_pivot_calibration", None)
+            )
         # Apply the effective persisted tuple before any physical connect. The
         # controller method updates cfg, arm limits, and processors atomically;
         # this prevents the later robot handshake from resurrecting config
@@ -931,7 +1032,7 @@ def main():
         def _reset_after_recording() -> None:
             if args.dummy:
                 return
-            log_message(logger, "reset.requested trigger=auto_after_episode")
+            logger.debug("reset.requested trigger=auto_after_episode")
 
             def reset_robot() -> None:
                 with robot_action_lock:
@@ -1111,6 +1212,12 @@ def main():
         pending_first_command_diagnostic = False
         controller_input_active = False
         teleop_loop_started = True
+        # Bounded outage-diagnosis ring: ~3 s at 30 Hz (90 frames). One
+        # compact snapshot per successful control frame; no per-frame
+        # logging, no filesystem writes, no extra robot I/O here.
+        frame_telemetry_ring = FrameTelemetryRing()
+        telemetry_frame_index = 0
+        telemetry_outage_state = {"telemetry_dump_written": False}
 
         while True:
             camera_server.inference_only = (
@@ -1237,7 +1344,13 @@ def main():
                     and current_mtime != runtime_settings_mtime
                 ):
                     runtime_settings_mtime = current_mtime
-                    runtime_settings = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    # Marker-gated legacy migration: a marker-less legacy
+                    # file must not re-apply its default Off after the
+                    # one-time migration; a marker-present explicit Off
+                    # still applies exactly.
+                    runtime_settings = apply_legacy_runtime_schema_migration(
+                        load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    )
                     runtime_generation = runtime_settings.get(
                         "runtime_settings_generation", 0
                     )
@@ -1297,6 +1410,9 @@ def main():
                                 gripper_trigger_mode=gripper_trigger_mode,
                                 motion_smoothing=motion_smoothing,
                                 gripper_speed_scale=gripper_speed_scale,
+                                wrist_pivot_compensation=(
+                                    runtime_settings.get("wrist_pivot_compensation", "Off") == "On"
+                                ),
                             )
                         elif os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -1325,7 +1441,7 @@ def main():
                     if runtime_changed or clamp_changed:
                         log_message(
                             logger,
-                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}",
+                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}, wrist_pivot={runtime_settings.get('wrist_pivot_compensation', 'Off')}",
                         )
 
             # Apply runtime settings sent from the VR/web UI.
@@ -1341,6 +1457,7 @@ def main():
                     vr_runtime_settings.get("joint_movement_clamp_custom_deg"),
                     vr_runtime_settings.get("end_effector_movement_clamp"),
                     vr_runtime_settings.get("end_effector_movement_clamp_custom_cm"),
+                    vr_runtime_settings.get("wrist_pivot_compensation"),
                 )
                 channel_conflict = False
                 vr_owner = getattr(teleop_device, "_observation_owner", None)
@@ -1348,7 +1465,9 @@ def main():
                     vr_runtime_tuple != last_vr_runtime_settings
                     or vr_owner is not last_vr_runtime_owner
                 ):
-                    channel_runtime = load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    channel_runtime = apply_legacy_runtime_schema_migration(
+                        load_runtime_settings(RUNTIME_SETTINGS_PATH)
+                    )
                     # Older/browser clients can send a partial packet.  Keep
                     # the durable clamp tuple when applying and rewriting the
                     # shared file; the raw packet remains the ACK expectation
@@ -1417,6 +1536,9 @@ def main():
                         rotation_scale=rotation_scale,
                         gripper_trigger_mode=gripper_trigger_mode,
                         motion_smoothing=motion_smoothing,
+                        wrist_pivot_compensation=(
+                            runtime_for_apply.get("wrist_pivot_compensation", "Off") == "On"
+                        ),
                     )
                     gripper_speed_scale = None
                     if gripper_speed_mode is not None:
@@ -1506,6 +1628,7 @@ def main():
                             runtime_generation = 1
                         lines = (
                             "# Runtime teleop settings generated by VR/web UI\n"
+                            f"runtime_settings_schema: {RUNTIME_SETTINGS_SCHEMA_VERSION}\n"
                             f"runtime_settings_generation: {runtime_generation}\n"
                             "runtime_settings_source: vr\n"
                             f'workspace_scale: "{workspace_scale}"\n'
@@ -1514,6 +1637,9 @@ def main():
                         )
                         if gripper_speed_mode is not None:
                             lines += f'gripper_speed_mode: "{gripper_speed_mode}"\n'
+                        lines += (
+                            f'wrist_pivot_compensation: "{runtime_for_apply.get("wrist_pivot_compensation", "Off")}"\n'
+                        )
                         for key in (
                             "joint_movement_clamp",
                             "joint_movement_clamp_custom_deg",
@@ -1534,6 +1660,9 @@ def main():
                             "gripper_trigger_mode": gripper_trigger_mode,
                             "motion_smoothing": motion_smoothing,
                             "gripper_speed_mode": gripper_speed_mode,
+                            "wrist_pivot_compensation": runtime_for_apply.get(
+                                "wrist_pivot_compensation", "Off"
+                            ),
                             "joint_movement_clamp": runtime_for_apply.get(
                                 "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "High")
                             ),
@@ -1703,8 +1832,7 @@ def main():
 
                     if reset_allowed:
                         last_reset_time = now_reset
-                        log_message(
-                            logger,
+                        logger.debug(
                             f"reset.requested trigger=vr_action recording={recording}",
                         )
                         if os.getenv("TELEROBOT_DEBUG", "0") == "1":
@@ -1840,6 +1968,49 @@ def main():
                                     logger,
                                     f"Robot communication interrupted (error={type(error).__name__} new_outage=true failures={robot_io_failures}); motor commands are paused while the backend retries.",
                                 )
+                                # First-failure detail stays at DEBUG: full
+                                # exception message, known configured serial
+                                # port(s) (never probed), operation context,
+                                # and outage count.
+                                try:
+                                    _telemetry_ports = {
+                                        str(side): getattr(arm, "port", None)
+                                        for side, arm in getattr(cfg, "arms", {}).items()
+                                    }
+                                except Exception:
+                                    _telemetry_ports = {}
+                                logger.debug(
+                                    "robot.io_first_failure op=process_vr_observation "
+                                    "error=%s detail=%s port=%s failures=%s",
+                                    type(error).__name__,
+                                    str(error),
+                                    _telemetry_ports,
+                                    robot_io_failures,
+                                )
+                                # Dump the bounded telemetry ring ONCE per
+                                # process on the first new outage. Retries and
+                                # later outages never re-dump
+                                # (telemetry_dump_written flag). The helper
+                                # swallows all errors and DEBUG-logs them, so
+                                # a telemetry failure can never prevent the
+                                # safe-stop path below; the outer guard is
+                                # belt-and-braces.
+                                try:
+                                    try_write_outage_dump_once(
+                                        frame_telemetry_ring,
+                                        telemetry_outage_state,
+                                        runtime_dir=str(PROJECT_ROOT / "_runtime"),
+                                        extra={
+                                            "error": type(error).__name__,
+                                            "detail": str(error),
+                                            "failures": robot_io_failures,
+                                            "port": _telemetry_ports,
+                                            "op": "process_vr_observation",
+                                        },
+                                        logger=logger,
+                                    )
+                                except Exception:
+                                    pass
 
                             if recording:
                                 try:
@@ -1910,6 +2081,31 @@ def main():
                         if result is not None:
                             control_completed = True
                             obs, action = result
+                            # One compact telemetry snapshot per successful
+                            # control frame. Values are copied (never held by
+                            # reference); any failure is swallowed silently so
+                            # telemetry can never disturb control or log spam.
+                            try:
+                                telemetry_frame_index += 1
+                                frame_telemetry_ring.append(
+                                    build_frame_snapshot(
+                                        frame_index=telemetry_frame_index,
+                                        vr_obs=vr_obs,
+                                        input_metadata=input_metadata,
+                                        controller=controller,
+                                        cfg=cfg,
+                                        action=action,
+                                        timing_s={
+                                            "robot_read": robot_read_s,
+                                            "processor": ik_s,
+                                            "robot_send": robot_send_s,
+                                            "command_path": command_path_s,
+                                        },
+                                        monotonic_s=time.monotonic(),
+                                    )
+                                )
+                            except Exception:
+                                pass
                             if pending_first_command_diagnostic:
                                 pending_first_command_diagnostic = False
                                 try:

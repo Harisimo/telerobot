@@ -536,9 +536,12 @@ class B5RearmActionSafetyTests(unittest.TestCase):
     def test_server_execute_reset_emits_requested_before_callback(self):
         # Condition 1: the signed server path emits
         # reset.requested trigger=server_execute_reset after all gate checks
-        # pass and before the reset callback fires. Direct
-        # _execute_reset_request call with a minimal valid signed payload
-        # (same fixture style as tests/test_websocket_action_safety.py).
+        # pass and before the reset callback fires. Routine success is a
+        # DEBUG-only emission (normal INFO logs and stdout stay quiet);
+        # reset BEHAVIOR (reset_completed + callback side effect + ordering)
+        # is asserted directly. Direct _execute_reset_request call with a
+        # minimal valid signed payload (same fixture style as
+        # tests/test_websocket_action_safety.py).
         action_secret = "a" * 64
         current = [0.0] * 6
         target = [1.0] * 6
@@ -551,8 +554,18 @@ class B5RearmActionSafetyTests(unittest.TestCase):
             use_ssl=False, robot=OrderRobot(), action_secret=action_secret
         )
 
+        events = []
+
+        class OrderHandler(logging.Handler):
+            def emit(self, record):
+                try:
+                    message = record.getMessage()
+                except Exception:
+                    message = ""
+                events.append(("log", record.levelno, message))
+
         def reset_callback():
-            # Marker on the same stdout stream proves print-vs-callback order.
+            events.append(("callback",))
             print("reset.callback side_effect", flush=True)
 
         server.configure_reset(
@@ -570,21 +583,52 @@ class B5RearmActionSafetyTests(unittest.TestCase):
         request["signature"] = create_reset_signature(
             action_secret, request_id, 1000.0, list(current), list(target)
         )
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            response = server._execute_reset_request(request)
-        out = buf.getvalue()
+        reset_logger = websocket_server.get_logger()
+        handler = OrderHandler()
+        previous_level = reset_logger.level
+        reset_logger.addHandler(handler)
+        reset_logger.setLevel(logging.DEBUG)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                response = server._execute_reset_request(request)
+            out = buf.getvalue()
+        finally:
+            reset_logger.removeHandler(handler)
+            reset_logger.setLevel(previous_level)
         self.assertEqual(response.get("type"), "reset_completed")
-        event = (
-            "reset.requested trigger=server_execute_reset "
-            f"request_id={request_id} recording=False"
-        )
-        self.assertIn(event, out)
+        # Reset behavior happened: the callback side effect fired.
+        self.assertIn(("callback",), events)
         self.assertIn("reset.callback side_effect", out)
-        self.assertLess(
-            out.index("reset.requested trigger=server_execute_reset"),
-            out.index("reset.callback side_effect"),
+        # The routine emission exists exactly once, at DEBUG, before callback.
+        requested = [
+            entry
+            for entry in events
+            if entry[0] == "log"
+            and "reset.requested trigger=server_execute_reset" in entry[2]
+        ]
+        self.assertEqual(len(requested), 1)
+        _, levelno, message = requested[0]
+        self.assertEqual(levelno, logging.DEBUG)
+        self.assertIn(
+            "reset.requested trigger=server_execute_reset "
+            f"request_id={request_id} recording=False",
+            message,
         )
+        self.assertLess(
+            events.index(requested[0]),
+            events.index(("callback",)),
+        )
+        # Routine success is never INFO-visible nor stdout-visible.
+        noisy = [
+            entry
+            for entry in events
+            if entry[0] == "log"
+            and entry[1] >= logging.INFO
+            and "reset.requested" in entry[2]
+        ]
+        self.assertEqual(noisy, [])
+        self.assertNotIn("reset.requested", out)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ function renderSnapshot(snapshot) {
   if (teleopApply.status === "rejected") {
     const teleopControls = [
       "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing",
+      "teleop-wrist-pivot-compensation",
       "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-joint-custom-deg",
       "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
     ].map((id) => byId(id)).filter(Boolean);
@@ -117,6 +118,7 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-trigger"] = desired.gripper_trigger_mode || "";
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
+  values["teleop-wrist-pivot-compensation"] = desired.wrist_pivot_compensation || "Off";
   values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "High";
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
   values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "High";
@@ -350,6 +352,7 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-gripper-trigger", "gripper_trigger_mode"],
     ["teleop-motion-smoothing", "motion_smoothing"],
     ["teleop-gripper-speed", "gripper_speed_mode"],
+    ["teleop-wrist-pivot-compensation", "wrist_pivot_compensation"],
     ["teleop-joint-movement-clamp", "joint_movement_clamp"],
     ["teleop-end-effector-movement-clamp", "end_effector_movement_clamp"]
   ];

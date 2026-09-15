@@ -122,6 +122,30 @@ def test_recovered_correction_holds_synthetic_pivot_fixed_and_wrong_sign_fails()
     assert np.max(np.linalg.norm(wrong - pivot, axis=1)) > 0.05
 
 
+def test_b62_replay_shows_compensation_reduces_apparent_translation():
+    """Pure-math scope only: replay absolute fixed-pivot poses through the
+    offline ``apply_pivot_correction`` helper.
+
+    This models the browser-side absolute-pose boundary in NumPy; it does
+    NOT imply the live backend mapper applies the correction (Step 3 moved
+    live correction browser-side, and the mapper consumes the relative
+    delta only)."""
+    offset = np.array([0.06, -0.025, 0.04])
+    pivot = np.array([0.31, -0.12, 0.28])
+    rotations = np.array(
+        [_axis_angle((1, 0, 0), angle) for angle in np.linspace(-0.7, 0.7, 17)]
+    )
+    raw = np.array([pivot - quaternion_to_rotation_matrix(q) @ offset for q in rotations])
+    baseline_span = np.ptp(raw, axis=0)
+    corrected = np.array(
+        [apply_pivot_correction(p, q, offset) for p, q in zip(raw, rotations)]
+    )
+    corrected_span = np.ptp(corrected, axis=0)
+    assert float(np.linalg.norm(baseline_span)) > 0.05
+    assert float(np.linalg.norm(corrected_span)) < 1e-12
+    assert float(np.linalg.norm(corrected_span)) < float(np.linalg.norm(baseline_span)) * 1e-9
+
+
 def test_relative_identity_same_pose_and_inverse_motion():
     identity = np.array([0.0, 0.0, 0.0, 1.0])
     pose = _axis_angle((1, 2, 3), 0.73)

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import time
+import math
 from collections.abc import Callable, Mapping
 
 from lerobot.configs.types import FeatureType, PipelineFeatureType, PolicyFeature
@@ -33,6 +34,7 @@ except ImportError:
     )
 from lerobot.utils.rotation import Rotation
 from telerobot.controller.smoothing.motion_smoother import MotionSmoother
+from telerobot.logger import get_logger
 
 
 @ProcessorStepRegistry.register("map_vr_action_to_robot_action")
@@ -64,6 +66,13 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
     gripper_speed_scale: float = 1.0
+    # B6.2: correction runs browser-side on absolute poses; these fields
+    # only track the requested state per hand so toggle/calibration changes
+    # still relatch safely.  ``None`` is the fail-safe representation for a
+    # missing/invalid hand calibration.
+    wrist_pivot_compensation: bool = False
+    wrist_pivot_offset: tuple[float, float, float] | None = None
+    wrist_pivot_hand: str | None = None
     _motion_smoother: MotionSmoother = field(default_factory=MotionSmoother, init=False, repr=False)
 
     # Thumbstick-controlled wrist roll.
@@ -83,6 +92,46 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         self._last_roll_time = None
         self._motion_smoother.reset()
 
+    def set_wrist_pivot_state(
+        self, active: bool, offset=None, *, hand: str | None = None
+    ) -> bool:
+        """Set the effective hand-specific B6.2 state and safely relatch.
+
+        ``offset=None`` is intentional: it means compensation was requested
+        but this hand has no valid calibration, so the exact raw-position
+        baseline remains active.
+        """
+        try:
+            candidate = None if offset is None else tuple(float(v) for v in offset)
+        except (TypeError, ValueError, OverflowError):
+            candidate = None
+        new_offset = (
+            candidate
+            if candidate is not None
+            and len(candidate) == 3
+            and all(math.isfinite(value) for value in candidate)
+            else None
+        )
+        new_hand = None if hand is None else str(hand)
+        changed = (
+            getattr(self, "wrist_pivot_compensation", False) != bool(active)
+            or getattr(self, "wrist_pivot_offset", None) != new_offset
+            or getattr(self, "wrist_pivot_hand", None) != new_hand
+        )
+        if changed:
+            self.wrist_pivot_compensation = bool(active)
+            self.wrist_pivot_offset = new_offset
+            self.wrist_pivot_hand = new_hand
+            get_logger().debug(
+                "wrist_pivot state hand=%s requested=%s effective=%s offset=%s relatch=true",
+                new_hand,
+                bool(active),
+                bool(active) and new_offset is not None,
+                new_offset,
+            )
+            self.reset_input_state()
+        return changed
+
     def _deadzone(self, value: float, threshold: float = 0.15) -> float:
         return 0.0 if abs(value) < threshold else value
 
@@ -93,6 +142,9 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
+        wrist_pivot_compensation: bool | None = None,
+        wrist_pivot_offset=None,
+        wrist_pivot_hand: str | None = None,
     ) -> bool:
         """Update live teleop settings without rebuilding the processor pipeline.
 
@@ -137,6 +189,46 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self.gripper_speed_scale = new_value
                 changed = True
 
+        if wrist_pivot_compensation is not None:
+            new_value = bool(wrist_pivot_compensation)
+            if getattr(self, "wrist_pivot_compensation", False) != new_value:
+                self.wrist_pivot_compensation = new_value
+                changed = True
+                # Changing the positional source while latched would turn the
+                # offset into a robot command.  Reuse the established safe
+                # relatch primitive.
+                self.reset_input_state()
+
+        if wrist_pivot_hand is not None and getattr(self, "wrist_pivot_hand", None) != str(wrist_pivot_hand):
+            self.wrist_pivot_hand = str(wrist_pivot_hand)
+            changed = True
+            self.reset_input_state()
+
+        if (
+            wrist_pivot_offset is not None
+            or wrist_pivot_hand is not None
+            or wrist_pivot_compensation is not None
+        ):
+            try:
+                candidate_offset = (
+                    None
+                    if wrist_pivot_offset is None
+                    else tuple(float(v) for v in wrist_pivot_offset)
+                )
+            except (TypeError, ValueError, OverflowError):
+                candidate_offset = None
+            new_offset = (
+                candidate_offset
+                if candidate_offset is not None
+                and len(candidate_offset) == 3
+                and all(math.isfinite(value) for value in candidate_offset)
+                else None
+            )
+            if getattr(self, "wrist_pivot_offset", None) != new_offset:
+                self.wrist_pivot_offset = new_offset
+                changed = True
+                self.reset_input_state()
+
         if scale_changed:
             self.reset_input_state()
 
@@ -169,10 +261,20 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         if pos is None or rot is None:
             raise ValueError("pos and rot must be present in action")
 
+        # B6.2 correction now happens browser-side on absolute poses
+        # (currentPivot = p + R*r minus referencePivot = p0 + R0*r, before
+        # the grab-yaw transform). The backend consumes the relative delta
+        # only, so no pivot math runs here: applying it to an already
+        # grab-relative delta would double-correct. The pivot state fields
+        # above remain for safe relatch/validation on toggle/calibration
+        # changes. ``apply_pivot_correction`` stays in teleop_math.py for
+        # calibration/math only with no live caller here.
+        positional_source = pos
+
         mapped_pos = (
-            -float(pos[2]),
-            -float(pos[0]),
-            float(pos[1]),
+            -float(positional_source[2]),
+            -float(positional_source[0]),
+            float(positional_source[1]),
         )
 
         rot = Rotation.from_quat(rot)
@@ -316,6 +418,9 @@ def build_vr_to_arm_processor(
     gripper_trigger_mode: str = "Press Trigger to Open",
     motion_smoothing: str = "Balanced",
     gripper_speed_scale: float = 1.0,
+    wrist_pivot_compensation: bool = False,
+    wrist_pivot_offset=None,
+    wrist_pivot_hand: str | None = None,
     ee_observer: Callable[[str, RobotAction], None] | None = None,
     **_ignored,
 ) -> RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]:
@@ -345,6 +450,9 @@ def build_vr_to_arm_processor(
                 gripper_trigger_mode=gripper_trigger_mode,
                 motion_smoothing=motion_smoothing,
                 gripper_speed_scale=gripper_speed_scale,
+                wrist_pivot_compensation=wrist_pivot_compensation,
+                wrist_pivot_offset=wrist_pivot_offset,
+                wrist_pivot_hand=wrist_pivot_hand,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,

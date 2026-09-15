@@ -249,6 +249,32 @@ panel.tabControlButton.emit('button-action');
 assert.equal(panel.activeTab, 'control');
 assert.equal(panel.controlGroup.getAttribute('visible'), true);
 assert.equal(panel.generalGroup.getAttribute('visible'), false);
+// B6.2 is a real rendered Control-tab action, not only a source-level field.
+assert.equal(panel.wristPivotCompensationButton.getAttribute('visible'), true);
+assert.equal(panel.wristPivotCompensationButton.parentNode, panel.contentWrapper);
+assert.equal(panel.wristPivotCompensation, 'Off');
+const controlsBeforePivotToggle = {
+  workspace: panel.workspaceScale,
+  trigger: panel.gripperTriggerMode,
+  smoothing: panel.motionSmoothing,
+  gripSpeed: panel.gripperSpeedMode,
+  jointClamp: panel.jointClampMode,
+  eeClamp: panel.endEffectorClampMode,
+};
+panel.wristPivotCompensationButton.emit('button-action');
+assert.equal(panel.wristPivotCompensation, 'On');
+assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot: On/);
+assert.equal(sent.at(-1)[5], 'On', 'toggle publishes wrist_pivot_compensation=On');
+assert.deepEqual({
+  workspace: panel.workspaceScale,
+  trigger: panel.gripperTriggerMode,
+  smoothing: panel.motionSmoothing,
+  gripSpeed: panel.gripperSpeedMode,
+  jointClamp: panel.jointClampMode,
+  eeClamp: panel.endEffectorClampMode,
+}, controlsBeforePivotToggle, 'pivot toggle leaves other teleop controls unchanged');
+panel.wristPivotCompensationButton.emit('button-action');
+assert.equal(panel.wristPivotCompensation, 'Off');
 panel.tabGeneralButton.emit('button-action');
 assert.equal(panel.activeTab, 'general');
 panel.tabRecordingButton.emit('button-action');

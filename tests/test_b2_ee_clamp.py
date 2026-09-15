@@ -72,9 +72,24 @@ class B2SettingsTests(unittest.TestCase):
         self.assertGreater(self.max_cm, self.min_cm)
 
     def test_yaml_false_is_the_legacy_off_spelling(self):
+        # Marker present: an explicit YAML-1.1 ``False`` (unquoted Off) is an
+        # intentional post-migration choice and stays Off.
         self.assertEqual(
-            self.settings_from_document({"robot": {"end_effector_movement_clamp": False}}).end_effector_movement_clamp,
+            self.settings_from_document(
+                {
+                    "settings_schema": 2,
+                    "robot": {"end_effector_movement_clamp": False},
+                }
+            ).end_effector_movement_clamp,
             "Off",
+        )
+        # Marker absent: the same ``False`` is the legacy default-Off era and
+        # migrates to High (see test_b62_clamp_schema_migration.py).
+        self.assertEqual(
+            self.settings_from_document(
+                {"robot": {"end_effector_movement_clamp": False}}
+            ).end_effector_movement_clamp,
+            "High",
         )
 
     def test_ui_listener_payload_and_scope_contract(self):

@@ -79,6 +79,8 @@ class Controller(ABC):
         )
         self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
         self._runtime_gripper_speed_scale = 1.0
+        self._runtime_wrist_pivot_compensation = False
+        self._wrist_pivot_calibrations: dict[str, dict] = {}
         # Passive timing from the existing read -> processor -> send path.
         # The tuple is replaced only after a successful teleop cycle.
         self._last_teleop_timing_ns = None
@@ -290,6 +292,9 @@ class Controller(ABC):
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
             motion_smoothing=self._runtime_motion_smoothing,
             gripper_speed_scale=self._runtime_gripper_speed_scale,
+            wrist_pivot_compensation=self._runtime_wrist_pivot_compensation,
+            wrist_pivot_offset=self._pivot_offset_for_hand(arm_name),
+            wrist_pivot_hand=arm_name,
             ee_observer=lambda phase, action: self._observe_ee_target(
                 arm_name, phase, action, arm_cfg.end_effector_bounds
             ),
@@ -311,6 +316,7 @@ class Controller(ABC):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
+        wrist_pivot_compensation: bool | None = None,
     ) -> bool:
         """Apply and remember live teleop settings.
 
@@ -334,6 +340,15 @@ class Controller(ABC):
         if gripper_speed_scale is not None:
             self._runtime_gripper_speed_scale = float(gripper_speed_scale)
 
+        if wrist_pivot_compensation is not None:
+            pivot_mode_changed = (
+                getattr(self, "_runtime_wrist_pivot_compensation", False)
+                != bool(wrist_pivot_compensation)
+            )
+            self._runtime_wrist_pivot_compensation = bool(wrist_pivot_compensation)
+        else:
+            pivot_mode_changed = False
+
         any_changed = False
 
         for processor in self._iter_vr_processors():
@@ -345,20 +360,109 @@ class Controller(ABC):
                         gripper_trigger_mode=self._runtime_gripper_trigger_mode,
                         motion_smoothing=self._runtime_motion_smoothing,
                         gripper_speed_scale=self._runtime_gripper_speed_scale,
+                        wrist_pivot_compensation=getattr(
+                            self, "_runtime_wrist_pivot_compensation", False
+                        ),
+                        wrist_pivot_offset=self._pivot_offset_for_hand(
+                            getattr(step, "wrist_pivot_hand", None)
+                        ),
+                        wrist_pivot_hand=getattr(step, "wrist_pivot_hand", None),
                     )
                     any_changed = any_changed or changed
 
+        if pivot_mode_changed:
+            # A positional source switch must invalidate downstream EE
+            # references too; the next valid frame re-arms the complete path.
+            self.release_teleop_input()
+            any_changed = True
         return any_changed
+
+    @staticmethod
+    def _valid_pivot_offset(record) -> tuple[float, float, float] | None:
+        """Return only finite, correctly-shaped persisted calibration data."""
+        if not isinstance(record, Mapping):
+            return None
+        value = record.get("offset_m")
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 3:
+            return None
+        try:
+            values = tuple(float(item) for item in value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return values if all(math.isfinite(item) for item in values) else None
+
+    def _pivot_offset_for_hand(self, hand: str | None):
+        if hand not in ("left", "right"):
+            return None
+        return self._valid_pivot_offset(
+            getattr(self, "_wrist_pivot_calibrations", {}).get(hand)
+        )
+
+    def configure_wrist_pivot_calibrations(self, calibrations: Mapping | None) -> bool:
+        """Install the authoritative B6.1 per-hand records at runtime.
+
+        The active processor is relatched when the selected effective offset
+        changes; no frame is emitted from this method.
+        """
+        normalized = {
+            hand: dict(record)
+            for hand, record in (calibrations or {}).items()
+            if hand in ("left", "right") and isinstance(record, Mapping)
+        }
+        old_offsets = {
+            hand: self._pivot_offset_for_hand(hand) for hand in ("left", "right")
+        }
+        self._wrist_pivot_calibrations = normalized
+        changed = False
+        for hand, offset in ((h, self._pivot_offset_for_hand(h)) for h in ("left", "right")):
+            if old_offsets[hand] != offset:
+                changed = True
+        active_compensation = bool(
+            getattr(self, "_runtime_wrist_pivot_compensation", False)
+        )
+        active_offset_changed = False
+        if changed and active_compensation:
+            for processor in self._iter_vr_processors():
+                for step in getattr(processor, "steps", ()):
+                    if isinstance(step, MapVRActionToRobotAction):
+                        hand = getattr(step, "wrist_pivot_hand", None)
+                        old_offset = old_offsets.get(hand)
+                        new_offset = self._pivot_offset_for_hand(hand)
+                        if old_offset == new_offset:
+                            continue
+                        active_offset_changed = True
+                        step.set_wrist_pivot_state(
+                            True,
+                            new_offset,
+                            hand=hand,
+                        )
+            # Offset replacement while active follows the same no-jump
+            # boundary as an ON/OFF change.
+            if active_offset_changed:
+                self.release_teleop_input()
+        return changed
+
+    def set_wrist_pivot_calibration(self, hand: str, record: Mapping | None) -> bool:
+        """Update one authoritative hand record after a live UI save/clear."""
+        updated = dict(self._wrist_pivot_calibrations)
+        if record is None:
+            updated.pop(hand, None)
+        elif hand in ("left", "right") and isinstance(record, Mapping):
+            updated[hand] = dict(record)
+        else:
+            return False
+        return self.configure_wrist_pivot_calibrations(updated)
 
     def runtime_settings_snapshot(self):
         """Capture live mapping state for an apply transaction rollback."""
         return {
             "controller": {
-                key: getattr(self, key)
+                key: getattr(self, key, False if key == "_runtime_wrist_pivot_compensation" else None)
                 for key in (
                     "_runtime_position_scale", "_runtime_rotation_scale",
                     "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
                     "_runtime_gripper_speed_scale",
+                    "_runtime_wrist_pivot_compensation",
                 )
             },
             "processors": [

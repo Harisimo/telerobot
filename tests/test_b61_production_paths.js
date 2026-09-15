@@ -8,8 +8,8 @@ const managerSource = fs.readFileSync('src/telerobot/web_ui/js/websocket-manager
 const panelSource = fs.readFileSync('src/telerobot/web_ui/js/components/websocket-panel.js', 'utf8');
 for (const asset of [
   'js/haptics.js?v=8',
-  'js/websocket-manager.js?v=9',
-  'js/components/controller-axes.js?v=8',
+  'js/websocket-manager.js?v=10',
+  'js/components/controller-axes.js?v=10',
   'js/components/websocket-panel.js?v=10',
 ]) assert.match(index, new RegExp(`src="${asset.replace(/[.?]/g, '\\$&')}"`));
 assert.equal((managerSource.match(/capture\.stage\s*=\s*['"]countdown['"]/g) || []).length, 1,

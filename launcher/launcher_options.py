@@ -32,7 +32,17 @@ TELEOP_SETTING_DEFAULTS = {
     "gripper_trigger_mode": "Press Trigger to Open",
     "motion_smoothing": "Balanced",
     "gripper_speed_mode": "Normal",
+    "wrist_pivot_compensation": "Off",
 }
+WRIST_PIVOT_COMPENSATION_OPTIONS = ("Off", "On")
+# Settings schema version meaning "clamp modes are explicit user choices".
+# Files without this marker (or with a lower version) are from the legacy
+# default-Off era: a stored "Off" there is the old default, not an intentional
+# user choice. Version 2 writers emit ``settings_schema: 2`` (config.yaml)
+# and ``runtime_settings_schema: 2`` (runtime_settings.yaml); readers migrate
+# only marker-less/older clamp "Off" values to "High". Mirrored as
+# RUNTIME_SETTINGS_SCHEMA_VERSION in src/telerobot/cli.py.
+SETTINGS_SCHEMA_VERSION = 2
 JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
 JOINT_MOVEMENT_CLAMP_DEFAULT = "High"
 JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG = 10.0

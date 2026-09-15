@@ -1,6 +1,8 @@
 """Pure mathematics for the B6 wrist-pivot calibration.
 
-This module is deliberately not imported by the live controller pipeline yet.
+``apply_pivot_correction`` is a calibration/math helper only: the live
+correction runs browser-side on absolute poses (``controller-axes.js``), and
+the backend mapper consumes the relative delta with no live caller here.
 The WebXR/Three.js and LeRobot quaternion convention used by TeLeRobot is
 ``[x, y, z, w]``.  Quaternions below use that convention and represent active
 rotations of a vector from controller-local coordinates into the tracked

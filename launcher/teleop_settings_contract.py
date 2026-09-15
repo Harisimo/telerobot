@@ -20,6 +20,7 @@ from .launcher_options import (
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_OPTIONS,
+    WRIST_PIVOT_COMPENSATION_OPTIONS,
 )
 
 
@@ -72,7 +73,14 @@ def is_valid_teleop_settings_payload(payload: object) -> bool:
     values to its persisted float representation.
     """
 
-    if not isinstance(payload, Mapping) or set(payload) not in TELEOP_SETTING_ACCEPTED_KEYS:
+    if not isinstance(payload, Mapping):
+        return False
+    payload_keys = set(payload)
+    if "wrist_pivot_compensation" in payload_keys:
+        if payload["wrist_pivot_compensation"] not in WRIST_PIVOT_COMPENSATION_OPTIONS:
+            return False
+        payload_keys.remove("wrist_pivot_compensation")
+    if payload_keys not in TELEOP_SETTING_ACCEPTED_KEYS:
         return False
     if (
         not isinstance(payload.get("teleop_frequency"), int)

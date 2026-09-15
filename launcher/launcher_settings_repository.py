@@ -19,7 +19,21 @@ from .launcher_options import (
     JOINT_MOVEMENT_CLAMP_OPTIONS,
     JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
     JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
+    SETTINGS_SCHEMA_VERSION,
 )
+
+
+def launcher_settings_schema_version(document: object) -> int:
+    """Return the schema version of a loaded config.yaml document."""
+    if not isinstance(document, dict):
+        return 0
+    version = document.get("settings_schema", 0)
+    if isinstance(version, bool):
+        return 0
+    try:
+        return int(version)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 from .launcher_settings import LauncherSettings
 
 
@@ -46,7 +60,15 @@ class LauncherSettingsRepository:
         # These four controls are live session state.  Keep them in the
         # runtime-settings channel, never in durable config.yaml, so a fresh
         # supervisor cannot resurrect a previous session's teleop choices.
-        durable_settings = settings.updated(**TELEOP_SETTING_DEFAULTS)
+        # Existing workspace/trigger/smoothing/speed controls are session-only.
+        # B6.2 pivot compensation is explicitly persistent so a restart does
+        # not silently revert a user's A/B choice.
+        durable_session_defaults = {
+            key: value
+            for key, value in TELEOP_SETTING_DEFAULTS.items()
+            if key != "wrist_pivot_compensation"
+        }
+        durable_settings = settings.updated(**durable_session_defaults)
         snapshot = config_snapshot_from_settings(
             durable_settings, detected_port, detected_cameras
         )
@@ -86,6 +108,9 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     # them from the documented defaults and the launcher/runtime file applies
     # current-session edits explicitly.
     changes = {}
+    pivot = teleop.get("wrist_pivot_compensation")
+    if pivot in ("Off", "On"):
+        changes["wrist_pivot_compensation"] = pivot
     frequency = robot.get("fps")
     if (
         isinstance(frequency, int)
@@ -94,9 +119,16 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     ):
         changes["teleop_frequency"] = frequency
 
+    # Marker-gated legacy migration: a missing/older settings_schema means a
+    # stored "Off" is the legacy default, not an explicit user choice, so
+    # only those two clamp keys map "Off" -> "High". Marked (>= 2) explicit
+    # Off values are honored exactly. All other fields pass through unchanged.
+    legacy_schema = launcher_settings_schema_version(document) < SETTINGS_SCHEMA_VERSION
     joint_movement_clamp = robot.get("joint_movement_clamp")
     if joint_movement_clamp is False:
         joint_movement_clamp = "Off"
+    if legacy_schema and joint_movement_clamp == "Off":
+        joint_movement_clamp = "High"
     if joint_movement_clamp in JOINT_MOVEMENT_CLAMP_OPTIONS:
         changes["joint_movement_clamp"] = joint_movement_clamp
     custom_deg = robot.get("joint_movement_clamp_custom_deg")
@@ -113,6 +145,8 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     end_effector_movement_clamp = robot.get("end_effector_movement_clamp")
     if end_effector_movement_clamp is False:
         end_effector_movement_clamp = "Off"
+    if legacy_schema and end_effector_movement_clamp == "Off":
+        end_effector_movement_clamp = "High"
     if end_effector_movement_clamp in END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS:
         changes["end_effector_movement_clamp"] = end_effector_movement_clamp
     custom_cm = robot.get("end_effector_movement_clamp_custom_cm")

@@ -18,6 +18,7 @@ class LauncherSettings:
     gripper_trigger_mode: str = TELEOP_SETTING_DEFAULTS["gripper_trigger_mode"]
     motion_smoothing: str = TELEOP_SETTING_DEFAULTS["motion_smoothing"]
     gripper_speed_mode: str = TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
+    wrist_pivot_compensation: str = TELEOP_SETTING_DEFAULTS["wrist_pivot_compensation"]
     joint_movement_clamp: str = JOINT_MOVEMENT_CLAMP_DEFAULT
     joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
     end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT

@@ -32,6 +32,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.motionSmoothing = 'Balanced';
     this.motionSmoothingPresets = ['Off', 'Light', 'Balanced', 'Smooth', 'Very Smooth'];
     this.gripperSpeedMode = 'Normal';
+    this.wristPivotCompensation = 'Off';
     this.jointClampMode = 'High';
     this.endEffectorClampMode = 'High';
     this.jointClampModes = ['Off', 'Low', 'Medium', 'High', 'Custom'];
@@ -100,6 +101,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.onTriggerModeButtonAction = this.onTriggerModeButtonAction.bind(this);
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
     this.onGripSpeedButtonAction = this.onGripSpeedButtonAction.bind(this);
+    this.onWristPivotCompensationButtonAction = this.onWristPivotCompensationButtonAction.bind(this);
     this.onJointClampButtonAction = this.onJointClampButtonAction.bind(this);
     this.onEndEffectorClampButtonAction = this.onEndEffectorClampButtonAction.bind(this);
     this.onJointCustomButtonAction = this.onJointCustomButtonAction.bind(this);
@@ -201,6 +203,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (typeof settings.gripper_trigger_mode === 'string') this.gripperTriggerMode = settings.gripper_trigger_mode;
     if (typeof settings.motion_smoothing === 'string') this.motionSmoothing = settings.motion_smoothing;
     if (typeof settings.gripper_speed_mode === 'string') this.gripperSpeedMode = settings.gripper_speed_mode;
+    if (settings.wrist_pivot_compensation === 'On' || settings.wrist_pivot_compensation === 'Off') this.wristPivotCompensation = settings.wrist_pivot_compensation;
     if (typeof settings.joint_movement_clamp === 'string') this.jointClampMode = settings.joint_movement_clamp;
     if (Number.isFinite(Number(settings.joint_movement_clamp_custom_deg))) this.jointCustomDeg = Number(settings.joint_movement_clamp_custom_deg);
     if (typeof settings.end_effector_movement_clamp === 'string') this.endEffectorClampMode = settings.end_effector_movement_clamp;
@@ -249,6 +252,7 @@ AFRAME.registerComponent('websocket-panel', {
     const calibrations = state.calibrations;
     if (calibrations && typeof calibrations === 'object') {
       this.calibrationState = calibrations;
+      this.updateControlControls();
       this._updateCalibrationUi();
     }
   },
@@ -272,6 +276,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (result.valid) {
       this.calibrationState = this.calibrationState || {};
       this.calibrationState[result.hand] = result.calibration;
+      this.updateControlControls();
       this.calibrationPhase = 'saved';
       this.calibrationResult = null;
       // Saving is the successful exit path: release the suspension and
@@ -294,6 +299,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (result.valid) {
       this.calibrationState = this.calibrationState || {};
       delete this.calibrationState[result.hand];
+      this.updateControlControls();
       this.calibrationPhase = 'cleared';
       this.calibrationResult = null;
     } else {
@@ -543,6 +549,13 @@ AFRAME.registerComponent('websocket-panel', {
     this.triggerModeButton = controlButton('Trigger: Open', 0, this.onTriggerModeButtonAction, '#E91E63');
     this.smoothingButton = controlButton('Smooth: Balanced', 0, this.onSmoothingButtonAction, '#2196F3');
     this.gripSpeedButton = controlButton('Grip Speed: Normal', 0, this.onGripSpeedButtonAction, '#009688');
+    // Keep the B6.2 toggle in the existing control rows while leaving the
+    // legacy controlGroup child layout stable for older Quest builds.
+    this.wristPivotCompensationButton = this._makeButton(
+      'Wrist Pivot: Off', 0, 0, this.onWristPivotCompensationButtonAction,
+      '#795548', false, this.layout.buttonWidth
+    );
+    this.contentWrapper.appendChild(this.wristPivotCompensationButton);
     this.jointClampButton = controlButton('Joint: High', 0, this.onJointClampButtonAction);
     this.endEffectorClampButton = controlButton('EE: High', 0, this.onEndEffectorClampButtonAction);
     this.jointCustomButton = controlButton('Joint Custom: 10 degrees', 0, this.onJointCustomButtonAction, '#607D8B');
@@ -719,7 +732,8 @@ AFRAME.registerComponent('websocket-panel', {
     this.finalizeButton = recordingButton('Finalize Dataset', -0.159, this.onFinalizeAction, '#2196F3');
     this.controlRows = [
       this.scaleButton, this.triggerModeButton, this.smoothingButton,
-      this.gripSpeedButton, this.jointClampButton, this.endEffectorClampButton,
+      this.gripSpeedButton, this.wristPivotCompensationButton,
+      this.jointClampButton, this.endEffectorClampButton,
       this.jointCustomButton, this.endEffectorCustomButton
     ];
     this.generalRows = [
@@ -1106,7 +1120,9 @@ AFRAME.registerComponent('websocket-panel', {
   // object3D alias there, which is (0,0,0) pre-attach — the cause of the
   // on-device floor spawn. Non-finite state falls back to schema values.
   _fitPanelToContent: function(bottom) {
-    const panelHeight = Math.max(0.84, this.layout.top - bottom);
+    // Keep the compact baseline deterministic across JS floating-point
+    // subtraction (the dashboard relies on the exact 0.84 footprint).
+    const panelHeight = Math.round(Math.max(0.84, this.layout.top - bottom) * 1e6) / 1e6;
     let fitX = this._panelX;
     let fitZ = this._panelZ;
     let fitTop = this.topAnchor;
@@ -1187,10 +1203,12 @@ AFRAME.registerComponent('websocket-panel', {
     }
     const controlVisible = [
       this.scaleButton, this.triggerModeButton, this.smoothingButton,
-      this.gripSpeedButton, this.jointClampButton, this.endEffectorClampButton,
+      this.gripSpeedButton, this.wristPivotCompensationButton,
+      this.jointClampButton, this.endEffectorClampButton,
       this.jointClampMode === 'Custom' ? this.jointCustomButton : null,
       this.endEffectorClampMode === 'Custom' ? this.endEffectorCustomButton : null
     ].filter(Boolean);
+    this.wristPivotCompensationButton?.setAttribute('visible', this.activeTab === 'control');
     const rows = this.activeTab === 'general' ? this.generalRows
       : (this.activeTab === 'recording' ? this.recordingRows : controlVisible);
     // Recording keeps a little more breathing room for its status line while
@@ -1198,12 +1216,20 @@ AFRAME.registerComponent('websocket-panel', {
     const rowOrigin = this.activeTab === 'recording'
       ? this.layout.firstRowY - 0.020
       : this.layout.firstRowY;
+    const rowStep = this.activeTab === 'general'
+      ? 0.068
+      : (this.activeTab === 'control' ? 0.070 : this.layout.rowStep);
+    // The newly added pivot row uses the compact control cadence. Preserve
+    // the established 0.080 spacing between optional Custom rows so keypad
+    // and hit-testing geometry remain unchanged.
+    const rowY = (index) => {
+      if (this.activeTab !== 'control' || index < 7) return rowOrigin - index * rowStep;
+      return rowOrigin - 6 * rowStep - (index - 6) * 0.080;
+    };
     rows.forEach((button, index) => {
-      const rowStep = this.activeTab === 'general' ? 0.068 : this.layout.rowStep;
-      button.setAttribute('position', `0 ${rowOrigin - index * rowStep} 0.015`);
+      button.setAttribute('position', `0 ${rowY(index)} 0.015`);
     });
-    const rowStep = this.activeTab === 'general' ? 0.068 : this.layout.rowStep;
-    const lastY = this.layout.firstRowY - Math.max(rows.length - 1, 0) * rowStep;
+    const lastY = rows.length ? rowY(rows.length - 1) : this.layout.firstRowY;
     let bottom = lastY - this.layout.bottomPadding;
     // ONE shared per-tick reference block seated after the last Control
     // row. It takes no space when no Custom row is shown, and the Custom
@@ -1216,7 +1242,10 @@ AFRAME.registerComponent('websocket-panel', {
     this.customHelpLine2?.setAttribute('visible', showCustomHelp);
     this.customHelpLine3?.setAttribute('visible', showCustomHelp);
     if (showCustomHelp) {
-      let helpY = lastY - 0.055;
+      // The compact pivot row uses the reclaimed seat immediately above the
+      // help block; move the shared block up with it so its final glyph keeps
+      // the established 0.02 m lower margin.
+      let helpY = lastY - (this.activeTab === 'control' ? 0.035 : 0.055);
       for (const line of [this.customHelpLine1, this.customHelpLine2, this.customHelpLine3]) {
         line.setAttribute('position', `0 ${helpY} 0.015`);
         helpY -= 0.040;
@@ -1328,6 +1357,13 @@ AFRAME.registerComponent('websocket-panel', {
     setText(this.triggerModeButton, this.gripperTriggerMode === 'Press Trigger to Open' ? 'Trigger: Open' : 'Trigger: Close');
     setText(this.smoothingButton, `Smooth: ${this.motionSmoothing}`);
     setText(this.gripSpeedButton, `Grip Speed: ${this.gripperSpeedMode}`);
+    const selectedCalibration = this.calibrationState?.[this.calibrationHand];
+    const calibrationStatus = selectedCalibration?.valid === false || !selectedCalibration
+      ? ' (Required)' : ' (Calibrated)';
+    setText(
+      this.wristPivotCompensationButton,
+      `Wrist Pivot: ${this.wristPivotCompensation}${this.wristPivotCompensation === 'On' ? calibrationStatus : ''}`
+    );
     setText(this.jointClampButton, `Joint: ${this.jointClampMode}`);
     setText(this.endEffectorClampButton, `EE: ${this.endEffectorClampMode}`);
     setText(this.jointCustomButton, `Joint Custom: ${this.jointCustomDeg} ${Number(this.jointCustomDeg) === 1 ? 'degree' : 'degrees'}`);
@@ -1608,7 +1644,8 @@ AFRAME.registerComponent('websocket-panel', {
       this.gripperTriggerMode,
       this.motionSmoothing,
       this.gripperSpeedMode,
-      clamps
+      clamps,
+      this.wristPivotCompensation
     );
   },
 
@@ -1782,6 +1819,12 @@ AFRAME.registerComponent('websocket-panel', {
     this.sendCurrentRuntimeSettings();
   },
 
+  onWristPivotCompensationButtonAction: function(event) {
+    this.wristPivotCompensation = this.wristPivotCompensation === 'On' ? 'Off' : 'On';
+    this.updateControlControls();
+    this.sendCurrentRuntimeSettings();
+  },
+
   onResetButtonAction: async function(event) {
     // Prevent multiple reset triggers
     if (this.isResetting) {
@@ -1941,6 +1984,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (this.gripSpeedButton) {
       removeAction(this.gripSpeedButton, this.onGripSpeedButtonAction);
     }
+    removeAction(this.wristPivotCompensationButton, this.onWristPivotCompensationButtonAction);
     removeAction(this.jointClampButton, this.onJointClampButtonAction);
     removeAction(this.endEffectorClampButton, this.onEndEffectorClampButtonAction);
     removeAction(this.jointCustomButton, this.onJointCustomButtonAction);

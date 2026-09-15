@@ -14,6 +14,7 @@ import re
 
 import yaml
 
+from .launcher_options import SETTINGS_SCHEMA_VERSION
 from .launcher_settings import LauncherSettings
 
 
@@ -97,6 +98,7 @@ def build_linux_config_document(
         arm_port = detected_port
 
     document = {
+        "settings_schema": SETTINGS_SCHEMA_VERSION,
         "robot": {
             "id": "single_arm",
             "fps": settings.teleop_frequency,
@@ -138,6 +140,7 @@ def build_linux_config_document(
             "gripper_trigger_mode": settings.gripper_trigger_mode,
             "motion_smoothing": settings.motion_smoothing,
             "gripper_speed_mode": settings.gripper_speed_mode,
+            "wrist_pivot_compensation": settings.wrist_pivot_compensation,
         },
     }
     if settings.recording_enabled:

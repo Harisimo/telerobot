@@ -30,6 +30,10 @@ def _cfg(joint="High", ee="High"):
 def test_persisted_values_are_effective_before_connect():
     effective, source = resolve_startup_runtime_settings(
         {
+            # Post-migration explicit values carry the schema marker, so an
+            # explicit Off is honored exactly (legacy marker-less Off would
+            # migrate to High; see test_b62_clamp_schema_migration.py).
+            "runtime_settings_schema": 2,
             "workspace_scale": "2:1 (Delicate)",
             "gripper_trigger_mode": "Press Trigger to Close",
             "motion_smoothing": "Smooth",
@@ -74,6 +78,8 @@ def test_missing_runtime_clamps_default_high_even_when_config_is_legacy_off():
 def test_explicit_saved_clamp_mode_is_not_replaced_by_config_or_connect_defaults(mode):
     effective, _ = resolve_startup_runtime_settings(
         {
+            # Marker present: post-migration explicit selection, honored exactly.
+            "runtime_settings_schema": 2,
             "joint_movement_clamp": mode,
             "end_effector_movement_clamp": mode,
         },
@@ -98,7 +104,11 @@ def test_controller_apply_keeps_current_tuple_across_connect_boundary():
             return True
 
     settings, _ = resolve_startup_runtime_settings(
-        {"joint_movement_clamp": "Off", "end_effector_movement_clamp": "Low"},
+        {
+            "runtime_settings_schema": 2,
+            "joint_movement_clamp": "Off",
+            "end_effector_movement_clamp": "Low",
+        },
         _cfg(),
     )
     controller = FakeController()
@@ -112,6 +122,7 @@ def test_controller_apply_keeps_current_tuple_across_connect_boundary():
 def test_partial_vr_update_preserves_persisted_off_and_custom_clamps():
     cfg = _cfg(joint="High", ee="High")
     existing = {
+        "runtime_settings_schema": 2,
         "runtime_settings_source": "vr",
         "joint_movement_clamp": "Off",
         "joint_movement_clamp_custom_deg": 17.5,

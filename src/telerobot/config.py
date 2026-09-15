@@ -98,6 +98,9 @@ class TeleopConfig:
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
     gripper_speed_mode: str = "Normal"
+    # Durable B6.2 preference; the live runtime file may override it for the
+    # current session while this config value remains the restart fallback.
+    wrist_pivot_compensation: str = "Off"
 
 
 @dataclass
@@ -296,6 +299,11 @@ def load_config(path: str | Path) -> RobotConfig:
         gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Open"),
         motion_smoothing=teleop_section.get("motion_smoothing", "Balanced"),
         gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
+        wrist_pivot_compensation=(
+            teleop_section.get("wrist_pivot_compensation", "Off")
+            if teleop_section.get("wrist_pivot_compensation", "Off") in ("Off", "On")
+            else "Off"
+        ),
     )
 
     joint_movement_clamp = robot_section.get(

@@ -310,7 +310,10 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(repository.load().joint_movement_clamp, "Medium")
 
     def test_windows_config_writer_persists_medium_and_off_clamp(self):
-        from launcher.launcher_settings_repository import LauncherSettingsRepository
+        from launcher.launcher_settings_repository import (
+            LauncherSettingsRepository,
+            launcher_settings_from_document,
+        )
         import yaml
 
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -320,6 +323,14 @@ class PersistenceTests(unittest.TestCase):
                 repository.save(LauncherSettings(joint_movement_clamp=clamp), detected_port="dummy")
                 document = yaml.safe_load(path.read_text(encoding="utf-8"))
                 self.assertEqual(document["robot"]["joint_movement_clamp"], clamp)
+                # The writer stamps the post-migration schema marker, so an
+                # explicit Off round-trips as an intentional choice, not a
+                # legacy default.
+                self.assertEqual(document.get("settings_schema"), 2)
+                self.assertEqual(
+                    launcher_settings_from_document(document).joint_movement_clamp,
+                    clamp,
+                )
 
 
 @unittest.skipUnless(available("lerobot") and available("yaml"), "LeRobot 0.6.1 tests require the installed runtime")

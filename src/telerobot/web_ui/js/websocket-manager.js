@@ -52,6 +52,12 @@ class WebSocketManager {
     this._wristPivotPrimaryButtonState = new Map();
     this.wristPivotCalibrationActive = false;
     this.wristPivotCalibrations = {};
+    // Authoritative applied runtime settings as pushed by the server
+    // (on_observation_received on connect + publish_runtime_settings_state on
+    // change; payload shape: {type, revision, workspace_scale, ...,
+    // wrist_pivot_compensation}). Stored here so the live teleop path can
+    // read the applied On/Off without duplicating calibration storage.
+    this.runtimeSettings = {};
     
     // Store controller data
     this.controllerData = {
@@ -255,10 +261,15 @@ class WebSocketManager {
               return;
             }
             if (message && message.type === 'runtime_settings_state') {
+              this.runtimeSettings = { ...(message || {}) };
               window.dispatchEvent(new CustomEvent('telerobot-runtime-settings', { detail: message }));
               return;
             }
             if (message && message.type === 'runtime_settings_ack') {
+              // ACKs also carry the authoritative applied all-field state;
+              // keep the stored copy current so the live path never reads a
+              // stale On/Off after an owner handoff or rejected request.
+              this.runtimeSettings = { ...this.runtimeSettings, ...(message || {}) };
               window.dispatchEvent(new CustomEvent('telerobot-runtime-settings-ack', { detail: message }));
               return;
             }
@@ -1089,11 +1100,42 @@ class WebSocketManager {
   clearWristPivotCalibration(hand) { if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) return false; this.socket.send(JSON.stringify({ type: 'wrist_pivot_calibration_clear', hand })); return true; }
 
   /**
+   * Validate one per-hand pivot record without substituting another hand.
+   * Returns a fresh finite [x, y, z] metre array, or null for
+   * missing/malformed/wrong-shape/NaN/Inf/non-number input.
+   */
+  _validWristPivotOffset(record) {
+    const value = record && record.offset_m;
+    if (!Array.isArray(value) || value.length !== 3) return null;
+    const offset = value.map(Number);
+    if (offset.length !== 3 || !offset.every((item) => Number.isFinite(item))) return null;
+    return offset;
+  }
+
+  /**
+   * Effective per-hand pivot config for the live teleop path.
+   * Effective = requested On (applied server state) AND a valid
+   * calibration for THAT hand. Anything else yields offset null, which
+   * the caller must treat as the exact baseline path.
+   * @param {string} hand - 'left' or 'right'
+   * @returns {{requested: boolean, offset: number[]|null, key: string}}
+   */
+  getEffectiveWristPivotConfig(hand) {
+    const requested = this.runtimeSettings
+      && this.runtimeSettings.wrist_pivot_compensation === 'On';
+    const offset = requested ? this._validWristPivotOffset(
+      (this.wristPivotCalibrations || {})[hand]
+    ) : null;
+    const key = `${requested ? 'On' : 'Off'}|${hand}|${offset ? offset.join(',') : 'none'}`;
+    return { requested: !!requested, offset, key };
+  }
+
+  /**
    * Send live runtime control settings to the backend.
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}) {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, wristPivotCompensation = 'Off') {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
@@ -1104,7 +1146,8 @@ class WebSocketManager {
       workspace_scale: workspaceScale,
       gripper_trigger_mode: gripperTriggerMode,
       motion_smoothing: motionSmoothing,
-      gripper_speed_mode: gripperSpeedMode
+      gripper_speed_mode: gripperSpeedMode,
+      wrist_pivot_compensation: wristPivotCompensation === 'On' ? 'On' : 'Off'
     };
     if (clamps && typeof clamps.joint_movement_clamp === 'string') {
       payload.joint_movement_clamp = clamps.joint_movement_clamp;

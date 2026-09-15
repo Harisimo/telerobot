@@ -79,6 +79,7 @@ _TELEOP_SEMANTICS = {
     "Gripper Trigger Mode": ("gripper_trigger_mode", "Release Trigger to Open", "Press Trigger to Open"),
     "Motion Smoothing": ("motion_smoothing", "Light", "Balanced"),
     "Gripper Speed": ("gripper_speed_mode", "Slow", "Normal"),
+    "Wrist Pivot Compensation": ("wrist_pivot_compensation", "On", "Off"),
     "Joint Movement Clamp": ("joint_movement_clamp", "Medium", "Off"),
     "Custom Joint Step (deg/tick @ 30 Hz)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
     "End-Effector Movement Clamp": ("end_effector_movement_clamp", "Low", "High"),
@@ -186,7 +187,7 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             _copy_dashboard(directory)
             completed = self._run_m1(directory)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("M1 PASS discovered=9 posts=9 guard=clean", completed.stdout)
+        self.assertIn("M1 PASS discovered=10 posts=10 guard=clean", completed.stdout)
 
     def test_m1_fault_injection_missing_listener_fails(self):
         if _node() is None:

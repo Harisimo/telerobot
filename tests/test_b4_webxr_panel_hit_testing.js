@@ -457,7 +457,7 @@ assert.ok(raycaster.components.raycaster.refreshes >= initialRefreshes + 16,
 // raycast targets and their values remain available when selected again.
 raycastClick(panel.tabControlButton);
 const compactControlHeight = panelHeight();
-assert.ok(Math.abs(compactControlHeight - 0.91) < 1e-9, 'Control uses its fitted compact height');
+assert.ok(Math.abs(compactControlHeight - 0.99) < 1e-9, 'Control uses its fitted compact height (0.91 + one B7 scheme row)');
 assertTopAnchored(compactControlHeight, 'Control compact');
 // Pivot and Natural Arc each own a full-width row: x=0, full button width,
 // consecutive slots at the compact control cadence.
@@ -598,8 +598,8 @@ assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampBut
 assert.ok(Math.abs(yOf(panel.endEffectorCustomButton) - (yOf(panel.jointCustomButton) - 0.080)) < 1e-9);
 const bothCustomHeight = panelHeight();
 assert.ok(bothCustomHeight > compactControlHeight);
-assert.ok(Math.abs(bothCustomHeight - 1.15) < 1e-9,
-  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height');
+assert.ok(Math.abs(bothCustomHeight - 1.23) < 1e-9,
+  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height (1.15 + one B7 scheme row)');
 assertTopAnchored(bothCustomHeight, 'both-Custom');
 for (const row of panel.controlRows) {
   assertInsidePanel(row, 0.066 / 2, bothCustomHeight, 'both-Custom Control row');
@@ -643,12 +643,12 @@ for (const [joint, ee] of [['Custom', 'Off'], ['Off', 'Custom']]) {
   }
 }
 const jointOnlyHeight = panelHeight();
-assert.ok(Math.abs(jointOnlyHeight - 1.07) < 1e-9,
-  'single-Custom plus the shared block fits the measured single height');
+assert.ok(Math.abs(jointOnlyHeight - 1.15) < 1e-9,
+  'single-Custom plus the shared block fits the measured single height (1.07 + one B7 scheme row)');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
-assert.ok(Math.abs(panelHeight() - 1.15) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.23) < 1e-9,
   'both-Custom restores the measured both height');
 
 // Custom entities stay visible as stateful controls while General is active,
@@ -774,8 +774,8 @@ assert.equal(panel.activeTab, 'control');
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.tabGeneralButton.classList.contains('clickable'), true);
 assert.equal(keypadKey('Apply').classList.contains('clickable'), false);
-assert.ok(Math.abs(panelHeight() - 1.07) < 1e-9,
-  'single-Custom help layout restores the fitted panel height');
+assert.ok(Math.abs(panelHeight() - 1.15) < 1e-9,
+  'single-Custom help layout restores the fitted panel height (1.07 + one B7 scheme row)');
 assertTopAnchored(panelHeight(), 'single-Custom');
 
 // The modal fits without clipping.
@@ -867,7 +867,7 @@ assertTopAnchored(compactControlHeight, 'compact restore');
 // A grabbed (user-moved) panel keeps its top edge across fits instead of
 // snapping back to the default anchor. The move re-pins through grab-end
 // (the only live position read); fits then use component-owned pose state.
-// The control compact height is 0.91, so the moved top edge is 1.955.
+// The control compact height is 0.99 (0.91 + one B7 scheme row), so the moved top edge is 1.995.
 const movedTop = 1.5 + compactControlHeight / 2;
 panel.panel.setAttribute('position', '-1 1.5 -1.2');
 panel.panel.emit('grab-end');
@@ -988,8 +988,9 @@ hostileB.updateControlControls();
 heightB = rawHeight(hostileB);
 assert.ok(Math.abs(rawPosY(hostileB) + heightB / 2 - 1.92) < 1e-9,
   'tB: collapsed top edge stays 1.92 under hostile reads');
-// The control compact height is 0.91 (pivot + natural rows), so the
-// collapsed pose keeps x/z exactly while y follows h/2 below the anchor.
+// The control compact height is 0.99 (pivot + natural rows + one B7 scheme
+// row), so the collapsed pose keeps x/z exactly while y follows h/2 below
+// the anchor.
 {
   const parts = rawPos(hostileB).split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'tB: collapse restores x exactly under hostile reads');
@@ -1117,4 +1118,36 @@ assert.match(panel.calibrationInstructionText.getAttribute('value'), /WebSocket 
 assert.equal(panel.calibrationHomeGuide, null, 'disconnect removes scene-root HOME guide');
 assert.equal(panel.calibrationHomeCaptured, false, 'disconnect resets HOME guide state');
 panel.onCalibrationCancelAction();
+// B7 FIX7: an analog trigger rest (e.g. 0.04) must end a pressed UI button:
+// the release path fires at/below UI_TRIGGER_RELEASE_THRESHOLD (0.1), not
+// only at exactly 0, so the manager interaction set cannot stick occupied
+// (which would permanently suppress a trigger-engage mapping).
+{
+  let actions = 0;
+  let begins = 0;
+  let ends = 0;
+  const mgr = window.webSocketManager;
+  mgr.beginUiButtonInteraction = () => { begins += 1; };
+  mgr.endUiButtonInteraction = () => { ends += 1; };
+  const btn = document.createElement('a-entity');
+  btn.setAttribute('vr-button', { text: 'ReleaseTest', width: 0.2, height: 0.06 });
+  btn.addEventListener('button-action', () => { actions += 1; });
+  btn.emit('raycaster-intersected', { el: raycaster });
+  controller.emit('triggerchanged', { value: 0 });
+  controller.emit('triggerchanged', { value: 0.8 });
+  const comp = btn.components['vr-button'];
+  assert.equal(comp.isPressed, true, 'FIX7: press arms above 0.5');
+  assert.equal(begins, 1, 'FIX7: press begins exactly one UI interaction');
+  controller.emit('triggerchanged', { value: 0.04 });
+  assert.equal(actions, 1, 'FIX7: release at analog rest 0.04 fires the action exactly once');
+  assert.equal(comp.isPressed, false, 'FIX7: release disarms the pressed state');
+  assert.equal(ends, 1, 'FIX7: release at 0.04 ends the UI interaction');
+  assert.equal(comp.mustRehoverBeforeNextPress, true, 'FIX7: fired button requires re-hover');
+  controller.emit('triggerchanged', { value: 0.04 });
+  assert.equal(actions, 1, 'FIX7: no double fire after release');
+  btn.emit('raycaster-intersected-cleared', { el: raycaster });
+  clock += 400;
+  delete mgr.beginUiButtonInteraction;
+  delete mgr.endUiButtonInteraction;
+}
 console.log('B4 WebXR panel raycast/layout behavior passed');

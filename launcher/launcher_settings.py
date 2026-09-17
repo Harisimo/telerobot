@@ -1,5 +1,11 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
+from .control_bindings import (
+    DEFAULT_CONTROL_SCHEME,
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from .launcher_options import (
     END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM,
     END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT,
@@ -21,6 +27,12 @@ class LauncherSettings:
     gripper_speed_mode: str = TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
     wrist_pivot_compensation: str = TELEOP_SETTING_DEFAULTS["wrist_pivot_compensation"]
     natural_wrist_arc: str = TELEOP_SETTING_DEFAULTS["natural_wrist_arc"]
+    # B7 configurable controller mapping.  Both keys are durable (persisted
+    # across supervisor restarts like the pivot preference, never reset as
+    # session-only).  ``control_bindings`` may hold an invalid Custom draft;
+    # the runtime EFFECTIVE config falls back to Standard elsewhere.
+    control_scheme: str = DEFAULT_CONTROL_SCHEME
+    control_bindings: dict = field(default_factory=standard_control_bindings)
     joint_movement_clamp: str = JOINT_MOVEMENT_CLAMP_DEFAULT
     joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
     end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
@@ -54,6 +66,18 @@ class LauncherSettings:
             object.__setattr__(self, "wrist_pivot_compensation", pivot)
         if arc != self.natural_wrist_arc:
             object.__setattr__(self, "natural_wrist_arc", arc)
+        # Conservative control-mapping normalization: unknown schemes become
+        # Standard; unusable bindings become the Standard preset (storage
+        # keeps an invalid Custom DRAFT, the effective fallback is computed
+        # later).  Always store a private copy so later mutation of a
+        # caller-owned dict cannot change this frozen value.
+        scheme = normalize_control_scheme(self.control_scheme)
+        if scheme != self.control_scheme:
+            object.__setattr__(self, "control_scheme", scheme)
+        bindings = normalize_control_bindings(self.control_bindings)
+        if bindings is None:
+            bindings = standard_control_bindings()
+        object.__setattr__(self, "control_bindings", dict(bindings))
 
     def updated(self, **changes):
         """Return a new settings value so in-flight snapshots stay stable."""

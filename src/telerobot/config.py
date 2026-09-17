@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from telerobot.control_bindings import (
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
 from lerobot.cameras.configs import Cv2Backends
 from lerobot.robots.robot import Robot
@@ -92,6 +97,7 @@ class DatasetConfig:
 @dataclass
 class TeleopConfig:
     """Configuration for VR teleoperation behavior."""
+
     workspace_scale: str = "1:1 (Normal)"
     position_scale: float = 1.0
     rotation_scale: float = 1.0
@@ -102,6 +108,11 @@ class TeleopConfig:
     # for the current session while these config values remain restart fallbacks.
     wrist_pivot_compensation: str = "Off"
     natural_wrist_arc: str = "Off"
+    # B7 durable control mapping.  The live runtime file may carry an invalid
+    # Custom DRAFT in storage; the runtime EFFECTIVE config falls back to
+    # Standard at apply time.  Unknown schemes stay conservative (Standard).
+    control_scheme: str = "Standard"
+    control_bindings: dict = field(default_factory=standard_control_bindings)
 
 
 WRIST_PIVOT_COMPENSATION_OPTIONS = ("Off", "On")
@@ -355,6 +366,13 @@ def load_config(path: str | Path) -> RobotConfig:
         teleop_section.get("wrist_pivot_compensation", "Off"),
         teleop_section.get("natural_wrist_arc", "Off"),
     )
+    # B7: missing keys behave exactly as before (Standard); unknown schemes
+    # stay conservative (-> Standard); unusable bindings become the Standard
+    # preset while a semantically invalid Custom DRAFT is preserved verbatim
+    # (the EFFECTIVE config falls back to Standard at apply time).
+    stored_control_bindings = normalize_control_bindings(
+        teleop_section.get("control_bindings")
+    )
     teleop_cfg = TeleopConfig(
         workspace_scale=workspace_scale,
         position_scale=teleop_section.get("position_scale", default_position_scale),
@@ -364,6 +382,12 @@ def load_config(path: str | Path) -> RobotConfig:
         gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
         wrist_pivot_compensation=canonical_pivot,
         natural_wrist_arc=canonical_arc,
+        control_scheme=normalize_control_scheme(teleop_section.get("control_scheme")),
+        control_bindings=(
+            dict(stored_control_bindings)
+            if stored_control_bindings is not None
+            else standard_control_bindings()
+        ),
     )
 
     joint_movement_clamp = robot_section.get(

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import yaml
 
 from .config_writer import config_snapshot_from_settings, save_launcher_config
+from .control_bindings import (
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
@@ -120,6 +126,24 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     )
     changes["wrist_pivot_compensation"] = pivot
     changes["natural_wrist_arc"] = arc
+    # B7 control mapping is durable like the pivot preference.  Missing keys
+    # behave exactly as before (Standard); an unknown scheme is treated
+    # conservatively (-> Standard); malformed bindings become the Standard
+    # preset with a log line.  A semantically invalid Custom DRAFT is kept
+    # verbatim in storage -- the runtime EFFECTIVE config falls back to
+    # Standard at apply/display time.
+    if "control_scheme" in teleop:
+        changes["control_scheme"] = normalize_control_scheme(
+            teleop.get("control_scheme")
+        )
+    if "control_bindings" in teleop:
+        stored = normalize_control_bindings(teleop.get("control_bindings"))
+        if stored is None:
+            logging.getLogger(__name__).warning(
+                "ignoring malformed stored control_bindings; using Standard preset"
+            )
+            stored = standard_control_bindings()
+        changes["control_bindings"] = stored
     frequency = robot.get("fps")
     if (
         isinstance(frequency, int)

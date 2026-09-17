@@ -34,6 +34,12 @@ from .supervisor_runtime import BackendLifecycle, ShutdownRequest
 from .supervisor_backend import SupervisorBackend
 from .supervisor_api import FilteredLogBuffer
 from .log_filters import NormalModeLogCompactor, should_hide_log_line
+from .control_bindings import (
+    CONTROL_INPUT_IDS,
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
@@ -63,11 +69,51 @@ from .policy_runtime import extract_dataset_task, normalize_task_instruction
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
 _OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews", "calibration-export"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
+# B7 control keys ride the same runtime-settings channel as the other live
+# teleop controls, but they are DURABLE (never reset as session-only; see
+# _reset_session_teleop_settings and LauncherSettingsRepository.save).
 _SESSION_TELEOP_FIELDS = frozenset({
     *TELEOP_SETTING_OPTIONS,
     "wrist_pivot_compensation",
     "natural_wrist_arc",
+    "control_scheme",
+    "control_bindings",
 })
+# Durable live controls: excluded from the per-session reset that clears the
+# workspace/trigger/smoothing/speed choices after each backend session.
+_DURABLE_TELEOP_FIELDS = frozenset({
+    "wrist_pivot_compensation",
+    "natural_wrist_arc",
+    "control_scheme",
+    "control_bindings",
+})
+
+
+def _teleop_field_value(settings, key):
+    """Read one live teleop control tolerating settings without B7 attrs.
+
+    Older settings-like objects (and test doubles) predate the B7 fields;
+    they behave exactly as before (Standard) instead of raising.
+    """
+    if key == "control_scheme":
+        return normalize_control_scheme(getattr(settings, "control_scheme", "Standard"))
+    if key == "control_bindings":
+        stored = normalize_control_bindings(getattr(settings, "control_bindings", None))
+        return dict(stored) if stored is not None else standard_control_bindings()
+    return getattr(settings, key)
+
+
+def _control_bindings_yaml(bindings) -> str:
+    """Render stored bindings as an inline YAML mapping (values escaped)."""
+    normalized = normalize_control_bindings(bindings)
+    if normalized is None:
+        normalized = standard_control_bindings()
+    entries = ", ".join(
+        f"{input_id}: {json.dumps(normalized[input_id], ensure_ascii=False)}"
+        for input_id in CONTROL_INPUT_IDS
+        if input_id in normalized
+    )
+    return "{ " + entries + " }"
 _RUNTIME_CLAMP_FIELDS = frozenset(
     {
         "joint_movement_clamp",
@@ -192,7 +238,7 @@ class HeadlessBrowserSupervisor:
         self._runtime_settings_apply_state = "applied"
         self._runtime_settings_apply_error: str | None = None
         self._applied_teleop_settings = {
-            key: getattr(self._settings, key)
+            key: _teleop_field_value(self._settings, key)
             for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
         }
         self._normal_log_compactor = NormalModeLogCompactor()
@@ -424,6 +470,30 @@ class HeadlessBrowserSupervisor:
         if "natural_wrist_arc" not in candidate:
             fallback_settings = pending["previous"] if pending is not None else self._settings
             candidate["natural_wrist_arc"] = getattr(fallback_settings, "natural_wrist_arc", "Off")
+        # Older CLI result writers predate B7 and omit the control keys.  A
+        # missing scheme/bindings pair is only backward-compatible when it
+        # leaves the requested durable values unchanged; a pending explicit
+        # update is still rejected until a B7-aware result confirms it.
+        # Unknown stored/transported schemes stay conservative (-> Standard).
+        if "control_scheme" not in candidate:
+            fallback_settings = pending["previous"] if pending is not None else self._settings
+            candidate["control_scheme"] = _teleop_field_value(
+                fallback_settings, "control_scheme"
+            )
+        else:
+            candidate["control_scheme"] = normalize_control_scheme(
+                candidate["control_scheme"]
+            )
+        if "control_bindings" not in candidate:
+            fallback_settings = pending["previous"] if pending is not None else self._settings
+            candidate["control_bindings"] = _teleop_field_value(
+                fallback_settings, "control_bindings"
+            )
+        else:
+            stored = normalize_control_bindings(candidate["control_bindings"])
+            candidate["control_bindings"] = (
+                dict(stored) if stored is not None else standard_control_bindings()
+            )
         # Authoritative exclusion: a result reporting Arc On with Pivot On
         # (stale CLI, old client, malformed settings) can never become the
         # applied/snapshot state.
@@ -443,11 +513,20 @@ class HeadlessBrowserSupervisor:
         try:
         # ``LauncherSettingsRepository.save`` intentionally strips the
             # four session controls while retaining confirmed clamp values
-            # and the durable pivot preference.
+            # and the durable pivot/arc/control preferences.
             if pending is None:
+                # A VR/Quest-applied change arrives with no desktop
+                # transaction in flight: persist the durable control mapping
+                # (scheme + draft bindings) into the supervisor's settings
+                # exactly like the pivot preference, so a later supervisor
+                # file write (session reset, unrelated desktop edit,
+                # reject-restore) emits the Quest-applied values instead of
+                # reverting them, and a backend restart reloads them.
+                # Canonical durable source: every member of
+                # _DURABLE_TELEOP_FIELDS plus the durable clamp fields.
                 changes = {
                     key: candidate[key]
-                    for key in (_RUNTIME_CLAMP_FIELDS | {"wrist_pivot_compensation"})
+                    for key in (_DURABLE_TELEOP_FIELDS | _RUNTIME_CLAMP_FIELDS)
                     if getattr(self._settings, key) != candidate[key]
                 }
                 if changes:
@@ -1031,6 +1110,29 @@ class HeadlessBrowserSupervisor:
             "natural_wrist_arc",
             getattr(self._settings, "natural_wrist_arc", "Off"),
         )
+        # B7 control mapping.  The payload passed contract validation, so the
+        # scheme is a known option and bindings (when present) are a Mapping
+        # with known input keys and string values.  An invalid Custom DRAFT
+        # is stored verbatim; the runtime EFFECTIVE config falls back to
+        # Standard at apply/display time.  Unknown stored schemes stay
+        # conservative (-> Standard).
+        changes["control_scheme"] = normalize_control_scheme(
+            payload.get(
+                "control_scheme",
+                getattr(self._settings, "control_scheme", "Standard"),
+            )
+        )
+        if "control_bindings" in payload:
+            stored = normalize_control_bindings(payload["control_bindings"])
+            changes["control_bindings"] = (
+                dict(stored)
+                if stored is not None
+                else _teleop_field_value(self._settings, "control_bindings")
+            )
+        else:
+            changes["control_bindings"] = _teleop_field_value(
+                self._settings, "control_bindings"
+            )
         # Authoritative exclusion at the handshake: Arc On forces the
         # desired/stored pivot Off (Arc Off later leaves it Off).
         changes["wrist_pivot_compensation"], changes["natural_wrist_arc"] = (
@@ -1054,7 +1156,7 @@ class HeadlessBrowserSupervisor:
                 "generation": generation,
                 "previous": previous,
                 "desired": dict(self._applied_teleop_settings) | {
-                    key: getattr(self._settings, key)
+                    key: _teleop_field_value(self._settings, key)
                     for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
                 },
             }
@@ -1069,7 +1171,7 @@ class HeadlessBrowserSupervisor:
             }
         self._persist_settings(**changes)
         self._applied_teleop_settings = {
-            key: getattr(self._settings, key)
+            key: _teleop_field_value(self._settings, key)
             for key in (*_SESSION_TELEOP_FIELDS, *_RUNTIME_CLAMP_FIELDS)
         }
         self._runtime_settings_apply_state = "applied"
@@ -1166,6 +1268,8 @@ class HeadlessBrowserSupervisor:
             f'gripper_speed_mode: "{self._settings.gripper_speed_mode}"\n'
             f'wrist_pivot_compensation: "{pivot}"\n'
             f'natural_wrist_arc: "{arc}"\n'
+            f'control_scheme: "{_teleop_field_value(self._settings, "control_scheme")}"\n'
+            f'control_bindings: {_control_bindings_yaml(_teleop_field_value(self._settings, "control_bindings"))}\n'
             f'joint_movement_clamp: "{self._settings.joint_movement_clamp}"\n'
             f'joint_movement_clamp_custom_deg: {self._settings.joint_movement_clamp_custom_deg}\n'
             f'end_effector_movement_clamp: "{self._settings.end_effector_movement_clamp}"\n'
@@ -1190,7 +1294,7 @@ class HeadlessBrowserSupervisor:
             **{
                 field: getattr(defaults, field)
                 for field in _SESSION_TELEOP_FIELDS
-                if field not in {"wrist_pivot_compensation", "natural_wrist_arc"}
+                if field not in _DURABLE_TELEOP_FIELDS
             }
         )
         self._write_runtime_settings_file()

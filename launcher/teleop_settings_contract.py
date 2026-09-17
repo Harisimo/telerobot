@@ -10,6 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from .control_bindings import (
+    CONTROL_INPUT_IDS,
+    CONTROL_SCHEME_OPTIONS,
+)
 from .launcher_options import (
     END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM,
     END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM,
@@ -67,6 +71,14 @@ TELEOP_SETTING_ACCEPTED_KEYS = (
     ),
 )
 
+# B7 control keys are optional alongside every previously accepted shape,
+# but they are NOT enumerated as key-set tuples: the strict edge rejects
+# non-option values (e.g. a bare "Off" filler) for them, so they are
+# validated for value-shape below and then removed from the key set before
+# the membership check -- exactly like wrist_pivot_compensation and
+# natural_wrist_arc above.  The tuples stay byte-identical for backward
+# compatibility.
+
 
 def is_valid_teleop_settings_payload(payload: object) -> bool:
     """Return whether *payload* matches the dashboard teleop command contract.
@@ -108,6 +120,37 @@ def is_valid_teleop_settings_payload(payload: object) -> bool:
         if payload[key] not in options:
             return False
         payload_keys.remove(key)
+    # B7 control mapping: the scheme must be a known option (unknown scheme
+    # strings are rejected at this edge; conservative Standard applies at
+    # load/runtime edges instead).  Bindings must be a Mapping with known
+    # input keys and string values; semantic validity is NOT required here
+    # (invalid Custom drafts are storable/transportable, the EFFECTIVE
+    # config falls back to Standard later).  Wrong types are rejected.
+    if "control_scheme" in payload_keys:
+        if payload["control_scheme"] not in CONTROL_SCHEME_OPTIONS:
+            return False
+    if "control_bindings" in payload_keys:
+        bindings = payload["control_bindings"]
+        if (
+            bindings is None
+            or isinstance(bindings, bool)
+            or not isinstance(bindings, Mapping)
+        ):
+            return False
+        try:
+            binding_items = list(bindings.items())
+        except (AttributeError, TypeError, ValueError):
+            return False
+        for input_id, action_id in binding_items:
+            if input_id not in CONTROL_INPUT_IDS or not isinstance(
+                action_id, str
+            ):
+                return False
+    # Validated control keys are removed before the key-set check (same
+    # pattern as the wrist keys above): they are optional alongside every
+    # accepted shape, and their values were already checked above.
+    payload_keys.discard("control_scheme")
+    payload_keys.discard("control_bindings")
     if payload_keys not in TELEOP_SETTING_ACCEPTED_KEYS:
         return False
     if (

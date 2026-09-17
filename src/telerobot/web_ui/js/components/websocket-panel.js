@@ -44,6 +44,63 @@ AFRAME.registerComponent('websocket-panel', {
     this.clampSettingsDirty = false;
     this.runtimeSettingsHydrated = false;
     this.runtimeSettingsRevision = -1;
+    // B7 Phase D: configurable controller mapping (Quest/WebXR panel UI).
+    // controlBindings is null until authoritative state hydrates it or the
+    // user edits it; the null (not a default object) is what keeps
+    // pre-hydration packets from clobbering a stored Custom map.
+    this.controlScheme = 'Standard';
+    this.controlBindings = null;
+    this.controlSettingsDirty = false;
+    this.controlSettingsHydrated = false;
+    // B7 authoritative-display: scheme/bindings taps stage a pending change
+    // and send it WITHOUT mutating the displayed values. The pending state
+    // disables the scheme row, the Edit row, and the mapping rows until the
+    // next authoritative state/ack for the send arrives, the connection
+    // changes, or the bounded watchdog fires. Displayed values are only
+    // ever written from authoritative state/ack, so rejection restore is
+    // just re-enabling (the restore itself already exists).
+    this.controlMappingPending = null;
+    this.controlMappingPendingMs = 2000;
+    this._pendingOpenMappingOnCustom = false;
+    // Watchdog-era flag: set when a staged mapping send is never confirmed,
+    // cleared by the next authoritative mapping hydration. While set the
+    // mapping sub-panel shows an explicit "not confirmed" warning instead of
+    // silently re-enabling.
+    this.controlMappingUnconfirmed = false;
+    // Dedicated Controller Mapping sub-panel (modal like keypad/calibration).
+    this.mappingOpen = false;
+    // Requirement 13 contextual rows: true while the EFFECTIVE mapping uses
+    // the corresponding gripper action. Hidden rows keep stored values.
+    this.triggerRowVisible = true;
+    this.gripSpeedRowVisible = true;
+    // Fixed sub-panel content: one row per supported input in display order,
+    // with short VR-readable labels on both sides of the colon.
+    this.mappingInputOrder = [
+      'grip', 'trigger', 'face_primary', 'face_secondary',
+      'thumbstick_left', 'thumbstick_right', 'thumbstick_up',
+      'thumbstick_down', 'thumbstick_x'
+    ];
+    this.mappingInputLabels = {
+      grip: 'Grip',
+      trigger: 'Trigger',
+      face_primary: 'A / X',
+      face_secondary: 'B / Y',
+      thumbstick_left: 'Thumbstick Left',
+      thumbstick_right: 'Thumbstick Right',
+      thumbstick_up: 'Thumbstick Up',
+      thumbstick_down: 'Thumbstick Down',
+      thumbstick_x: 'Thumbstick X'
+    };
+    this.mappingActionLabels = {
+      none: 'None',
+      engage: 'Engage / Clutch',
+      gripper_analog: 'Gripper Analog',
+      gripper_open: 'Gripper Open',
+      gripper_close: 'Gripper Close',
+      wrist_roll_analog: 'Wrist Roll Analog',
+      wrist_roll_left: 'Wrist Roll Left',
+      wrist_roll_right: 'Wrist Roll Right'
+    };
     // In-scene numeric keypad for Custom clamp entry. The keypad modal is
     // created once in createPanel and reused; typing into it never sends
     // settings and never mutates the stored custom values.
@@ -103,6 +160,9 @@ AFRAME.registerComponent('websocket-panel', {
     this.onTriggerModeButtonAction = this.onTriggerModeButtonAction.bind(this);
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
     this.onGripSpeedButtonAction = this.onGripSpeedButtonAction.bind(this);
+    this.onControlSchemeButtonAction = this.onControlSchemeButtonAction.bind(this);
+    this.onEditMappingAction = this.onEditMappingAction.bind(this);
+    this.onMappingDoneAction = this.onMappingDoneAction.bind(this);
     this.onWristPivotCompensationButtonAction = this.onWristPivotCompensationButtonAction.bind(this);
     this.onNaturalWristArcButtonAction = this.onNaturalWristArcButtonAction.bind(this);
     this.onJointClampButtonAction = this.onJointClampButtonAction.bind(this);
@@ -141,6 +201,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.onCalibrationCancelAction = this.onCalibrationCancelAction.bind(this);
     this.onCalibrationClearAction = this.onCalibrationClearAction.bind(this);
     this.onPanelGrabEnd = this.onPanelGrabEnd.bind(this);
+    this.onPanelGrabStart = this.onPanelGrabStart.bind(this);
     this.onControlTabAction = this.onControlTabAction.bind(this);
     this.onGeneralTabAction = this.onGeneralTabAction.bind(this);
     this.onRecordingTabAction = this.onRecordingTabAction.bind(this);
@@ -222,6 +283,60 @@ AFRAME.registerComponent('websocket-panel', {
       || typeof settings.end_effector_movement_clamp === 'string') {
       this.runtimeSettingsHydrated = true;
     }
+    // B7 Phase D hydration (same revision guard as above: stale packets
+    // already returned early). Unknown scheme tokens are ignored so a corrupt
+    // push can never clobber the displayed scheme; bindings arrive as a plain
+    // copy. Either key marks the mapping hydrated for the send gate below.
+    // This is the ONLY writer of the displayed scheme/bindings: taps stage
+    // a pending send and the display flips here, when the authoritative
+    // state/ack for that send arrives.
+    let mappingHydrated = false;
+    let mappingMatchesStaged = false;
+    {
+      const bindingLib = this._bindingsLib();
+      const knownSchemes = (bindingLib && bindingLib.SCHEMES) || ['Standard', 'Alternative', 'Custom'];
+      if (typeof settings.control_scheme === 'string' && knownSchemes.indexOf(settings.control_scheme) !== -1) {
+        this.controlScheme = settings.control_scheme;
+        mappingHydrated = true;
+      }
+      if (settings.control_bindings && typeof settings.control_bindings === 'object'
+        && !Array.isArray(settings.control_bindings)) {
+        // Keep only known input ids with string values: unknown/non-string
+        // entries would be rejected by the backend on every later send until
+        // the next state heals the draft.
+        const knownInputs = (bindingLib && Array.isArray(bindingLib.INPUT_IDS) && bindingLib.INPUT_IDS.length)
+          ? bindingLib.INPUT_IDS
+          : this.mappingInputOrder;
+        const mappingCopy = {};
+        for (const key of Object.keys(settings.control_bindings)) {
+          if (knownInputs.indexOf(key) !== -1 && typeof settings.control_bindings[key] === 'string') {
+            mappingCopy[key] = settings.control_bindings[key];
+          }
+        }
+        this.controlBindings = mappingCopy;
+        mappingHydrated = true;
+      }
+      if (mappingHydrated) {
+        this.controlSettingsHydrated = true;
+        // Any authoritative mapping hydration verifies the display, clearing
+        // a watchdog-era "not confirmed" warning.
+        this.controlMappingUnconfirmed = false;
+        if (this.controlMappingPending) {
+          mappingMatchesStaged = this._displayedMappingMatchesStaged();
+        }
+      }
+    }
+    if (this.controlMappingPending && mappingMatchesStaged) {
+      // The authoritative broadcast confirms THIS staged send: adopt the
+      // applied values (done above, including rejection restore) and
+      // re-enable the rows. An unrelated state (different scheme/bindings)
+      // updates the display but leaves the pending send armed.
+      this._endMappingPending();
+      if (this._pendingOpenMappingOnCustom && this.controlScheme === 'Custom' && !this.mappingOpen) {
+        this._openMapping();
+      }
+      this._pendingOpenMappingOnCustom = false;
+    }
     this.updateControlControls();
   },
 
@@ -230,9 +345,19 @@ AFRAME.registerComponent('websocket-panel', {
     const revision = Number(ack.revision);
     if (Number.isFinite(revision) && revision < this.runtimeSettingsRevision) return;
     // Rejections also carry the authoritative all-eight-field state. Apply it
-    // before displaying the error so a failed request cannot leave controls
-    // visually advertising an unapplied value.
+    // EXACTLY ONCE before displaying the error so a failed request cannot
+    // leave controls visually advertising an unapplied value.
     this.onRuntimeSettingsState(event);
+    // The ack confirms the staged mapping send (accepted or rejected): the
+    // display now shows the authoritative values, so any pending send is
+    // over even when the broadcast did not match the staged values.
+    if (this.controlMappingPending) {
+      this._endMappingPending();
+    }
+    if (this._pendingOpenMappingOnCustom && this.controlScheme === 'Custom' && !this.mappingOpen) {
+      this._openMapping();
+    }
+    this._pendingOpenMappingOnCustom = false;
     if (ack.accepted) {
       // The backend echoes the authoritative durable clamps, which may differ
       // after an owner handoff or live validation failure. Keep the compact
@@ -243,7 +368,6 @@ AFRAME.registerComponent('websocket-panel', {
       // Rejected acknowledgements still carry the authoritative applied
       // values. Restore them immediately instead of leaving the rejected
       // optimistic selection visible in the headset.
-      this.onRuntimeSettingsState(event);
       // Transient display only: settings acks must not overwrite the
       // connection state. The live label is restored on a short timer.
       if (this.statusText) this.statusText.setAttribute('value', 'Runtime settings rejected');
@@ -568,6 +692,14 @@ AFRAME.registerComponent('websocket-panel', {
     this.endEffectorClampButton = controlButton('EE: High', 0, this.onEndEffectorClampButtonAction, '#37474F');
     this.jointCustomButton = controlButton('Joint Custom: 10 degrees', 0, this.onJointCustomButtonAction, '#607D8B');
     this.endEffectorCustomButton = controlButton('EE Custom: 100 mm', 0, this.onEndEffectorCustomButtonAction, '#607D8B');
+    // B7 Phase D: full-width Control Scheme row (same style as the Pivot /
+    // Natural Arc rows). It sits LAST so the established slots 0-7 and the
+    // Custom packing cadence above are unchanged.
+    this.controlSchemeButton = controlButton('Control Scheme: Standard', 0, this.onControlSchemeButtonAction, '#6A1B9A');
+    // B7 Done-trap fix: a full-width Edit Mapping row, visible only while
+    // the scheme is Custom. The Control Scheme row keeps cycling schemes;
+    // this row only opens the mapping sub-panel.
+    this.editMappingButton = controlButton('Edit Mapping', 0, this.onEditMappingAction, '#6A1B9A');
     // ONE shared per-tick reference block (three lines). It is shown while
     // ANY Custom row is visible on the Control tab and hidden otherwise,
     // so joint-only, EE-only, and both-Custom share the same seat.
@@ -743,7 +875,8 @@ AFRAME.registerComponent('websocket-panel', {
       this.gripSpeedButton, this.wristPivotCompensationButton,
       this.naturalWristArcButton,
       this.jointClampButton, this.endEffectorClampButton,
-      this.jointCustomButton, this.endEffectorCustomButton
+      this.jointCustomButton, this.endEffectorCustomButton,
+      this.controlSchemeButton, this.editMappingButton
     ];
     this.generalRows = [
       this.connectButton, this.cameraVisibilityButton, this.terminalVisibilityButton,
@@ -796,16 +929,65 @@ AFRAME.registerComponent('websocket-panel', {
     keypadKey('Clear', keyX(0), keyY(4), () => this._onKeypadInput('Clear'));
     keypadKey('Apply', keyX(1), keyY(4), this.onKeypadApply, '#4CAF50');
     keypadKey('Cancel', keyX(2), keyY(4), this.onKeypadCancel, '#f44336');
+    // B7 Phase D: dedicated Controller Mapping sub-panel for the Custom
+    // scheme. Same modal mechanics as the keypad: created ONCE and reused,
+    // full-width one-row-per-input buttons (comfortable raycast targets at
+    // the existing row height), a short status line, and a Done button. No
+    // controller diagram or drag UI. Exact positions are assigned by the
+    // mapping branch of _layoutContent; the fitted panel grows downward so
+    // all 9 rows fit without paging.
+    this.mappingGroup = document.createElement('a-entity');
+    this.mappingGroup.setAttribute('visible', false);
+    this.contentWrapper.appendChild(this.mappingGroup);
+    const mappingText = (value, y, color = '#ffffff') => {
+      const item = document.createElement('a-text');
+      item.setAttribute('value', value);
+      item.setAttribute('align', 'center');
+      item.setAttribute('position', `0 ${y} 0.015`);
+      item.setAttribute('width', this.layout.textWidth);
+      item.setAttribute('color', color);
+      this.mappingGroup.appendChild(item);
+      return item;
+    };
+    this.mappingTitleText = mappingText('Controller Mapping', 0.12);
+    this.mappingStatusText = mappingText('', -0.70, '#b0bec5');
+    this.mappingRowButtons = [];
+    this.mappingButtonByInput = {};
+    this.mappingInputOrder.forEach((input) => {
+      const label = `${this.mappingInputLabels[input]}: ${this._mappingActionLabel('none')}`;
+      const button = this._makeButton(label, 0, 0, () => this.onMappingInputAction(input), '#455A64', false, this.layout.buttonWidth);
+      this.mappingGroup.appendChild(button);
+      this.mappingRowButtons.push(button);
+      this.mappingButtonByInput[input] = button;
+    });
+    this.mappingDoneButton = this._makeButton('Done', 0, -0.78, this.onMappingDoneAction, '#4CAF50', false, this.layout.buttonWidth);
+    this.mappingGroup.appendChild(this.mappingDoneButton);
     this.activeTab = 'general';
     this.updateControlControls();
     this._setActiveTab('general');
     // The ONLY live position read: post-attach, post-user-move grab-end
     // re-pins the component-owned pose (see onPanelGrabEnd). Fits never read.
+    this.panel.addEventListener('grab-start', this.onPanelGrabStart);
     this.panel.addEventListener('grab-end', this.onPanelGrabEnd);
     this.el.appendChild(this.panel);
   },
 
+  onPanelGrabStart: function() {
+    // A trigger-drag of the panel must suppress a trigger-engage mapping
+    // (the grabbable triggerdown never registers with the vr-button set).
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.beginUiGrabInteraction === 'function') {
+        window.webSocketManager.beginUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
   onPanelGrabEnd: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.endUiGrabInteraction === 'function') {
+        window.webSocketManager.endUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
     if (!this.panel) return;
     const live = this.panel.getAttribute('position');
     let x = null;
@@ -1161,6 +1343,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.recordingGroup?.setAttribute('visible', false);
       this.wristPivotButton?.setAttribute('visible', false);
       this.keypadGroup?.setAttribute('visible', false);
+      this.mappingGroup?.setAttribute('visible', false);
       this.calibrationGroup.setAttribute('visible', true);
       const bottom = -0.45 - this.layout.buttonHeight - this.layout.bottomPadding;
       this._fitPanelToContent(bottom);
@@ -1195,7 +1378,42 @@ AFRAME.registerComponent('websocket-panel', {
       this._fitPanelToContent(bottom);
       return;
     }
+    if (this.mappingOpen && this.mappingGroup) {
+      // The Controller Mapping modal replaces every tab's content without
+      // reserving space for the hidden Control rows underneath. The active
+      // tab is left untouched so Done restores the exact previous geometry.
+      // All 9 input rows use the existing full-width row height at the
+      // standard rowStep cadence, so every target stays comfortable with no
+      // paging: the fitted panel simply grows downward (title 0.12, rows
+      // from 0.02, status one step below the last row, Done at -0.78).
+      this.controlGroup?.setAttribute('visible', false);
+      this.generalGroup?.setAttribute('visible', false);
+      this.recordingGroup?.setAttribute('visible', false);
+      this.wristPivotButton?.setAttribute('visible', false);
+      this.customHelpLine1?.setAttribute('visible', false);
+      this.customHelpLine2?.setAttribute('visible', false);
+      this.customHelpLine3?.setAttribute('visible', false);
+      this.keypadGroup?.setAttribute('visible', false);
+      this.calibrationGroup?.setAttribute('visible', false);
+      this.mappingGroup.setAttribute('visible', true);
+      if (this.mappingTitleText) this.mappingTitleText.setAttribute('position', '0 0.12 0.015');
+      const mappingRowStartY = 0.02;
+      (this.mappingRowButtons || []).forEach((button, index) => {
+        button.setAttribute('position', `0 ${mappingRowStartY - index * this.layout.rowStep} 0.015`);
+      });
+      const mappingRowCount = Math.max(1, (this.mappingRowButtons || []).length);
+      const lastMappingRowY = mappingRowStartY - (mappingRowCount - 1) * this.layout.rowStep;
+      if (this.mappingStatusText) {
+        this.mappingStatusText.setAttribute('position', `0 ${lastMappingRowY - 0.08} 0.015`);
+      }
+      if (this.mappingDoneButton) this.mappingDoneButton.setAttribute('position', '0 -0.78 0.015');
+      const bottom = -0.78 - this.layout.buttonHeight / 2 - this.layout.bottomPadding;
+      // Same top-edge-anchored fit as the tab paths.
+      this._fitPanelToContent(bottom);
+      return;
+    }
     this.keypadGroup?.setAttribute('visible', false);
+    this.mappingGroup?.setAttribute('visible', false);
     this.calibrationGroup?.setAttribute('visible', false);
     this.panelTitleText?.setAttribute('visible', true);
     this.statusIndicator?.setAttribute('visible', true);
@@ -1210,13 +1428,23 @@ AFRAME.registerComponent('websocket-panel', {
       this.recordingGroup?.setAttribute('visible', this.activeTab === 'recording');
       this.wristPivotButton?.setAttribute('visible', this.activeTab === 'general');
     }
+    // B7 requirement 13: the Trigger / Grip Speed rows drop out of the
+    // layout (not just the raycast set) while the effective mapping has no
+    // use for them. The Control Scheme row itself is always visible; the
+    // Edit Mapping row joins the layout only while the scheme is Custom
+    // (Standard/Alternative geometry is unchanged).
     const controlVisible = [
-      this.scaleButton, this.triggerModeButton, this.smoothingButton,
-      this.gripSpeedButton, this.wristPivotCompensationButton,
+      this.scaleButton,
+      this.triggerRowVisible ? this.triggerModeButton : null,
+      this.smoothingButton,
+      this.gripSpeedRowVisible ? this.gripSpeedButton : null,
+      this.wristPivotCompensationButton,
       this.naturalWristArcButton,
       this.jointClampButton, this.endEffectorClampButton,
       this.jointClampMode === 'Custom' ? this.jointCustomButton : null,
-      this.endEffectorClampMode === 'Custom' ? this.endEffectorCustomButton : null
+      this.endEffectorClampMode === 'Custom' ? this.endEffectorCustomButton : null,
+      this.controlSchemeButton,
+      this.controlScheme === 'Custom' ? this.editMappingButton : null
     ].filter(Boolean);
     this.wristPivotCompensationButton?.setAttribute('visible', this.activeTab === 'control');
     this.naturalWristArcButton?.setAttribute('visible', this.activeTab === 'control');
@@ -1232,8 +1460,9 @@ AFRAME.registerComponent('websocket-panel', {
       ? 0.068
       : (this.activeTab === 'control' ? 0.070 : this.layout.rowStep);
     // Pivot and Natural Arc each take one full-width row at the compact
-    // control cadence (indices 0-7). Preserve the established 0.080 spacing
-    // between optional Custom rows so keypad and hit-testing geometry for
+    // control cadence (indices 0-7). The Control Scheme row owns index 8+
+    // and optional Custom rows pack after it. Preserve the established 0.080
+    // spacing between index-8+ rows so keypad and hit-testing geometry for
     // those rows remain unchanged.
     const rowY = (index) => {
       if (this.activeTab !== 'control' || index < 8) return rowOrigin - index * rowStep;
@@ -1289,73 +1518,135 @@ AFRAME.registerComponent('websocket-panel', {
   },
 
   _syncInteractiveTargets: function() {
+    // While a mapping send is pending, the scheme row, the Edit row, and
+    // the mapping rows stay non-targets (their disabled bit is set by the
+    // pending begin/end helpers); Done keeps working so the modal can close.
+    //
+    // Diff-based apply (via _applyInteractivePlan at each exit): only
+    // membership CHANGES touch the buttons. A blind deactivate-then-
+    // reactivate pass would directly tear down an in-progress press
+    // (vr-button onMouseLeave clears isPressed and ends the UI
+    // interaction) that the re-activation cannot restore, so a background
+    // refresh landing mid-hold (e.g. the 1 Hz dataset poll ->
+    // onDatasetState -> refreshRecordingUi) would silently cancel mapping-
+    // row and Done presses. Leaving the set still gets the full teardown.
+    const mappingSendPending = !!this.controlMappingPending;
+    const plan = new Map();
+    const set = (button, active) => { if (button) plan.set(button, !!active); };
+    const applyPlan = () => this._applyInteractivePlan(plan);
     if (this.calibrationOpen) {
-      (this.controlRows || []).forEach((button) => this._setButtonInteractive(button, false));
-      (this.generalRows || []).forEach((button) => this._setButtonInteractive(button, false));
-      this._setButtonInteractive(this.wristPivotButton, false);
-      (this.recordingRows || []).forEach((button) => this._setButtonInteractive(button, false));
-      this._setButtonInteractive(this.tabControlButton, false);
-      this._setButtonInteractive(this.tabGeneralButton, false);
-      this._setButtonInteractive(this.tabRecordingButton, false);
+      (this.controlRows || []).forEach((button) => set(button, false));
+      (this.generalRows || []).forEach((button) => set(button, false));
+      set(this.wristPivotButton, false);
+      (this.recordingRows || []).forEach((button) => set(button, false));
+      set(this.tabControlButton, false);
+      set(this.tabGeneralButton, false);
+      set(this.tabRecordingButton, false);
       [this.calibrationHandButton, this.calibrationStartButton, this.calibrationReadyButton,
         this.calibrationSaveButton, this.calibrationRetryButton, this.calibrationClearButton, this.calibrationCancelButton]
         .forEach((button) => {
           const component = button?.components && button.components['vr-button'];
           const visible = button?.getAttribute('visible') !== false && button?.getAttribute('visible') !== 'false';
-          this._setButtonInteractive(button, visible && !(component && component.data && component.data.disabled));
+          set(button, visible && !(component && component.data && component.data.disabled));
         });
       this._refreshRaycasters();
+      applyPlan();
       return;
     }
     // Explicitly clear every wizard target on exit.  Hidden A-Frame entities
     // can otherwise retain a stale clickable class until the next modal open.
     [this.calibrationHandButton, this.calibrationStartButton, this.calibrationReadyButton,
       this.calibrationSaveButton, this.calibrationRetryButton, this.calibrationClearButton,
-      this.calibrationCancelButton].forEach((button) => this._setButtonInteractive(button, false));
+      this.calibrationCancelButton].forEach((button) => set(button, false));
+    (this.mappingRowButtons || []).forEach((button) => set(button, false));
+    set(this.mappingDoneButton, false);
     if (this.keypadOpen) {
       // Modal exclusivity: every panel button outside the modal loses its
       // raycast class (with the existing stale-hover/press clearing) and
       // only the modal keys stay targets. Other panels' components are
       // untouched.
-      (this.controlRows || []).forEach((button) => this._setButtonInteractive(button, false));
-      (this.generalRows || []).forEach((button) => this._setButtonInteractive(button, false));
-      (this.recordingRows || []).forEach((button) => this._setButtonInteractive(button, false));
-      this._setButtonInteractive(this.tabControlButton, false);
-      this._setButtonInteractive(this.tabGeneralButton, false);
-      this._setButtonInteractive(this.tabRecordingButton, false);
-      (this.keypadButtons || []).forEach((button) => this._setButtonInteractive(button, true));
+      (this.controlRows || []).forEach((button) => set(button, false));
+      (this.generalRows || []).forEach((button) => set(button, false));
+      (this.recordingRows || []).forEach((button) => set(button, false));
+      set(this.tabControlButton, false);
+      set(this.tabGeneralButton, false);
+      set(this.tabRecordingButton, false);
+      (this.keypadButtons || []).forEach((button) => set(button, true));
       this._refreshRaycasters();
+      applyPlan();
+      return;
+    }
+    if (this.mappingOpen) {
+      // Same modal exclusivity as the keypad: only the 9 mapping rows and
+      // Done stay raycast targets while the sub-panel is open.
+      (this.controlRows || []).forEach((button) => set(button, false));
+      (this.generalRows || []).forEach((button) => set(button, false));
+      set(this.wristPivotButton, false);
+      (this.recordingRows || []).forEach((button) => set(button, false));
+      set(this.tabControlButton, false);
+      set(this.tabGeneralButton, false);
+      set(this.tabRecordingButton, false);
+      (this.keypadButtons || []).forEach((button) => set(button, false));
+      // A pending mapping send freezes the mapping rows (Done still closes).
+      (this.mappingRowButtons || []).forEach((button) => set(button, !mappingSendPending));
+      set(this.mappingDoneButton, true);
+      this._refreshRaycasters();
+      applyPlan();
       return;
     }
     const controlActive = this.activeTab === 'control';
     const generalActive = this.activeTab === 'general';
     const recordingActive = this.activeTab === 'recording';
     (this.controlRows || []).forEach((button) => {
-      const customVisible = button !== this.jointCustomButton && button !== this.endEffectorCustomButton
+      // Custom rows and the requirement-13 contextual rows (Trigger, Grip
+      // Speed, Edit Mapping) are raycastable only while visible; every other
+      // Control row is always visible on its tab.
+      const visibilityGated = button === this.jointCustomButton || button === this.endEffectorCustomButton
+        || button === this.triggerModeButton || button === this.gripSpeedButton
+        || button === this.editMappingButton;
+      const customVisible = !visibilityGated
         || (button.getAttribute('visible') !== false && button.getAttribute('visible') !== 'false');
       // A disabled row (e.g. the pivot row while Natural Arc excludes it) is
       // never raycastable, mirroring the general/recording loops below, so a
       // tab round-trip cannot re-arm it.
       const component = button.components && button.components['vr-button'];
-      this._setButtonInteractive(button, controlActive && customVisible && !(component && component.data && component.data.disabled));
+      set(button, controlActive && customVisible && !(component && component.data && component.data.disabled));
     });
     (this.generalRows || []).forEach((button) => {
       const component = button.components && button.components['vr-button'];
-      this._setButtonInteractive(button, generalActive && !(component && component.data && component.data.disabled));
+      set(button, generalActive && !(component && component.data && component.data.disabled));
     });
-    this._setButtonInteractive(this.wristPivotButton, generalActive);
+    set(this.wristPivotButton, generalActive);
     (this.recordingRows || []).forEach((button) => {
       const component = button.components && button.components['vr-button'];
-      this._setButtonInteractive(button, recordingActive && !(component && component.data && component.data.disabled));
+      set(button, recordingActive && !(component && component.data && component.data.disabled));
     });
     // The tab strip stays reachable in normal mode (it must be re-armed
-    // after modal exclusivity removed it), while the hidden keypad keys
-    // are never raycast targets outside the modal.
-    this._setButtonInteractive(this.tabControlButton, true);
-    this._setButtonInteractive(this.tabGeneralButton, true);
-    this._setButtonInteractive(this.tabRecordingButton, true);
-    (this.keypadButtons || []).forEach((button) => this._setButtonInteractive(button, false));
+    // after modal exclusivity removed it), while the hidden keypad keys and
+    // mapping controls are never raycast targets outside their modals.
+    set(this.tabControlButton, true);
+    set(this.tabGeneralButton, true);
+    set(this.tabRecordingButton, true);
+    (this.keypadButtons || []).forEach((button) => set(button, false));
+    (this.mappingRowButtons || []).forEach((button) => set(button, false));
+    set(this.mappingDoneButton, false);
     this._refreshRaycasters();
+    applyPlan();
+  },
+
+  _applyInteractivePlan: function(plan) {
+    // Diff-based apply for _syncInteractiveTargets: only membership CHANGES
+    // touch the buttons. End states are identical to a blind pass, but an
+    // already-active button is never deactivated-then-reactivated, so an
+    // in-progress press survives background refreshes. Leaving the set
+    // still gets the full _setButtonInteractive teardown (stale hover/press
+    // clearing is preserved exactly where membership really changes).
+    if (!plan || typeof plan.forEach !== 'function') return;
+    plan.forEach((active, button) => {
+      if (!button || !button.classList) return;
+      if (button.classList.contains('clickable') === active) return;
+      this._setButtonInteractive(button, active);
+    });
   },
 
   _refreshRaycasters: function() {
@@ -1399,6 +1690,30 @@ AFRAME.registerComponent('websocket-panel', {
     setText(this.endEffectorCustomButton, `EE Custom: ${this.endEffectorCustomMm} mm`);
     this.jointCustomButton?.setAttribute('visible', this.jointClampMode === 'Custom');
     this.endEffectorCustomButton?.setAttribute('visible', this.endEffectorClampMode === 'Custom');
+    setText(this.controlSchemeButton, `Control Scheme: ${this.controlScheme}`);
+    // The Edit Mapping row is a Custom-only companion to the scheme row: it
+    // never changes the scheme itself, it only opens the mapping sub-panel.
+    setText(this.editMappingButton, 'Edit Mapping');
+    this.editMappingButton?.setAttribute('visible', this.controlScheme === 'Custom');
+    // B7 requirement 13: contextual Control rows from the resolver's
+    // EFFECTIVE mapping (Standard fallback included). A hidden row keeps its
+    // stored value and keeps sending normally; only visibility (layout here,
+    // raycast in _syncInteractiveTargets) changes.
+    {
+      const effective = this._effectiveControlBindings() || {};
+      let hasAnalog = false;
+      let hasGripperMotion = false;
+      for (const key of Object.keys(effective)) {
+        if (effective[key] === 'gripper_analog') hasAnalog = true;
+        if (effective[key] === 'gripper_analog' || effective[key] === 'gripper_open'
+          || effective[key] === 'gripper_close') hasGripperMotion = true;
+      }
+      this.triggerRowVisible = hasAnalog;
+      this.gripSpeedRowVisible = hasGripperMotion;
+      this.triggerModeButton?.setAttribute('visible', hasAnalog);
+      this.gripSpeedButton?.setAttribute('visible', hasGripperMotion);
+    }
+    this._updateMappingUi();
     this._layoutContent();
     this._syncInteractiveTargets();
     if (arcExcluding) {
@@ -1655,7 +1970,7 @@ AFRAME.registerComponent('websocket-panel', {
     }
   },
 
-  sendCurrentRuntimeSettings: function() {
+  sendCurrentRuntimeSettings: function(mappingOverride) {
     if (!window.webSocketManager) {
       console.warn('⚠️ WebSocket manager not available');
       return;
@@ -1676,6 +1991,22 @@ AFRAME.registerComponent('websocket-panel', {
       end_effector_movement_clamp: this.endEffectorClampMode,
       end_effector_movement_clamp_custom_mm: this.endEffectorCustomMm
     } : {};
+    // B7 Phase D: the controller-mapping fields ride the same partial-packet
+    // rule — included only after mapping hydration or an explicit user change
+    // this session, so a pre-hydration send can never clobber a stored Custom
+    // map with defaults. The manager omits undefined trailing fields, so the
+    // packet shape is unchanged until the gate opens. A mappingOverride
+    // carries a staged (not yet authoritative) change without mutating the
+    // displayed values.
+    const mapping = mappingOverride ? {
+      scheme: mappingOverride.scheme,
+      bindings: (mappingOverride.bindings && typeof mappingOverride.bindings === 'object'
+        && !Array.isArray(mappingOverride.bindings)) ? { ...mappingOverride.bindings } : undefined
+    } : ((this.controlSettingsDirty || this.controlSettingsHydrated) ? {
+      scheme: this.controlScheme,
+      bindings: (this.controlBindings && typeof this.controlBindings === 'object'
+        && !Array.isArray(this.controlBindings)) ? { ...this.controlBindings } : undefined
+    } : { scheme: undefined, bindings: undefined });
     window.webSocketManager.sendRuntimeSettings(
       this.workspaceScale,
       this.gripperTriggerMode,
@@ -1683,7 +2014,9 @@ AFRAME.registerComponent('websocket-panel', {
       this.gripperSpeedMode,
       clamps,
       this.wristPivotCompensation,
-      this.naturalWristArc
+      this.naturalWristArc,
+      mapping.scheme,
+      mapping.bindings
     );
   },
 
@@ -1857,6 +2190,292 @@ AFRAME.registerComponent('websocket-panel', {
     this.sendCurrentRuntimeSettings();
   },
 
+  // B7 Phase D helpers. The TelerobotBindings global (bindings.js) owns the
+  // presets, the compatibility table, and validation; this panel only reads
+  // them. When bindings.js is not loaded (older harnesses), the Standard
+  // equivalent below keeps the Control tab fully functional.
+  _bindingsLib: function() {
+    if (typeof TelerobotBindings !== 'undefined' && TelerobotBindings) return TelerobotBindings;
+    if (typeof window !== 'undefined' && window && window.TelerobotBindings) return window.TelerobotBindings;
+    return null;
+  },
+
+  _standardMappingFallback: function() {
+    const lib = this._bindingsLib();
+    if (lib && typeof lib.standardBindings === 'function') {
+      try {
+        return lib.standardBindings();
+      } catch (_) { /* fall through to the literal below */ }
+    }
+    return {
+      grip: 'engage', trigger: 'gripper_analog',
+      face_primary: 'none', face_secondary: 'none',
+      thumbstick_x: 'wrist_roll_analog', thumbstick_left: 'none',
+      thumbstick_right: 'none', thumbstick_up: 'none', thumbstick_down: 'none'
+    };
+  },
+
+  _effectiveControlBindings: function() {
+    const lib = this._bindingsLib();
+    if (lib && typeof lib.resolveEffectiveConfig === 'function') {
+      try {
+        return lib.resolveEffectiveConfig(this.controlScheme, this.controlBindings).bindings;
+      } catch (_) { /* fall through to the Standard equivalent */ }
+    }
+    return this._standardMappingFallback();
+  },
+
+  _mappingResolverResult: function(bindings) {
+    const lib = this._bindingsLib();
+    if (lib && typeof lib.resolveEffectiveConfig === 'function') {
+      try {
+        return lib.resolveEffectiveConfig('Custom', bindings);
+      } catch (_) { /* fall through to the fallback result */ }
+    }
+    return { scheme: 'Standard', bindings: this._standardMappingFallback(), fallback: true, errors: [] };
+  },
+
+  _mappingDraftBindings: function() {
+    if (this.controlBindings && typeof this.controlBindings === 'object'
+      && !Array.isArray(this.controlBindings)) {
+      return this.controlBindings;
+    }
+    return this._standardMappingFallback();
+  },
+
+  // Compatible actions in the table's own order (None included). Never
+  // hard-coded here: the list comes straight from COMPATIBILITY.
+  _compatibleActionsFor: function(input) {
+    const lib = this._bindingsLib();
+    if (lib && lib.COMPATIBILITY && Array.isArray(lib.COMPATIBILITY[input])
+      && lib.COMPATIBILITY[input].length) {
+      return lib.COMPATIBILITY[input].slice();
+    }
+    return ['none'];
+  },
+
+  _mappingActionLabel: function(action) {
+    if (this.mappingActionLabels && this.mappingActionLabels[action] !== undefined) {
+      return this.mappingActionLabels[action];
+    }
+    return String(action);
+  },
+
+  // Authoritative-display helpers: the displayed scheme/bindings are only
+  // ever written from state/ack. Taps stage a change, send it, and park it
+  // in controlMappingPending (disabling the scheme row, the Edit row, and
+  // the mapping rows) until the matching authoritative broadcast arrives.
+  _mappingPendingTargets: function() {
+    return [this.controlSchemeButton, this.editMappingButton,
+      ...((this.mappingRowButtons || []))];
+  },
+
+  _beginMappingPending: function(staged, origin) {
+    this._clearMappingPendingTimer();
+    this.controlSettingsDirty = true;
+    // A new staged send supersedes any previous "not confirmed" warning.
+    this.controlMappingUnconfirmed = false;
+    this.controlMappingPending = {
+      scheme: staged.scheme,
+      bindings: (staged.bindings && typeof staged.bindings === 'object'
+        && !Array.isArray(staged.bindings)) ? { ...staged.bindings } : undefined,
+      origin,
+      timer: null,
+    };
+    // Freeze the rows now; the displayed values stay authoritative until
+    // state/ack arrives (rejection restore is then just re-enabling).
+    for (const button of this._mappingPendingTargets()) this.setButtonDisabled(button, true);
+    this._syncInteractiveTargets();
+    const ms = (typeof this.controlMappingPendingMs === 'number')
+      ? this.controlMappingPendingMs : 2000;
+    this.controlMappingPending.timer = setTimeout(() => {
+      // Bounded watchdog: never leave the rows permanently disabled. The
+      // display was never mutated, so recovery is just re-enabling — but say
+      // so explicitly instead of silently recovering: the staged change may
+      // never have applied, so the user must verify the displayed values.
+      this._pendingOpenMappingOnCustom = false;
+      this.controlMappingUnconfirmed = true;
+      this._endMappingPending();
+    }, ms);
+  },
+
+  _displayedMappingMatchesStaged: function() {
+    // True when the authoritative display equals the staged send: the scheme
+    // matches and — when the staged send carried bindings — every staged
+    // entry matches the displayed draft. A scheme-only staged send (no
+    // stored bindings) is confirmed by the scheme alone.
+    const staged = this.controlMappingPending;
+    if (!staged) return false;
+    if (staged.scheme !== undefined && this.controlScheme !== staged.scheme) return false;
+    if (staged.bindings === undefined) return true;
+    const current = (this.controlBindings && typeof this.controlBindings === 'object'
+      && !Array.isArray(this.controlBindings)) ? this.controlBindings : undefined;
+    if (!current) return false;
+    const keys = {};
+    for (const key of Object.keys(staged.bindings)) keys[key] = true;
+    for (const key of Object.keys(current)) keys[key] = true;
+    for (const key of Object.keys(keys)) {
+      if (staged.bindings[key] !== current[key]) return false;
+    }
+    return true;
+  },
+
+  _endMappingPending: function() {
+    this._clearMappingPendingTimer();
+    this.controlMappingPending = null;
+    for (const button of this._mappingPendingTargets()) this.setButtonDisabled(button, false);
+    this.updateControlControls();
+  },
+
+  _clearMappingPendingTimer: function() {
+    if (this.controlMappingPending && this.controlMappingPending.timer) {
+      clearTimeout(this.controlMappingPending.timer);
+      this.controlMappingPending.timer = null;
+    }
+  },
+
+  _clearMappingPending: function() {
+    // Connection-change / remove() path: drop the in-flight send without
+    // touching the authoritative display.
+    this._pendingOpenMappingOnCustom = false;
+    if (!this.controlMappingPending) return;
+    this._endMappingPending();
+  },
+
+  onControlSchemeButtonAction: function(event) {
+    // While a mapping send is pending, ignore rapid taps so they can never
+    // queue divergent drafts.
+    if (this.controlMappingPending) return;
+    const order = ['Standard', 'Alternative', 'Custom'];
+    const current = order.indexOf(this.controlScheme) !== -1 ? this.controlScheme : 'Standard';
+    const next = order[(order.indexOf(current) + 1) % order.length];
+    const previousEffective = this._effectiveControlBindings();
+    let stagedBindings;
+    if (next === 'Custom') {
+      const stored = (this.controlBindings && typeof this.controlBindings === 'object'
+        && !Array.isArray(this.controlBindings)) ? this.controlBindings : null;
+      // Seed a fresh Custom draft from the previously effective mapping, so
+      // Standard -> Custom starts from Standard (Alternative -> Custom from
+      // Alternative). A stored draft — valid or invalid — is never
+      // overwritten here, so the mapping status stays truthful.
+      stagedBindings = stored ? { ...stored } : { ...previousEffective };
+    } else {
+      stagedBindings = (this.controlBindings && typeof this.controlBindings === 'object'
+        && !Array.isArray(this.controlBindings)) ? { ...this.controlBindings } : undefined;
+    }
+    const staged = { scheme: next, bindings: stagedBindings };
+    if (next === 'Custom') this._pendingOpenMappingOnCustom = true;
+    // Offline taps must not freeze the rows: the pending state is only
+    // entered when a send can actually be in flight. The send below still
+    // runs (and warns) as today; the display stays authoritative either way.
+    if (window.webSocketManager && window.webSocketManager.isConnected) {
+      this._beginMappingPending(staged, 'scheme');
+    } else {
+      this._pendingOpenMappingOnCustom = false;
+    }
+    // Displayed values do NOT flip here: they update when the authoritative
+    // state/ack for this send arrives (or the watchdog/connection recovers).
+    this.sendCurrentRuntimeSettings(staged);
+  },
+
+  onEditMappingAction: function(event) {
+    // The Edit row never cycles schemes; it only opens the sub-panel, and
+    // only while the authoritative scheme is Custom.
+    if (this.controlScheme !== 'Custom') return;
+    this._openMapping();
+  },
+
+  _openMapping: function() {
+    if (this.calibrationOpen || this.keypadOpen) return;
+    this.mappingOpen = true;
+    this._updateMappingUi();
+    this._layoutContent();
+    this._syncInteractiveTargets();
+  },
+
+  onMappingDoneAction: function() {
+    if (!this.mappingOpen) return;
+    this.mappingOpen = false;
+    // Every mapping edit is already sent by its own row tap (staged override
+    // + _beginMappingPending when connected; row taps are ignored while a
+    // send is pending, so an in-flight draft already carries these exact
+    // bindings). The displayed draft only ever shows authoritative values,
+    // so re-sending it here would duplicate the last applied packet OUTSIDE
+    // the pending protocol: the duplicate arms the server's one-in-flight
+    // guard with no panel pending to gate the next tap, and the next
+    // legitimate send is spuriously rejected. Close and refresh from
+    // authoritative state only; restores the tab layout and the normal
+    // interactive set without changing the active tab.
+    this.updateControlControls();
+  },
+
+  onMappingInputAction: function(input) {
+    if (!this.mappingOpen) return;
+    // While a mapping send is pending, ignore taps so rapid input can never
+    // send divergent drafts.
+    if (this.controlMappingPending) return;
+    const base = (this.controlBindings && typeof this.controlBindings === 'object'
+      && !Array.isArray(this.controlBindings))
+      ? { ...this.controlBindings }
+      : { ...this._effectiveControlBindings() };
+    const options = this._compatibleActionsFor(input);
+    if (!options.length) return;
+    const current = base[input];
+    const at = options.indexOf(current);
+    // A value outside the table (e.g. a corrupt stored draft) steps to the
+    // first compatible entry instead of sticking on the invalid one.
+    const next = at !== -1 ? options[(at + 1) % options.length] : options[0];
+    if (next === 'engage') {
+      // Exactly-one-engage transfer: the tapped input takes Engage and every
+      // other input currently holding it falls back to None.
+      for (const other of Object.keys(base)) {
+        if (other !== input && base[other] === 'engage') {
+          base[other] = 'none';
+        }
+      }
+    }
+    base[input] = next;
+    // Stage + send without mutating the displayed draft: labels flip when
+    // the authoritative state/ack for this send arrives. Offline taps skip
+    // the pending freeze (same gate as the scheme row); the send below still
+    // runs (and warns) as today.
+    const staged = { scheme: this.controlScheme, bindings: base };
+    if (window.webSocketManager && window.webSocketManager.isConnected) {
+      this._beginMappingPending(staged, 'mapping-row');
+    }
+    this.sendCurrentRuntimeSettings(staged);
+  },
+
+  _updateMappingUi: function() {
+    if (!this.mappingGroup) return;
+    const draft = this._mappingDraftBindings();
+    (this.mappingInputOrder || []).forEach((input) => {
+      const button = this.mappingButtonByInput && this.mappingButtonByInput[input];
+      const component = button && button.components && button.components['vr-button'];
+      if (component) {
+        component.setText(`${this.mappingInputLabels[input]}: ${this._mappingActionLabel(draft[input])}`);
+      }
+    });
+    const stored = (this.controlBindings && typeof this.controlBindings === 'object'
+      && !Array.isArray(this.controlBindings)) ? this.controlBindings : undefined;
+    // No stored draft (never hydrated, never edited): nothing to validate,
+    // so skip the resolver — this also keeps the fallback warn quiet until a
+    // real draft exists.
+    const result = stored ? this._mappingResolverResult(stored) : { fallback: false };
+    if (this.mappingStatusText) {
+      if (this.controlMappingUnconfirmed) {
+        this.mappingStatusText.setAttribute('value', 'Mapping change not confirmed — verify the displayed values');
+        this.mappingStatusText.setAttribute('color', '#EF9A9A');
+      } else if (result.fallback) {
+        this.mappingStatusText.setAttribute('value', 'Mapping invalid - Standard fallback active');
+        this.mappingStatusText.setAttribute('color', '#EF9A9A');
+      } else {
+        this.mappingStatusText.setAttribute('value', 'Custom mapping active');
+        this.mappingStatusText.setAttribute('color', '#b0bec5');
+      }
+    }
+  },
+
   _normalizeWristPivotMode: function(value) {
     // Canonical Off/On contract; legacy "Full"/true maps to "On";
     // "Off"/false/undefined/null and anything invalid map to "Off".
@@ -2005,11 +2624,20 @@ AFRAME.registerComponent('websocket-panel', {
   },
 
   onConnectionChange: function(status) {
+    // A connection-status change starts a new runtime session: the backend's
+    // runtime_settings_revision resets to 0 on restart, so the revision
+    // tracker resets here and the first state/ack of the new connection is
+    // accepted. The stale-guard in onRuntimeSettingsState/onRuntimeSettingsAck
+    // still drops out-of-order messages within the session.
+    this.runtimeSettingsRevision = -1;
     // A live connection update cancels any pending reject-ack restore.
     if (this._statusRestoreTimer) {
       clearTimeout(this._statusRestoreTimer);
       this._statusRestoreTimer = null;
     }
+    // A connection change ends any in-flight mapping send: the rows
+    // re-enable on the still-authoritative display (never left disabled).
+    this._clearMappingPending();
     const isConnected = status === 'connected';
     const isConnecting = status === 'connecting';
 
@@ -2081,6 +2709,10 @@ AFRAME.registerComponent('websocket-panel', {
       clearTimeout(this._statusRestoreTimer);
       this._statusRestoreTimer = null;
     }
+    this._clearMappingPendingTimer();
+    this.controlMappingPending = null;
+    this._pendingOpenMappingOnCustom = false;
+    this.controlMappingUnconfirmed = false;
     if (window.webSocketManager) {
       window.webSocketManager.removeConnectionChangeListener(this.onConnectionChange);
     }
@@ -2107,6 +2739,16 @@ AFRAME.registerComponent('websocket-panel', {
     removeAction(this.endEffectorClampButton, this.onEndEffectorClampButtonAction);
     removeAction(this.jointCustomButton, this.onJointCustomButtonAction);
     removeAction(this.endEffectorCustomButton, this.onEndEffectorCustomButtonAction);
+    removeAction(this.controlSchemeButton, this.onControlSchemeButtonAction);
+    removeAction(this.editMappingButton, this.onEditMappingAction);
+    (this.mappingRowButtons || []).forEach((button) => {
+      if (button) button.removeEventListener('button-action', button._websocketPanelActionHandler);
+    });
+    if (this.mappingDoneButton) {
+      this.mappingDoneButton.removeEventListener('button-action',
+        this.mappingDoneButton._websocketPanelActionHandler || this.onMappingDoneAction);
+    }
+    this.mappingOpen = false;
     removeAction(this.wristPivotButton, this.onWristPivotButtonAction);
     [this.calibrationHandButton, this.calibrationStartButton, this.calibrationReadyButton, this.calibrationSaveButton,
       this.calibrationRetryButton, this.calibrationClearButton, this.calibrationCancelButton]
@@ -2162,6 +2804,9 @@ AFRAME.registerComponent('websocket-panel', {
     window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     if (this.panel && this.onPanelGrabEnd) {
       this.panel.removeEventListener('grab-end', this.onPanelGrabEnd);
+    }
+    if (this.panel && this.onPanelGrabStart) {
+      this.panel.removeEventListener('grab-start', this.onPanelGrabStart);
     }
 
     if (this.panel && this.panel.parentNode) {

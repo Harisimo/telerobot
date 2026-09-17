@@ -123,7 +123,7 @@ assert.equal(panel.jointClampMode, 'High', 'joint clamp defaults to High');
 assert.equal(panel.endEffectorClampMode, 'High', 'EE clamp defaults to High');
 assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: High',
   'joint button label shows the High default');
-assert.equal(panel.controlGroup.children.length, 13, 'eight settings plus two conditional custom controls plus three shared custom help lines');
+assert.equal(panel.controlGroup.children.length, 15, 'eight settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the B7 Custom-only Edit Mapping row');
 assert.equal(panel.generalGroup.children.length, 7, 'connection, display, refresh, lock, reset, and wrist-pivot controls');
 assert.equal(panel.recordingGroup.children.length, 5, 'recording status, auto-return, and three dataset actions');
 assert.equal(panel.tabRecordingButton.getAttribute('vr-button').text, 'Recording');
@@ -657,7 +657,7 @@ panel.jointClampMode = 'High';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
 for (const line of helpLines()) assert.equal(line.getAttribute('visible'), false);
-assert.equal(Number(panel.panel.getAttribute('height')), 0.91, 'no-Custom restores the control compact height');
+assert.equal(Number(panel.panel.getAttribute('height')), 0.99, 'no-Custom restores the control compact height (0.91 + one B7 scheme row)');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
@@ -670,18 +670,18 @@ panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
 const expandedH = Number(panel.panel.getAttribute('height'));
-assert.ok(expandedH > 0.91, 'custom expand grows the fitted height');
+assert.ok(expandedH > 0.99, 'custom expand grows the fitted height');
 panel.jointClampMode = 'Off';
 panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
-assert.equal(Number(panel.panel.getAttribute('height')), 0.91, 'collapse restores the control compact height');
+assert.equal(Number(panel.panel.getAttribute('height')), 0.99, 'collapse restores the control compact height (0.91 + one B7 scheme row)');
 {
   // The top edge stays pinned at topAnchor while the taller control tab
   // grows downward: x/z return exactly, y follows h/2 below the anchor.
   const parts = panel.panel.getAttribute('position').split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'after expand -> collapse x returns exactly');
   assert.equal(parts[2], -1.5, 'after expand -> collapse z returns exactly');
-  assert.ok(Math.abs(parts[1] + 0.91 / 2 - panel.topAnchor) < 1e-9,
+  assert.ok(Math.abs(parts[1] + 0.99 / 2 - panel.topAnchor) < 1e-9,
     'after expand -> collapse the top edge stays pinned');
 }
 console.log('B4 unified WebXR panel wiring check passed');

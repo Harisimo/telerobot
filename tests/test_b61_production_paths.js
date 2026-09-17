@@ -9,9 +9,14 @@ const panelSource = fs.readFileSync('src/telerobot/web_ui/js/components/websocke
 for (const asset of [
   'js/haptics.js?v=8',
   'js/websocket-manager.js?v=10',
+  'js/bindings.js?v=1',
   'js/components/controller-axes.js?v=10',
   'js/components/websocket-panel.js?v=10',
 ]) assert.match(index, new RegExp(`src="${asset.replace(/[.?]/g, '\\$&')}"`));
+// bindings.js must load before controller-axes.js (the resolver global must
+// exist before the component's init helper reads it).
+assert.ok(index.indexOf('js/bindings.js?v=1') < index.indexOf('js/components/controller-axes.js?v=10'),
+  'bindings.js loads before controller-axes.js');
 assert.equal((managerSource.match(/capture\.stage\s*=\s*['"]countdown['"]/g) || []).length, 1,
   'only the central READY gate assigns the gesture countdown stage');
 assert.doesNotMatch(panelSource, /readyWristPivotCapture\s*\(/,

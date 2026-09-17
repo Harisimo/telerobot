@@ -22,6 +22,12 @@ from telerobot.config import (
     canonicalize_wrist_modes,
     normalize_wrist_pivot_mode,
 )
+from telerobot.control_bindings import (
+    CONTROL_INPUT_IDS,
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from telerobot.controller import build_controller
 from telerobot.dataset import (
     setup_dataset,
@@ -401,9 +407,34 @@ _RUNTIME_SETTING_OPTIONS = {
     "gripper_speed_mode": ("Normal", "Slow"),
     "wrist_pivot_compensation": ("Off", "On"),
     "natural_wrist_arc": ("Off", "On"),
+    "control_scheme": ("Standard", "Alternative", "Custom"),
     "joint_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
     "end_effector_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
 }
+# Runtime control-bindings transport key.  The value is a mapping (not an
+# option string), so it is validated/normalized separately from the table
+# above; a normalized draft rides the settings dict while the EFFECTIVE
+# config (Standard fallback for invalid drafts) is computed at apply time.
+_CONTROL_BINDINGS_RUNTIME_KEY = "control_bindings"
+
+
+def format_control_bindings_file_line(bindings: dict | None) -> str:
+    """Format the runtime file's control_bindings line verbatim.
+
+    Exactly the known input keys present in the draft with string values are
+    written (in canonical order); unknown keys and non-string values are
+    dropped and missing keys are NOT filled. A partial/invalid draft stays
+    partial/invalid so every consumer's whole-map Standard fallback applies
+    consistently — the same way the config.yaml writers preserve drafts.
+    """
+    entries = ", ".join(
+        f"{input_id}: {json.dumps(bindings[input_id], ensure_ascii=False)}"
+        for input_id in CONTROL_INPUT_IDS
+        if isinstance(bindings, dict) and isinstance(bindings.get(input_id), str)
+    )
+    return "control_bindings: { " + entries + " }\n"
+
+
 _RUNTIME_CLAMP_CUSTOM_BOUNDS = {
     "joint_movement_clamp_custom_deg": (0.1, 100.0, 10.0),
     "end_effector_movement_clamp_custom_cm": (0.1, 100.0, 10.0),
@@ -475,6 +506,9 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         getattr(teleop, "wrist_pivot_compensation", "Off"),
         getattr(teleop, "natural_wrist_arc", "Off"),
     )
+    config_bindings = normalize_control_bindings(
+        getattr(teleop, "control_bindings", None)
+    )
     return {
         "workspace_scale": getattr(teleop, "workspace_scale", "1:1 (Normal)"),
         "gripper_trigger_mode": getattr(
@@ -486,6 +520,17 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         # durable launcher selection survives restart through config.yaml.
         "wrist_pivot_compensation": pivot_default,
         "natural_wrist_arc": arc_default,
+        # B7 durable control mapping: existing installs with no keys behave
+        # exactly as before (Standard).  Unknown config schemes stay
+        # conservative (-> Standard).
+        "control_scheme": normalize_control_scheme(
+            getattr(teleop, "control_scheme", "Standard")
+        ),
+        "control_bindings": (
+            dict(config_bindings)
+            if config_bindings is not None
+            else standard_control_bindings()
+        ),
         # Runtime clamp defaults are intentionally independent of the robot
         # config.  The generated config may contain a legacy ``Off`` value,
         # but an absent runtime-settings key must fail safe to HIGH.  A value
@@ -537,6 +582,19 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
             value = "High"
         if value in options:
             effective[key] = value
+
+    # B7: the stored bindings value rides through conservatively normalized
+    # (an invalid Custom DRAFT is preserved verbatim; the EFFECTIVE config
+    # falls back to the Standard preset at apply time).  Missing/unusable
+    # values become the Standard preset here.
+    stored_bindings = normalize_control_bindings(
+        saved.get(_CONTROL_BINDINGS_RUNTIME_KEY, defaults["control_bindings"])
+    )
+    effective[_CONTROL_BINDINGS_RUNTIME_KEY] = (
+        dict(stored_bindings)
+        if stored_bindings is not None
+        else standard_control_bindings()
+    )
 
     invalid_custom = set()
     for key, (lower, upper, fallback) in _RUNTIME_CLAMP_CUSTOM_BOUNDS.items():
@@ -637,6 +695,34 @@ def merge_runtime_settings_preserving_clamps(
         merged["natural_wrist_arc"] = existing.get(
             "natural_wrist_arc", defaults["natural_wrist_arc"]
         )
+    # B7: a partial VR packet keeps the durable control mapping; a present
+    # value rides through conservatively normalized (drafts preserved, the
+    # EFFECTIVE config falls back to Standard at apply time).  Unknown
+    # schemes stay conservative (-> Standard).
+    if "control_scheme" not in merged:
+        merged["control_scheme"] = normalize_control_scheme(
+            existing.get("control_scheme", defaults["control_scheme"])
+        )
+    else:
+        merged["control_scheme"] = normalize_control_scheme(
+            merged["control_scheme"]
+        )
+    if "control_bindings" not in merged:
+        existing_bindings = normalize_control_bindings(
+            existing.get("control_bindings", defaults["control_bindings"])
+        )
+        merged["control_bindings"] = (
+            dict(existing_bindings)
+            if existing_bindings is not None
+            else standard_control_bindings()
+        )
+    else:
+        packet_bindings = normalize_control_bindings(merged["control_bindings"])
+        merged["control_bindings"] = (
+            dict(packet_bindings)
+            if packet_bindings is not None
+            else standard_control_bindings()
+        )
     # Authoritative exclusion after the merge: Arc On forces pivot Off, so a
     # partial VR packet can never combine Arc On with Pivot On.
     merged["wrist_pivot_compensation"], merged["natural_wrist_arc"] = (
@@ -684,6 +770,16 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         ),
         wrist_pivot_mode=pivot_mode,
         natural_wrist_arc=(arc_mode == "On"),
+        # B7: the stored scheme/draft flows to the controller, which
+        # computes the EFFECTIVE config (Standard fallback for invalid
+        # drafts) and releases input exactly once on effective change.
+        control_scheme=normalize_control_scheme(
+            settings.get("control_scheme", "Standard")
+        ),
+        control_bindings=(
+            normalize_control_bindings(settings.get("control_bindings"))
+            or standard_control_bindings()
+        ),
     )
     return bool(clamp_changed or runtime_changed)
 
@@ -719,6 +815,8 @@ def write_runtime_settings_result(
                 "gripper_speed_mode",
                 "wrist_pivot_compensation",
                 "natural_wrist_arc",
+                "control_scheme",
+                "control_bindings",
                 "joint_movement_clamp",
                 "joint_movement_clamp_custom_deg",
                 "end_effector_movement_clamp",
@@ -1428,6 +1526,22 @@ def main():
                             runtime_settings.get("natural_wrist_arc", "Off"),
                         )
                     )
+                    # B7: the stored scheme/draft rides through conservatively
+                    # normalized (an invalid Custom DRAFT is preserved
+                    # verbatim; the EFFECTIVE config falls back to the
+                    # Standard preset at apply time).  Unknown schemes stay
+                    # conservative (-> Standard).
+                    runtime_settings["control_scheme"] = normalize_control_scheme(
+                        runtime_settings.get("control_scheme", "Standard")
+                    )
+                    desktop_bindings = normalize_control_bindings(
+                        runtime_settings.get("control_bindings")
+                    )
+                    runtime_settings["control_bindings"] = (
+                        dict(desktop_bindings)
+                        if desktop_bindings is not None
+                        else standard_control_bindings()
+                    )
                     runtime_generation = runtime_settings.get(
                         "runtime_settings_generation", 0
                     )
@@ -1493,6 +1607,20 @@ def main():
                                 natural_wrist_arc=(
                                     runtime_settings.get("natural_wrist_arc", "Off") == "On"
                                 ),
+                                # B7: the stored scheme/draft flows to the
+                                # controller, which computes the EFFECTIVE
+                                # config (Standard fallback for invalid
+                                # drafts) and releases input exactly once on
+                                # effective change.
+                                control_scheme=normalize_control_scheme(
+                                    runtime_settings.get("control_scheme", "Standard")
+                                ),
+                                control_bindings=(
+                                    normalize_control_bindings(
+                                        runtime_settings.get("control_bindings")
+                                    )
+                                    or standard_control_bindings()
+                                ),
                             )
                         elif os.getenv("TELEROBOT_DEBUG", "0") == "1":
                             log_message(
@@ -1528,6 +1656,9 @@ def main():
             vr_runtime_settings = getattr(teleop_device, "last_runtime_settings", None)
             if isinstance(vr_runtime_settings, dict):
                 runtime_for_apply = vr_runtime_settings
+                _vr_bindings = normalize_control_bindings(
+                    vr_runtime_settings.get("control_bindings")
+                )
                 vr_runtime_tuple = (
                     vr_runtime_settings.get("workspace_scale"),
                     vr_runtime_settings.get("gripper_trigger_mode"),
@@ -1541,6 +1672,15 @@ def main():
                         vr_runtime_settings.get("wrist_pivot_compensation")
                     ),
                     vr_runtime_settings.get("natural_wrist_arc"),
+                    # B7: scheme conservatively normalized; bindings as a
+                    # canonical string so the tuple stays hashable (it is
+                    # nested into the blocked-marker tuple below).
+                    normalize_control_scheme(
+                        vr_runtime_settings.get("control_scheme", "Standard")
+                    ),
+                    json.dumps(_vr_bindings, sort_keys=True)
+                    if _vr_bindings is not None
+                    else json.dumps(standard_control_bindings(), sort_keys=True),
                 )
                 channel_conflict = False
                 vr_owner = getattr(teleop_device, "_observation_owner", None)
@@ -1624,6 +1764,20 @@ def main():
                         ),
                         natural_wrist_arc=(
                             runtime_for_apply.get("natural_wrist_arc", "Off") == "On"
+                        ),
+                        # B7: runtime_for_apply already rode through the
+                        # conservative merge above (drafts preserved, unknown
+                        # schemes -> Standard).  The controller computes the
+                        # EFFECTIVE config and releases input exactly once
+                        # on effective change.
+                        control_scheme=normalize_control_scheme(
+                            runtime_for_apply.get("control_scheme", "Standard")
+                        ),
+                        control_bindings=(
+                            normalize_control_bindings(
+                                runtime_for_apply.get("control_bindings")
+                            )
+                            or standard_control_bindings()
                         ),
                     )
                     gripper_speed_scale = None
@@ -1730,6 +1884,18 @@ def main():
                             f'wrist_pivot_compensation: "{normalize_wrist_pivot_mode(runtime_for_apply.get("wrist_pivot_compensation", "Off"))}"\n'
                             f'natural_wrist_arc: "{runtime_for_apply.get("natural_wrist_arc", "Off")}"\n'
                         )
+                        # B7: the stored scheme/draft persists verbatim so
+                        # launcher/server state agrees (values are already
+                        # conservatively normalized above; entries escaped).
+                        _vr_file_bindings = normalize_control_bindings(
+                            runtime_for_apply.get("control_bindings")
+                        )
+                        if _vr_file_bindings is None:
+                            _vr_file_bindings = standard_control_bindings()
+                        lines += (
+                            f'control_scheme: "{normalize_control_scheme(runtime_for_apply.get("control_scheme", "Standard"))}"\n'
+                            + format_control_bindings_file_line(_vr_file_bindings)
+                        )
                         for key in (
                             "joint_movement_clamp",
                             "joint_movement_clamp_custom_deg",
@@ -1755,6 +1921,15 @@ def main():
                             ),
                             "natural_wrist_arc": runtime_for_apply.get(
                                 "natural_wrist_arc", "Off"
+                            ),
+                            "control_scheme": normalize_control_scheme(
+                                runtime_for_apply.get("control_scheme", "Standard")
+                            ),
+                            "control_bindings": (
+                                normalize_control_bindings(
+                                    runtime_for_apply.get("control_bindings")
+                                )
+                                or standard_control_bindings()
                             ),
                             "joint_movement_clamp": runtime_for_apply.get(
                                 "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "High")

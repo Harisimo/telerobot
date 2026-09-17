@@ -3,6 +3,14 @@
  * A reusable button that shades on trigger press and fires action on trigger release
  */
 
+// Release threshold for the trigger-held UI interaction: an analog trigger
+// rarely rests at exactly 0 (e.g. 0.02), so the release path fires at or
+// below this value. The press threshold stays above 0.5. A release that never
+// reaches this threshold keeps the manager's interaction set occupied (which
+// suppresses a trigger-engage mapping), so the threshold must stay well
+// below the press threshold and well above typical analog rest noise.
+var UI_TRIGGER_RELEASE_THRESHOLD = 0.1;
+
 AFRAME.registerComponent('vr-button', {
   schema: {
     width: { type: 'number', default: 0.15 },
@@ -221,8 +229,10 @@ AFRAME.registerComponent('vr-button', {
       this.el.setAttribute('material', 'color', this.data.pressedColor);
       this.el.setAttribute('scale', '0.95 0.95 0.95');
     }
-    // Trigger fully released (0%) while button was pressed - fire action.
-    else if (triggerValue === 0 && this.isPressed) {
+    // Trigger released (at/below the release threshold, not exactly zero:
+    // analog rest values like 0.02-0.04 must still end the interaction)
+    // while button was pressed - fire action.
+    else if (triggerValue <= UI_TRIGGER_RELEASE_THRESHOLD && this.isPressed) {
       // Fire the action event.
       this.el.emit('button-action', { button: this.el }, false);
 

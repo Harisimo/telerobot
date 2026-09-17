@@ -74,6 +74,13 @@ class WebSocketManager {
     // than a boolean so overlapping/cancelled button interactions cannot
     // accidentally re-enable the trigger while another button is pressed.
     this._uiButtonInteractions = new Set();
+    // Panel grabs use `grabbable startButtons:triggerdown`, which never
+    // registers with the vr-button set above. Track them in a SEPARATE set
+    // so a trigger-engage mapping is suppressed during a panel drag (a held
+    // trigger would otherwise engage the arm mid-drag), while the
+    // trigger-pinning in updateControllerData stays tied ONLY to the
+    // vr-button set (panel drags must not change gripper neutralization).
+    this._uiGrabInteractions = new Set();
     // AR is mandatory for teleop. If the runtime falls back to a non-AR
     // session, neutralize and close the controller channel immediately.
     window.addEventListener('telerobot-ar-unsupported', () => {
@@ -374,8 +381,33 @@ class WebSocketManager {
     if (button) this._uiButtonInteractions.delete(button);
   }
 
+  /**
+   * Begin a UI panel-grab interaction (grabbable triggerdown drag). Kept
+   * separate from the vr-button set: grabs suppress trigger-engage but must
+   * not trigger the gripper neutralization in updateControllerData.
+   */
+  beginUiGrabInteraction(el) {
+    if (el) this._uiGrabInteractions.add(el);
+  }
+
+  /** End one UI panel-grab interaction; safe to call during cancellation/removal. */
+  endUiGrabInteraction(el) {
+    if (el) this._uiGrabInteractions.delete(el);
+  }
+
   clearUiButtonInteractions() {
     this._uiButtonInteractions.clear();
+    this._uiGrabInteractions.clear();
+  }
+
+  /**
+   * Whether a Quest UI interaction is currently active. The
+   * trigger-as-clutch path in controller-axes.js reads this so a trigger
+   * press that clicks a UI button or drags a panel can never engage the arm.
+   * @returns {boolean} True while either the UI-button or the UI-grab set is non-empty
+   */
+  hasActiveUiButtonInteraction() {
+    return this._uiButtonInteractions.size > 0 || this._uiGrabInteractions.size > 0;
   }
 
   neutralizeControllerData() {
@@ -1162,7 +1194,7 @@ class WebSocketManager {
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, wristPivotCompensation = 'Off', naturalWristArc = 'Off') {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, wristPivotCompensation = 'Off', naturalWristArc = 'Off', controlScheme = undefined, controlBindings = undefined) {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
@@ -1187,6 +1219,17 @@ class WebSocketManager {
       payload.end_effector_movement_clamp = clamps.end_effector_movement_clamp;
       // WebXR displays millimetres; the shared runtime contract remains cm.
       payload.end_effector_movement_clamp_custom_cm = Number(clamps.end_effector_movement_clamp_custom_mm) / 10;
+    }
+    // B7 Phase A: optional trailing controller-mapping fields. Included only
+    // when defined so existing callers keep the exact previous packet shape.
+    // The runtimeSettings cache keeps these keys automatically: both the
+    // runtime_settings_state (full replace) and runtime_settings_ack (merge)
+    // onmessage handlers spread the whole message object.
+    if (controlScheme !== undefined) {
+      payload.control_scheme = controlScheme;
+    }
+    if (controlBindings !== undefined) {
+      payload.control_bindings = controlBindings;
     }
 
     try {

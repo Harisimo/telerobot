@@ -2,8 +2,15 @@ import re
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from .control_bindings import (
+    CONTROL_INPUT_IDS,
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from .path_utils import to_wsl_path
 from .launcher_options import (
+
     SETTINGS_SCHEMA_VERSION,
     TELEOP_SETTING_DEFAULTS,
     canonicalize_wrist_modes,
@@ -20,6 +27,8 @@ class LauncherConfigSnapshot:
     gripper_speed_mode: str
     wrist_pivot_compensation: str
     natural_wrist_arc: str
+    control_scheme: str
+    control_bindings: dict
     teleop_frequency: int
     joint_movement_clamp: str
     joint_movement_clamp_custom_deg: float
@@ -46,6 +55,18 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
     pivot, arc = canonicalize_wrist_modes(
         settings.wrist_pivot_compensation, settings.natural_wrist_arc
     )
+    # Conservative control-mapping output: unknown schemes become Standard;
+    # unusable bindings become the Standard preset.  A semantically invalid
+    # Custom DRAFT is preserved verbatim (the effective fallback to Standard
+    # is computed at apply time, never by partially rewriting the draft).
+    scheme = normalize_control_scheme(
+        getattr(settings, "control_scheme", "Standard")
+    )
+    stored_bindings = normalize_control_bindings(
+        getattr(settings, "control_bindings", None)
+    )
+    if stored_bindings is None:
+        stored_bindings = standard_control_bindings()
     return LauncherConfigSnapshot(
         precision=settings.workspace_scale,
         gripper_trigger_mode=settings.gripper_trigger_mode,
@@ -53,6 +74,8 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
         gripper_speed_mode=settings.gripper_speed_mode,
         wrist_pivot_compensation=pivot,
         natural_wrist_arc=arc,
+        control_scheme=scheme,
+        control_bindings=dict(stored_bindings),
         teleop_frequency=settings.teleop_frequency,
         joint_movement_clamp=settings.joint_movement_clamp,
         joint_movement_clamp_custom_deg=settings.joint_movement_clamp_custom_deg,
@@ -93,6 +116,27 @@ def recording_repo_id(repo_id, dataset_name, push_to_hub=False):
 def yaml_scalar(value):
     """Serialize one scalar as a JSON-compatible YAML quoted scalar."""
     return json.dumps(str(value), ensure_ascii=False)
+
+
+def yaml_control_bindings(bindings):
+    """Serialize stored control bindings as an inline YAML mapping.
+
+    Only known input ids (in canonical order) with string values are
+    written; values are JSON-escaped so arbitrary draft strings cannot
+    break the document.  A missing/unusable value becomes the Standard
+    preset, matching the conservative load edge.
+    """
+    normalized = normalize_control_bindings(bindings)
+    if normalized is None:
+        normalized = standard_control_bindings()
+    # A partial draft keeps exactly its known entries (never a partial
+    # rewrite into a full preset); a full map writes all 9 keys.
+    entries = ", ".join(
+        f"{input_id}: {json.dumps(normalized[input_id], ensure_ascii=False)}"
+        for input_id in CONTROL_INPUT_IDS
+        if input_id in normalized
+    )
+    return "{ " + entries + " }"
 
 
 def recording_dataset_root(config_path, repo_id, dataset_name):
@@ -226,6 +270,8 @@ teleop:
   gripper_speed_mode: "{TELEOP_SETTING_DEFAULTS['gripper_speed_mode']}"
   wrist_pivot_compensation: "{config.wrist_pivot_compensation}"
   natural_wrist_arc: "{config.natural_wrist_arc}"
+  control_scheme: "{config.control_scheme}"
+  control_bindings: {yaml_control_bindings(config.control_bindings)}
 """
 
     if not config.dataset_enabled:

@@ -87,6 +87,12 @@ _TELEOP_SEMANTICS = {
     # The UI deliberately displays mm while preserving the cm payload key.
     "Custom End-Effector Step (mm/tick @ 30 Hz)": ("end_effector_movement_clamp_custom_cm", "75", "100"),
     "Target Robot Control Frequency (Hz)": ("teleop_frequency", "45", "30"),
+    # B7 Phase C: the Control Scheme label-control joins the same real
+    # app.js change path and teleop save transaction as the other settings.
+    # (The nine Custom binding selects are intentionally NOT labels: they
+    # submit as the single control_bindings object, which this per-control
+    # payload contract cannot express. See tests/test_b7_control_mapping_dashboard.py.)
+    "Control Scheme": ("control_scheme", "Custom", "Standard"),
 }
 
 
@@ -249,7 +255,7 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             _copy_dashboard(directory)
             completed = self._run_m1(directory)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("M1 PASS discovered=11 posts=12 guard=clean", completed.stdout)
+        self.assertIn("M1 PASS discovered=12 posts=13 guard=clean", completed.stdout)
 
     def test_m1_fault_injection_missing_listener_fails(self):
         if _node() is None:

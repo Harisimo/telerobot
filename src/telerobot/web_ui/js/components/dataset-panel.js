@@ -33,6 +33,8 @@ AFRAME.registerComponent('dataset-panel', {
     this.onConnectionChange = this.onConnectionChange.bind(this);
     this.onDatasetState = this.onDatasetState.bind(this);
     this.onExternalStopRequested = this.onExternalStopRequested.bind(this);
+    this.onPanelGrabStart = this.onPanelGrabStart.bind(this);
+    this.onPanelGrabEnd = this.onPanelGrabEnd.bind(this);
 
     this.createPanel();
     if (window.webSocketManager) {
@@ -119,6 +121,28 @@ AFRAME.registerComponent('dataset-panel', {
     this.el.appendChild(this.panel);
     if (!window._panelElements) window._panelElements = [];
     window._panelElements.push(this.panel);
+    // A trigger-drag of the panel must suppress a trigger-engage mapping
+    // (the grabbable triggerdown never registers with the vr-button set).
+    try {
+      this.panel.addEventListener('grab-start', this.onPanelGrabStart);
+      this.panel.addEventListener('grab-end', this.onPanelGrabEnd);
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
+  onPanelGrabStart: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.beginUiGrabInteraction === 'function') {
+        window.webSocketManager.beginUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
+  onPanelGrabEnd: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.endUiGrabInteraction === 'function') {
+        window.webSocketManager.endUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
   },
 
   setButtonDisabled: function(button, disabled) {
@@ -336,6 +360,12 @@ AFRAME.registerComponent('dataset-panel', {
       window.webSocketManager.removeDatasetStateListener(this.onDatasetState);
     }
     window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
+    try {
+      if (this.panel) {
+        this.panel.removeEventListener('grab-start', this.onPanelGrabStart);
+        this.panel.removeEventListener('grab-end', this.onPanelGrabEnd);
+      }
+    } catch (_) { /* listener removal is best-effort */ }
     this.recordButton.removeEventListener('button-action', this.onRecordAction);
     this.discardButton.removeEventListener('button-action', this.onDiscardAction);
     this.finalizeButton.removeEventListener('button-action', this.onFinalizeAction);

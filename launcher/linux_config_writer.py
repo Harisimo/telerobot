@@ -14,6 +14,11 @@ import re
 
 import yaml
 
+from .control_bindings import (
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from .launcher_options import SETTINGS_SCHEMA_VERSION, canonicalize_wrist_modes
 from .launcher_settings import LauncherSettings
 
@@ -102,6 +107,18 @@ def build_linux_config_document(
     pivot, arc = canonicalize_wrist_modes(
         settings.wrist_pivot_compensation, settings.natural_wrist_arc
     )
+    # B7 durable control mapping.  The settings value is already
+    # conservatively normalized via __post_init__; an invalid Custom DRAFT
+    # persists verbatim (the EFFECTIVE config falls back to Standard at
+    # apply time) and unknown schemes stay conservative (-> Standard).
+    scheme = normalize_control_scheme(
+        getattr(settings, "control_scheme", "Standard")
+    )
+    stored_bindings = normalize_control_bindings(
+        getattr(settings, "control_bindings", None)
+    )
+    if stored_bindings is None:
+        stored_bindings = standard_control_bindings()
     document = {
         "settings_schema": SETTINGS_SCHEMA_VERSION,
         "robot": {
@@ -149,6 +166,8 @@ def build_linux_config_document(
             # but stale input must never reach the persisted document.
             "wrist_pivot_compensation": pivot,
             "natural_wrist_arc": arc,
+            "control_scheme": scheme,
+            "control_bindings": dict(stored_bindings),
         },
     }
     if settings.recording_enabled:

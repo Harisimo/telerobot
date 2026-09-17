@@ -57,9 +57,9 @@
         <summary>Teleoperation Controls</summary>
         <div class="settings-stack">
           <label>Workspace Scale: <select id="teleop-workspace-scale" disabled></select></label>
-          <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
+          <label id="teleop-gripper-trigger-row">Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
           <label>Motion Smoothing: <select id="teleop-motion-smoothing" disabled></select></label>
-          <label>Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
+          <label id="teleop-gripper-speed-row">Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
           <h3 class="wrist-section-heading">Wrist</h3>
           <label class="wrist-row">Wrist Pivot Compensation: <select id="teleop-wrist-pivot-compensation" disabled></select></label>
           <label class="wrist-row">Natural Wrist Arc: <select id="teleop-natural-wrist-arc" disabled></select></label>
@@ -73,6 +73,23 @@
             <label id="teleop-ee-custom-row" class="clamp-custom-row" hidden>Custom End-Effector Step (mm/tick @ 30 Hz): <input id="teleop-end-effector-custom-cm" type="number" min="1" max="1000" step="1" value="100" disabled></label>
           </div>
           <label>Target Robot Control Frequency (Hz): <input id="teleop-frequency" type="number" min="10" max="60" step="1" value="30" disabled></label>
+          <h3 class="wrist-section-heading">Controller Mapping</h3>
+          <label class="wrist-row">Control Scheme: <select id="teleop-control-scheme" disabled></select></label>
+          <!-- Binding rows use div/span (not label): the C1 label-derived UI
+               contract maps one label to one payload key, while all nine
+               binding selects submit as the single control_bindings object. -->
+          <div id="teleop-control-bindings" class="wrist-row" hidden>
+            <div class="control-binding-row"><span id="teleop-binding-grip-label">Grip</span><select id="teleop-binding-grip" aria-labelledby="teleop-binding-grip-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-trigger-label">Trigger</span><select id="teleop-binding-trigger" aria-labelledby="teleop-binding-trigger-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-face_primary-label">A / X</span><select id="teleop-binding-face_primary" aria-labelledby="teleop-binding-face_primary-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-face_secondary-label">B / Y</span><select id="teleop-binding-face_secondary" aria-labelledby="teleop-binding-face_secondary-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-thumbstick_left-label">Thumbstick Left</span><select id="teleop-binding-thumbstick_left" aria-labelledby="teleop-binding-thumbstick_left-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-thumbstick_right-label">Thumbstick Right</span><select id="teleop-binding-thumbstick_right" aria-labelledby="teleop-binding-thumbstick_right-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-thumbstick_up-label">Thumbstick Up</span><select id="teleop-binding-thumbstick_up" aria-labelledby="teleop-binding-thumbstick_up-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-thumbstick_down-label">Thumbstick Down</span><select id="teleop-binding-thumbstick_down" aria-labelledby="teleop-binding-thumbstick_down-label" disabled></select></div>
+            <div class="control-binding-row"><span id="teleop-binding-thumbstick_x-label">Thumbstick X (analog)</span><select id="teleop-binding-thumbstick_x" aria-labelledby="teleop-binding-thumbstick_x-label" disabled></select></div>
+          </div>
+          <p id="teleop-control-mapping-status" class="status-line wrist-row" role="status" aria-live="polite"></p>
         </div>
         <p class="hint">Joint and end-effector clamp references are normalized from 30 Hz: joints 5°/10°/20° and EE 5/10/20 mm per tick. Custom values use the same 30 Hz reference. Clamp changes apply live; frequency changes require a restart.</p>
         <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>

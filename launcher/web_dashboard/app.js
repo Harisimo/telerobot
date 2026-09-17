@@ -23,6 +23,15 @@ const FUSION_OPERATION_ADOPTION_MS = 8000;
 // must not make its startup depend on a newly-added named export from that
 // module: a mixed/stale asset graph would otherwise fail the entire module
 // before the first snapshot can populate any select controls.
+// B7 controller mapping: the Custom bindings editor follows the selected
+// scheme immediately, without waiting for the snapshot round-trip. Contextual
+// gripper rows stay snapshot-driven inside renderControlMapping (dashboard
+// view), so this only owns the editor.
+function syncControlMappingVisibility() {
+  const scheme = byId("teleop-control-scheme");
+  const editor = byId("teleop-control-bindings");
+  if (editor) editor.hidden = !scheme || scheme.value !== "Custom";
+}
 function syncClampCustomVisibility() {
   const joint = byId("teleop-joint-movement-clamp");
   const ee = byId("teleop-end-effector-movement-clamp");
@@ -467,13 +476,15 @@ async function cancelCameraAssignment() {
     state.cameraAssignmentCancelPending = false;
   }
 }
-const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency"];
+const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_left", "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up", "teleop-binding-thumbstick_down", "teleop-binding-thumbstick_x"];
+// B7 binding selects, in editor display order (matches TELEOP_IDS above).
+const CONTROL_BINDING_IDS = TELEOP_IDS.filter((id) => id.startsWith("teleop-binding-"));
 const SAFETY_CUSTOM_IDS = ["teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm"];
 // Keep the legacy declaration stable for older dashboard consumers/tests while
 // including the launch-time B2 controls in the same edit-guard transaction.
 TELEOP_IDS.push(...SAFETY_CUSTOM_IDS);
 function readTeleopValues() {
-  return {
+  const values = {
     "teleop-workspace-scale": readControlValue(byId("teleop-workspace-scale")),
     "teleop-gripper-trigger": readControlValue(byId("teleop-gripper-trigger")),
     "teleop-motion-smoothing": readControlValue(byId("teleop-motion-smoothing")),
@@ -485,7 +496,12 @@ function readTeleopValues() {
     "teleop-end-effector-movement-clamp": readControlValue(byId("teleop-end-effector-movement-clamp")),
     "teleop-end-effector-custom-cm": readControlValue(byId("teleop-end-effector-custom-cm")),
     "teleop-frequency": readControlValue(byId("teleop-frequency")),
+    "teleop-control-scheme": readControlValue(byId("teleop-control-scheme")),
   };
+  // Hidden rows (the Custom editor, the contextual gripper rows) keep their
+  // DOM values and are always read, so they persist when relevant again.
+  for (const id of CONTROL_BINDING_IDS) values[id] = readControlValue(byId(id));
+  return values;
 }
 function teleopChanged() {
   state.teleopDirty = true;
@@ -524,6 +540,8 @@ async function saveTeleop() {
         // Present millimetres to the user while retaining the cm API/config key.
         end_effector_movement_clamp_custom_cm: Number(values["teleop-end-effector-custom-cm"]) / 10,
         teleop_frequency: values["teleop-frequency"],
+        control_scheme: values["teleop-control-scheme"],
+        control_bindings: Object.fromEntries(CONTROL_BINDING_IDS.map((id) => [id.replace("teleop-binding-", ""), values[id]])),
       }, () => true),
       onConfirmed: () => {
         state.teleopDirty = false;
@@ -1463,7 +1481,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_left", "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up", "teleop-binding-thumbstick_down", "teleop-binding-thumbstick_x", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -1503,6 +1521,9 @@ document.addEventListener("change", (event) => {
   if (!teleopPanel || !teleopPanel.contains(target)) return;
   if (target.id === "teleop-joint-movement-clamp" || target.id === "teleop-end-effector-movement-clamp") {
     syncClampCustomVisibility();
+  }
+  if (target.id === "teleop-control-scheme") {
+    syncControlMappingVisibility();
   }
   if (target.id === "teleop-natural-wrist-arc") {
     // Canonical exclusion in the UI: changing Arc to On immediately sets the

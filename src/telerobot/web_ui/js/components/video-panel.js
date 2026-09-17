@@ -26,6 +26,8 @@ AFRAME.registerComponent('video-panel', {
     this.lastRefreshAt = 0;
     this.refresh = this.refresh.bind(this);
     this.checkCameraHealth = this.checkCameraHealth.bind(this);
+    this.onPanelGrabStart = this.onPanelGrabStart.bind(this);
+    this.onPanelGrabEnd = this.onPanelGrabEnd.bind(this);
     
     // Wait for scene to be fully loaded
     if (this.el.sceneEl.hasLoaded) {
@@ -145,6 +147,28 @@ AFRAME.registerComponent('video-panel', {
     if (window._panelElements.indexOf(el) === -1) {
       window._panelElements.push(el);
     }
+    // A trigger-drag of the panel must suppress a trigger-engage mapping
+    // (the grabbable triggerdown never registers with the vr-button set).
+    try {
+      el.addEventListener('grab-start', this.onPanelGrabStart);
+      el.addEventListener('grab-end', this.onPanelGrabEnd);
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
+  onPanelGrabStart: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.beginUiGrabInteraction === 'function') {
+        window.webSocketManager.beginUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
+  onPanelGrabEnd: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.endUiGrabInteraction === 'function') {
+        window.webSocketManager.endUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
   },
 
   /**
@@ -525,6 +549,12 @@ AFRAME.registerComponent('video-panel', {
 
   remove: function() {
     if (this.healthTimer) window.clearInterval(this.healthTimer);
+    try {
+      if (this.panel) {
+        this.panel.removeEventListener('grab-start', this.onPanelGrabStart);
+        this.panel.removeEventListener('grab-end', this.onPanelGrabEnd);
+      }
+    } catch (_) { /* listener removal is best-effort */ }
     this.clearPanels();
   }
 });

@@ -38,6 +38,30 @@ function normalizeWristPivotOnOff(value) {
  * @param {Array<number>|null} args.pivotOffset - validated [x,y,z] metres or null
  * @returns {Array<number>} [x, y, z] grab-relative delta in metres
  */
+/**
+ * B7 Phase A: binding-resolver lookup shared by the component below.
+ *
+ * All scheme logic lives in js/bindings.js (loaded before this file). This
+ * accessor intentionally tolerates its absence: older Node vm harnesses that
+ * load only this file take the legacy pass-through path (grip latch +
+ * raw trigger/joystickX), which is exactly the Standard behavior, so they
+ * keep passing unmodified. Browser production always has bindings.js.
+ */
+function _telerobotBindingsApi() {
+  try {
+    if (typeof TelerobotBindings !== 'undefined' && TelerobotBindings) return TelerobotBindings;
+  } catch (_) { /* fall through */ }
+  try {
+    if (typeof window !== 'undefined' && window && window.TelerobotBindings) return window.TelerobotBindings;
+  } catch (_) { /* fall through */ }
+  try {
+    if (typeof globalThis !== 'undefined' && globalThis && globalThis.TelerobotBindings) {
+      return globalThis.TelerobotBindings;
+    }
+  } catch (_) { /* fall through */ }
+  return null;
+}
+
 function computeGrabDelta(args) {
   const position = args.position;
   const quaternion = args.quaternion;
@@ -123,6 +147,9 @@ AFRAME.registerComponent('controller-axes', {
     
     // Joystick X value (thumbstick left/right)
     this.joystickX = 0;
+    // Joystick Y value (thumbstick up/down; raw axis, sign convention owned
+    // by bindings.js THUMBSTICK_Y_UP_SIGN). Set alongside joystickX.
+    this.joystickY = 0;
 
     // Additional controller inputs forwarded to Python.
     // Grip/enabled remains the sculpting control.
@@ -131,8 +158,28 @@ AFRAME.registerComponent('controller-axes', {
     this.triggerValue = 0;
     this.buttonA = false;
     this.buttonB = false;
+    // Physical grip/squeeze state (event-driven). The logical engage state
+    // (this.isGrabbing) is derived from these physical inputs by the B7
+    // binding resolver, never set directly by the event handlers.
+    this.gripPressed = false;
+    // Debounced grip-release reconciliation streak (see pollGamepadInputs):
+    // consecutive live polls reporting button 1 released while gripPressed
+    // is true. Reset whenever the poll agrees or a grip event re-asserts.
+    this._gripReleaseMismatchCount = 0;
     this.primaryButtonWasPressed = false;
     this.buttonsRaw = [];
+
+    // B7 binding resolver: one instance per component. All scheme logic
+    // lives in bindings.js; there are intentionally no `if scheme === ...`
+    // branches in this file. Null when bindings.js is absent (older vm
+    // harnesses): the sample helper then takes the legacy pass-through path.
+    this.controlResolver = null;
+    this._resolvedTrigger = 0;
+    this._resolvedJoystickX = 0;
+    this._lastCalibrationActive = undefined;
+    this._onRuntimeSettingsEvent = null;
+    this._onRuntimeSettingsAckEvent = null;
+    this._onControlConnectionStatus = null;
 
     // Right thumbstick click-hold reset.
     // Reset is intentionally moved away from the virtual trigger-click button
@@ -184,25 +231,258 @@ AFRAME.registerComponent('controller-axes', {
     this.el.addEventListener('bbuttonup', this.onBButtonUp);
     this.el.addEventListener('controllerconnected', this.onControllerConnected);
     this.el.addEventListener('controllerdisconnected', this.onControllerDisconnected);
-    
+
+    // B7 resolver wiring. Single source of truth = backend-authoritative
+    // runtime settings: apply the current snapshot once (missing/unknown =>
+    // Standard via the resolver default), then follow the manager's
+    // runtime_settings_state / runtime_settings_ack broadcasts.
+    this._ensureControlResolver();
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      if (manager && manager.runtimeSettings) {
+        this._applyRuntimeSettingsToResolver(manager.runtimeSettings);
+      }
+    } catch (_) { /* resolver default (Standard) applies */ }
+    try {
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        this._onRuntimeSettingsEvent = (event) => {
+          this._applyRuntimeSettingsToResolver(event && event.detail);
+        };
+        this._onRuntimeSettingsAckEvent = (event) => {
+          this._applyRuntimeSettingsToResolver(event && event.detail);
+        };
+        window.addEventListener('telerobot-runtime-settings', this._onRuntimeSettingsEvent);
+        window.addEventListener('telerobot-runtime-settings-ack', this._onRuntimeSettingsAckEvent);
+      }
+    } catch (_) { /* settings follow-up is best-effort */ }
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      if (manager && typeof manager.addConnectionChangeListener === 'function') {
+        // Continuity: connection loss/reconnect is a control-session
+        // boundary. Release the engage latch here for every effective
+        // scheme (including Standard) so a grip held through the loss can
+        // never resume engaged with a pre-loss reference. Uses the
+        // manager's existing connection-status listeners; neutralization
+        // itself is unchanged.
+        this._onControlConnectionStatus = (status) => {
+          if (status !== 'connected') this._forceControlRelease('connection:' + status);
+        };
+        manager.addConnectionChangeListener(this._onControlConnectionStatus);
+      }
+    } catch (_) { /* continuity release is best-effort */ }
+
     this.createAxes();
     this.tick = AFRAME.utils.throttleTick(this.tick, 16, this); // ~60fps for smooth rotation
+  },
+
+  _ensureControlResolver: function() {
+    if (this.controlResolver) return this.controlResolver;
+    let api = null;
+    try {
+      api = _telerobotBindingsApi();
+    } catch (_) {
+      api = null;
+    }
+    if (!api || typeof api.createResolver !== 'function') return null;
+    try {
+      this.controlResolver = api.createResolver();
+    } catch (_) {
+      this.controlResolver = null;
+    }
+    return this.controlResolver;
+  },
+
+  _applyRuntimeSettingsToResolver: function(settings) {
+    const resolver = this._ensureControlResolver();
+    if (!resolver) return { changed: false, forcedRelease: false };
+    let result = { changed: false, forcedRelease: false };
+    try {
+      result = resolver.setConfig({
+        scheme: settings && settings.control_scheme,
+        bindings: settings && settings.control_bindings,
+        gripper_trigger_mode: settings && settings.gripper_trigger_mode,
+      });
+    } catch (_) {
+      result = { changed: false, forcedRelease: false };
+    }
+    // Effective mapping change (any scheme, including fallback changes):
+    // the resolver performed the forced logical release itself. Run the
+    // logical falling-edge handler now, before the next packet is built, so
+    // isGrabbing/pivot state cannot leak across the mapping boundary.
+    if (result && result.forcedRelease) {
+      try {
+        this._onEngageFalling();
+      } catch (_) { /* release must never break settings apply */ }
+    }
+    return result;
+  },
+
+  _resetPhysicalInputsToNeutral: function() {
+    // Stale-input safety: reset EVERY physical input to neutral. gripPressed
+    // is event-driven (with a debounced button-1 live-poll reconciliation in
+    // pollGamepadInputs below), the stick axes are event-only, while trigger
+    // / face buttons / stick-click are polled; any of them can otherwise stay
+    // frozen at a held value after a controller loss and keep the resolver
+    // engaged indefinitely. The next sample then observes the falling edge
+    // normally.
+    this.gripPressed = false;
+    this._gripReleaseMismatchCount = 0;
+    this.triggerValue = 0;
+    this.buttonA = false;
+    this.buttonB = false;
+    this.joystickX = 0;
+    this.joystickY = 0;
+    this.thumbstickButtonPressed = false;
+  },
+
+  _forceControlRelease: function(reason) {
+    // Continuity helper for calibration deactivation / connection loss /
+    // AR-loss / controller disconnect. The release is universal across
+    // effective schemes (including Standard): a grip held through the
+    // boundary must never resume engaged with a pre-loss reference. The
+    // resolver re-arms its fresh-engage latch, so the next packet is
+    // enabled=false until a fresh press.
+    try {
+      const resolver = this._ensureControlResolver();
+      if (!resolver) return false;
+      const fell = resolver.forceRelease(reason);
+      if (fell) this._onEngageFalling();
+      return fell;
+    } catch (_) {
+      return false;
+    }
+  },
+
+  _sampleControlBindings: function() {
+    const resolver = this._ensureControlResolver();
+    if (!resolver) {
+      // Legacy pass-through (bindings.js absent): exact pre-B7 Standard
+      // behavior for older vm harnesses.
+      this._resolvedTrigger = this.triggerValue;
+      this._resolvedJoystickX = this.joystickX;
+      return { enabled: this.isGrabbing, engageRising: false, engageFalling: false };
+    }
+    // UI-interaction engage gate (non-Standard schemes): a Quest UI button
+    // is clicked by pressing the trigger, and panels are dragged with
+    // triggerdown, either of which would otherwise cross the engage
+    // threshold of a remapped engage input (trigger/face/stick) while the
+    // operator works the UI. While an interaction is active (the union of
+    // the vr-button and panel-grab sets) AND the effective scheme is not
+    // Standard, the resolver is force-released and no rising edge is applied
+    // for this evaluation, so the hand transmits enabled=false. Ending the
+    // interaction resumes normal sampling under the existing
+    // requireFreshEngage latch (a fresh release + press is required).
+    // Standard is deliberately exempt: its exact B6.3 behavior (grip engage
+    // unaffected by UI interactions; trigger neutralization handled
+    // manager-side) is frozen by the parity golden and the s10d scenario. A
+    // universal gate was attempted and rejected: it force-released a
+    // grip-engaged Standard hand during UI interactions (s10d failure).
+    let uiButtonActive = false;
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      if (manager && typeof manager.hasActiveUiButtonInteraction === 'function') {
+        uiButtonActive = manager.hasActiveUiButtonInteraction() === true;
+      } else if (manager && (manager._uiButtonInteractions || manager._uiGrabInteractions)) {
+        const buttons = manager._uiButtonInteractions;
+        const grabs = manager._uiGrabInteractions;
+        uiButtonActive = (buttons && buttons.size > 0) || (grabs && grabs.size > 0);
+      }
+    } catch (_) {
+      uiButtonActive = false;
+    }
+    let effectiveScheme = null;
+    try {
+      if (typeof resolver.getEffectiveConfig === 'function') {
+        const config = resolver.getEffectiveConfig();
+        effectiveScheme = config ? config.scheme : null;
+      }
+    } catch (_) {
+      effectiveScheme = null;
+    }
+    const uiClutchBlocked = uiButtonActive && effectiveScheme !== 'Standard';
+    let out = null;
+    try {
+      out = resolver.sample({
+        grip: !!this.gripPressed,
+        trigger: this.triggerValue,
+        buttonA: !!this.buttonA,
+        buttonB: !!this.buttonB,
+        joystickX: this.joystickX,
+        joystickY: this.joystickY,
+      });
+    } catch (_) {
+      // Never reuse a stale resolved output on the exception path: fall
+      // back to neutral gripper/roll so the next packet cannot repeat a
+      // pre-exception command.
+      this._resolvedTrigger = 0.5;
+      this._resolvedJoystickX = 0;
+      return { enabled: this.isGrabbing, engageRising: false, engageFalling: false };
+    }
+    if (uiClutchBlocked) {
+      // Force-release first: this clears a held engage and (re)arms the
+      // requireFreshEngage latch, so ending the interaction resumes normal
+      // behavior only after a fresh release + press.
+      try {
+        resolver.forceRelease('ui-button-interaction');
+      } catch (_) { /* release must never break sampling */ }
+      const hadFalling = out.engageFalling === true;
+      out.engageRising = false;
+      out.enabled = false;
+      // fell (the forced release above) needs no handler call on its own:
+      // it only undoes a same-evaluation engage the component never
+      // latched. A handler call happens exactly when the component was
+      // engaged or the sample itself fell.
+      if (hadFalling || this.isGrabbing) {
+        try {
+          this._onEngageFalling();
+        } catch (_) { /* release must never break sampling */ }
+        out.engageFalling = true;
+      }
+      this._resolvedTrigger = out.trigger;
+      this._resolvedJoystickX = out.joystickX;
+      return out;
+    }
+    // Resolver edges are the ONLY callers of the logical engage handlers.
+    if (out.engageRising) {
+      try {
+        this._onEngageRising();
+      } catch (_) { /* latch must never break sampling */ }
+    }
+    if (out.engageFalling) {
+      try {
+        this._onEngageFalling();
+      } catch (_) { /* release must never break sampling */ }
+    }
+    this._resolvedTrigger = out.trigger;
+    this._resolvedJoystickX = out.joystickX;
+    return out;
   },
 
   onThumbstickMoved: function(evt) {
     // Thumbstick left/right.
     if (evt.detail && typeof evt.detail.x === 'number') {
       this.joystickX = evt.detail.x;
+      if (typeof evt.detail.y === 'number') this.joystickY = evt.detail.y;
     } else if (evt.detail && evt.detail.axis && evt.detail.axis.length >= 2) {
-      // axismove event format: axis[0] = x, axis[1] = y
+      // axismove event format: axis[0] = x, axis[1] = y (raw WebXR gamepad
+      // axes; the Y sign convention is owned by bindings.js).
       this.joystickX = evt.detail.axis[0];
+      this.joystickY = evt.detail.axis[1];
     }
+    // Re-sample so a remapped engage/digital direction reacts without
+    // waiting for the next tick.
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
   },
 
   onTriggerChanged: function(evt) {
     if (evt.detail && typeof evt.detail.value === 'number') {
       this.triggerValue = evt.detail.value;
     }
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
   },
 
   onAButtonDown: function() {
@@ -217,6 +497,9 @@ AFRAME.registerComponent('controller-axes', {
     if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
       window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, true);
     }
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
   },
 
   onAButtonUp: function() {
@@ -225,14 +508,23 @@ AFRAME.registerComponent('controller-axes', {
     if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
       window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
     }
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
   },
 
   onBButtonDown: function() {
     this.buttonB = true;
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
   },
 
   onBButtonUp: function() {
     this.buttonB = false;
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
   },
 
   onControllerConnected: function() {
@@ -241,6 +533,25 @@ AFRAME.registerComponent('controller-axes', {
 
   onControllerDisconnected: function() {
     this.controllerTracked = false;
+    // Stale-input safety: clear every physical input FIRST so the next
+    // sample emits the falling edge even for a still-held grip. Continuity:
+    // a disappearing controller additionally releases the engage latch
+    // immediately (all schemes).
+    try {
+      this._resetPhysicalInputsToNeutral();
+    } catch (_) { /* reset must never break disconnect handling */ }
+    try {
+      this._forceControlRelease('controller-disconnected');
+    } catch (_) { /* release must never break disconnect handling */ }
+    // A lost controller mid-press must not leave UI-interaction suppression
+    // latched while the socket stays alive: the press that opened the
+    // interaction is gone, so clear the set (same place tracking and
+    // calibration state are cleared above/below).
+    try {
+      if (typeof window.webSocketManager?.clearUiButtonInteractions === 'function') {
+        window.webSocketManager.clearUiButtonInteractions();
+      }
+    } catch (_) { /* clearing must never break disconnect handling */ }
     if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
       window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
     }
@@ -427,6 +738,19 @@ AFRAME.registerComponent('controller-axes', {
     const gamepad = this.getControllerGamepad();
 
     if (!gamepad || !gamepad.buttons) {
+      // No gamepad available: reset the polled fields AND the event-driven
+      // axis fields to neutral instead of early-returning with stale values,
+      // so a held value cannot keep the resolver engaged after controller
+      // loss. (Grip clears immediately here and on disconnect; the debounced
+      // button-1 reconciliation below only runs against a live gamepad.)
+      this.triggerValue = 0;
+      this.buttonA = false;
+      this.buttonB = false;
+      this.joystickX = 0;
+      this.joystickY = 0;
+      this.thumbstickButtonPressed = false;
+      this.gripPressed = false;
+      this._gripReleaseMismatchCount = 0;
       return;
     }
 
@@ -475,6 +799,38 @@ AFRAME.registerComponent('controller-axes', {
 
     // Common WebXR mapping: index 3 = thumbstick click.
     this.thumbstickButtonPressed = getButtonPressed(3);
+
+    // Debounced grip-release reconciliation: grip is event-only, so a single
+    // dropped gripup/squeezeend with a live gamepad would otherwise leave
+    // gripPressed=true (stuck engage) until disconnect. Button 1 is the
+    // documented grip/squeeze button. While it reports pressed the event
+    // state is trusted outright; while it reports released against a pressed
+    // event state, clear gripPressed after 5 consecutive disagreeing polls
+    // (~5 polls at the 16 ms cadence). Any agreeing poll resets the streak.
+    // Never clears while button 1 reports pressed. Cheap: one boolean read
+    // plus one numeric counter; numeric-safe via the finite-counter guard.
+    // The next _sampleControlBindings then emits the falling edge normally.
+    var gripPolledPressed = false;
+    try {
+      gripPolledPressed = getButtonPressed(1);
+    } catch (_) {
+      gripPolledPressed = false;
+    }
+    if (gripPolledPressed) {
+      this._gripReleaseMismatchCount = 0;
+    } else if (this.gripPressed) {
+      var streak = this._gripReleaseMismatchCount;
+      if (typeof streak !== 'number' || !Number.isFinite(streak)) streak = 0;
+      streak += 1;
+      if (streak >= 5) {
+        this.gripPressed = false;
+        this._gripReleaseMismatchCount = 0;
+      } else {
+        this._gripReleaseMismatchCount = streak;
+      }
+    } else {
+      this._gripReleaseMismatchCount = 0;
+    }
   },
 
   handleThumbstickReset: function() {
@@ -766,6 +1122,33 @@ AFRAME.registerComponent('controller-axes', {
 
   onGripDown: function() {
     if (!this.el.object3D) return;
+    // Physical event: record grip state and re-sample the resolver. The
+    // logical rising-edge handler runs ONLY from a resolver edge below.
+    // Authoritative event: any poll-disagreement streak is stale.
+    this.gripPressed = true;
+    this._gripReleaseMismatchCount = 0;
+    if (!this._ensureControlResolver()) {
+      // Legacy path (bindings.js absent): direct latch, exact pre-B7 body.
+      this._onEngageRising();
+      return;
+    }
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
+  },
+
+  _onEngageRising: function() {
+    if (!this.el.object3D) {
+      // The component cannot latch without a pose; force-release the
+      // resolver as well so the resolver-side engaged state cannot disagree
+      // with the component.
+      try {
+        if (this.controlResolver && typeof this.controlResolver.forceRelease === 'function') {
+          this.controlResolver.forceRelease('missing-object3d');
+        }
+      } catch (_) { /* release must never break sampling */ }
+      return;
+    }
 
     this.isGrabbing = true;
     // Save current position and rotation as the reference point
@@ -800,6 +1183,21 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   onGripUp: function() {
+    // Physical event: record grip state and re-sample the resolver. The
+    // logical falling-edge handler runs ONLY from a resolver edge below.
+    this.gripPressed = false;
+    this._gripReleaseMismatchCount = 0;
+    if (!this._ensureControlResolver()) {
+      // Legacy path (bindings.js absent): direct release, exact pre-B7 body.
+      this._onEngageFalling();
+      return;
+    }
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break input events */ }
+  },
+
+  _onEngageFalling: function() {
     this.isGrabbing = false;
     try {
       this.emitPivotAbSummary();
@@ -884,7 +1282,27 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   tick: function() {
-    if (!this.el.object3D) return;
+    if (!this.el.object3D) {
+      // Degraded-path safety: without a pose the tick cannot sample, so an
+      // engaged latch would persist and the first frame after recovery would
+      // send a large delta. Force-release for ALL schemes here (including
+      // Standard: this is a degraded path, not normal teleop) and run the
+      // falling-edge handler if engaged. Cheap and idempotent: forceRelease
+      // on a disengaged resolver only re-arms the fresh-engage latch, and
+      // the handler runs only when isGrabbing is set.
+      try {
+        const resolver = this._ensureControlResolver();
+        if (resolver && typeof resolver.forceRelease === 'function') {
+          resolver.forceRelease('missing-object3d');
+        }
+      } catch (_) { /* release must never break the tick */ }
+      if (this.isGrabbing) {
+        try {
+          this._onEngageFalling();
+        } catch (_) { /* release must never break the tick */ }
+      }
+      return;
+    }
     const rawTrackedPose = this.getRawTrackedPose();
     let worldTrackedPose = rawTrackedPose ? this.getWorldTrackedPose(rawTrackedPose) : null;
     if (rawTrackedPose && this.hasXRSessionSource()) {
@@ -1029,33 +1447,91 @@ AFRAME.registerComponent('controller-axes', {
     }
     
     // Refresh trigger/A/B/thumbstick-click state from WebXR gamepad before sending.
+    // B7 tick-sample engage race: the display/pos values above were computed
+    // from the PRE-sample engage state, but pollGamepadInputs() +
+    // _sampleControlBindings() below can flip isGrabbing inside this same tick
+    // (a polled trigger crossing the clutch threshold latches the reference
+    // at the current pose via _onEngageRising). Transmitting the pre-sample
+    // display values with the post-sample enabled=true would leak the
+    // absolute pose (branched on stale isGrabbing=false) as a phantom step
+    // that winds up the real IK. Whenever sampling flips the engage state,
+    // the correct frame is exactly zero: a rising edge just latched at the
+    // current pose (delta zero by construction), and a falling edge transmits
+    // disabled. Frames with no edge are byte-identical to before.
+    const preSampleGrabbing = this.isGrabbing;
     this.pollGamepadInputs();
+    // Continuity: calibration deactivation is a control-session boundary for
+    // every effective scheme (including Standard). The manager's
+    // setWristPivotCalibrationActive(false) already emits its own neutral
+    // handshake; this only releases the logical engage latch so the next
+    // live frame cannot resume engaged with a pre-suspension reference.
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      const calActive = !!(manager && manager.wristPivotCalibrationActive);
+      if (this._lastCalibrationActive === undefined) {
+        this._lastCalibrationActive = calActive;
+      } else if (this._lastCalibrationActive && !calActive) {
+        this._forceControlRelease('calibration-deactivated');
+      }
+      this._lastCalibrationActive = calActive;
+    } catch (_) { /* continuity release is best-effort */ }
+    // Feed the resolver with the freshly polled trigger/A/B values. The
+    // resolved outputs below drive the packet; `pos` keeps using
+    // this.isGrabbing (the logical resolver value). The wire protocol and
+    // the updateControllerData call shape are unchanged.
+    try {
+      this._sampleControlBindings();
+    } catch (_) { /* sampling must never break the tick */ }
+    if (this.isGrabbing !== preSampleGrabbing) {
+      // Engage edge fired inside this tick's own sample (see above): discard
+      // the stale pre-sample display values and the stale label prefix. The
+      // fresh latch sits exactly at the current pose (rising) or the frame is
+      // disabled (falling), so the consistent packet is exactly zero.
+      displayX = 0;
+      displayY = 0;
+      displayZ = 0;
+      prefix = this.isGrabbing ? 'Δ' : '';
+      if (this.data.showPosition) {
+        this.xAxis.label.setAttribute('value', `${prefix}X: ${displayX.toFixed(2)}`);
+        this.yAxis.label.setAttribute('value', `${prefix}Y: ${displayY.toFixed(2)}`);
+        this.zAxis.label.setAttribute('value', `${prefix}Z: ${displayZ.toFixed(2)}`);
+      }
+      if (this.data.showRotation) {
+        this.xAxis.label.setAttribute('value', `${prefix}X: ${displayX.toFixed(0)}°`);
+        this.yAxis.label.setAttribute('value', `${prefix}Y: ${displayY.toFixed(0)}°`);
+        this.zAxis.label.setAttribute('value', `${prefix}Z: ${displayZ.toFixed(0)}°`);
+      }
+    }
+    const resolvedTrigger = (typeof this._resolvedTrigger === 'number')
+      ? this._resolvedTrigger : this.triggerValue;
+    const resolvedJoystickX = (typeof this._resolvedJoystickX === 'number')
+      ? this._resolvedJoystickX : this.joystickX;
     this.handleThumbstickReset();
 
     // Send controller delta data via WebSocket if connected
     if (window.webSocketManager && window.webSocketManager.isConnected) {
       // Position as [x, y, z] array (delta when grabbing, zero otherwise)
-      const pos = this.isGrabbing ? 
-        [displayX || 0, displayY || 0, displayZ || 0] : 
+      const pos = this.isGrabbing ?
+        [displayX || 0, displayY || 0, displayZ || 0] :
         [0, 0, 0];
-      
+
       // Rotation as quaternion [x, y, z, w] array
       // Get current quaternion from controller
       const quaternion = this.el.object3D.quaternion;
       const rot = [quaternion.x, quaternion.y, quaternion.z, quaternion.w];
-      
-      // enabled = isGrabbing
+
+      // enabled = isGrabbing (logical resolver value)
       const enabled = this.isGrabbing;
-      
+
       // Update controller data in WebSocket manager (PosePacket format)
       window.webSocketManager.updateControllerData(
         this.hand,
         pos,
         rot,
-        this.joystickX,
+        resolvedJoystickX,
         enabled,
         {
-          trigger: this.triggerValue,
+          trigger: resolvedTrigger,
           buttonA: this.buttonA,
           buttonB: this.buttonB
         }
@@ -1067,6 +1543,26 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   remove: function() {
+    try {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        if (this._onRuntimeSettingsEvent) {
+          window.removeEventListener('telerobot-runtime-settings', this._onRuntimeSettingsEvent);
+        }
+        if (this._onRuntimeSettingsAckEvent) {
+          window.removeEventListener('telerobot-runtime-settings-ack', this._onRuntimeSettingsAckEvent);
+        }
+      }
+    } catch (_) { /* listener removal is best-effort */ }
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      if (manager && typeof manager.removeConnectionChangeListener === 'function'
+        && this._onControlConnectionStatus) {
+        manager.removeConnectionChangeListener(this._onControlConnectionStatus);
+      }
+    } catch (_) { /* listener removal is best-effort */ }
+    this._onRuntimeSettingsEvent = null;
+    this._onRuntimeSettingsAckEvent = null;
+    this._onControlConnectionStatus = null;
     if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
       window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
     }

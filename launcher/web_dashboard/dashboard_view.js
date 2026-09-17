@@ -5,6 +5,14 @@ import {
 } from "./dashboard_core.js";
 import { guard, applyServerControl } from "./edit_guard.js";
 
+// B7 display order for the Custom bindings editor: Grip, Trigger, A / X,
+// B / Y, Thumbstick Left/Right/Up/Down, then Thumbstick X (analog).
+const CONTROL_BINDING_INPUT_ORDER = [
+  "grip", "trigger", "face_primary", "face_secondary",
+  "thumbstick_left", "thumbstick_right", "thumbstick_up", "thumbstick_down",
+  "thumbstick_x",
+];
+
 function renderSnapshot(snapshot) {
   const serverTimeMs = Date.parse(snapshot.server_time);
   if (Number.isFinite(serverTimeMs)) state.serverClockOffsetMs = serverTimeMs - Date.now();
@@ -35,6 +43,11 @@ function renderSnapshot(snapshot) {
       "teleop-natural-wrist-arc",
       "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-joint-custom-deg",
       "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
+      "teleop-control-scheme",
+      "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary",
+      "teleop-binding-face_secondary", "teleop-binding-thumbstick_left",
+      "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up",
+      "teleop-binding-thumbstick_down", "teleop-binding-thumbstick_x",
     ].map((id) => byId(id)).filter(Boolean);
     if (teleopControls.some((control) => guard.groupFor(control))) {
       guard.noteSubmitFailed(teleopControls);
@@ -126,6 +139,16 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "High";
   values["teleop-end-effector-custom-cm"] = (Number(desired.end_effector_movement_clamp_custom_cm) || 10) * 10;
   values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
+  values["teleop-control-scheme"] = desired.control_scheme || "";
+  // Bindings confirm by element id: the payload carries one control_bindings
+  // object, so these entries intentionally use computed keys. Keep it that
+  // way: the C1 confirmation extractor derives payload keys from direct
+  // per-key assignments out of the desired settings, and a per-input line in
+  // that shape would falsely advertise one payload key per input.
+  const storedControlBindings = desired.control_bindings || {};
+  for (const inputId of CONTROL_BINDING_INPUT_ORDER) {
+    values[`teleop-binding-${inputId}`] = storedControlBindings[inputId] || "";
+  }
   const recording = desired.recording_config || {};
   values["recording-enabled"] = Boolean(recording.enabled);
   values["recording-dataset-name"] = recording.dataset_name || "";
@@ -348,6 +371,76 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning, revision = 
   // only once the scan needs a role decision or recovery action.
   if (!dialog.open && typeof dialog.showModal === "function" && workflow !== "scanning" && !scanning) dialog.showModal();
 }
+// B7 configurable controller mapping. Scheme options, per-input compatible
+// actions, and labels all come from the snapshot's teleop_options; validity
+// and the effective mapping are backend-computed (draft_control_bindings_valid,
+// draft_control_bindings_errors for the editor warning; control_bindings_valid,
+// control_bindings_errors and effective_control_bindings describe the applied
+// mapping the robot actually runs) and never re-derived here. No
+// compatibility table is hard-coded in the dashboard.
+function renderControlMapping(settings, options, revision = state.revision) {
+  const schemeSelect = byId("teleop-control-scheme");
+  const schemeLabels = options.control_scheme_labels || {};
+  setOptions(schemeSelect, (options.control_scheme || []).map((value) => ({ value: String(value), text: String(schemeLabels[value] || value) })));
+  applyServerControl(schemeSelect, settings.control_scheme || "", revision);
+  const mappingDisabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
+  schemeSelect.disabled = mappingDisabled;
+  const storedBindings = settings.control_bindings || {};
+  const compatibility = options.control_binding_compatibility || {};
+  const actionLabels = options.control_action_labels || {};
+  for (const inputId of CONTROL_BINDING_INPUT_ORDER) {
+    const select = byId(`teleop-binding-${inputId}`);
+    if (!select) continue;
+    const compatible = compatibility[inputId] || options.control_binding_actions || [];
+    setOptions(select, compatible.map((action) => ({ value: String(action), text: String(actionLabels[action] || action) })));
+    applyServerControl(select, storedBindings[inputId] || "", revision);
+    select.disabled = mappingDisabled;
+  }
+  // The editor follows the SELECTED scheme (the guard-owned DOM value, so it
+  // opens immediately on a fresh Custom pick), not the stored snapshot value.
+  const editor = byId("teleop-control-bindings");
+  if (editor) editor.hidden = schemeSelect.value !== "Custom";
+  // Contextual gripper rows follow the backend-computed EFFECTIVE mapping:
+  // the Standard fallback always carries gripper_analog; Alternative and
+  // non-analog Custom drafts hide the trigger direction, and a mapping with
+  // no gripper motion at all hides the speed row too. Hidden rows keep their
+  // DOM element, value, and normal disabled gating, and are still submitted.
+  const effectiveActions = Object.values(settings.effective_control_bindings || {});
+  const hasAnalogGripper = effectiveActions.includes("gripper_analog");
+  const hasAnyGripperMotion = effectiveActions.some((action) => action === "gripper_analog" || action === "gripper_open" || action === "gripper_close");
+  const triggerRow = byId("teleop-gripper-trigger-row");
+  if (triggerRow) triggerRow.hidden = !hasAnalogGripper;
+  const speedRow = byId("teleop-gripper-speed-row");
+  if (speedRow) speedRow.hidden = !hasAnyGripperMotion;
+  // Server-derived validity display: never re-implements the validation
+  // rules, only formats the backend's verdict. Shown regardless of dirty
+  // state because the effective mapping is unchanged until a save applies.
+  // The warning follows the DESIRED draft validity (draft_* fields): the
+  // editor must flag an invalid draft even while the robot truthfully runs
+  // the applied fallback. The contextual rows above follow the APPLIED
+  // effective mapping instead. Older snapshots without draft_* fall back to
+  // the shared validity fields.
+  const mappingStatus = byId("teleop-control-mapping-status");
+  if (mappingStatus) {
+    const selectedScheme = schemeSelect.value || settings.control_scheme || "Standard";
+    const draftValid = settings.draft_control_bindings_valid !== undefined
+      ? settings.draft_control_bindings_valid
+      : settings.control_bindings_valid;
+    const draftErrors = Array.isArray(settings.draft_control_bindings_errors)
+      ? settings.draft_control_bindings_errors
+      : (Array.isArray(settings.control_bindings_errors) ? settings.control_bindings_errors : []);
+    if (selectedScheme !== "Custom") {
+      mappingStatus.textContent = "";
+    } else if (draftValid === false) {
+      const detail = draftErrors.map((entry) => (entry && entry.input ? `${entry.input}: ${entry.message}` : String((entry && entry.message) || entry))).join("; ");
+      mappingStatus.textContent = detail
+        ? `Mapping invalid — Standard fallback is currently effective: ${detail}`
+        : "Mapping invalid — Standard fallback is currently effective.";
+    } else {
+      mappingStatus.textContent = "Custom mapping valid.";
+    }
+  }
+}
 function renderTeleop(settings, options, revision = state.revision) {
   const fields = [
     ["teleop-workspace-scale", "workspace_scale"],
@@ -395,6 +488,7 @@ function renderTeleop(settings, options, revision = state.revision) {
   const frequency = byId("teleop-frequency");
   applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
   frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
+  renderControlMapping(settings, options, revision);
   if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
 }
 function syncClampCustomVisibility() {

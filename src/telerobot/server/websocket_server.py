@@ -18,6 +18,13 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised by minimal hosts
     _websockets = None
 from telerobot.controller.wrist_pivot_calibration import calibration_record, load_calibrations, save_calibrations, solve_pose_samples
+from telerobot.control_bindings import (
+    CONTROL_INPUT_IDS,
+    CONTROL_SCHEME_OPTIONS,
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from telerobot.logger import get_logger
 
 
@@ -1054,10 +1061,25 @@ class WebSocketServer:
             "end_effector_movement_clamp_custom_cm",
             "wrist_pivot_compensation",
             "natural_wrist_arc",
+            "control_scheme",
+            "control_bindings",
         ):
             if key in settings:
                 if key == "wrist_pivot_compensation":
                     defaults[key] = normalize_wrist_pivot_mode(settings[key])
+                elif key == "control_scheme":
+                    # Unknown schemes stay conservative (-> Standard).
+                    defaults[key] = normalize_control_scheme(settings[key])
+                elif key == "control_bindings":
+                    # The stored draft rides through conservatively
+                    # normalized (semantic drafts preserved; the EFFECTIVE
+                    # config falls back to Standard at apply time).
+                    stored = normalize_control_bindings(settings[key])
+                    defaults[key] = (
+                        dict(stored)
+                        if stored is not None
+                        else standard_control_bindings()
+                    )
                 else:
                     defaults[key] = settings[key]
         self.runtime_settings_defaults = defaults or None
@@ -1107,6 +1129,59 @@ class WebSocketServer:
         wrist_pivot_compensation, natural_wrist_arc = canonicalize_wrist_modes(
             wrist_pivot_compensation, natural_wrist_arc
         )
+        # B7 strict edge: an explicitly provided scheme must be a known
+        # option; anything else rejects the whole message outright (no
+        # silent coercion to "Standard" here -- conservative Standard
+        # applies at load/runtime edges instead).  A missing key falls back
+        # to the authoritative default.  Bindings must be a Mapping with
+        # known input keys and string values; semantic validity is NOT
+        # required (invalid Custom drafts are storable/transportable, the
+        # EFFECTIVE config falls back to Standard at apply time).  Wrong
+        # types reject the whole message.
+        if "control_scheme" in data and data.get("control_scheme") not in CONTROL_SCHEME_OPTIONS:
+            print(f"⚠️ Ignored invalid runtime settings message: {data}")
+            return False
+        control_scheme = normalize_control_scheme(
+            data.get(
+                "control_scheme",
+                (self.runtime_settings_defaults or {}).get("control_scheme", "Standard"),
+            )
+        )
+        if "control_bindings" in data:
+            raw_bindings = data.get("control_bindings")
+            if (
+                raw_bindings is None
+                or isinstance(raw_bindings, bool)
+                or not isinstance(raw_bindings, Mapping)
+            ):
+                print(f"⚠️ Ignored invalid runtime settings message: {data}")
+                return False
+            try:
+                binding_items = list(raw_bindings.items())
+            except (AttributeError, TypeError, ValueError):
+                print(f"⚠️ Ignored invalid runtime settings message: {data}")
+                return False
+            for input_id, action_id in binding_items:
+                if input_id not in CONTROL_INPUT_IDS or not isinstance(
+                    action_id, str
+                ):
+                    print(f"⚠️ Ignored invalid runtime settings message: {data}")
+                    return False
+            stored_bindings = normalize_control_bindings(raw_bindings)
+            control_bindings = (
+                dict(stored_bindings)
+                if stored_bindings is not None
+                else standard_control_bindings()
+            )
+        else:
+            stored_bindings = normalize_control_bindings(
+                (self.runtime_settings_defaults or {}).get("control_bindings")
+            )
+            control_bindings = (
+                dict(stored_bindings)
+                if stored_bindings is not None
+                else standard_control_bindings()
+            )
         valid_smoothing_presets = (
             "Off", "Light", "Balanced", "Smooth", "Very Smooth"
         )
@@ -1147,6 +1222,8 @@ class WebSocketServer:
             "motion_smoothing": motion_smoothing,
             "wrist_pivot_compensation": wrist_pivot_compensation,
             "natural_wrist_arc": natural_wrist_arc,
+            "control_scheme": control_scheme,
+            "control_bindings": control_bindings,
         }
         if gripper_speed_mode is not None:
             runtime_dict["gripper_speed_mode"] = gripper_speed_mode
@@ -1190,6 +1267,8 @@ class WebSocketServer:
                     "end_effector_movement_clamp_custom_cm",
                     "wrist_pivot_compensation",
                     "natural_wrist_arc",
+                    "control_scheme",
+                    "control_bindings",
                 ):
                     if key in expected_settings:
                         expected_value = expected_settings[key]
@@ -1200,6 +1279,15 @@ class WebSocketServer:
                             # the stored "On" instead of forcing a rollback.
                             expected_value = normalize_wrist_pivot_mode(expected_value)
                             current_value = normalize_wrist_pivot_mode(current_value)
+                        elif key == "control_scheme":
+                            expected_value = normalize_control_scheme(expected_value)
+                            current_value = normalize_control_scheme(current_value)
+                        elif key == "control_bindings":
+                            # Compare conservatively normalized drafts so an
+                            # accepted draft acks against the stored draft
+                            # instead of forcing a rollback.
+                            expected_value = normalize_control_bindings(expected_value)
+                            current_value = normalize_control_bindings(current_value)
                         if current_value != expected_value:
                             return False
             previous = self._runtime_settings_previous.pop(websocket)

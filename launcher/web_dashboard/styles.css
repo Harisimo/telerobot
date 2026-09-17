@@ -62,6 +62,7 @@
 }
 body { min-height: 100vh; background: linear-gradient(180deg, #252930 0, #202328 22rem); }
 .site-header, main { width: min(860px, calc(100% - 24px)); }
+.control-binding-row { display: grid; gap: 4px; margin: 7px 0; font-size: 12px; color: #ddd; }
 .clamp-setting { min-width: 0; }
 .clamp-custom-row { width: min(160px, 100%); }
 .clamp-custom-row input { width: 100%; }

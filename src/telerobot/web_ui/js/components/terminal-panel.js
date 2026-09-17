@@ -8,6 +8,8 @@ AFRAME.registerComponent('terminal-panel', {
 
   init: function() {
     this.revision = -1;
+    this.onPanelGrabStart = this.onPanelGrabStart.bind(this);
+    this.onPanelGrabEnd = this.onPanelGrabEnd.bind(this);
     this.createPanel();
     this.refresh = this.refresh.bind(this);
     this.refresh();
@@ -56,6 +58,28 @@ AFRAME.registerComponent('terminal-panel', {
     this.el.appendChild(this.panel);
     if (!window._panelElements) window._panelElements = [];
     window._panelElements.push(this.panel);
+    // A trigger-drag of the panel must suppress a trigger-engage mapping
+    // (the grabbable triggerdown never registers with the vr-button set).
+    try {
+      this.panel.addEventListener('grab-start', this.onPanelGrabStart);
+      this.panel.addEventListener('grab-end', this.onPanelGrabEnd);
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
+  onPanelGrabStart: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.beginUiGrabInteraction === 'function') {
+        window.webSocketManager.beginUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
+  },
+
+  onPanelGrabEnd: function() {
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.endUiGrabInteraction === 'function') {
+        window.webSocketManager.endUiGrabInteraction(this.panel);
+      }
+    } catch (_) { /* suppression is best-effort */ }
   },
 
   refresh: async function() {
@@ -96,6 +120,12 @@ AFRAME.registerComponent('terminal-panel', {
 
   remove: function() {
     if (this.timer) window.clearInterval(this.timer);
+    try {
+      if (this.panel) {
+        this.panel.removeEventListener('grab-start', this.onPanelGrabStart);
+        this.panel.removeEventListener('grab-end', this.onPanelGrabEnd);
+      }
+    } catch (_) { /* listener removal is best-effort */ }
     if (this.panel && this.panel.parentNode) {
       this.panel.parentNode.removeChild(this.panel);
     }

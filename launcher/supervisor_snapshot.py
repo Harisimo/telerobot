@@ -7,6 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from .browser_recording_target import RecordingTargetDescription
+from .control_bindings import (
+    CONTROL_ACTION_IDS,
+    CONTROL_ACTION_LABELS,
+    CONTROL_BINDING_COMPATIBILITY,
+    CONTROL_INPUT_IDS,
+    CONTROL_INPUT_LABELS,
+    CONTROL_SCHEME_LABELS,
+    CONTROL_SCHEME_OPTIONS,
+    effective_control_config,
+)
 from .launcher_options import (
     CAMERA_FPS_PRESETS,
     CAMERA_RESOLUTION_PRESETS,
@@ -128,6 +138,16 @@ def project_supervisor_observation(
             "end_effector_movement_clamp": list(END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS),
             "wrist_pivot_compensation": list(WRIST_PIVOT_COMPENSATION_OPTIONS),
             "natural_wrist_arc": list(NATURAL_WRIST_ARC_OPTIONS),
+            "control_scheme": list(CONTROL_SCHEME_OPTIONS),
+            "control_scheme_labels": dict(CONTROL_SCHEME_LABELS),
+            "control_binding_inputs": list(CONTROL_INPUT_IDS),
+            "control_binding_input_labels": dict(CONTROL_INPUT_LABELS),
+            "control_binding_actions": list(CONTROL_ACTION_IDS),
+            "control_action_labels": dict(CONTROL_ACTION_LABELS),
+            "control_binding_compatibility": {
+                input_id: list(actions)
+                for input_id, actions in CONTROL_BINDING_COMPATIBILITY.items()
+            },
         },
         "recording_config": {
             "enabled": settings.recording_enabled,
@@ -142,6 +162,46 @@ def project_supervisor_observation(
         "dataset_library": [dict(item) for item in dataset_library],
         "dataset_fusion": dict(dataset_fusion or {"status": "idle"}),
     }
+    # B7 truthful effective state: the robot follows the APPLIED teleop
+    # settings, so the human-facing effective scheme/bindings (and the
+    # validity/errors fields used to warn the user) are computed from the
+    # applied values, not the desired draft. The desired draft may hold an
+    # invalid Custom map the robot is NOT running; its own validity is
+    # exposed separately (draft_* fields) for the editor's invalid-draft
+    # warning. When no applied state is available, fall back to desired.
+    _applied = (runtime_settings_state or {}).get("applied", {})
+    if not isinstance(_applied, Mapping):
+        _applied = {}
+    if "control_scheme" in _applied or "control_bindings" in _applied:
+        _effective_source_scheme = _applied.get(
+            "control_scheme", getattr(settings, "control_scheme", "Standard")
+        )
+        _effective_source_bindings = _applied.get(
+            "control_bindings", getattr(settings, "control_bindings", None)
+        )
+    else:
+        _effective_source_scheme = getattr(settings, "control_scheme", "Standard")
+        _effective_source_bindings = getattr(settings, "control_bindings", None)
+    _effective_scheme, _effective_bindings, _control_fallback, _control_errors = (
+        effective_control_config(
+            _effective_source_scheme,
+            _effective_source_bindings,
+        )
+    )
+    desired["effective_control_scheme"] = _effective_scheme
+    desired["effective_control_bindings"] = dict(_effective_bindings)
+    desired["control_bindings_valid"] = not _control_fallback
+    desired["control_bindings_errors"] = [dict(item) for item in _control_errors]
+    _draft_scheme, _draft_bindings, _draft_fallback, _draft_errors = (
+        effective_control_config(
+            getattr(settings, "control_scheme", "Standard"),
+            getattr(settings, "control_bindings", None),
+        )
+    )
+    desired["draft_control_scheme"] = _draft_scheme
+    desired["draft_control_bindings"] = dict(_draft_bindings)
+    desired["draft_control_bindings_valid"] = not _draft_fallback
+    desired["draft_control_bindings_errors"] = [dict(item) for item in _draft_errors]
 
     if training_snapshot is not None:
         try:

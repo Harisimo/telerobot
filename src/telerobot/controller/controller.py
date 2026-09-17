@@ -18,6 +18,12 @@ from telerobot.config import (
     resolve_max_ee_step_m,
     resolve_max_relative_target,
 )
+from telerobot.control_bindings import (
+    effective_control_config,
+    normalize_control_bindings,
+    normalize_control_scheme,
+    standard_control_bindings,
+)
 from telerobot.controller.vr_processor import (
     EEBoundsAndSafety,
     MapVRActionToRobotAction,
@@ -83,6 +89,13 @@ class Controller(ABC):
         self._runtime_gripper_speed_scale = 1.0
         self._runtime_wrist_pivot_mode = "Off"
         self._runtime_natural_wrist_arc = False
+        # B7 stored control mapping (a normalized draft; semantic invalidity
+        # is allowed here).  The EFFECTIVE config is derived at apply time
+        # and falls back to the Standard preset for invalid drafts.  The
+        # initial state is Standard so the first Standard apply is a no-op
+        # (no release) and pre-existing installs behave exactly as before.
+        self._runtime_control_scheme = "Standard"
+        self._runtime_control_bindings = standard_control_bindings()
         self._wrist_pivot_calibrations: dict[str, dict] = {}
         # Passive timing from the existing read -> processor -> send path.
         # The tuple is replaced only after a successful teleop cycle.
@@ -322,12 +335,18 @@ class Controller(ABC):
         gripper_speed_scale: float | None = None,
         wrist_pivot_mode: str | None = None,
         natural_wrist_arc: bool | None = None,
+        control_scheme: str | None = None,
+        control_bindings: dict | None = None,
         **_legacy,
     ) -> bool:
         """Apply and remember live teleop settings.
 
         Remembered values are used when reset/soft_reset rebuilds the processor
-        pipeline, so runtime settings survive reset.
+        pipeline, so runtime settings survive reset.  The B7 control mapping
+        is stored as the (normalized) requested draft while the EFFECTIVE
+        config falls back to the Standard preset for invalid drafts; only an
+        EFFECTIVE change releases teleop input (coalesced with pivot/natural
+        releases into exactly one release per transaction).
         """
         if position_scale is not None:
             self._runtime_position_scale = float(position_scale)
@@ -384,6 +403,50 @@ class Controller(ABC):
         self._runtime_wrist_pivot_mode = requested_pivot
         self._runtime_natural_wrist_arc = requested_arc == "On"
 
+        # B7 effective mapping.  The requested draft is stored verbatim
+        # (conservatively normalized); effectiveness is what matters for
+        # change detection, so a draft-only edit that leaves the EFFECTIVE
+        # config unchanged never releases input.  Unknown schemes stay
+        # conservative (-> Standard) and invalid Custom drafts fall back to
+        # the ENTIRE Standard preset (logged once per invalid signature).
+        if control_scheme is None and "control_scheme" in _legacy:
+            control_scheme = _legacy["control_scheme"]
+        if control_bindings is None and "control_bindings" in _legacy:
+            control_bindings = _legacy["control_bindings"]
+        if control_scheme is not None:
+            requested_scheme = normalize_control_scheme(control_scheme)
+        else:
+            requested_scheme = normalize_control_scheme(
+                getattr(self, "_runtime_control_scheme", "Standard")
+            )
+        if control_bindings is not None:
+            requested_bindings = normalize_control_bindings(control_bindings)
+            if requested_bindings is None:
+                requested_bindings = standard_control_bindings()
+            else:
+                requested_bindings = dict(requested_bindings)
+        else:
+            requested_bindings = dict(
+                normalize_control_bindings(
+                    getattr(self, "_runtime_control_bindings", None)
+                )
+                or standard_control_bindings()
+            )
+        previous_effective = effective_control_config(
+            getattr(self, "_runtime_control_scheme", "Standard"),
+            getattr(self, "_runtime_control_bindings", None),
+        )
+        requested_effective = effective_control_config(
+            requested_scheme, requested_bindings
+        )
+        mapping_changed = (
+            previous_effective[0], previous_effective[1]
+        ) != (
+            requested_effective[0], requested_effective[1]
+        )
+        self._runtime_control_scheme = requested_scheme
+        self._runtime_control_bindings = requested_bindings
+
         any_changed = False
 
         for processor in self._iter_vr_processors():
@@ -420,9 +483,11 @@ class Controller(ABC):
                     )
                     any_changed = any_changed or changed
 
-        if pivot_mode_changed or natural_mode_changed:
+        if pivot_mode_changed or natural_mode_changed or mapping_changed:
             # A positional source switch must invalidate downstream EE
             # references too; the next valid frame re-arms the complete path.
+            # Pivot, natural-arc, and mapping changes share one transaction:
+            # exactly one release, never a reset plus a trailing release.
             self.release_teleop_input()
             any_changed = True
         return any_changed
@@ -506,22 +571,31 @@ class Controller(ABC):
 
     def runtime_settings_snapshot(self):
         """Capture live mapping state for an apply transaction rollback."""
+        controller_state = {
+            key: getattr(
+                self,
+                key,
+                "Off" if key == "_runtime_wrist_pivot_mode"
+                else (False if key == "_runtime_natural_wrist_arc" else None),
+            )
+            for key in (
+                "_runtime_position_scale", "_runtime_rotation_scale",
+                "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
+                "_runtime_gripper_speed_scale",
+                "_runtime_wrist_pivot_mode",
+                "_runtime_natural_wrist_arc",
+                "_runtime_control_scheme",
+                "_runtime_control_bindings",
+            )
+        }
+        # The stored bindings draft is mutable state: snapshot a private copy
+        # so a later apply cannot mutate the rollback record in place.
+        if isinstance(controller_state.get("_runtime_control_bindings"), dict):
+            controller_state["_runtime_control_bindings"] = dict(
+                controller_state["_runtime_control_bindings"]
+            )
         return {
-            "controller": {
-                key: getattr(
-                    self,
-                    key,
-                    "Off" if key == "_runtime_wrist_pivot_mode"
-                    else (False if key == "_runtime_natural_wrist_arc" else None),
-                )
-                for key in (
-                    "_runtime_position_scale", "_runtime_rotation_scale",
-                    "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
-                    "_runtime_gripper_speed_scale",
-                    "_runtime_wrist_pivot_mode",
-                    "_runtime_natural_wrist_arc",
-                )
-            },
+            "controller": controller_state,
             "processors": [
                 (step, copy.deepcopy(vars(step)))
                 for processor in self._iter_vr_processors()
@@ -591,6 +665,10 @@ class Controller(ABC):
         if not isinstance(snapshot, dict):
             return
         for key, value in snapshot.get("controller", {}).items():
+            # Copy the mutable bindings draft so restored live state never
+            # aliases the snapshot record.
+            if key == "_runtime_control_bindings" and isinstance(value, dict):
+                value = dict(value)
             setattr(self, key, value)
         for step, state in snapshot.get("processors", []):
             if isinstance(state, dict):

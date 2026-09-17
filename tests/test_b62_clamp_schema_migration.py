@@ -117,6 +117,7 @@ def test_legacy_config_off_off_migrates_to_high_high():
     assert settings.joint_movement_clamp == "High"
     assert settings.end_effector_movement_clamp == "High"
     # Pivot and customs are preserved exactly; only the Off modes migrate.
+    # (Legacy "On"/"Full" input normalizes to the canonical "On" token.)
     assert settings.wrist_pivot_compensation == "On"
     assert settings.joint_movement_clamp_custom_deg == 10.0
     assert settings.end_effector_movement_clamp_custom_cm == 0.5

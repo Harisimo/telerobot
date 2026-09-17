@@ -20,7 +20,10 @@ from .launcher_options import (
     TELEOP_FREQUENCY_MAX,
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_OPTIONS,
+    NATURAL_WRIST_ARC_OPTIONS,
     WRIST_PIVOT_COMPENSATION_OPTIONS,
+    is_strict_wrist_pivot_mode,
+    normalize_wrist_pivot_mode,
 )
 
 
@@ -75,11 +78,36 @@ def is_valid_teleop_settings_payload(payload: object) -> bool:
 
     if not isinstance(payload, Mapping):
         return False
+    # Shelved reduced_wrist_orientation keys from old dashboards are ignored,
+    # not rejected (Mapping-safe pop so non-dict mappings cannot crash).
+    try:
+        payload = dict(payload)
+    except (TypeError, ValueError):
+        return False
+    payload.pop("reduced_wrist_orientation", None)
     payload_keys = set(payload)
     if "wrist_pivot_compensation" in payload_keys:
+        # Strict edge: accept canonical tokens plus known aliases (bool/
+        # "On"/"off"/"true"/"false" and the stale development values "Full"/
+        # "Roll Only"), but reject any other value outright (no silent
+        # coercion to "Off").  Tolerant persistence readers keep the
+        # normalize fallback elsewhere.
+        if not is_strict_wrist_pivot_mode(payload["wrist_pivot_compensation"]):
+            return False
+        payload["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
+            payload["wrist_pivot_compensation"]
+        )
         if payload["wrist_pivot_compensation"] not in WRIST_PIVOT_COMPENSATION_OPTIONS:
             return False
         payload_keys.remove("wrist_pivot_compensation")
+    for key, options in (
+        ("natural_wrist_arc", NATURAL_WRIST_ARC_OPTIONS),
+    ):
+        if key not in payload_keys:
+            continue
+        if payload[key] not in options:
+            return False
+        payload_keys.remove(key)
     if payload_keys not in TELEOP_SETTING_ACCEPTED_KEYS:
         return False
     if (

@@ -65,25 +65,34 @@ def test_explicit_modes_and_pivot_survive_partial_reconnect_settings():
     assert effective["joint_movement_clamp"] == "Off"
     assert effective["end_effector_movement_clamp"] == "Custom"
     assert effective["end_effector_movement_clamp_custom_cm"] == 3.5
+    # Raw "On" input normalizes to the canonical "On" token.
     assert effective["wrist_pivot_compensation"] == "On"
 
 
 def test_pivot_selection_is_durable_across_launcher_restart(tmp_path):
-    path = tmp_path / "config.yaml"
-    repository = LauncherSettingsRepository(path)
-    repository.save(
-        LauncherSettings(wrist_pivot_compensation="On", recording_enabled=False),
-        detected_port="dummy",
-    )
-    restored = repository.load()
-    assert restored.wrist_pivot_compensation == "On"
-    parsed = load_config(path)
-    assert parsed.teleop.wrist_pivot_compensation == "On"
-    # The production startup merge consumes the restored teleop value, while
-    # a missing runtime-settings key still gets the safe Off default.
-    effective, _ = resolve_startup_runtime_settings({}, _cfg(pivot=restored.wrist_pivot_compensation))
-    assert effective["wrist_pivot_compensation"] == "On"
-    assert 'wrist_pivot_compensation: "On"' in path.read_text(encoding="utf-8")
+    # Raw legacy inputs ("On"/True/"Full") must never reach the persisted
+    # file: they canonicalize at the LauncherSettings boundary and
+    # round-trip as "On".
+    for raw in ("On", True, "Full"):
+        path = tmp_path / f"config_{str(raw).lower()}.yaml"
+        repository = LauncherSettingsRepository(path)
+        repository.save(
+            LauncherSettings(wrist_pivot_compensation=raw, recording_enabled=False),
+            detected_port="dummy",
+        )
+        text = path.read_text(encoding="utf-8")
+        assert 'wrist_pivot_compensation: "On"' in text
+        assert 'wrist_pivot_compensation: "Full"' not in text
+        assert 'wrist_pivot_compensation: "Roll Only"' not in text
+        assert "wrist_pivot_compensation: true" not in text
+        restored = repository.load()
+        assert restored.wrist_pivot_compensation == "On"
+        parsed = load_config(path)
+        assert parsed.teleop.wrist_pivot_compensation == "On"
+        # The production startup merge consumes the restored teleop value, while
+        # a missing runtime-settings key still gets the safe Off default.
+        effective, _ = resolve_startup_runtime_settings({}, _cfg(pivot=restored.wrist_pivot_compensation))
+        assert effective["wrist_pivot_compensation"] == "On"
 
 
 def test_webxr_runtime_result_persists_pivot_for_next_supervisor_restart(tmp_path):
@@ -123,7 +132,7 @@ def test_mapper_off_is_exact_baseline_and_orientation_is_unchanged():
     baseline = MapVRActionToRobotAction(motion_smoothing="Off")
     compensated = MapVRActionToRobotAction(
         motion_smoothing="Off",
-        wrist_pivot_compensation=False,
+        wrist_pivot_mode="Off",
         wrist_pivot_offset=(0.1, -0.2, 0.3),
     )
     first = _action((0.2, -0.1, 0.4), (0.0, 0.0, 0.0, 1.0))
@@ -145,7 +154,7 @@ def test_mapper_on_is_baseline_no_live_double_correction():
     quarter_z = (0.0, 0.0, 2**-0.5, 2**-0.5)
     mapper = MapVRActionToRobotAction(
         motion_smoothing="Off",
-        wrist_pivot_compensation=True,
+        wrist_pivot_mode="On",
         wrist_pivot_offset=(0.1, 0.0, 0.0),
         wrist_pivot_hand="right",
     )
@@ -161,7 +170,7 @@ def test_mapper_on_is_baseline_no_live_double_correction():
     )
 
     invalid = MapVRActionToRobotAction(motion_smoothing="Off")
-    invalid.set_wrist_pivot_state(True, (float("nan"), 0.0, 0.0), hand="right")
+    invalid.set_wrist_pivot_state("Full", (float("nan"), 0.0, 0.0), hand="right")
     assert invalid.wrist_pivot_offset is None
     invalid.action(_action((0.0, 0.0, 0.0)))
     raw = invalid.action(_action((0.0, 0.2, 0.0)))
@@ -187,9 +196,9 @@ def test_toggle_relatches_without_jump_and_per_hand_missing_calibration_does_not
     mapper.action(_action((0.0, 0.0, 0.0)))
     moved = mapper.action(_action((0.0, 0.2, 0.0)))
     assert moved["target_z"] == 0.2
-    mapper.set_wrist_pivot_state(True, (0.05, 0.0, 0.0), hand="right")
+    mapper.set_wrist_pivot_state("On", (0.05, 0.0, 0.0), hand="right")
     assert mapper.action(_action((0.0, 0.2, 0.0)))["target_z"] == 0.0
-    mapper.set_wrist_pivot_state(False, (0.05, 0.0, 0.0), hand="right")
+    mapper.set_wrist_pivot_state("Off", (0.05, 0.0, 0.0), hand="right")
     assert mapper.action(_action((0.0, 0.2, 0.0)))["target_z"] == 0.0
 
     # The controller resolves the selected hand only; a left calibration is
@@ -246,13 +255,13 @@ def test_calibration_change_relatches_only_active_affected_hand():
         "right": {"offset_m": [0.1, 0.0, 0.0]},
         "left": {"offset_m": [0.2, 0.0, 0.0]},
     }
-    probe._runtime_wrist_pivot_compensation = False
+    probe._runtime_wrist_pivot_mode = "Off"
     right.action(_action((0.0, 0.0, 0.0)))
     right.action(_action((0.0, 0.2, 0.0)))
     assert right._pos_reference is not None
     probe.configure_wrist_pivot_calibrations({"right": {"offset_m": [0.3, 0.0, 0.0]}, "left": {"offset_m": [0.2, 0.0, 0.0]}})
     assert right._pos_reference is not None  # Off: no live interruption.
 
-    probe._runtime_wrist_pivot_compensation = True
+    probe._runtime_wrist_pivot_mode = "On"
     probe.configure_wrist_pivot_calibrations({"right": {"offset_m": [0.4, 0.0, 0.0]}, "left": {"offset_m": [0.5, 0.0, 0.0]}})
     assert right._pos_reference is None  # affected active hand relatches.

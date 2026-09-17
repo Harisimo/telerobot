@@ -201,9 +201,10 @@ const WRIST_SPIN = [
   axisQuat(new V(1, 0, 0), 30).multiply(axisQuat(new V(0, 0, 1), 30)),
 ];
 
-function configureBrowser({ compensation, calibrations }) {
-  manager.runtimeSettings = compensation === 'On'
-    ? { wrist_pivot_compensation: 'On' } : { wrist_pivot_compensation: 'Off' };
+function configureBrowser({ compensation, calibrations, arc = 'Off' }) {
+  // Pass the tokens through verbatim: the manager normalizes (legacy "Full"
+  // maps to "On", "Roll Only"/invalid maps to "Off") exactly like production.
+  manager.runtimeSettings = { wrist_pivot_compensation: compensation, natural_wrist_arc: arc };
   manager.wristPivotCalibrations = calibrations || {};
 }
 
@@ -302,7 +303,9 @@ function driveGrip({ hand = 'right', yawDeg = 0, compensation = 'On', calibratio
 }
 
 // ---- Item 17: selected mode and FramePacket stream untouched ----
-for (const compensation of ['On', 'Off']) {
+// Canonical mode tokens are On/Off; legacy "Full" reads as "On" and the
+// removed "Roll Only" token falls back to "Off".
+for (const [compensation, expectedMode] of [['On', 'On'], ['Off', 'Off'], ['Full', 'On'], ['Roll Only', 'Off']]) {
   configureBrowser({ compensation, calibrations: { right: { offset_m: R_OFFSET.slice() } } });
   const beforeSettings = JSON.parse(JSON.stringify(manager.runtimeSettings));
   const beforeCals = JSON.parse(JSON.stringify(manager.wristPivotCalibrations));
@@ -314,7 +317,7 @@ for (const compensation of ['On', 'Off']) {
   assert.deepEqual(manager.wristPivotCalibrations, beforeCals, `mode ${compensation}: calibrations untouched`);
   assert.equal(abDuringGrip, 0, `mode ${compensation}: no per-frame diagnostic sends`);
   assert.equal(ab.length, 1, `mode ${compensation}: exactly one ab message at release`);
-  assert.equal(ab[0].mode, compensation, 'ab message reports the selected mode');
+  assert.equal(ab[0].mode, expectedMode, `ab message reports the canonical token for ${compensation}`);
   assert.equal(framePackets().length, 5, 'FramePacket count equals tick count (stream unchanged)');
   assert.ok(packets.every((p) => p.enabled === true), 'grip packets stay enabled');
   assert.equal(manager.controllerSequence, beforeSeq + 5, 'sequence advances only by FramePackets');
@@ -322,6 +325,69 @@ for (const compensation of ['On', 'Off']) {
     'off_path_mm', 'off_rms_mm', 'off_step_max_mm', 'on_available', 'on_max_mm', 'on_net_mm',
     'on_path_mm', 'on_rms_mm', 'on_step_max_mm', 'reduction_pct', 'type'].sort(),
     'ab message carries the full metric set');
+}
+
+// ---- Legacy "Full" grip emits the canonical "On" token; the ON hypothesis is Full math ----
+{
+  const { ab, inst, script } = driveGrip({
+    yawDeg: 0, compensation: 'Full', calibrations: { right: { offset_m: R_OFFSET.slice() } },
+  });
+  assert.equal(ab.length, 1, 'one ab message at release for a legacy Full grip');
+  assert.equal(ab[0].mode, 'On', 'a Full grip reports the canonical On token');
+  assert.equal(ab[0].on_available, true, 'diagnostic ON hypothesis still computable');
+  assert.ok(ab[0].off_rms_mm > 1, 'OFF metrics still reported');
+  assert.ok(packets.every((p) => p.enabled === true), 'grip packets stay enabled');
+  assert.equal(framePackets().length, 5, 'FramePacket count equals tick count (stream unchanged)');
+  // The ON hypothesis is the Full helper math from the same raw poses.
+  const yawQ = inst.grabYawQuaternion;
+  const refQ = yQuat(0);
+  const refP = fixedPivotPos(refQ);
+  const startPos = { x: refP[0], y: refP[1], z: refP[2] };
+  const onVecs = script.map((pose) => helper({
+    position: { x: pose.p[0], y: pose.p[1], z: pose.p[2] },
+    quaternion: pose.q,
+    grabStartPosition: startPos, grabStartQuaternion: refQ,
+    grabYawQuaternion: yawQ, pivotOffset: R_OFFSET.slice(),
+  }));
+  const rms = (vecs) => Math.sqrt(vecs.reduce((s, v) => s + norm3(v) * norm3(v), 0) / vecs.length) * 1000;
+  assert.ok(Math.abs(ab[0].on_rms_mm - rms(onVecs)) < 1e-6, 'Full on_rms matches the Full helper path');
+}
+
+// ---- Off keeps the OFF-vs-FULL hypothetical and emits "Off" ----
+{
+  const { ab, inst: offInst, script } = driveGrip({
+    yawDeg: 0, compensation: 'Off', calibrations: { right: { offset_m: R_OFFSET.slice() } },
+  });
+  assert.equal(ab.length, 1, 'one ab message at release in Off');
+  assert.equal(ab[0].mode, 'Off', 'an Off grip emits Off even though the hypothesis is Full math');
+  const refQ = yQuat(0);
+  const refP = fixedPivotPos(refQ);
+  const startPos = { x: refP[0], y: refP[1], z: refP[2] };
+  const yawQ = offInst.grabYawQuaternion;
+  const fullVecs = script.map((pose) => helper({
+    position: { x: pose.p[0], y: pose.p[1], z: pose.p[2] },
+    quaternion: pose.q,
+    grabStartPosition: startPos, grabStartQuaternion: refQ,
+    grabYawQuaternion: yawQ, pivotOffset: R_OFFSET.slice(),
+  }));
+  const rms = (vecs) => Math.sqrt(vecs.reduce((s, v) => s + norm3(v) * norm3(v), 0) / vecs.length) * 1000;
+  assert.ok(Math.abs(ab[0].on_rms_mm - rms(fullVecs)) < 1e-6, 'Off on_rms still matches the Full hypothesis');
+}
+
+// ---- sendRuntimeSettings can never send Arc On + Pivot On ----
+{
+  manager.socket.sent.length = 0;
+  assert.equal(manager.sendRuntimeSettings('1:1 (Normal)', 'Press Trigger to Open',
+    'Balanced', 'Normal', {}, 'On', 'On'), true, 'settings send succeeds while connected');
+  const payload = manager.socket.sent.at(-1);
+  assert.equal(payload.natural_wrist_arc, 'On', 'arc request is honored');
+  assert.equal(payload.wrist_pivot_compensation, 'Off', 'pivot is forced Off when Arc is On');
+  manager.socket.sent.length = 0;
+  assert.equal(manager.sendRuntimeSettings('1:1 (Normal)', 'Press Trigger to Open',
+    'Balanced', 'Normal', {}, 'On', 'Off'), true);
+  assert.equal(manager.socket.sent.at(-1).wrist_pivot_compensation, 'On',
+    'pivot On is sent when Arc is Off');
+  manager.socket.sent.length = 0;
 }
 
 // ---- Item 18: fixed-pivot synthetic movement -> off_rms >> on_rms, ON ~0 ----

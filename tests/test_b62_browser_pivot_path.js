@@ -188,13 +188,14 @@ const WRIST_SPIN = [
   axisQuat(new V(1, 0, 0), 30).multiply(axisQuat(new V(0, 0, 1), 30)),
 ];
 
-function configureBrowser({ compensation, calibrations }) {
-  manager.runtimeSettings = compensation === 'On'
-    ? { wrist_pivot_compensation: 'On' } : { wrist_pivot_compensation: 'Off' };
+function configureBrowser({ compensation, calibrations, arc = 'Off' }) {
+  // Pass the tokens through verbatim: the manager normalizes (legacy "Full"
+  // maps to "On", "Roll Only"/invalid maps to "Off") exactly like production.
+  manager.runtimeSettings = { wrist_pivot_compensation: compensation, natural_wrist_arc: arc };
   manager.wristPivotCalibrations = calibrations || {};
 }
 
-function grabAndSpin({ hand = 'right', yawDeg = 0, compensation = 'On', calibrations = null }) {
+function grabAndSpin({ hand = 'right', yawDeg = 0, compensation = 'On', calibrations = null, spins = null }) {
   configureBrowser({ compensation, calibrations });
   captured.length = 0;
   const inst = makeInstance(hand);
@@ -202,7 +203,7 @@ function grabAndSpin({ hand = 'right', yawDeg = 0, compensation = 'On', calibrat
   setPose(inst, fixedPivotPos(refQ), refQ);
   definition.onGripDown.call(inst);
   const positions = [];
-  for (const spin of WRIST_SPIN) {
+  for (const spin of (spins || WRIST_SPIN)) {
     const Rq = yQuat(yawDeg).multiply(spin);
     setPose(inst, fixedPivotPos(Rq), Rq);
     definition.tick.call(inst);
@@ -210,6 +211,9 @@ function grabAndSpin({ hand = 'right', yawDeg = 0, compensation = 'On', calibrat
   }
   return { inst, positions };
 }
+
+const helper = context.computeGrabDelta;
+assert.ok(typeof helper === 'function', 'controller-axes exposes the pure computeGrabDelta helper');
 
 // ---- Step 5a: fixed-pivot sweep, ON residual ~0 across yaw; OFF non-zero ----
 for (const yaw of [0, 45, -45, 90, -90]) {
@@ -367,6 +371,172 @@ for (const yaw of [0, 45, -45, 90]) {
     return rots;
   };
   assert.deepEqual(runRot('On'), runRot('Off'), 'rot is the absolute quaternion in both modes');
+}
+
+// ---- Legacy alias: explicit "Full" is exactly "On" (the Full browser math) ----
+{
+  const full = grabAndSpin({
+    yawDeg: 45, compensation: 'Full', calibrations: { right: { offset_m: R_OFFSET.slice() } },
+  });
+  const on = grabAndSpin({
+    yawDeg: 45, compensation: 'On', calibrations: { right: { offset_m: R_OFFSET.slice() } },
+  });
+  assert.deepEqual(on.positions, full.positions, 'legacy "Full" is exactly On');
+  assert.ok(Math.max(...full.positions.map(norm3)) < 1e-6, 'On residual ~0');
+  // The backend alias contract is case-insensitive: lowercase "full" takes
+  // the same On path through the controller-axes normalizer.
+  const fullLower = grabAndSpin({
+    yawDeg: 45, compensation: 'full', calibrations: { right: { offset_m: R_OFFSET.slice() } },
+  });
+  assert.deepEqual(on.positions, fullLower.positions, 'lowercase "full" is exactly On');
+}
+
+// ---- normalizeWristPivotMode contract: canonical Off/On with aliases ----
+// "Full"/true map to "On"; "Roll Only" is gone from production and reads as
+// "Off" (safe tolerant fallback) alongside every other invalid value.
+{
+  const normalize = manager.constructor.normalizeWristPivotMode;
+  assert.ok(typeof normalize === 'function', 'manager exposes normalizeWristPivotMode');
+  for (const value of ['On', 'Full', 'full', 'FULL', ' full ', true, 'true', 'on', 'ON']) {
+    assert.equal(normalize(value), 'On', `${JSON.stringify(value)} normalizes to On`);
+  }
+  for (const value of ['Off', 'Roll Only', false, undefined, null, 'bogus', '', 0, 123, {}, []]) {
+    assert.equal(normalize(value), 'Off', `${JSON.stringify(value)} normalizes to Off`);
+  }
+}
+
+// ---- Arc On forces the effective pivot config Off; the key carries the arc state ----
+{
+  const cals = { right: { offset_m: R_OFFSET.slice() } };
+  manager.runtimeSettings = { wrist_pivot_compensation: 'On', natural_wrist_arc: 'Off' };
+  manager.wristPivotCalibrations = cals;
+  const arcOff = manager.getEffectiveWristPivotConfig('right');
+  assert.equal(arcOff.mode, 'On', 'pivot On is effective while Arc is Off');
+  assert.deepEqual(arcOff.offset, R_OFFSET, 'effective offset matches the calibration');
+  manager.runtimeSettings = { wrist_pivot_compensation: 'On', natural_wrist_arc: 'On' };
+  const arcOn = manager.getEffectiveWristPivotConfig('right');
+  assert.equal(arcOn.mode, 'Off', 'Arc On forces pivot effective Off');
+  assert.equal(arcOn.offset, null, 'forced-Off carries no offset (exact baseline path)');
+  assert.match(arcOff.key, /arc:Off/, 'key records the arc state');
+  assert.match(arcOn.key, /arc:On/, 'key records the arc state');
+  assert.notEqual(arcOn.key, arcOff.key,
+    'an Arc toggle mid-grip changes the key so the live path relatches with a zero-delta frame');
+  // A stale "Roll Only" token can never arm the path, with or without Arc.
+  for (const arc of ['Off', 'On']) {
+    manager.runtimeSettings = { wrist_pivot_compensation: 'Roll Only', natural_wrist_arc: arc };
+    const stale = manager.getEffectiveWristPivotConfig('right');
+    assert.equal(stale.mode, 'Off', `Roll Only reads as Off (arc ${arc})`);
+    assert.equal(stale.offset, null, `Roll Only carries no offset (arc ${arc})`);
+  }
+}
+
+// ---- On golden regression: FROZEN vectors against hard-coded outputs ----
+// Fixed p0/q0/r/grab-yaw; the expected outputs below were produced by the
+// validated helper and are hard-coded (not recomputed) so any future drift
+// in the On (Full) math or its THREE/stub plumbing fails loudly. Tolerance
+// 1e-9 keeps 3+ orders of margin over double-precision round-trip noise
+// while staying far below anything teleop-relevant.
+{
+  const GOLDEN_R = [0.04034219540944091, 0.029025054499154337, 0.048143076797351375];
+  const GOLDEN_Q0 = [0, 0.3826834323650898, 0, 0.9238795325112867];
+  const GOLDEN_P0 = [0.24743146398743965, 1.1709749455008456, -0.45551605612862345];
+  const GOLDEN_YAW = [0, 0.3826834323650898, 0, 0.9238795325112867];
+  const GOLDEN_VECTORS = [
+    {
+      p: [0.27946872727827421, 1.150550106681411, -0.48755331941945801],
+      q: [0.19134171618254486, 0.3314135740355918, 0.46193976625564331, 0.80010314519126557],
+      out: [3.9252311467094379e-17, 0, -3.9252311467094373e-17],
+    },
+    {
+      p: [0.24392044063857354, 1.2204248388194345, -0.45200503277975734],
+      q: [-0.19134171618254486, 0.3314135740355918, -0.46193976625564331, 0.80010314519126557],
+      out: [0, 0, 0],
+    },
+    {
+      p: [0.24288969440977864, 1.2135184832099306, -0.4600578257062844],
+      q: [0.35355339059327379, 0.35355339059327379, -0.14644660940672624, 0.85355339059327373],
+      out: [0, 0, 0],
+    },
+    {
+      p: [0.25305603027120949, 1.1709749455008456, -0.42349277672980856],
+      q: [0, 0.60876142900872066, 0, 0.79335334029123517],
+      out: [-3.9252311467094373e-17, 0, -3.9252311467094379e-17],
+    },
+    {
+      p: [0.25005733312043449, 1.1848340644898039, -0.48105758281183658],
+      q: [0.32664074121909409, 0.29516030954033023, 0.13529902503654923, 0.88762626801602518],
+      out: [0, 0, 0],
+    },
+    {
+      p: [0.29743146398743964, 1.1409749455008455, -0.43551605612862343],
+      q: [0, 0.38268343236508978, 0, 0.92387953251128674],
+      out: [0.021213203435596406, -0.030000000000000027, 0.049497474683058332],
+    },
+    {
+      p: [0.23859721598160399, 1.1789749455008456, -0.40959025172048941],
+      q: [0, 0.56640623692483283, 0, 0.8241261886220157],
+      out: [-0.022627416997969541, 0.0080000000000000071, 0.0056568542494923844],
+    },
+  ];
+  GOLDEN_VECTORS.forEach((vec, i) => {
+    const got = helper({
+      position: { x: vec.p[0], y: vec.p[1], z: vec.p[2] },
+      quaternion: new Q(vec.q[0], vec.q[1], vec.q[2], vec.q[3]),
+      grabStartPosition: { x: GOLDEN_P0[0], y: GOLDEN_P0[1], z: GOLDEN_P0[2] },
+      grabStartQuaternion: new Q(GOLDEN_Q0[0], GOLDEN_Q0[1], GOLDEN_Q0[2], GOLDEN_Q0[3]),
+      grabYawQuaternion: new Q(GOLDEN_YAW[0], GOLDEN_YAW[1], GOLDEN_YAW[2], GOLDEN_YAW[3]),
+      pivotOffset: GOLDEN_R.slice(),
+      mode: 'Full',
+    });
+    assert.ok(norm3([got[0] - vec.out[0], got[1] - vec.out[1], got[2] - vec.out[2]]) < 1e-9,
+      `On golden vector ${i} matches its frozen output (got ${JSON.stringify(got)})`);
+  });
+}
+
+// ---- Real translation is preserved identically in Off and On ----
+for (const compensation of ['Off', 'On', 'Full']) {
+  configureBrowser({ compensation, calibrations: { right: { offset_m: R_OFFSET.slice() } } });
+  captured.length = 0;
+  const inst = makeInstance('right');
+  const refQ = yQuat(45);
+  const p0 = fixedPivotPos(refQ);
+  setPose(inst, p0, refQ);
+  definition.onGripDown.call(inst);
+  const d = [0.05, -0.03, 0.02];
+  setPose(inst, [p0[0] + d[0], p0[1] + d[1], p0[2] + d[2]], refQ);
+  definition.tick.call(inst);
+  const got = captured.at(-1).pos;
+  const inv = yQuat(45).invert();
+  const expected = new V(d[0], d[1], d[2]);
+  expected.applyQuaternion(inv);
+  const err = norm3([got[0] - expected.x, got[1] - expected.y, got[2] - expected.z]);
+  assert.ok(err < 1e-6, `mode ${compensation}: translated pos matches Y^-1 d (err ${err})`);
+}
+
+// ---- Mode-in-key relatch emits an exact zero frame (Off <-> On) ----
+{
+  const cals = { right: { offset_m: R_OFFSET.slice() } };
+  configureBrowser({ compensation: 'Off', calibrations: cals });
+  captured.length = 0;
+  const inst = makeInstance('right');
+  const refQ = yQuat(0);
+  setPose(inst, fixedPivotPos(refQ), refQ);
+  definition.onGripDown.call(inst);
+  let step = 0;
+  const moveAndSwitch = (compensation, label) => {
+    step += 1;
+    const Rq = yQuat(0).multiply(axisQuat(new V(0, 0, 1), step * 11));
+    const base = fixedPivotPos(Rq);
+    setPose(inst, [base[0] + 0.01 * step, base[1], base[2]], Rq);
+    configureBrowser({ compensation, calibrations: cals });
+    definition.tick.call(inst);
+    const pos = captured.at(-1).pos;
+    assert.ok(pos.length === 3 && pos.every((v) => v === 0),
+      `${label}: first pos after mode change is exactly zero (got ${JSON.stringify(pos)})`);
+  };
+  moveAndSwitch('On', 'Off -> On relatches to exactly zero');
+  moveAndSwitch('Off', 'On -> Off relatches to exactly zero');
+  moveAndSwitch('On', 'Off -> On relatches to exactly zero');
 }
 
 console.log('B6.2 browser pivot production-path checks passed');

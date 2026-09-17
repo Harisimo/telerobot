@@ -3,7 +3,11 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 from .path_utils import to_wsl_path
-from .launcher_options import SETTINGS_SCHEMA_VERSION, TELEOP_SETTING_DEFAULTS
+from .launcher_options import (
+    SETTINGS_SCHEMA_VERSION,
+    TELEOP_SETTING_DEFAULTS,
+    canonicalize_wrist_modes,
+)
 
 
 @dataclass(frozen=True)
@@ -15,6 +19,7 @@ class LauncherConfigSnapshot:
     motion_smoothing: str
     gripper_speed_mode: str
     wrist_pivot_compensation: str
+    natural_wrist_arc: str
     teleop_frequency: int
     joint_movement_clamp: str
     joint_movement_clamp_custom_deg: float
@@ -34,12 +39,20 @@ class LauncherConfigSnapshot:
 
 def config_snapshot_from_settings(settings, detected_port, detected_cameras):
     """Combine plain desired settings with the latest detected hardware."""
+    # Canonical output only: LauncherSettings.__post_init__ already
+    # canonicalizes, but a directly-built settings-like value carrying stale
+    # input ("Full"/"Roll Only") must never reach config.yaml verbatim, and
+    # Natural Arc On forces the persisted pivot Off.
+    pivot, arc = canonicalize_wrist_modes(
+        settings.wrist_pivot_compensation, settings.natural_wrist_arc
+    )
     return LauncherConfigSnapshot(
         precision=settings.workspace_scale,
         gripper_trigger_mode=settings.gripper_trigger_mode,
         motion_smoothing=settings.motion_smoothing,
         gripper_speed_mode=settings.gripper_speed_mode,
-        wrist_pivot_compensation=settings.wrist_pivot_compensation,
+        wrist_pivot_compensation=pivot,
+        natural_wrist_arc=arc,
         teleop_frequency=settings.teleop_frequency,
         joint_movement_clamp=settings.joint_movement_clamp,
         joint_movement_clamp_custom_deg=settings.joint_movement_clamp_custom_deg,
@@ -212,6 +225,7 @@ teleop:
   motion_smoothing: "{TELEOP_SETTING_DEFAULTS['motion_smoothing']}"
   gripper_speed_mode: "{TELEOP_SETTING_DEFAULTS['gripper_speed_mode']}"
   wrist_pivot_compensation: "{config.wrist_pivot_compensation}"
+  natural_wrist_arc: "{config.natural_wrist_arc}"
 """
 
     if not config.dataset_enabled:

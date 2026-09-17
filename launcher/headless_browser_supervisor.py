@@ -46,6 +46,9 @@ from .launcher_options import (
     TELEOP_SETTING_OPTIONS,
     SETTINGS_SCHEMA_VERSION,
     WRIST_PIVOT_COMPENSATION_OPTIONS,
+    NATURAL_WRIST_ARC_OPTIONS,
+    canonicalize_wrist_modes,
+    normalize_wrist_pivot_mode,
 )
 from .teleop_settings_contract import (
     is_valid_teleop_settings_payload,
@@ -60,7 +63,11 @@ from .policy_runtime import extract_dataset_task, normalize_task_instruction
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
 _OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews", "calibration-export"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
-_SESSION_TELEOP_FIELDS = frozenset({*TELEOP_SETTING_OPTIONS, "wrist_pivot_compensation"})
+_SESSION_TELEOP_FIELDS = frozenset({
+    *TELEOP_SETTING_OPTIONS,
+    "wrist_pivot_compensation",
+    "natural_wrist_arc",
+})
 _RUNTIME_CLAMP_FIELDS = frozenset(
     {
         "joint_movement_clamp",
@@ -400,13 +407,32 @@ class HeadlessBrowserSupervisor:
         }
         # Older CLI result writers predate B6.2 and omit the pivot field.  A
         # missing pivot is only backward-compatible when it leaves the
-        # requested durable value unchanged; a pending explicit On update is
+        # requested durable value unchanged; a pending explicit update is
         # still rejected until a pivot-aware result confirms it.
+        # Stale result files may still carry the shelved reduced key; the
+        # known-fields filter above drops it (no wedge).  Legacy pivot
+        # spellings (bool/On) normalize at this read edge.
         if "wrist_pivot_compensation" not in candidate:
             fallback_settings = pending["previous"] if pending is not None else self._settings
-            candidate["wrist_pivot_compensation"] = getattr(
-                fallback_settings, "wrist_pivot_compensation", "Off"
+            candidate["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
+                getattr(fallback_settings, "wrist_pivot_compensation", "Off")
             )
+        else:
+            candidate["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
+                candidate["wrist_pivot_compensation"]
+            )
+        if "natural_wrist_arc" not in candidate:
+            fallback_settings = pending["previous"] if pending is not None else self._settings
+            candidate["natural_wrist_arc"] = getattr(fallback_settings, "natural_wrist_arc", "Off")
+        # Authoritative exclusion: a result reporting Arc On with Pivot On
+        # (stale CLI, old client, malformed settings) can never become the
+        # applied/snapshot state.
+        candidate["wrist_pivot_compensation"], candidate["natural_wrist_arc"] = (
+            canonicalize_wrist_modes(
+                candidate["wrist_pivot_compensation"],
+                candidate["natural_wrist_arc"],
+            )
+        )
         if len(candidate) != len(_SESSION_TELEOP_FIELDS | _RUNTIME_CLAMP_FIELDS):
             return
         if pending is not None and candidate != {
@@ -415,9 +441,9 @@ class HeadlessBrowserSupervisor:
         }:
             return
         try:
-            # ``LauncherSettingsRepository.save`` intentionally strips the
+        # ``LauncherSettingsRepository.save`` intentionally strips the
             # four session controls while retaining confirmed clamp values
-            # and the durable B6.2 pivot preference.
+            # and the durable pivot preference.
             if pending is None:
                 changes = {
                     key: candidate[key]
@@ -994,9 +1020,24 @@ class HeadlessBrowserSupervisor:
             key: payload[key]
             for key in TELEOP_SETTING_OPTIONS
         }
-        changes["wrist_pivot_compensation"] = payload.get(
-            "wrist_pivot_compensation",
-            getattr(self._settings, "wrist_pivot_compensation", "Off"),
+        # Shelved reduced keys in old payloads are ignored, not applied.
+        changes["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
+            payload.get(
+                "wrist_pivot_compensation",
+                getattr(self._settings, "wrist_pivot_compensation", "Off"),
+            )
+        )
+        changes["natural_wrist_arc"] = payload.get(
+            "natural_wrist_arc",
+            getattr(self._settings, "natural_wrist_arc", "Off"),
+        )
+        # Authoritative exclusion at the handshake: Arc On forces the
+        # desired/stored pivot Off (Arc Off later leaves it Off).
+        changes["wrist_pivot_compensation"], changes["natural_wrist_arc"] = (
+            canonicalize_wrist_modes(
+                changes["wrist_pivot_compensation"],
+                changes["natural_wrist_arc"],
+            )
         )
         changes["teleop_frequency"] = payload["teleop_frequency"]
         changes["joint_movement_clamp"] = requested_clamp
@@ -1107,6 +1148,13 @@ class HeadlessBrowserSupervisor:
         """Publish current-session teleop controls without durable config."""
         path = self.recording_target.config_path.resolve().parent / "runtime_settings.yaml"
         self._runtime_settings_generation += 1
+        # Canonical output only (Off/On, Arc On forces pivot Off):
+        # LauncherSettings.__post_init__ already canonicalizes, but stale
+        # input must never reach the persisted runtime file.
+        pivot, arc = canonicalize_wrist_modes(
+            self._settings.wrist_pivot_compensation,
+            self._settings.natural_wrist_arc,
+        )
         content = (
             "# Runtime teleop settings generated by the dashboard supervisor\n"
             f"runtime_settings_schema: {SETTINGS_SCHEMA_VERSION}\n"
@@ -1116,7 +1164,8 @@ class HeadlessBrowserSupervisor:
             f'gripper_trigger_mode: "{self._settings.gripper_trigger_mode}"\n'
             f'motion_smoothing: "{self._settings.motion_smoothing}"\n'
             f'gripper_speed_mode: "{self._settings.gripper_speed_mode}"\n'
-            f'wrist_pivot_compensation: "{self._settings.wrist_pivot_compensation}"\n'
+            f'wrist_pivot_compensation: "{pivot}"\n'
+            f'natural_wrist_arc: "{arc}"\n'
             f'joint_movement_clamp: "{self._settings.joint_movement_clamp}"\n'
             f'joint_movement_clamp_custom_deg: {self._settings.joint_movement_clamp_custom_deg}\n'
             f'end_effector_movement_clamp: "{self._settings.end_effector_movement_clamp}"\n'
@@ -1141,7 +1190,7 @@ class HeadlessBrowserSupervisor:
             **{
                 field: getattr(defaults, field)
                 for field in _SESSION_TELEOP_FIELDS
-                if field != "wrist_pivot_compensation"
+                if field not in {"wrist_pivot_compensation", "natural_wrist_arc"}
             }
         )
         self._write_runtime_settings_file()

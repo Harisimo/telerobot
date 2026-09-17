@@ -93,22 +93,69 @@ def _safe_call(reader):
         return None
 
 
+def _normalize_pivot_mode(value):
+    """Mirror ``normalize_wrist_pivot_mode`` without importing numpy/lerobot.
+
+    Canonical tokens: "Off", "On" (default "Off").
+    Aliases True/"On"/"Full" (any case) map to "On"; False/None/"Roll Only"
+    (any case)/unknown map to "Off".
+    """
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if value is None or not isinstance(value, str):
+        return "Off"
+    text = value.strip()
+    if text in ("Off", "On"):
+        return text
+    lowered = text.lower()
+    if lowered in ("true", "on", "full"):
+        return "On"
+    return "Off"
+
+
+def _normalize_arc_mode(value):
+    """Mirror the Natural Wrist Arc canonical token without extra imports."""
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if not isinstance(value, str):
+        return "Off"
+    return "On" if value.strip().lower() == "on" else "Off"
+
+
 def _compensation_snapshot(controller):
-    """Read pivot-compensation/latch state without touching the robot."""
+    """Read pivot-compensation/latch state without touching the robot.
+
+    Requested/effective values are Off/On tokens with mutual exclusion
+    applied: when Natural Arc is On the effective pivot is Off.
+    """
     info = {
         "requested": None,
+        "mode": None,
         "effective": None,
+        "natural_wrist_arc": "Off",
         "selected_hand": None,
         "hands": {},
     }
     if controller is None:
         return info
     try:
-        requested = getattr(controller, "_runtime_wrist_pivot_compensation", None)
+        arc_raw = getattr(controller, "_runtime_natural_wrist_arc", False)
     except Exception:
-        requested = None
-    if isinstance(requested, bool):
-        info["requested"] = "On" if requested else "Off"
+        arc_raw = False
+    arc_on = _normalize_arc_mode(arc_raw) == "On"
+    info["natural_wrist_arc"] = "On" if arc_on else "Off"
+    try:
+        # Current Off/On mode first; legacy attr only as a fallback for
+        # older in-memory controllers.
+        raw_mode = getattr(controller, "_runtime_wrist_pivot_mode", None)
+        if raw_mode is None:
+            raw_mode = getattr(controller, "_runtime_wrist_pivot_compensation", None)
+    except Exception:
+        raw_mode = None
+    mode = _normalize_pivot_mode(raw_mode)
+    info["mode"] = mode
+    info["requested"] = "On" if mode != "Off" else "Off"
+    info["effective"] = "Off" if arc_on or mode == "Off" else "On"
     try:
         iterator = getattr(controller, "_iter_vr_processors", None)
         processors = list(iterator()) if callable(iterator) else []
@@ -127,7 +174,9 @@ def _compensation_snapshot(controller):
         for step in steps or ():
             try:
                 hand = getattr(step, "wrist_pivot_hand", None)
-                step_requested = getattr(step, "wrist_pivot_compensation", None)
+                step_requested = getattr(step, "wrist_pivot_mode", None)
+                if step_requested is None:
+                    step_requested = getattr(step, "wrist_pivot_compensation", None)
                 offset = getattr(step, "wrist_pivot_offset", None)
             except Exception:
                 continue
@@ -140,10 +189,15 @@ def _compensation_snapshot(controller):
                 enabled_prev = bool(getattr(step, "_enabled_prev", False))
             except Exception:
                 pending, has_pos, has_rot, enabled_prev = False, False, False, False
-            effective = bool(step_requested) and offset is not None
+            step_mode = _normalize_pivot_mode(step_requested)
+            step_on = step_mode != "Off"
+            # Effective honors calibration presence and mutual exclusion:
+            # Natural Arc On forces the effective pivot Off.
+            effective = step_on and offset is not None and not arc_on
             info["hands"][str(hand)] = {
-                "requested": bool(step_requested) if isinstance(step_requested, bool) else None,
-                "effective": effective,
+                "requested": "On" if step_on else "Off",
+                "mode": step_mode,
+                "effective": "On" if effective else "Off",
                 "offset": _json_safe_copy(offset),
                 "pending_latch": pending,
                 "has_pos_reference": has_pos,

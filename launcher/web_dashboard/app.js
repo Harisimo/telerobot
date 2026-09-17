@@ -1,6 +1,6 @@
 import {
   POLL_MS, MAX_BACKOFF_MS, state, byId, text, setConnectionStatus,
-  responseError, supportsCommand, supportsRead, status, friendlyError
+  responseError, supportsCommand, supportsRead, supportsFeature, status, friendlyError
 } from "./dashboard_core.js";
 import {
   renderSnapshot, renderLogs, renderServerAction, renderLauncherToggles,
@@ -467,7 +467,7 @@ async function cancelCameraAssignment() {
     state.cameraAssignmentCancelPending = false;
   }
 }
-const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-joint-movement-clamp", "teleop-frequency"];
+const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency"];
 const SAFETY_CUSTOM_IDS = ["teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm"];
 // Keep the legacy declaration stable for older dashboard consumers/tests while
 // including the launch-time B2 controls in the same edit-guard transaction.
@@ -479,6 +479,7 @@ function readTeleopValues() {
     "teleop-motion-smoothing": readControlValue(byId("teleop-motion-smoothing")),
     "teleop-gripper-speed": readControlValue(byId("teleop-gripper-speed")),
     "teleop-wrist-pivot-compensation": readControlValue(byId("teleop-wrist-pivot-compensation")),
+    "teleop-natural-wrist-arc": readControlValue(byId("teleop-natural-wrist-arc")),
     "teleop-joint-movement-clamp": readControlValue(byId("teleop-joint-movement-clamp")),
     "teleop-joint-custom-deg": readControlValue(byId("teleop-joint-custom-deg")),
     "teleop-end-effector-movement-clamp": readControlValue(byId("teleop-end-effector-movement-clamp")),
@@ -512,7 +513,11 @@ async function saveTeleop() {
         gripper_trigger_mode: values["teleop-gripper-trigger"],
         motion_smoothing: values["teleop-motion-smoothing"],
         gripper_speed_mode: values["teleop-gripper-speed"],
-        wrist_pivot_compensation: values["teleop-wrist-pivot-compensation"],
+        // Canonical exclusion: the payload never sends Arc On + Pivot On.
+        wrist_pivot_compensation: values["teleop-natural-wrist-arc"] === "On"
+          ? "Off"
+          : values["teleop-wrist-pivot-compensation"],
+        natural_wrist_arc: values["teleop-natural-wrist-arc"],
         joint_movement_clamp: values["teleop-joint-movement-clamp"],
         joint_movement_clamp_custom_deg: Number(values["teleop-joint-custom-deg"]),
         end_effector_movement_clamp: values["teleop-end-effector-movement-clamp"],
@@ -1458,7 +1463,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -1498,6 +1503,29 @@ document.addEventListener("change", (event) => {
   if (!teleopPanel || !teleopPanel.contains(target)) return;
   if (target.id === "teleop-joint-movement-clamp" || target.id === "teleop-end-effector-movement-clamp") {
     syncClampCustomVisibility();
+  }
+  if (target.id === "teleop-natural-wrist-arc") {
+    // Canonical exclusion in the UI: changing Arc to On immediately sets the
+    // pivot select to Off and disables it before the save; changing Arc to
+    // Off re-enables the pivot select but leaves it Off (no auto-enable).
+    // The pivot edit is explicitly owned in the guard so the poll cannot
+    // revert it before the save is admitted.
+    const pivot = byId("teleop-wrist-pivot-compensation");
+    const hint = byId("teleop-wrist-pivot-hint");
+    if (target.value === "On") {
+      if (pivot) {
+        pivot.value = "Off";
+        guard.noteUserEdit(pivot);
+        pivot.disabled = true;
+      }
+      if (hint) hint.hidden = false;
+    } else {
+      if (hint) hint.hidden = true;
+      // Re-enable only when the settled render would: while a save is in
+      // flight, or while live teleop is unavailable with the server running,
+      // renderTeleop keeps the pivot select disabled.
+      if (pivot) pivot.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
+    }
   }
   teleopChanged(event);
 }, false);

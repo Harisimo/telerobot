@@ -56,7 +56,7 @@ class WebSocketManager {
     // (on_observation_received on connect + publish_runtime_settings_state on
     // change; payload shape: {type, revision, workspace_scale, ...,
     // wrist_pivot_compensation}). Stored here so the live teleop path can
-    // read the applied On/Off without duplicating calibration storage.
+    // read the applied pivot mode without duplicating calibration storage.
     this.runtimeSettings = {};
     
     // Store controller data
@@ -1113,21 +1113,48 @@ class WebSocketManager {
   }
 
   /**
+   * Normalize a wrist-pivot mode to the canonical Off/On token.
+   * Mirrors normalize_wrist_pivot_mode on the backend: True/"On"/"true"/
+   * "Full" map to "On"; False/"Off"/None/missing/"Roll Only"/anything
+   * invalid maps to "Off" (safe tolerant fallback).
+   * @param {*} value - raw mode value from any read edge
+   * @returns {string} one of "Off", "On"
+   */
+  static normalizeWristPivotMode(value) {
+    if (value === true) return 'On';
+    if (value === false || value === undefined || value === null) return 'Off';
+    if (typeof value !== 'string') return 'Off';
+    const text = value.trim();
+    if (text === 'On' || text === 'Full') return 'On';
+    if (text === 'Off') return 'Off';
+    const lower = text.toLowerCase();
+    if (lower === 'true' || lower === 'on' || lower === 'full') return 'On';
+    return 'Off';
+  }
+
+  /**
    * Effective per-hand pivot config for the live teleop path.
-   * Effective = requested On (applied server state) AND a valid
+   * Canonical rule: Natural Arc On forces pivot effective Off. Otherwise
+   * effective = normalized mode != Off (applied server state) AND a valid
    * calibration for THAT hand. Anything else yields offset null, which
-   * the caller must treat as the exact baseline path.
+   * the caller must treat as the exact baseline path. The key carries the
+   * effective mode plus the arc exclusion state, so an Arc toggle mid-grip
+   * relatches to the current pose with an exact zero-delta frame like the
+   * offset-change path.
    * @param {string} hand - 'left' or 'right'
-   * @returns {{requested: boolean, offset: number[]|null, key: string}}
+   * @returns {{mode: string, offset: number[]|null, key: string}}
    */
   getEffectiveWristPivotConfig(hand) {
-    const requested = this.runtimeSettings
-      && this.runtimeSettings.wrist_pivot_compensation === 'On';
-    const offset = requested ? this._validWristPivotOffset(
+    const arcOn = !!(this.runtimeSettings
+      && this.runtimeSettings.natural_wrist_arc === 'On');
+    let mode = WebSocketManager.normalizeWristPivotMode(this.runtimeSettings
+      && this.runtimeSettings.wrist_pivot_compensation);
+    if (arcOn) mode = 'Off';
+    const offset = mode !== 'Off' ? this._validWristPivotOffset(
       (this.wristPivotCalibrations || {})[hand]
     ) : null;
-    const key = `${requested ? 'On' : 'Off'}|${hand}|${offset ? offset.join(',') : 'none'}`;
-    return { requested: !!requested, offset, key };
+    const key = `${mode}|arc:${arcOn ? 'On' : 'Off'}|${hand}|${offset ? offset.join(',') : 'none'}`;
+    return { mode, offset, key };
   }
 
   /**
@@ -1135,19 +1162,24 @@ class WebSocketManager {
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, wristPivotCompensation = 'Off') {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, wristPivotCompensation = 'Off', naturalWristArc = 'Off') {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
     }
 
+    // Canonical exclusion: the payload never sends Arc On + Pivot On.
+    const arc = naturalWristArc === 'On' ? 'On' : 'Off';
+    let pivot = WebSocketManager.normalizeWristPivotMode(wristPivotCompensation);
+    if (arc === 'On') pivot = 'Off';
     const payload = {
       type: 'runtime_settings',
       workspace_scale: workspaceScale,
       gripper_trigger_mode: gripperTriggerMode,
       motion_smoothing: motionSmoothing,
       gripper_speed_mode: gripperSpeedMode,
-      wrist_pivot_compensation: wristPivotCompensation === 'On' ? 'On' : 'Off'
+      wrist_pivot_compensation: pivot,
+      natural_wrist_arc: arc
     };
     if (clamps && typeof clamps.joint_movement_clamp === 'string') {
       payload.joint_movement_clamp = clamps.joint_movement_clamp;

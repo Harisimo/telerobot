@@ -14,7 +14,7 @@ import re
 
 import yaml
 
-from .launcher_options import SETTINGS_SCHEMA_VERSION
+from .launcher_options import SETTINGS_SCHEMA_VERSION, canonicalize_wrist_modes
 from .launcher_settings import LauncherSettings
 
 
@@ -97,6 +97,11 @@ def build_linux_config_document(
     else:
         arm_port = detected_port
 
+    # Canonical output only (Off/On, Arc On forces pivot Off); the settings
+    # value itself is already canonical via __post_init__.
+    pivot, arc = canonicalize_wrist_modes(
+        settings.wrist_pivot_compensation, settings.natural_wrist_arc
+    )
     document = {
         "settings_schema": SETTINGS_SCHEMA_VERSION,
         "robot": {
@@ -140,7 +145,10 @@ def build_linux_config_document(
             "gripper_trigger_mode": settings.gripper_trigger_mode,
             "motion_smoothing": settings.motion_smoothing,
             "gripper_speed_mode": settings.gripper_speed_mode,
-            "wrist_pivot_compensation": settings.wrist_pivot_compensation,
+            # Defensive: LauncherSettings.__post_init__ already canonicalizes,
+            # but stale input must never reach the persisted document.
+            "wrist_pivot_compensation": pivot,
+            "natural_wrist_arc": arc,
         },
     }
     if settings.recording_enabled:

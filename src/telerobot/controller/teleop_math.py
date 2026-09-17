@@ -1,8 +1,9 @@
 """Pure mathematics for the B6 wrist-pivot calibration.
 
-``apply_pivot_correction`` is a calibration/math helper only: the live
-correction runs browser-side on absolute poses (``controller-axes.js``), and
-the backend mapper consumes the relative delta with no live caller here.
+``apply_pivot_correction`` is a calibration/math helper only: the live pivot
+correction runs browser-side on absolute poses (``controller-axes.js``).  The
+backend mapper uses the separate quaternion-relative orientation helper below
+for offline orientation characterization.
 The WebXR/Three.js and LeRobot quaternion convention used by TeLeRobot is
 ``[x, y, z, w]``.  Quaternions below use that convention and represent active
 rotations of a vector from controller-local coordinates into the tracked
@@ -252,6 +253,103 @@ def relative_backend_rotation_vector(
     return map_source_rotation_vector_to_backend(
         relative_rotation_vector(reference_xyzw, current_xyzw)
     )
+
+
+def shared_wrist_pivot(
+    flex_origin_m: Sequence[float],
+    flex_axis: Sequence[float],
+    roll_origin_m: Sequence[float],
+    roll_axis: Sequence[float],
+) -> tuple[np.ndarray, float]:
+    """Return the single shared wrist pivot from two joint axis lines.
+
+    This is the one shared URDF/FK-derived wrist pivot: the midpoint of the
+    closest points of the ``wrist_flex`` axis line ``P1(s) = A + s*u`` and the
+    ``wrist_roll`` axis line ``P2(t) = B + t*v``.  There are no weights, no
+    blending, and no rotation-dependent interpolation — a single common pivot
+    with ``gap_m`` the distance between the closest points (``~0`` when the
+    axes intersect, as on the production SO-101).
+
+    With ``between = B - A``, ``a = u.u``, ``b = u.v``, ``c = v.v``,
+    ``d = u.(B-A)``, ``e = v.(B-A)``, ``den = a*c - b*b``::
+
+        s = (c*d - b*e) / den
+        t = (b*d - a*e) / den
+
+    raises :class:`ValueError` when the axes are degenerate (zero-length
+    direction or parallel lines with ``den`` near zero).
+    """
+
+    flex_origin = _as_vector(flex_origin_m, name="flex_origin_m")
+    roll_origin = _as_vector(roll_origin_m, name="roll_origin_m")
+    flex_dir = _as_vector(flex_axis, name="flex_axis")
+    roll_dir = _as_vector(roll_axis, name="roll_axis")
+    between = roll_origin - flex_origin
+    a = float(np.dot(flex_dir, flex_dir))
+    b = float(np.dot(flex_dir, roll_dir))
+    c = float(np.dot(roll_dir, roll_dir))
+    d = float(np.dot(flex_dir, between))
+    e = float(np.dot(roll_dir, between))
+    denominator = a * c - b * b
+    # Normalize the parallel-axis threshold by the squared axis scale so
+    # non-unit direction inputs get a scale-appropriate cutoff (production
+    # axes are unit, where this reduces to the historical absolute check).
+    # A zero scale means a zero-length direction, which is degenerate too.
+    scale = a * c
+    if (
+        not np.isfinite(denominator)
+        or not np.isfinite(scale)
+        or abs(denominator) <= 1.0e-12 * scale
+    ):
+        raise ValueError("wrist axes are degenerate or parallel")
+    flex_parameter = (c * d - b * e) / denominator
+    roll_parameter = (b * d - a * e) / denominator
+    flex_point = flex_origin + flex_parameter * flex_dir
+    roll_point = roll_origin + roll_parameter * roll_dir
+    pivot = 0.5 * (flex_point + roll_point)
+    gap = float(np.linalg.norm(flex_point - roll_point))
+    return pivot, gap
+
+
+def natural_wrist_arc_position(
+    reference_rotation: Sequence[Sequence[float]],
+    target_rotation_vector_rad: Sequence[float],
+    shared_pivot_world_m: Sequence[float],
+    shared_pivot_to_tcp_local_m: Sequence[float],
+    translation_delta_world_m: Sequence[float] = (0.0, 0.0, 0.0),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a pivot-centered TCP target for the natural wrist mode.
+
+    The production SO-101 flex and roll axes intersect at a common effective
+    wrist pivot.  Using that shared pivot (rather than either downstream frame
+    origin) keeps mixed flex/roll commands on the same rigid-body transform.
+
+    ``reference_rotation`` and the pivot vectors are expressed in the robot
+    base frame.  The local offsets are expressed in the engaged TCP frame.
+    ``target_rotation_vector_rad`` is the same absolute-relative rotvec that
+    LeRobot's EE reference stage applies as ``R_ref @ R_delta``.
+    """
+    reference = np.asarray(reference_rotation, dtype=float)
+    if reference.shape != (3, 3):
+        raise ValueError("reference_rotation must be a 3x3 matrix")
+    rotvec = _as_vector(target_rotation_vector_rad, name="target_rotation_vector_rad")
+    shared_pivot = _as_vector(shared_pivot_world_m, name="shared_pivot_world_m")
+    shared_offset = _as_vector(shared_pivot_to_tcp_local_m, name="shared_pivot_to_tcp_local_m")
+    translation = _as_vector(translation_delta_world_m, name="translation_delta_world_m")
+
+    angle = float(np.linalg.norm(rotvec))
+    if angle <= 1e-15:
+        relative_rotation = np.eye(3, dtype=float)
+    else:
+        axis = rotvec / angle
+        x, y, z = axis
+        skew = np.array(((0.0, -z, y), (z, 0.0, -x), (-y, x, 0.0)))
+        relative_rotation = (
+            np.eye(3) + np.sin(angle) * skew + (1.0 - np.cos(angle)) * (skew @ skew)
+        )
+    target_rotation = reference @ relative_rotation
+    target = shared_pivot + target_rotation @ shared_offset
+    return target + translation, target_rotation
 
 
 def solve_wrist_pivot(

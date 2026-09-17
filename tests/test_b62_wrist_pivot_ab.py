@@ -100,6 +100,32 @@ def test_without_flag_emits_one_debug_record_and_no_stdout(monkeypatch):
     assert "mode=On" in matches[0].getMessage()
 
 
+def test_mode_tokens_are_canonical_with_legacy_on_alias(monkeypatch):
+    server = WebSocketServer(use_ssl=False)
+    monkeypatch.setenv("TELEROBOT_PIVOT_AB", "1")
+    for raw_mode, expected in (
+        ("Off", "Off"),
+        ("On", "On"),
+        ("Full", "On"),  # stale alias for the legacy browser summary
+        ("Roll Only", "?"),  # retired token is no longer canonical
+        ("bogus", "?"),
+        (None, "?"),
+    ):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert server._handle_wrist_pivot_ab(_payload(mode=raw_mode)) is True
+        lines = [line for line in output.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 1
+        assert f"mode={expected}" in lines[0], raw_mode
+    # Telemetry line format is unchanged apart from the mode token.
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        assert server._handle_wrist_pivot_ab(_payload(mode="On")) is True
+    line = [line for line in output.getvalue().splitlines() if line.strip()][0]
+    assert line.startswith("wrist_pivot.ab hand=right mode=On frames=6 ")
+    assert "note=fixed-pivot wrist rotations only" in line
+
+
 def test_malformed_payloads_have_no_output_or_state_change(monkeypatch):
     server = WebSocketServer(use_ssl=False)
     monkeypatch.setenv("TELEROBOT_PIVOT_AB", "1")

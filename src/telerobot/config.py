@@ -98,9 +98,64 @@ class TeleopConfig:
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
     gripper_speed_mode: str = "Normal"
-    # Durable B6.2 preference; the live runtime file may override it for the
-    # current session while this config value remains the restart fallback.
+    # Durable B6.2/B6.3 preferences; the live runtime file may override them
+    # for the current session while these config values remain restart fallbacks.
     wrist_pivot_compensation: str = "Off"
+    natural_wrist_arc: str = "Off"
+
+
+WRIST_PIVOT_COMPENSATION_OPTIONS = ("Off", "On")
+
+
+def normalize_wrist_pivot_mode(value) -> str:
+    """Normalize a wrist-pivot mode to the canonical Off/On token.
+
+    Canonical tokens: "Off", "On" (default "Off").
+    Aliases True/"true"/"True"/"On"/"on"/"Full"/"full" map to "On";
+    False/"false"/"False"/"Off"/"off"/None/missing/"Roll Only"/"roll only"
+    (stale development values) map to "Off"; anything else falls back to
+    "Off".
+    """
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if value is None:
+        return "Off"
+    if not isinstance(value, str):
+        return "Off"
+    text = value.strip()
+    if text in ("Off", "On"):
+        return text
+    lowered = text.lower()
+    if lowered in ("true", "on", "full"):
+        return "On"
+    if lowered in ("false", "off", "roll only"):
+        return "Off"
+    return "Off"
+
+
+def normalize_natural_wrist_arc(value) -> str:
+    """Normalize a Natural Wrist Arc mode to the canonical Off/On token."""
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if not isinstance(value, str):
+        return "Off"
+    return "On" if value.strip().lower() == "on" else "Off"
+
+
+def canonicalize_wrist_modes(pivot, arc) -> tuple[str, str]:
+    """Return the canonical (pivot, arc) pair with mutual exclusion applied.
+
+    Natural Arc On implies Wrist Pivot effective Off: whenever the
+    normalized arc is "On" the pivot is forced to "Off", no matter what
+    the stored/requested pivot says.  Mirrors
+    ``launcher.launcher_options.canonicalize_wrist_modes`` (kept local so
+    this module stays importable without the launcher package).
+    """
+    arc = normalize_natural_wrist_arc(arc)
+    pivot = normalize_wrist_pivot_mode(pivot)
+    if arc == "On":
+        pivot = "Off"
+    return pivot, arc
 
 
 @dataclass
@@ -292,6 +347,14 @@ def load_config(path: str | Path) -> RobotConfig:
     workspace_scale = teleop_section.get("workspace_scale", teleop_section.get("precision_mode", "1:1 (Normal)"))
     default_position_scale, default_rotation_scale = precision_mode_to_scales(workspace_scale)
 
+    # Legacy reduced_wrist_orientation keys are ignored (shelved to
+    # experimental/reduced_wrist_orientation/); they can never enable anything.
+    # Stale "Roll Only"/"Full" spellings normalize to Off/On, and Natural
+    # Arc On canonically forces the pivot Off.
+    canonical_pivot, canonical_arc = canonicalize_wrist_modes(
+        teleop_section.get("wrist_pivot_compensation", "Off"),
+        teleop_section.get("natural_wrist_arc", "Off"),
+    )
     teleop_cfg = TeleopConfig(
         workspace_scale=workspace_scale,
         position_scale=teleop_section.get("position_scale", default_position_scale),
@@ -299,11 +362,8 @@ def load_config(path: str | Path) -> RobotConfig:
         gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Open"),
         motion_smoothing=teleop_section.get("motion_smoothing", "Balanced"),
         gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
-        wrist_pivot_compensation=(
-            teleop_section.get("wrist_pivot_compensation", "Off")
-            if teleop_section.get("wrist_pivot_compensation", "Off") in ("Off", "On")
-            else "Off"
-        ),
+        wrist_pivot_compensation=canonical_pivot,
+        natural_wrist_arc=canonical_arc,
     )
 
     joint_movement_clamp = robot_section.get(

@@ -60,7 +60,10 @@
           <label>Gripper Trigger Mode: <select id="teleop-gripper-trigger" disabled></select></label>
           <label>Motion Smoothing: <select id="teleop-motion-smoothing" disabled></select></label>
           <label>Gripper Speed: <select id="teleop-gripper-speed" disabled></select></label>
-          <label>Wrist Pivot Compensation: <select id="teleop-wrist-pivot-compensation" disabled></select></label>
+          <h3 class="wrist-section-heading">Wrist</h3>
+          <label class="wrist-row">Wrist Pivot Compensation: <select id="teleop-wrist-pivot-compensation" disabled></select></label>
+          <label class="wrist-row">Natural Wrist Arc: <select id="teleop-natural-wrist-arc" disabled></select></label>
+          <p class="hint" id="teleop-wrist-pivot-hint" hidden>Unavailable with Natural Wrist Arc</p>
           <div class="clamp-setting">
             <label>Joint Movement Clamp: <select id="teleop-joint-movement-clamp" disabled></select></label>
             <label id="teleop-joint-custom-row" class="clamp-custom-row" hidden>Custom Joint Step (deg/tick @ 30 Hz): <input id="teleop-joint-custom-deg" type="number" min="0.1" max="100" step="0.1" value="10" disabled></label>

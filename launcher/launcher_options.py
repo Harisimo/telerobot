@@ -33,8 +33,86 @@ TELEOP_SETTING_DEFAULTS = {
     "motion_smoothing": "Balanced",
     "gripper_speed_mode": "Normal",
     "wrist_pivot_compensation": "Off",
+    "natural_wrist_arc": "Off",
 }
 WRIST_PIVOT_COMPENSATION_OPTIONS = ("Off", "On")
+NATURAL_WRIST_ARC_OPTIONS = ("Off", "On")
+
+
+def normalize_wrist_pivot_mode(value):
+    """Normalize a wrist-pivot mode to the canonical Off/On token.
+
+    Canonical tokens: "Off", "On" (default "Off").
+    Aliases True/"true"/"True"/"On"/"on"/"Full"/"full" map to "On";
+    False/"false"/"False"/"Off"/"off"/None/missing/"Roll Only"/"roll only"
+    (stale development values) map to "Off"; anything else falls back to
+    "Off".
+    """
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if value is None:
+        return "Off"
+    if not isinstance(value, str):
+        return "Off"
+    text = value.strip()
+    if text in ("Off", "On"):
+        return text
+    lowered = text.lower()
+    if lowered in ("true", "on", "full"):
+        return "On"
+    if lowered in ("false", "off", "roll only"):
+        return "Off"
+    return "Off"
+
+
+def normalize_natural_wrist_arc(value):
+    """Normalize a Natural Wrist Arc mode to the canonical Off/On token."""
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if not isinstance(value, str):
+        return "Off"
+    return "On" if value.strip().lower() == "on" else "Off"
+
+
+def canonicalize_wrist_modes(pivot, arc):
+    """Return the canonical (pivot, arc) pair with mutual exclusion applied.
+
+    Natural Arc On implies Wrist Pivot effective Off: whenever the
+    normalized arc is "On" the pivot is forced to "Off", no matter what
+    the stored/requested pivot says.  This runs after every merge/load/
+    apply decision so the combination can never be bypassed by stale
+    config, partial packets, reconnect, old clients, rollback, or
+    malformed settings.  Turning Arc back Off leaves the pivot Off (the
+    stored value was already canonicalized); the user must choose On again.
+    """
+    arc = normalize_natural_wrist_arc(arc)
+    pivot = normalize_wrist_pivot_mode(pivot)
+    if arc == "On":
+        pivot = "Off"
+    return pivot, arc
+
+
+def is_strict_wrist_pivot_mode(value) -> bool:
+    """Return whether *value* is admissible at a strict validation edge.
+
+    Strict edges (dashboard/HTTP command validation, the supervisor owner
+    gate, and the websocket accept path) accept exactly the canonical
+    tokens (``"Off"``/``"On"``) plus the known aliases (bools,
+    case-insensitive ``"on"``/``"off"``/``"true"``/``"false"``/``"full"``,
+    and the stale development values ``"Full"``/``"Roll Only"``/
+    ``"roll only"``).  Anything else (``"Maybe"``, ``"ROLL ONLY"``,
+    numbers, ``None``, ...) is invalid and must be rejected there -- never
+    silently coerced.  Tolerant persistence readers keep using
+    :func:`normalize_wrist_pivot_mode` (invalid falls back to ``"Off"``).
+    """
+    if isinstance(value, bool):
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if text in ("Off", "On", "Full", "Roll Only", "roll only"):
+        return True
+    return text.lower() in ("on", "off", "true", "false", "full")
 # Settings schema version meaning "clamp modes are explicit user choices".
 # Files without this marker (or with a lower version) are from the legacy
 # default-Off era: a stored "Off" there is the old default, not an intentional

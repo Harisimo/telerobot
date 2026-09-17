@@ -48,6 +48,75 @@ GRIPPER_REQUEST_FUTURE_TOLERANCE_SECONDS = 5.0
 # newest frame in the configured 30 Hz robot-command loop. 300 ms tolerates
 # several delayed frames while bounding retained velocity-like input.
 CONTROLLER_INPUT_TIMEOUT_SECONDS = 0.3
+#: Canonical wrist-pivot modes shared with the Python settings stack.
+WRIST_PIVOT_MODES = ("Off", "On")
+
+
+def normalize_wrist_pivot_mode(value):
+    """Normalize a wrist-pivot mode to the canonical Off/On token.
+
+    Aliases True/"true"/"True"/"On"/"on"/"Full"/"full" map to "On";
+    False/"false"/"False"/"Off"/"off"/None/missing/"Roll Only"/"roll only"
+    (stale development values) map to "Off"; anything else falls back to
+    "Off".
+    """
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if value is None:
+        return "Off"
+    if not isinstance(value, str):
+        return "Off"
+    text = value.strip()
+    if text in ("Off", "On"):
+        return text
+    lowered = text.lower()
+    if lowered in ("true", "on", "full"):
+        return "On"
+    if lowered in ("false", "off", "roll only"):
+        return "Off"
+    return "Off"
+
+
+def normalize_natural_wrist_arc(value):
+    """Normalize a Natural Wrist Arc mode to the canonical Off/On token."""
+    if isinstance(value, bool):
+        return "On" if value else "Off"
+    if not isinstance(value, str):
+        return "Off"
+    return "On" if value.strip().lower() == "on" else "Off"
+
+
+def canonicalize_wrist_modes(pivot, arc):
+    """Return the canonical (pivot, arc) pair with mutual exclusion applied.
+
+    Natural Arc On implies Wrist Pivot effective Off.  Mirrors
+    ``launcher.launcher_options.canonicalize_wrist_modes`` (kept local, no
+    launcher import, so this module stays importable on minimal hosts).
+    """
+    arc = normalize_natural_wrist_arc(arc)
+    pivot = normalize_wrist_pivot_mode(pivot)
+    if arc == "On":
+        pivot = "Off"
+    return pivot, arc
+
+
+def is_strict_wrist_pivot_mode(value) -> bool:
+    """Mirror ``launcher.launcher_options.is_strict_wrist_pivot_mode``.
+
+    Kept local (no launcher import) so this module stays importable on
+    minimal hosts. Strict edges accept canonical tokens plus known aliases
+    (bools, case-insensitive on/off/true/false/full, and the stale
+    development values "Full"/"Roll Only"/"roll only"); anything else must
+    be rejected, never silently coerced to "Off".
+    """
+    if isinstance(value, bool):
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if text in ("Off", "On", "Full", "Roll Only", "roll only"):
+        return True
+    return text.lower() in ("on", "off", "true", "false", "full")
 # Policy clients must keep producing signed actions; an open but silent
 # inference socket must not retain motor ownership indefinitely.  This is
 # longer than the rollout's bounded warm-up so a slow first inference can
@@ -928,7 +997,15 @@ class WebSocketServer:
                 get_logger().debug("wrist_pivot.ab ignored malformed %s=%r", key, value)
                 return False
             numerics[key] = float(value)
-        mode = data.get("mode") if data.get("mode") in ("On", "Off") else "?"
+        # Canonical Off/On token plus the stale development "Full" alias
+        # (which the old JS summary emitted before it carried "On").
+        raw_mode = data.get("mode")
+        if raw_mode == "Full":
+            mode = "On"
+        elif raw_mode in ("Off", "On"):
+            mode = raw_mode
+        else:
+            mode = "?"
         line = (
             f"wrist_pivot.ab hand={hand} mode={mode} frames={frames} "
             f"off_rms_mm={numerics['off_rms_mm']:.3f} on_rms_mm={numerics['on_rms_mm']:.3f} "
@@ -976,9 +1053,13 @@ class WebSocketServer:
             "end_effector_movement_clamp",
             "end_effector_movement_clamp_custom_cm",
             "wrist_pivot_compensation",
+            "natural_wrist_arc",
         ):
             if key in settings:
-                defaults[key] = settings[key]
+                if key == "wrist_pivot_compensation":
+                    defaults[key] = normalize_wrist_pivot_mode(settings[key])
+                else:
+                    defaults[key] = settings[key]
         self.runtime_settings_defaults = defaults or None
 
     _merge_runtime_clamp_defaults_locked = _merge_runtime_settings_defaults_locked
@@ -999,9 +1080,32 @@ class WebSocketServer:
         gripper_trigger_mode = data.get("gripper_trigger_mode")
         motion_smoothing = data.get("motion_smoothing", "Off")
         gripper_speed_mode = data.get("gripper_speed_mode")
-        wrist_pivot_compensation = data.get(
-            "wrist_pivot_compensation",
-            (self.runtime_settings_defaults or {}).get("wrist_pivot_compensation", "Off"),
+        # Strict edge: an explicitly provided pivot value must be a
+        # canonical token or a known alias (incl. stale "Full"/"Roll Only");
+        # anything else is rejected outright (no silent coercion to "Off").
+        # A missing key falls back to the authoritative default. The
+        # accepted token then normalizes (stale "Full"/bools become "On",
+        # "Roll Only" becomes "Off") and exclusion is applied (Arc On
+        # forces pivot Off) so the ack/effective/last_runtime_settings can
+        # never show Arc On + Pivot On. A stray shelved reduced key is
+        # defensively ignored, never validated or forwarded.
+        if "wrist_pivot_compensation" in data and not is_strict_wrist_pivot_mode(
+            data.get("wrist_pivot_compensation")
+        ):
+            print(f"⚠️ Ignored invalid runtime settings message: {data}")
+            return False
+        wrist_pivot_compensation = normalize_wrist_pivot_mode(
+            data.get(
+                "wrist_pivot_compensation",
+                (self.runtime_settings_defaults or {}).get("wrist_pivot_compensation", "Off"),
+            )
+        )
+        natural_wrist_arc = data.get(
+            "natural_wrist_arc",
+            (self.runtime_settings_defaults or {}).get("natural_wrist_arc", "Off"),
+        )
+        wrist_pivot_compensation, natural_wrist_arc = canonicalize_wrist_modes(
+            wrist_pivot_compensation, natural_wrist_arc
         )
         valid_smoothing_presets = (
             "Off", "Light", "Balanced", "Smooth", "Very Smooth"
@@ -1015,7 +1119,8 @@ class WebSocketServer:
                 "Press Trigger to Close", "Press Trigger to Open"
             )
             or motion_smoothing not in valid_smoothing_presets
-            or wrist_pivot_compensation not in ("On", "Off")
+            or wrist_pivot_compensation not in WRIST_PIVOT_MODES
+            or natural_wrist_arc not in ("On", "Off")
         ):
             print(f"⚠️ Ignored invalid runtime settings message: {data}")
             return False
@@ -1041,6 +1146,7 @@ class WebSocketServer:
             "gripper_trigger_mode": gripper_trigger_mode,
             "motion_smoothing": motion_smoothing,
             "wrist_pivot_compensation": wrist_pivot_compensation,
+            "natural_wrist_arc": natural_wrist_arc,
         }
         if gripper_speed_mode is not None:
             runtime_dict["gripper_speed_mode"] = gripper_speed_mode
@@ -1083,9 +1189,19 @@ class WebSocketServer:
                     "joint_movement_clamp_custom_deg", "end_effector_movement_clamp",
                     "end_effector_movement_clamp_custom_cm",
                     "wrist_pivot_compensation",
+                    "natural_wrist_arc",
                 ):
-                    if key in expected_settings and current.get(key) != expected_settings[key]:
-                        return False
+                    if key in expected_settings:
+                        expected_value = expected_settings[key]
+                        current_value = current.get(key)
+                        if key == "wrist_pivot_compensation":
+                            # Compare canonical tokens on both sides so an
+                            # accepted stale alias ("Full"/True) acks against
+                            # the stored "On" instead of forcing a rollback.
+                            expected_value = normalize_wrist_pivot_mode(expected_value)
+                            current_value = normalize_wrist_pivot_mode(current_value)
+                        if current_value != expected_value:
+                            return False
             previous = self._runtime_settings_previous.pop(websocket)
             if applied:
                 self._merge_runtime_clamp_defaults_locked(self.last_runtime_settings)

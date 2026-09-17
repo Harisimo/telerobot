@@ -33,6 +33,8 @@ AFRAME.registerComponent('websocket-panel', {
     this.motionSmoothingPresets = ['Off', 'Light', 'Balanced', 'Smooth', 'Very Smooth'];
     this.gripperSpeedMode = 'Normal';
     this.wristPivotCompensation = 'Off';
+    this.wristPivotModes = ['Off', 'On'];
+    this.naturalWristArc = 'Off';
     this.jointClampMode = 'High';
     this.endEffectorClampMode = 'High';
     this.jointClampModes = ['Off', 'Low', 'Medium', 'High', 'Custom'];
@@ -102,6 +104,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
     this.onGripSpeedButtonAction = this.onGripSpeedButtonAction.bind(this);
     this.onWristPivotCompensationButtonAction = this.onWristPivotCompensationButtonAction.bind(this);
+    this.onNaturalWristArcButtonAction = this.onNaturalWristArcButtonAction.bind(this);
     this.onJointClampButtonAction = this.onJointClampButtonAction.bind(this);
     this.onEndEffectorClampButtonAction = this.onEndEffectorClampButtonAction.bind(this);
     this.onJointCustomButtonAction = this.onJointCustomButtonAction.bind(this);
@@ -203,7 +206,14 @@ AFRAME.registerComponent('websocket-panel', {
     if (typeof settings.gripper_trigger_mode === 'string') this.gripperTriggerMode = settings.gripper_trigger_mode;
     if (typeof settings.motion_smoothing === 'string') this.motionSmoothing = settings.motion_smoothing;
     if (typeof settings.gripper_speed_mode === 'string') this.gripperSpeedMode = settings.gripper_speed_mode;
-    if (settings.wrist_pivot_compensation === 'On' || settings.wrist_pivot_compensation === 'Off') this.wristPivotCompensation = settings.wrist_pivot_compensation;
+    if (settings.wrist_pivot_compensation !== undefined) {
+      // Normalized to the Off/On contract (legacy "Full" reads as "On");
+      // invalid values fall back to "Off" so the display never goes stale.
+      this.wristPivotCompensation = this._normalizeWristPivotMode(settings.wrist_pivot_compensation);
+    }
+    if (settings.natural_wrist_arc === 'On' || settings.natural_wrist_arc === 'Off') this.naturalWristArc = settings.natural_wrist_arc;
+    // Canonical exclusion for display: Arc On forces pivot Off locally.
+    if (this.naturalWristArc === 'On') this.wristPivotCompensation = 'Off';
     if (typeof settings.joint_movement_clamp === 'string') this.jointClampMode = settings.joint_movement_clamp;
     if (Number.isFinite(Number(settings.joint_movement_clamp_custom_deg))) this.jointCustomDeg = Number(settings.joint_movement_clamp_custom_deg);
     if (typeof settings.end_effector_movement_clamp === 'string') this.endEffectorClampMode = settings.end_effector_movement_clamp;
@@ -549,15 +559,13 @@ AFRAME.registerComponent('websocket-panel', {
     this.triggerModeButton = controlButton('Trigger: Open', 0, this.onTriggerModeButtonAction, '#E91E63');
     this.smoothingButton = controlButton('Smooth: Balanced', 0, this.onSmoothingButtonAction, '#2196F3');
     this.gripSpeedButton = controlButton('Grip Speed: Normal', 0, this.onGripSpeedButtonAction, '#009688');
-    // Keep the B6.2 toggle in the existing control rows while leaving the
-    // legacy controlGroup child layout stable for older Quest builds.
-    this.wristPivotCompensationButton = this._makeButton(
-      'Wrist Pivot: Off', 0, 0, this.onWristPivotCompensationButtonAction,
-      '#795548', false, this.layout.buttonWidth
-    );
-    this.contentWrapper.appendChild(this.wristPivotCompensationButton);
-    this.jointClampButton = controlButton('Joint: High', 0, this.onJointClampButtonAction);
-    this.endEffectorClampButton = controlButton('EE: High', 0, this.onEndEffectorClampButtonAction);
+    // Pivot and Natural Arc are each their own full-width Control row so the
+    // pivot label (including the unavailable-with-arc text) stays readable
+    // in the headset.
+    this.wristPivotCompensationButton = controlButton('Wrist Pivot: Off', 0, this.onWristPivotCompensationButtonAction, '#795548');
+    this.naturalWristArcButton = controlButton('Natural Arc: Off', 0, this.onNaturalWristArcButtonAction, '#2E7D32');
+    this.jointClampButton = controlButton('Joint: High', 0, this.onJointClampButtonAction, '#546E7A');
+    this.endEffectorClampButton = controlButton('EE: High', 0, this.onEndEffectorClampButtonAction, '#37474F');
     this.jointCustomButton = controlButton('Joint Custom: 10 degrees', 0, this.onJointCustomButtonAction, '#607D8B');
     this.endEffectorCustomButton = controlButton('EE Custom: 100 mm', 0, this.onEndEffectorCustomButtonAction, '#607D8B');
     // ONE shared per-tick reference block (three lines). It is shown while
@@ -733,6 +741,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.controlRows = [
       this.scaleButton, this.triggerModeButton, this.smoothingButton,
       this.gripSpeedButton, this.wristPivotCompensationButton,
+      this.naturalWristArcButton,
       this.jointClampButton, this.endEffectorClampButton,
       this.jointCustomButton, this.endEffectorCustomButton
     ];
@@ -1204,11 +1213,14 @@ AFRAME.registerComponent('websocket-panel', {
     const controlVisible = [
       this.scaleButton, this.triggerModeButton, this.smoothingButton,
       this.gripSpeedButton, this.wristPivotCompensationButton,
+      this.naturalWristArcButton,
       this.jointClampButton, this.endEffectorClampButton,
       this.jointClampMode === 'Custom' ? this.jointCustomButton : null,
       this.endEffectorClampMode === 'Custom' ? this.endEffectorCustomButton : null
     ].filter(Boolean);
     this.wristPivotCompensationButton?.setAttribute('visible', this.activeTab === 'control');
+    this.naturalWristArcButton?.setAttribute('visible', this.activeTab === 'control');
+    // Pivot and Natural Arc each own a full-width vertical row now.
     const rows = this.activeTab === 'general' ? this.generalRows
       : (this.activeTab === 'recording' ? this.recordingRows : controlVisible);
     // Recording keeps a little more breathing room for its status line while
@@ -1219,12 +1231,13 @@ AFRAME.registerComponent('websocket-panel', {
     const rowStep = this.activeTab === 'general'
       ? 0.068
       : (this.activeTab === 'control' ? 0.070 : this.layout.rowStep);
-    // The newly added pivot row uses the compact control cadence. Preserve
-    // the established 0.080 spacing between optional Custom rows so keypad
-    // and hit-testing geometry remain unchanged.
+    // Pivot and Natural Arc each take one full-width row at the compact
+    // control cadence (indices 0-7). Preserve the established 0.080 spacing
+    // between optional Custom rows so keypad and hit-testing geometry for
+    // those rows remain unchanged.
     const rowY = (index) => {
-      if (this.activeTab !== 'control' || index < 7) return rowOrigin - index * rowStep;
-      return rowOrigin - 6 * rowStep - (index - 6) * 0.080;
+      if (this.activeTab !== 'control' || index < 8) return rowOrigin - index * rowStep;
+      return rowOrigin - 7 * rowStep - (index - 7) * 0.080;
     };
     rows.forEach((button, index) => {
       button.setAttribute('position', `0 ${rowY(index)} 0.015`);
@@ -1320,7 +1333,11 @@ AFRAME.registerComponent('websocket-panel', {
     (this.controlRows || []).forEach((button) => {
       const customVisible = button !== this.jointCustomButton && button !== this.endEffectorCustomButton
         || (button.getAttribute('visible') !== false && button.getAttribute('visible') !== 'false');
-      this._setButtonInteractive(button, controlActive && customVisible);
+      // A disabled row (e.g. the pivot row while Natural Arc excludes it) is
+      // never raycastable, mirroring the general/recording loops below, so a
+      // tab round-trip cannot re-arm it.
+      const component = button.components && button.components['vr-button'];
+      this._setButtonInteractive(button, controlActive && customVisible && !(component && component.data && component.data.disabled));
     });
     (this.generalRows || []).forEach((button) => {
       const component = button.components && button.components['vr-button'];
@@ -1357,13 +1374,25 @@ AFRAME.registerComponent('websocket-panel', {
     setText(this.triggerModeButton, this.gripperTriggerMode === 'Press Trigger to Open' ? 'Trigger: Open' : 'Trigger: Close');
     setText(this.smoothingButton, `Smooth: ${this.motionSmoothing}`);
     setText(this.gripSpeedButton, `Grip Speed: ${this.gripperSpeedMode}`);
-    const selectedCalibration = this.calibrationState?.[this.calibrationHand];
-    const calibrationStatus = selectedCalibration?.valid === false || !selectedCalibration
-      ? ' (Required)' : ' (Calibrated)';
-    setText(
-      this.wristPivotCompensationButton,
-      `Wrist Pivot: ${this.wristPivotCompensation}${this.wristPivotCompensation === 'On' ? calibrationStatus : ''}`
-    );
+    // Canonical exclusion: while Natural Arc is On the pivot control is
+    // visibly disabled (grey #888888 via setButtonDisabled) with an explicit
+    // unavailable label. The calibration suffix is kept when Arc is Off and
+    // pivot is On.
+    const arcExcluding = this.naturalWristArc === 'On';
+    const pivotMode = this._normalizeWristPivotMode(this.wristPivotCompensation);
+    if (arcExcluding) {
+      setText(
+        this.wristPivotCompensationButton,
+        'Wrist Pivot: Off (Unavailable with Natural Wrist Arc)'
+      );
+    } else {
+      setText(
+        this.wristPivotCompensationButton,
+        `Wrist Pivot: ${pivotMode}${pivotMode !== 'Off' ? this._wristPivotCalibrationSuffix() : ''}`
+      );
+    }
+    this.setButtonDisabled(this.wristPivotCompensationButton, arcExcluding);
+    setText(this.naturalWristArcButton, `Natural Arc: ${this.naturalWristArc}`);
     setText(this.jointClampButton, `Joint: ${this.jointClampMode}`);
     setText(this.endEffectorClampButton, `EE: ${this.endEffectorClampMode}`);
     setText(this.jointCustomButton, `Joint Custom: ${this.jointCustomDeg} ${Number(this.jointCustomDeg) === 1 ? 'degree' : 'degrees'}`);
@@ -1372,6 +1401,14 @@ AFRAME.registerComponent('websocket-panel', {
     this.endEffectorCustomButton?.setAttribute('visible', this.endEffectorClampMode === 'Custom');
     this._layoutContent();
     this._syncInteractiveTargets();
+    if (arcExcluding) {
+      // _syncInteractiveTargets keeps every visible Control row raycastable;
+      // the excluded pivot row must additionally lose clickability here so a
+      // disabled-but-visible button can never fire. Modal exclusivity is
+      // untouched: calibration/keypad paths already clear all Control rows.
+      this._setButtonInteractive(this.wristPivotCompensationButton, false);
+      this._refreshRaycasters();
+    }
   },
 
   setButtonDisabled: function(button, disabled) {
@@ -1645,7 +1682,8 @@ AFRAME.registerComponent('websocket-panel', {
       this.motionSmoothing,
       this.gripperSpeedMode,
       clamps,
-      this.wristPivotCompensation
+      this.wristPivotCompensation,
+      this.naturalWristArc
     );
   },
 
@@ -1760,7 +1798,7 @@ AFRAME.registerComponent('websocket-panel', {
     if (buttonComponent) {
       const labels = {
         '1:1 (Normal)': ['Workspace Scale: 1:1', '#3F51B5'],
-        '2:1 (Delicate)': ['Workspace Scale: 2:1', '#2196F3']
+        '2:1 (Delicate)': ['Workspace Scale: 2:1', '#303F9F']
       };
       const [label, color] = labels[this.workspaceScale];
       buttonComponent.setText(label);
@@ -1798,7 +1836,7 @@ AFRAME.registerComponent('websocket-panel', {
         'Light': '#4CAF50',
         'Balanced': '#2196F3',
         'Smooth': '#FF9800',
-        'Very Smooth': '#E91E63'
+        'Very Smooth': '#AD1457'
       };
       buttonComponent.setColor(colors[this.motionSmoothing] || '#00BCD4');
     }
@@ -1819,8 +1857,87 @@ AFRAME.registerComponent('websocket-panel', {
     this.sendCurrentRuntimeSettings();
   },
 
+  _normalizeWristPivotMode: function(value) {
+    // Canonical Off/On contract; legacy "Full"/true maps to "On";
+    // "Off"/false/undefined/null and anything invalid map to "Off".
+    // Local mirror of the manager/backend normalizer so the panel stays
+    // correct with stub managers that lack the static helper.
+    if (value === true) return 'On';
+    if (value === false || value === undefined || value === null) return 'Off';
+    if (typeof value !== 'string') return 'Off';
+    const text = value.trim();
+    if (text === 'On' || text === 'Full') return 'On';
+    if (text === 'Off') return 'Off';
+    const lower = text.toLowerCase();
+    if (lower === 'true' || lower === 'on' || lower === 'full') return 'On';
+    return 'Off';
+  },
+
+  _hasValidPivotOffsetForHand: function(hand) {
+    // Same validity rule as the live teleop path: the mode only takes
+    // effect when THIS hand has a finite [x, y, z] offset_m record.
+    // Prefer the manager's single validated helper when available.
+    const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+    const record = (this.calibrationState || {})[hand];
+    if (manager && typeof manager._validWristPivotOffset === 'function') {
+      try {
+        return manager._validWristPivotOffset(record) !== null;
+      } catch (_) { /* fall through to the manual check below */ }
+    }
+    const value = record && record.offset_m;
+    if (!Array.isArray(value) || value.length !== 3) return false;
+    return value.map(Number).every(Number.isFinite);
+  },
+
+  _wristPivotCalibrationSuffix: function() {
+    // The selected token stays visible, but the EFFECTIVE behavior is
+    // explicit: without a valid calibration for the selected hand the live
+    // path runs the exact Off baseline, so the label says so.
+    if (this._hasValidPivotOffsetForHand(this.calibrationHand)) return ' (Calibrated)';
+    return ' (no calibration → Off)';
+  },
+
   onWristPivotCompensationButtonAction: function(event) {
-    this.wristPivotCompensation = this.wristPivotCompensation === 'On' ? 'Off' : 'On';
+    // Refuse to cycle while disconnected: sendCurrentRuntimeSettings drops
+    // the packet when there is no connection, and mutating the state anyway
+    // would leave the control advertising a mode that was never delivered
+    // (same guard shape as the reset action).
+    if (!window.webSocketManager || !window.webSocketManager.isConnected) {
+      console.warn('⚠️ WebSocket not connected; wrist-pivot mode not changed');
+      return;
+    }
+    // Mutual exclusion: while Natural Arc is On the pivot control is
+    // disabled and non-interactive; a stray activation must never enable it.
+    if (this.naturalWristArc === 'On') {
+      this.wristPivotCompensation = 'Off';
+      this.updateControlControls();
+      return;
+    }
+    // 2-state toggle: Off <-> On.
+    const current = this._normalizeWristPivotMode(this.wristPivotCompensation);
+    this.wristPivotCompensation = current === 'On' ? 'Off' : 'On';
+    this.updateControlControls();
+    this.sendCurrentRuntimeSettings();
+  },
+
+  onNaturalWristArcButtonAction: function(event) {
+    // Refuse to toggle while disconnected: sendCurrentRuntimeSettings drops
+    // the packet when there is no connection, and mutating the state anyway
+    // would leave the control advertising a mode that was never delivered
+    // (same guard shape as the pivot handler above).
+    if (!window.webSocketManager || !window.webSocketManager.isConnected) {
+      console.warn('⚠️ WebSocket not connected; natural wrist arc not changed');
+      return;
+    }
+    const next = this.naturalWristArc === 'On' ? 'Off' : 'On';
+    this.naturalWristArc = next;
+    if (next === 'On') {
+      // Mutual exclusion: enabling Arc immediately forces pivot Off locally,
+      // repaints/disables the pivot row, and sends canonical settings.
+      // Disabling Arc re-enables the pivot row but leaves it Off;
+      // pivot is NEVER auto-enabled.
+      this.wristPivotCompensation = 'Off';
+    }
     this.updateControlControls();
     this.sendCurrentRuntimeSettings();
   },
@@ -1985,6 +2102,7 @@ AFRAME.registerComponent('websocket-panel', {
       removeAction(this.gripSpeedButton, this.onGripSpeedButtonAction);
     }
     removeAction(this.wristPivotCompensationButton, this.onWristPivotCompensationButtonAction);
+    removeAction(this.naturalWristArcButton, this.onNaturalWristArcButtonAction);
     removeAction(this.jointClampButton, this.onJointClampButtonAction);
     removeAction(this.endEffectorClampButton, this.onEndEffectorClampButtonAction);
     removeAction(this.jointCustomButton, this.onJointCustomButtonAction);
@@ -2039,6 +2157,7 @@ AFRAME.registerComponent('websocket-panel', {
     window.removeEventListener('telerobot-wrist-pivot-capture-processing', this.onWristPivotCaptureProcessing);
     window.removeEventListener('telerobot-wrist-pivot-capture-progress', this.onWristPivotCaptureProgress);
     window.removeEventListener('telerobot-wrist-pivot-home-captured', this.onWristPivotHomeCaptured);
+    window.removeEventListener('telerobot-wrist-pivot-home-readiness', this.onWristPivotHomeReadiness);
     window.removeEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     if (this.panel && this.onPanelGrabEnd) {

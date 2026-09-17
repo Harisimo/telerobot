@@ -32,6 +32,7 @@ function renderSnapshot(snapshot) {
     const teleopControls = [
       "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing",
       "teleop-wrist-pivot-compensation",
+      "teleop-natural-wrist-arc",
       "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-joint-custom-deg",
       "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
     ].map((id) => byId(id)).filter(Boolean);
@@ -119,6 +120,7 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
   values["teleop-wrist-pivot-compensation"] = desired.wrist_pivot_compensation || "Off";
+  values["teleop-natural-wrist-arc"] = desired.natural_wrist_arc || "Off";
   values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "High";
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
   values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "High";
@@ -353,6 +355,7 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-motion-smoothing", "motion_smoothing"],
     ["teleop-gripper-speed", "gripper_speed_mode"],
     ["teleop-wrist-pivot-compensation", "wrist_pivot_compensation"],
+    ["teleop-natural-wrist-arc", "natural_wrist_arc"],
     ["teleop-joint-movement-clamp", "joint_movement_clamp"],
     ["teleop-end-effector-movement-clamp", "end_effector_movement_clamp"]
   ];
@@ -370,6 +373,18 @@ function renderTeleop(settings, options, revision = state.revision) {
           : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
     );
   }
+  // Canonical exclusion: while Natural Arc is On, pivot is effectively Off.
+  // The pivot select stays disabled with helper text, composed with the
+  // existing pending/feature disable logic. The rejected-state guard above
+  // keeps user values; this only owns the disabled state and the hint, so a
+  // re-render after saveTeleop persists them correctly.
+  const arcExcluding = settings.natural_wrist_arc === "On";
+  const pivotSelect = byId("teleop-wrist-pivot-compensation");
+  if (pivotSelect && arcExcluding) {
+    pivotSelect.disabled = true;
+  }
+  const pivotHint = byId("teleop-wrist-pivot-hint");
+  if (pivotHint) pivotHint.hidden = !arcExcluding;
   const custom = byId("teleop-end-effector-custom-cm");
   applyServerControl(custom, String((Number(settings.end_effector_movement_clamp_custom_cm) || 10) * 10), revision);
   custom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || settings.end_effector_movement_clamp !== "Custom";

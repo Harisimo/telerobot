@@ -13,6 +13,8 @@ from lerobot.robots.robot import Robot  # Unified Robot interface in v0.5+
 from telerobot.config import (
     ArmConfig,
     RobotConfig,
+    canonicalize_wrist_modes,
+    normalize_wrist_pivot_mode,
     resolve_max_ee_step_m,
     resolve_max_relative_target,
 )
@@ -79,7 +81,8 @@ class Controller(ABC):
         )
         self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
         self._runtime_gripper_speed_scale = 1.0
-        self._runtime_wrist_pivot_compensation = False
+        self._runtime_wrist_pivot_mode = "Off"
+        self._runtime_natural_wrist_arc = False
         self._wrist_pivot_calibrations: dict[str, dict] = {}
         # Passive timing from the existing read -> processor -> send path.
         # The tuple is replaced only after a successful teleop cycle.
@@ -292,9 +295,10 @@ class Controller(ABC):
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
             motion_smoothing=self._runtime_motion_smoothing,
             gripper_speed_scale=self._runtime_gripper_speed_scale,
-            wrist_pivot_compensation=self._runtime_wrist_pivot_compensation,
+            wrist_pivot_mode=self._runtime_wrist_pivot_mode,
             wrist_pivot_offset=self._pivot_offset_for_hand(arm_name),
             wrist_pivot_hand=arm_name,
+            natural_wrist_arc=self._runtime_natural_wrist_arc,
             ee_observer=lambda phase, action: self._observe_ee_target(
                 arm_name, phase, action, arm_cfg.end_effector_bounds
             ),
@@ -316,7 +320,9 @@ class Controller(ABC):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
-        wrist_pivot_compensation: bool | None = None,
+        wrist_pivot_mode: str | None = None,
+        natural_wrist_arc: bool | None = None,
+        **_legacy,
     ) -> bool:
         """Apply and remember live teleop settings.
 
@@ -340,14 +346,43 @@ class Controller(ABC):
         if gripper_speed_scale is not None:
             self._runtime_gripper_speed_scale = float(gripper_speed_scale)
 
-        if wrist_pivot_compensation is not None:
-            pivot_mode_changed = (
-                getattr(self, "_runtime_wrist_pivot_compensation", False)
-                != bool(wrist_pivot_compensation)
-            )
-            self._runtime_wrist_pivot_compensation = bool(wrist_pivot_compensation)
+        # Stale spellings ("Full"/"Roll Only"/bool/"On") normalize to Off/On;
+        # a shelved reduced_wrist_orientation key is ignored, never applied.
+        # The requested pair is canonicalized first: Natural Arc On forces
+        # the pivot Off, so stored/applied state can never carry Arc On +
+        # Pivot On.  Turning Arc back Off leaves the pivot Off (it was
+        # already canonicalized); only an explicit new On re-enables it.
+        if wrist_pivot_mode is None and "wrist_pivot_compensation" in _legacy:
+            wrist_pivot_mode = _legacy["wrist_pivot_compensation"]
+        if wrist_pivot_mode is not None:
+            requested_pivot = normalize_wrist_pivot_mode(wrist_pivot_mode)
         else:
-            pivot_mode_changed = False
+            requested_pivot = normalize_wrist_pivot_mode(
+                getattr(self, "_runtime_wrist_pivot_mode", "Off")
+            )
+        if natural_wrist_arc is not None:
+            requested_arc = "On" if bool(natural_wrist_arc) else "Off"
+        else:
+            requested_arc = (
+                "On"
+                if getattr(self, "_runtime_natural_wrist_arc", False)
+                else "Off"
+            )
+        requested_pivot, requested_arc = canonicalize_wrist_modes(
+            requested_pivot, requested_arc
+        )
+        pivot_mode_changed = (
+            normalize_wrist_pivot_mode(
+                getattr(self, "_runtime_wrist_pivot_mode", "Off")
+            )
+            != requested_pivot
+        )
+        natural_mode_changed = (
+            getattr(self, "_runtime_natural_wrist_arc", False)
+            != (requested_arc == "On")
+        )
+        self._runtime_wrist_pivot_mode = requested_pivot
+        self._runtime_natural_wrist_arc = requested_arc == "On"
 
         any_changed = False
 
@@ -360,17 +395,32 @@ class Controller(ABC):
                         gripper_trigger_mode=self._runtime_gripper_trigger_mode,
                         motion_smoothing=self._runtime_motion_smoothing,
                         gripper_speed_scale=self._runtime_gripper_speed_scale,
-                        wrist_pivot_compensation=getattr(
-                            self, "_runtime_wrist_pivot_compensation", False
+                        wrist_pivot_mode=getattr(
+                            self, "_runtime_wrist_pivot_mode", "Off"
                         ),
                         wrist_pivot_offset=self._pivot_offset_for_hand(
                             getattr(step, "wrist_pivot_hand", None)
                         ),
                         wrist_pivot_hand=getattr(step, "wrist_pivot_hand", None),
+                        # Pivot/natural mode changes are a single
+                        # controller transaction.  Defer the mapper-local reset
+                        # so the one release below resets mapper, smoother, and
+                        # all downstream EE state coherently (one transaction,
+                        # not an immediate reset plus a trailing release).
+                        defer_reset=(
+                            pivot_mode_changed
+                            or natural_mode_changed
+                        ),
                     )
                     any_changed = any_changed or changed
 
-        if pivot_mode_changed:
+                if hasattr(step, "set_natural_wrist_arc"):
+                    changed = step.set_natural_wrist_arc(
+                        getattr(self, "_runtime_natural_wrist_arc", False)
+                    )
+                    any_changed = any_changed or changed
+
+        if pivot_mode_changed or natural_mode_changed:
             # A positional source switch must invalidate downstream EE
             # references too; the next valid frame re-arms the complete path.
             self.release_teleop_input()
@@ -417,9 +467,10 @@ class Controller(ABC):
         for hand, offset in ((h, self._pivot_offset_for_hand(h)) for h in ("left", "right")):
             if old_offsets[hand] != offset:
                 changed = True
-        active_compensation = bool(
-            getattr(self, "_runtime_wrist_pivot_compensation", False)
+        active_mode = normalize_wrist_pivot_mode(
+            getattr(self, "_runtime_wrist_pivot_mode", "Off")
         )
+        active_compensation = active_mode != "Off"
         active_offset_changed = False
         if changed and active_compensation:
             for processor in self._iter_vr_processors():
@@ -432,12 +483,12 @@ class Controller(ABC):
                             continue
                         active_offset_changed = True
                         step.set_wrist_pivot_state(
-                            True,
+                            active_mode,
                             new_offset,
                             hand=hand,
                         )
             # Offset replacement while active follows the same no-jump
-            # boundary as an ON/OFF change.
+            # boundary as a mode change.
             if active_offset_changed:
                 self.release_teleop_input()
         return changed
@@ -457,12 +508,18 @@ class Controller(ABC):
         """Capture live mapping state for an apply transaction rollback."""
         return {
             "controller": {
-                key: getattr(self, key, False if key == "_runtime_wrist_pivot_compensation" else None)
+                key: getattr(
+                    self,
+                    key,
+                    "Off" if key == "_runtime_wrist_pivot_mode"
+                    else (False if key == "_runtime_natural_wrist_arc" else None),
+                )
                 for key in (
                     "_runtime_position_scale", "_runtime_rotation_scale",
                     "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
                     "_runtime_gripper_speed_scale",
-                    "_runtime_wrist_pivot_compensation",
+                    "_runtime_wrist_pivot_mode",
+                    "_runtime_natural_wrist_arc",
                 )
             },
             "processors": [
@@ -470,6 +527,62 @@ class Controller(ABC):
                 for processor in self._iter_vr_processors()
                 for step in getattr(processor, "steps", [])
                 if isinstance(step, MapVRActionToRobotAction)
+            ],
+            # The Natural Wrist Arc flag lives on the EE reference stage
+            # (EEReferenceAndDelta.set_natural_wrist_arc), not on the mapper
+            # above.  A rejected/failed apply must roll that stage back too,
+            # or the EE stage would keep emitting arc targets while the
+            # controller/file state reads OFF.  Only the four natural-state
+            # fields are captured so the shared kinematics object is never
+            # deep-copied.
+            # The LeRobot base latch history (reference_ee_pose, _prev_enabled,
+            # _command_when_disabled) is captured alongside: a failed apply
+            # releases downstream state and resumed traffic re-latches at a
+            # (possibly moved) TCP, so restoring only the arc geometry would
+            # leave a half-restored stage aimed at the post-apply reference.
+            "ee_natural_wrist": [
+                (
+                    step,
+                    {
+                        "natural_wrist_arc": copy.deepcopy(step.natural_wrist_arc),
+                        "pivot_world": copy.deepcopy(step._natural_wrist_pivot_world),
+                        "pivot_to_tcp_local": copy.deepcopy(
+                            step._natural_pivot_to_tcp_local
+                        ),
+                        "relatch_required": copy.deepcopy(
+                            step._natural_relatch_required
+                        ),
+                        "reference_ee_pose": copy.deepcopy(
+                            getattr(step, "reference_ee_pose", None)
+                        ),
+                        "prev_enabled": copy.deepcopy(
+                            getattr(step, "_prev_enabled", False)
+                        ),
+                        "command_when_disabled": copy.deepcopy(
+                            getattr(step, "_command_when_disabled", None)
+                        ),
+                    },
+                )
+                for processor in self._iter_vr_processors()
+                for step in getattr(processor, "steps", [])
+                if hasattr(step, "set_natural_wrist_arc")
+            ],
+            # The EE safety step's last commanded position is the rate-limit
+            # anchor.  The clamp apply path deliberately preserves it, but a
+            # failed settings apply releases downstream state first; capture
+            # it so the restore is symmetric and no stale anchor survives.
+            "ee_safety": [
+                (
+                    step,
+                    {
+                        "_last_pos": copy.deepcopy(
+                            getattr(step, "_last_pos", None)
+                        ),
+                    },
+                )
+                for processor in self._iter_vr_processors()
+                for step in getattr(processor, "steps", [])
+                if isinstance(step, EEBoundsAndSafety)
             ],
         }
 
@@ -483,6 +596,46 @@ class Controller(ABC):
             if isinstance(state, dict):
                 step.__dict__.clear()
                 step.__dict__.update(copy.deepcopy(state))
+        for step, state in snapshot.get("ee_natural_wrist", []):
+            if isinstance(state, dict) and hasattr(step, "set_natural_wrist_arc"):
+                # Deep-copy again so restored arrays never share mutable state
+                # with the snapshot.  Writing the flag directly (rather than
+                # via the setter) restores the exact prior transaction state;
+                # an OFF value here genuinely disables the EE arc behavior.
+                if "natural_wrist_arc" in state:
+                    step.natural_wrist_arc = copy.deepcopy(state["natural_wrist_arc"])
+                if "pivot_world" in state:
+                    step._natural_wrist_pivot_world = copy.deepcopy(state["pivot_world"])
+                if "pivot_to_tcp_local" in state:
+                    step._natural_pivot_to_tcp_local = copy.deepcopy(
+                        state["pivot_to_tcp_local"]
+                    )
+                if "relatch_required" in state:
+                    step._natural_relatch_required = copy.deepcopy(
+                        state["relatch_required"]
+                    )
+                # Base latch history is written directly, like the natural
+                # fields above: no setter/reset call, so the restore cannot
+                # double-reset state the release already cleared.
+                if "reference_ee_pose" in state:
+                    step.reference_ee_pose = copy.deepcopy(
+                        state["reference_ee_pose"]
+                    )
+                if "prev_enabled" in state:
+                    step._prev_enabled = copy.deepcopy(state["prev_enabled"])
+                if "command_when_disabled" in state:
+                    step._command_when_disabled = copy.deepcopy(
+                        state["command_when_disabled"]
+                    )
+        for step, state in snapshot.get("ee_safety", []):
+            if (
+                isinstance(state, dict)
+                and isinstance(step, EEBoundsAndSafety)
+                and "_last_pos" in state
+            ):
+                # Direct write, symmetric with the snapshot capture: the
+                # rate-limit anchor is restored exactly, never rebuilt.
+                step._last_pos = copy.deepcopy(state["_last_pos"])
 
     def update_runtime_clamps(
         self,

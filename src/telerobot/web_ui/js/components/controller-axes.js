@@ -5,12 +5,33 @@
  */
 
 /**
+ * Canonical wrist-pivot mode tokens: "Off", "On".
+ * Mirrors normalize_wrist_pivot_mode on the backend: True/"On"/"Full" map
+ * to "On"; False/"Off"/"Roll Only"/None/missing/anything invalid maps to
+ * "Off" (safe fallback). Legacy "Full" is accepted as "On" wherever a mode
+ * token is read.
+ * @param {*} value - raw mode value from any read edge
+ * @returns {string} one of "Off", "On"
+ */
+function normalizeWristPivotOnOff(value) {
+  if (value === true) return 'On';
+  if (value === false || value === undefined || value === null) return 'Off';
+  if (typeof value !== 'string') return 'Off';
+  const text = value.trim();
+  if (text === 'On' || text === 'Full') return 'On';
+  if (text === 'Off') return 'Off';
+  const lower = text.toLowerCase();
+  if (lower === 'true' || lower === 'on' || lower === 'full') return 'On';
+  return 'Off';
+}
+
+/**
  * Pure grab-delta helper shared by the production teleop path and the
  * B6.2 fixed-pivot A/B diagnostic, so OFF/ON semantics cannot drift.
  *
- * Convention: currentPivot = p + R*r, referencePivot = p0 + R0*r, then the
- * existing grab-yaw transform. pivotOffset null is the exact B6.1 baseline
- * path with no pivot math at all.
+ * Convention (On/Full): currentPivot = p + R*r, referencePivot = p0 + R0*r,
+ * then the existing grab-yaw transform. pivotOffset null is the exact B6.1
+ * baseline path with no pivot math at all.
  *
  * @param {object} args - {position, quaternion, grabStartPosition,
  *   grabStartQuaternion, grabYawQuaternion, pivotOffset}
@@ -23,10 +44,21 @@ function computeGrabDelta(args) {
   const grabStartPosition = args.grabStartPosition;
   const grabStartQuaternion = args.grabStartQuaternion;
   const grabYawQuaternion = args.grabYawQuaternion;
-  const pivotOffset = args.pivotOffset;
+  let pivotOffset = args.pivotOffset;
+  let pivotNumbers = null;
+  if (pivotOffset) {
+    // Producer-side validation already nulls malformed records, but the
+    // helper is also called directly: coerce here so NaN/Inf/wrong-shape can
+    // never enter the pivot math and instead take the baseline path.
+    const check = [pivotOffset[0], pivotOffset[1], pivotOffset[2]].map(Number);
+    if (pivotOffset.length === 3 && check.every(Number.isFinite)) pivotNumbers = check;
+    else pivotOffset = null;
+  }
   let deltaWorld;
   if (pivotOffset) {
-    const offsetVec = new THREE.Vector3(pivotOffset[0], pivotOffset[1], pivotOffset[2]);
+    // Use the validated numeric triple so a malformed-but-truthy record can
+    // never reach the vector math.
+    const offsetVec = new THREE.Vector3(pivotNumbers[0], pivotNumbers[1], pivotNumbers[2]);
     const currentPivot = new THREE.Vector3(position.x, position.y, position.z)
       .add(offsetVec.clone().applyQuaternion(quaternion));
     const referenceQuaternion = (grabStartQuaternion && typeof grabStartQuaternion.clone === 'function')
@@ -69,9 +101,10 @@ AFRAME.registerComponent('controller-axes', {
     this.grabStartRotation = new THREE.Euler();
     this.grabStartQuaternion = new THREE.Quaternion();
     // B5.1-style rearm key for the browser-side pivot correction:
-    // `requested|hand|offset`. Compared every grabbing tick; a mode/offset
-    // change while grabbing re-latches the reference (delta is exactly zero
-    // that frame) via the backend release_teleop_input path semantics.
+    // effective `On|Off + arc exclusion + hand + offset`. Compared every
+    // grabbing tick; an effective-config change while grabbing re-latches
+    // the reference (delta is exactly zero that frame) via the backend
+    // release_teleop_input path semantics.
     this.grabPivotConfigKey = null;
     this.grabYawAngle = 0; // Y-axis rotation at grab time
     this.grabYawQuaternion = new THREE.Quaternion(); // For rotating axes to match grab direction
@@ -545,21 +578,28 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   getEffectivePivotConfig: function() {
-    // Prefer the manager's single validated helper; fall back to the same
-    // rule (requested On AND valid per-hand offset) so focused harnesses
-    // with a partial manager stub keep exact baseline semantics.
+    // Prefer the manager's single validated helper; the manual fallback
+    // applies the same canonical exclusion (Natural Arc On forces pivot
+    // effective Off) so focused harnesses with a partial manager stub keep
+    // exact baseline semantics. The key carries the effective On/Off plus
+    // the arc exclusion state, so an Arc toggle mid-grip relatches to the
+    // current pose with an exact zero-delta frame like the offset path.
     const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
     if (manager && typeof manager.getEffectiveWristPivotConfig === 'function') {
       try {
         const config = manager.getEffectiveWristPivotConfig(this.hand);
-        if (config && Array.isArray(config.offset)) return { requested: !!config.requested, offset: config.offset.slice(), key: String(config.key) };
-        return { requested: !!(config && config.requested), offset: null, key: String((config && config.key) || 'fallback') };
+        const mode = normalizeWristPivotOnOff(config && (config.mode !== undefined ? config.mode : config.requested));
+        if (config && Array.isArray(config.offset)) return { mode, offset: config.offset.slice(), key: String(config.key) };
+        return { mode, offset: null, key: String((config && config.key) || 'fallback') };
       } catch (_) { /* fall through to the manual read below */ }
     }
-    const requested = !!(manager && manager.runtimeSettings
-      && manager.runtimeSettings.wrist_pivot_compensation === 'On');
+    const arcOn = !!(manager && manager.runtimeSettings
+      && manager.runtimeSettings.natural_wrist_arc === 'On');
+    let mode = normalizeWristPivotOnOff(manager && manager.runtimeSettings
+      && manager.runtimeSettings.wrist_pivot_compensation);
+    if (arcOn) mode = 'Off';
     let offset = null;
-    if (requested) {
+    if (mode !== 'Off') {
       const value = manager && manager.wristPivotCalibrations && manager.wristPivotCalibrations[this.hand]
         && manager.wristPivotCalibrations[this.hand].offset_m;
       if (Array.isArray(value) && value.length === 3) {
@@ -567,12 +607,12 @@ AFRAME.registerComponent('controller-axes', {
         if (parsed.every(Number.isFinite)) offset = parsed;
       }
     }
-    return { requested, offset, key: `${requested ? 'On' : 'Off'}|${this.hand}|${offset ? offset.join(',') : 'none'}` };
+    return { mode, offset, key: `${mode}|arc:${arcOn ? 'On' : 'Off'}|${this.hand}|${offset ? offset.join(',') : 'none'}` };
   },
 
   getDiagnosticPivotOffset: function() {
     // Validated per-hand offset for the diagnostic ON path, read
-    // independently of the `requested` (On/Off) flag so the ON hypothesis
+    // independently of the configured Off/On mode so the ON hypothesis
     // is computable even when the selected mode is OFF. Strict per-hand:
     // a missing/malformed record for THIS hand yields null, never a
     // substitute from the other hand.
@@ -637,6 +677,8 @@ AFRAME.registerComponent('controller-axes', {
     }
     let onVec = null;
     const diagOffset = this.getDiagnosticPivotOffset();
+    // The ON hypothesis always uses the Full helper math from the same raw
+    // pose (OFF-vs-FULL hypothetical); it never alters the production delta.
     if (diagOffset) {
       try {
         onVec = computeGrabDelta({
@@ -692,9 +734,12 @@ AFRAME.registerComponent('controller-axes', {
     const normOf = (v) => Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     const offRms = Math.sqrt(run.offSumSq / run.frames);
     const onRms = run.onAvailable ? Math.sqrt(run.onSumSq / run.frames) : 0;
+    // Emit the canonical configured token ("Off"/"On"; legacy "Full" reads
+    // as "On"). When the mode is Off the ON hypothetical above is still the
+    // Full correction (OFF-vs-FULL); see accumulatePivotAbSample.
     let mode = 'Off';
     try {
-      mode = this.getEffectivePivotConfig().requested ? 'On' : 'Off';
+      mode = normalizeWristPivotOnOff(this.getEffectivePivotConfig().mode);
     } catch (_) { /* keep default */ }
     const payload = {
       type: 'wrist_pivot_ab',
@@ -916,9 +961,10 @@ AFRAME.registerComponent('controller-axes', {
           pivotKey = null;
         }
         if (pivotKey !== null && pivotKey !== this.grabPivotConfigKey) {
-          // B5.1-style rearm: a mode/offset change while grabbing resets the
-          // reference to the CURRENT absolute pose, so the toggle itself
-          // generates no motion. grabYawQuaternion is intentionally kept.
+          // B5.1-style rearm: an effective-config/offset change while
+          // grabbing resets the reference to the CURRENT absolute pose, so
+          // the toggle itself generates no motion. grabYawQuaternion is
+          // intentionally kept.
           this.grabStartPosition.copy(position);
           if (this.grabStartQuaternion && typeof this.grabStartQuaternion.copy === 'function') {
             this.grabStartQuaternion.copy(this.el.object3D.quaternion);
@@ -930,8 +976,8 @@ AFRAME.registerComponent('controller-axes', {
           displayY = zeroDelta.y;
           displayZ = zeroDelta.z;
         } else {
-          // Both paths share the pure helper: OFF passes pivotOffset null
-          // (exact original delta), ON passes the validated offset.
+          // The pure helper keys only on pivotOffset: null is the exact
+          // original delta (Off), a validated offset is the Full correction.
           const delta = computeGrabDelta({
             position,
             quaternion: this.el.object3D.quaternion,

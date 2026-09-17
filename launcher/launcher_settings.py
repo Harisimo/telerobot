@@ -7,6 +7,7 @@ from .launcher_options import (
     JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG,
     TELEOP_FREQUENCY_DEFAULT,
     TELEOP_SETTING_DEFAULTS,
+    canonicalize_wrist_modes,
 )
 
 
@@ -19,6 +20,7 @@ class LauncherSettings:
     motion_smoothing: str = TELEOP_SETTING_DEFAULTS["motion_smoothing"]
     gripper_speed_mode: str = TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
     wrist_pivot_compensation: str = TELEOP_SETTING_DEFAULTS["wrist_pivot_compensation"]
+    natural_wrist_arc: str = TELEOP_SETTING_DEFAULTS["natural_wrist_arc"]
     joint_movement_clamp: str = JOINT_MOVEMENT_CLAMP_DEFAULT
     joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
     end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
@@ -35,6 +37,23 @@ class LauncherSettings:
     task: str = "Teleoperated robot demonstration"
     push_to_hub: bool = False
     reset_after_recording: bool = True
+
+    def __post_init__(self) -> None:
+        # Canonicalize at construction so persisted files (config.yaml via
+        # LauncherSettingsRepository.save, runtime_settings.yaml writers)
+        # always contain canonical tokens ("Off"/"On") even when handed
+        # legacy input ("Full"/True).  Mutual exclusion is enforced too:
+        # Natural Arc On forces the stored pivot Off, and turning Arc back
+        # Off leaves it Off (the user must choose On again).  ``replace``/
+        # ``updated`` re-run __init__, so derived values stay canonical too.
+        # Read-edge fallbacks are untouched.
+        pivot, arc = canonicalize_wrist_modes(
+            self.wrist_pivot_compensation, self.natural_wrist_arc
+        )
+        if pivot != self.wrist_pivot_compensation:
+            object.__setattr__(self, "wrist_pivot_compensation", pivot)
+        if arc != self.natural_wrist_arc:
+            object.__setattr__(self, "natural_wrist_arc", arc)
 
     def updated(self, **changes):
         """Return a new settings value so in-flight snapshots stay stable."""

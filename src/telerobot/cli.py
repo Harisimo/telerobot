@@ -17,7 +17,11 @@ from pathlib import Path
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
-from telerobot.config import load_robot
+from telerobot.config import (
+    load_robot,
+    canonicalize_wrist_modes,
+    normalize_wrist_pivot_mode,
+)
 from telerobot.controller import build_controller
 from telerobot.dataset import (
     setup_dataset,
@@ -396,6 +400,7 @@ _RUNTIME_SETTING_OPTIONS = {
     "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
     "gripper_speed_mode": ("Normal", "Slow"),
     "wrist_pivot_compensation": ("Off", "On"),
+    "natural_wrist_arc": ("Off", "On"),
     "joint_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
     "end_effector_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
 }
@@ -462,9 +467,14 @@ def apply_legacy_runtime_schema_migration(settings: dict) -> dict:
 def runtime_settings_defaults_from_config(cfg) -> dict:
     """Return the durable config values used when no runtime value is saved."""
     teleop = getattr(cfg, "teleop", None)
-    pivot_default = getattr(teleop, "wrist_pivot_compensation", "Off")
-    if pivot_default not in ("Off", "On"):
-        pivot_default = "Off"
+    # The pivot default normalizes stale spellings ("Full"/"Roll Only"/
+    # bool/"On") at this read edge, and Natural Arc On canonically forces
+    # the pivot Off.  A shelved reduced_wrist_orientation key is never
+    # defaulted.
+    pivot_default, arc_default = canonicalize_wrist_modes(
+        getattr(teleop, "wrist_pivot_compensation", "Off"),
+        getattr(teleop, "natural_wrist_arc", "Off"),
+    )
     return {
         "workspace_scale": getattr(teleop, "workspace_scale", "1:1 (Normal)"),
         "gripper_trigger_mode": getattr(
@@ -472,9 +482,10 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         ),
         "motion_smoothing": getattr(teleop, "motion_smoothing", "Balanced"),
         "gripper_speed_mode": getattr(teleop, "gripper_speed_mode", "Normal"),
-        # B6.2 is intentionally opt-in by default, but an explicit durable
-        # launcher selection survives restart through config.yaml.
+        # The pivot mode is intentionally opt-in by default, but an explicit
+        # durable launcher selection survives restart through config.yaml.
         "wrist_pivot_compensation": pivot_default,
+        "natural_wrist_arc": arc_default,
         # Runtime clamp defaults are intentionally independent of the robot
         # config.  The generated config may contain a legacy ``Off`` value,
         # but an absent runtime-settings key must fail safe to HIGH.  A value
@@ -500,7 +511,11 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
     """
     defaults = runtime_settings_defaults_from_config(cfg)
     saved = saved if isinstance(saved, dict) else {}
+    # Shelved reduced keys in old files are dropped before persisting; they
+    # can never enable anything.
+    saved = {k: v for k, v in saved.items() if k != "reduced_wrist_orientation"}
     effective = dict(defaults)
+    effective.pop("reduced_wrist_orientation", None)
     source = "persisted" if saved else "defaults"
     # Marker-gated legacy migration: a missing/older runtime_settings_schema
     # means a stored "Off" is the legacy default, not an explicit user
@@ -510,6 +525,10 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
 
     for key, options in _RUNTIME_SETTING_OPTIONS.items():
         value = saved.get(key, defaults[key])
+        if key == "wrist_pivot_compensation":
+            # Normalize stale spellings ("Full"/"Roll Only"/bool/"On") at
+            # every read edge.
+            value = normalize_wrist_pivot_mode(value)
         if value is False and key in {
             "joint_movement_clamp", "end_effector_movement_clamp"
         }:
@@ -558,6 +577,16 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
     ):
         effective["joint_movement_clamp"] = "Off"
 
+    # Authoritative exclusion after the merge: Arc On forces pivot Off, so
+    # the effective settings can never carry Arc On + Pivot On (stale
+    # config, reconnect, or malformed settings).
+    effective["wrist_pivot_compensation"], effective["natural_wrist_arc"] = (
+        canonicalize_wrist_modes(
+            effective.get("wrist_pivot_compensation", "Off"),
+            effective.get("natural_wrist_arc", "Off"),
+        )
+    )
+
     return effective, source
 
 
@@ -566,7 +595,8 @@ def merge_runtime_settings_preserving_clamps(
 ) -> dict:
     """Complete a partial VR packet without discarding durable clamp state."""
     packet = settings if isinstance(settings, dict) else {}
-    merged = dict(packet)
+    # Shelved reduced keys are dropped, never merged or persisted.
+    merged = {k: v for k, v in packet.items() if k != "reduced_wrist_orientation"}
     existing = existing if isinstance(existing, dict) else {}
     defaults = runtime_settings_defaults_from_config(cfg)
     # Propagate the provenance marker so a marked explicit Off survives the
@@ -593,9 +623,28 @@ def merge_runtime_settings_preserving_clamps(
             else:
                 merged[key] = defaults[key]
     if "wrist_pivot_compensation" not in merged:
-        merged["wrist_pivot_compensation"] = existing.get(
-            "wrist_pivot_compensation", defaults["wrist_pivot_compensation"]
+        merged["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
+            existing.get(
+                "wrist_pivot_compensation", defaults["wrist_pivot_compensation"]
+            )
         )
+    else:
+        merged["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
+            merged["wrist_pivot_compensation"]
+        )
+    merged.pop("reduced_wrist_orientation", None)
+    if "natural_wrist_arc" not in merged:
+        merged["natural_wrist_arc"] = existing.get(
+            "natural_wrist_arc", defaults["natural_wrist_arc"]
+        )
+    # Authoritative exclusion after the merge: Arc On forces pivot Off, so a
+    # partial VR packet can never combine Arc On with Pivot On.
+    merged["wrist_pivot_compensation"], merged["natural_wrist_arc"] = (
+        canonicalize_wrist_modes(
+            merged.get("wrist_pivot_compensation", "Off"),
+            merged.get("natural_wrist_arc", "Off"),
+        )
+    )
     return merged
 
 
@@ -605,6 +654,12 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         return False
     workspace_scale = settings.get("workspace_scale", "1:1 (Normal)")
     position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
+    # Canonicalize at the apply decision: Arc On forces pivot Off even if a
+    # stale/malformed settings dict carries both On.
+    pivot_mode, arc_mode = canonicalize_wrist_modes(
+        settings.get("wrist_pivot_compensation", "Off"),
+        settings.get("natural_wrist_arc", "Off"),
+    )
     clamp_changed = False
     if hasattr(controller, "update_runtime_clamps"):
         clamp_changed = controller.update_runtime_clamps(
@@ -627,7 +682,8 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         gripper_speed_scale=(
             0.25 if settings.get("gripper_speed_mode", "Normal") == "Slow" else 1.0
         ),
-        wrist_pivot_compensation=(settings.get("wrist_pivot_compensation", "Off") == "On"),
+        wrist_pivot_mode=pivot_mode,
+        natural_wrist_arc=(arc_mode == "On"),
     )
     return bool(clamp_changed or runtime_changed)
 
@@ -644,6 +700,12 @@ def write_runtime_settings_result(
     if not isinstance(settings, dict):
         return
     path = RUNTIME_SETTINGS_RESULT_PATH if path is None else Path(path)
+    # Canonicalize the reported pair (Off/On, Arc On forces pivot Off) so
+    # the supervisor result can never show Arc On + Pivot On.
+    pivot_mode, arc_mode = canonicalize_wrist_modes(
+        settings.get("wrist_pivot_compensation", "Off"),
+        settings.get("natural_wrist_arc", "Off"),
+    )
     result = {
         "generation": settings.get("runtime_settings_generation", 0),
         "source": source,
@@ -656,6 +718,7 @@ def write_runtime_settings_result(
                 "motion_smoothing",
                 "gripper_speed_mode",
                 "wrist_pivot_compensation",
+                "natural_wrist_arc",
                 "joint_movement_clamp",
                 "joint_movement_clamp_custom_deg",
                 "end_effector_movement_clamp",
@@ -666,6 +729,10 @@ def write_runtime_settings_result(
     }
     if error:
         result["error"] = str(error)[:256]
+    if "wrist_pivot_compensation" in result["settings"]:
+        result["settings"]["wrist_pivot_compensation"] = pivot_mode
+    if "natural_wrist_arc" in result["settings"]:
+        result["settings"]["natural_wrist_arc"] = arc_mode
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1351,6 +1418,16 @@ def main():
                     runtime_settings = apply_legacy_runtime_schema_migration(
                         load_runtime_settings(RUNTIME_SETTINGS_PATH)
                     )
+                    # Canonicalize at this apply decision: a stale or
+                    # malformed file carrying Arc On + Pivot On applies as
+                    # Arc On + Pivot Off, and the published result/defaults
+                    # below stay canonical too.
+                    runtime_settings["wrist_pivot_compensation"], runtime_settings["natural_wrist_arc"] = (
+                        canonicalize_wrist_modes(
+                            runtime_settings.get("wrist_pivot_compensation", "Off"),
+                            runtime_settings.get("natural_wrist_arc", "Off"),
+                        )
+                    )
                     runtime_generation = runtime_settings.get(
                         "runtime_settings_generation", 0
                     )
@@ -1410,8 +1487,11 @@ def main():
                                 gripper_trigger_mode=gripper_trigger_mode,
                                 motion_smoothing=motion_smoothing,
                                 gripper_speed_scale=gripper_speed_scale,
-                                wrist_pivot_compensation=(
-                                    runtime_settings.get("wrist_pivot_compensation", "Off") == "On"
+                                wrist_pivot_mode=normalize_wrist_pivot_mode(
+                                    runtime_settings.get("wrist_pivot_compensation", "Off")
+                                ),
+                                natural_wrist_arc=(
+                                    runtime_settings.get("natural_wrist_arc", "Off") == "On"
                                 ),
                             )
                         elif os.getenv("TELEROBOT_DEBUG", "0") == "1":
@@ -1457,7 +1537,10 @@ def main():
                     vr_runtime_settings.get("joint_movement_clamp_custom_deg"),
                     vr_runtime_settings.get("end_effector_movement_clamp"),
                     vr_runtime_settings.get("end_effector_movement_clamp_custom_cm"),
-                    vr_runtime_settings.get("wrist_pivot_compensation"),
+                    normalize_wrist_pivot_mode(
+                        vr_runtime_settings.get("wrist_pivot_compensation")
+                    ),
+                    vr_runtime_settings.get("natural_wrist_arc"),
                 )
                 channel_conflict = False
                 vr_owner = getattr(teleop_device, "_observation_owner", None)
@@ -1536,8 +1619,11 @@ def main():
                         rotation_scale=rotation_scale,
                         gripper_trigger_mode=gripper_trigger_mode,
                         motion_smoothing=motion_smoothing,
-                        wrist_pivot_compensation=(
-                            runtime_for_apply.get("wrist_pivot_compensation", "Off") == "On"
+                        wrist_pivot_mode=normalize_wrist_pivot_mode(
+                            runtime_for_apply.get("wrist_pivot_compensation", "Off")
+                        ),
+                        natural_wrist_arc=(
+                            runtime_for_apply.get("natural_wrist_arc", "Off") == "On"
                         ),
                     )
                     gripper_speed_scale = None
@@ -1637,8 +1723,12 @@ def main():
                         )
                         if gripper_speed_mode is not None:
                             lines += f'gripper_speed_mode: "{gripper_speed_mode}"\n'
+                        # Shelved reduced keys are never rewritten to the shared
+                        # file; the pivot token persists normalized.
+                        runtime_for_apply.pop("reduced_wrist_orientation", None)
                         lines += (
-                            f'wrist_pivot_compensation: "{runtime_for_apply.get("wrist_pivot_compensation", "Off")}"\n'
+                            f'wrist_pivot_compensation: "{normalize_wrist_pivot_mode(runtime_for_apply.get("wrist_pivot_compensation", "Off"))}"\n'
+                            f'natural_wrist_arc: "{runtime_for_apply.get("natural_wrist_arc", "Off")}"\n'
                         )
                         for key in (
                             "joint_movement_clamp",
@@ -1660,8 +1750,11 @@ def main():
                             "gripper_trigger_mode": gripper_trigger_mode,
                             "motion_smoothing": motion_smoothing,
                             "gripper_speed_mode": gripper_speed_mode,
-                            "wrist_pivot_compensation": runtime_for_apply.get(
-                                "wrist_pivot_compensation", "Off"
+                            "wrist_pivot_compensation": normalize_wrist_pivot_mode(
+                                runtime_for_apply.get("wrist_pivot_compensation", "Off")
+                            ),
+                            "natural_wrist_arc": runtime_for_apply.get(
+                                "natural_wrist_arc", "Off"
                             ),
                             "joint_movement_clamp": runtime_for_apply.get(
                                 "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "High")

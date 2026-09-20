@@ -1,18 +1,37 @@
 """Phase C coverage for B7 configurable controller mapping (desktop dashboard).
 
-Exercises only ``launcher/web_dashboard/*``: the Controller Mapping section
-inside the Teleoperation Controls settings-stack, its snapshot-driven
-rendering, and its teleop save wiring. Static-source assertions pin the
-structure and the visibility/payload contracts; DOM-seeded node harnesses
-drive the real ``app.js`` change path and the real ``dashboard_view.js``
-``renderTeleop`` without a browser. Skips the node harnesses when node is
-unavailable.
+Exercises ``launcher/web_dashboard/*`` plus the supervisor snapshot option
+metadata it consumes: the Custom Controller Mapping sub-page inside the
+Teleoperation Controls settings-stack, its snapshot-driven rendering, and
+its local-draft/apply wiring. Static-source assertions pin the structure
+and the draft/no-leak contracts; DOM-seeded node harnesses drive the real
+``app.js`` draft path and the real ``dashboard_view.js`` ``renderTeleop``
+without a browser. Skips the node harnesses when node is unavailable.
+
+Model under test (Quest parity): six inputs (grip, trigger, face_primary,
+face_secondary, thumbstick_y, thumbstick_x); Clutch (engage) is an ordinary
+action on the eligible rows with no global selector; exactly-one-engage is
+the ONLY hard rule (duplicate holders of any other action are legal and
+only warn; the resolver arbitrates them deterministically).
+
+Draft contract under test: entering the sub-page copies the applied mapping
+into a local draft VERBATIM (no auto-repair, no notice); row/scheme edits
+POST nothing and mutate ONLY the edited row (no auto-transfer); the draft
+may transiently hold zero or two Clutches, which blocks Apply with an
+inline human-readable reason; warnings (duplicates, mixed analog+button)
+never block Apply; only an explicit Apply of a locally-valid complete
+mapping POSTs exactly once through the existing teleop settings endpoint;
+invalid Apply posts nothing and shows the blocking reason; Back discards
+the draft. Status model: quiet ``No unsaved changes`` when pristine,
+``Unsaved changes — Apply to save`` when dirty-valid, the blocking reason
+while invalid, and a brief ``Mapping applied`` after a confirmed Apply.
 """
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from html.parser import HTMLParser
@@ -20,29 +39,69 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 DASHBOARD = PROJECT_ROOT / "launcher" / "web_dashboard"
 SCRIPT_FILES = ("dashboard_core.js", "dashboard_view.js", "app.js", "edit_guard.js")
 
-# Editor display order mandated by the Phase C deliverable.
+# Editor display order mandated by the Phase C deliverable: the six
+# canonical inputs, with the thumbstick as two analog axes (Up / Down,
+# Left / Right). Clutch (engage) is an ordinary action on the eligible
+# rows; there is no separate selector.
 BINDING_ORDER = (
     "grip",
     "trigger",
     "face_primary",
     "face_secondary",
-    "thumbstick_left",
-    "thumbstick_right",
-    "thumbstick_up",
-    "thumbstick_down",
+    "thumbstick_y",
     "thumbstick_x",
 )
 
 BINDING_IDS = [f"teleop-binding-{name}" for name in BINDING_ORDER]
+
+# Needles are concatenated so this file itself never contains the banned
+# literals: neither the selector label string nor the clutch-selector id
+# may remain anywhere in the dashboard sources, including comments.
+_CLUTCH_SELECTOR_NEEDLE = "Clutch " + "Input:"
+_CLUTCH_ID_NEEDLE = "teleop-clutch" + "-input"
+
+# Legacy wording from the removed auto-transfer/sanitize model. None may
+# remain anywhere in the dashboard sources (user-facing or comments): row
+# edits never transfer the clutch, drafts are never sanitized, and the
+# analog-uniqueness error is gone (duplicates are legal).
+_LEGACY_DRAFT_NEEDLES = (
+    "Clutch moved",
+    "Clutch set to",
+    "at most one input",
+    "Apply to send",
+    "Custom draft sanitized",
+    "preset loaded into the draft",
+    "choose a single clutch input",
+    "engage mappings",
+)
+
+# Legacy four-direction input ids from the pre-6-key editor. None may
+# remain in the dashboard sources.
+_LEGACY_DIRECTION_IDS = (
+    "thumbstick_left",
+    "thumbstick_right",
+    "thumbstick_up",
+    "thumbstick_down",
+)
 
 
 def _dashboard_script() -> str:
     return "\n".join(
         (DASHBOARD / name).read_text(encoding="utf-8") for name in SCRIPT_FILES
     )
+
+
+def _dashboard_sources() -> dict[str, str]:
+    sources = {
+        name: (DASHBOARD / name).read_text(encoding="utf-8")
+        for name in (*SCRIPT_FILES, "index.html")
+    }
+    return sources
 
 
 def _element_ids(html: str) -> list[str]:
@@ -62,7 +121,7 @@ class ControllerMappingStructureTests(unittest.TestCase):
         stack_start = html.index('<div class="settings-stack">')
         stack_end = html.index("<p class=\"hint\">Joint and end-effector clamp references")
         stack = html[stack_start:stack_end]
-        self.assertIn('<h3 class="wrist-section-heading">Controller Mapping</h3>', stack)
+        self.assertIn('<h3 class="wrist-section-heading">Custom Controller Mapping</h3>', stack)
         self.assertIn(
             '<label class="wrist-row">Control Scheme: <select id="teleop-control-scheme"',
             stack,
@@ -79,8 +138,51 @@ class ControllerMappingStructureTests(unittest.TestCase):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         # Teleoperation Controls, Camera Roles, Calibration, System Health.
         self.assertEqual(html.count('<details class="panel">'), 4)
+        # No fourth top-level tab: the mapping page is a sub-page of Controls.
+        self.assertEqual(html.count('role="tab"'), 2)
         script = _dashboard_script()
         self.assertIn('document.querySelector("#control-panel > details.panel")', script)
+
+    def test_mapping_subpage_nav_structure(self):
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        stack_start = html.index('<div class="settings-stack">')
+        stack = html[stack_start:]
+        # Visually separated nav entry on the uncluttered Controls page: the
+        # Custom heading with the ">" nav form.
+        self.assertIn('id="teleop-mapping-open"', stack)
+        self.assertIn("Custom Controller Mapping", stack)
+        self.assertIn("Custom Controller Mapping  &gt;", stack)
+        # Dedicated sub-page with an explicit way back; hidden until opened.
+        self.assertIn('id="teleop-mapping-subpage"', stack)
+        self.assertIn('id="teleop-mapping-back"', stack)
+        self.assertIn("Back to Controls", stack)
+        self.assertRegex(
+            html, r'<div id="teleop-mapping-subpage"[^>]*\bhidden\b'
+        )
+        # Draft controls: scheme, six binding rows, apply, and a change
+        # notice line. There is no clutch selector: clutch is an ordinary
+        # row action, so neither its id nor its label text may appear.
+        self.assertIn('id="teleop-mapping-apply"', stack)
+        self.assertIn('id="teleop-mapping-notice"', stack)
+        self.assertIn('id="teleop-controls-main"', stack)
+        self.assertNotIn(_CLUTCH_ID_NEEDLE, stack)
+        self.assertNotIn(_CLUTCH_SELECTOR_NEEDLE, stack)
+        self.assertNotIn("Clutch / Engage Input", html)
+
+    def test_no_clutch_selector_anywhere_in_dashboard_sources(self):
+        for name, source in _dashboard_sources().items():
+            self.assertNotIn(_CLUTCH_SELECTOR_NEEDLE, source, name)
+            self.assertNotIn(_CLUTCH_ID_NEEDLE, source, name)
+
+    def test_no_legacy_draft_wording_anywhere_in_dashboard_sources(self):
+        for name, source in _dashboard_sources().items():
+            for needle in _LEGACY_DRAFT_NEEDLES:
+                self.assertNotIn(needle, source, f"{name} still contains {needle!r}")
+
+    def test_no_legacy_direction_inputs_anywhere_in_dashboard_sources(self):
+        for name, source in _dashboard_sources().items():
+            for legacy in _LEGACY_DIRECTION_IDS:
+                self.assertNotIn(legacy, source, f"{name} still references {legacy}")
 
     def test_all_mapping_element_ids_are_unique(self):
         self.assertEqual(
@@ -102,6 +204,40 @@ class ControllerMappingStructureTests(unittest.TestCase):
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         self.assertIn(".control-binding-row", styles)
 
+    def test_thumbstick_axes_have_editor_rows(self):
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        # The thumbstick is two analog-axis rows with human-readable labels;
+        # the four legacy direction rows (and their bare labels) are gone.
+        self.assertIn('id="teleop-binding-thumbstick_y"', html)
+        self.assertIn("teleop-binding-thumbstick_y-label", html)
+        self.assertIn("Thumbstick Up / Down", html)
+        self.assertIn('id="teleop-binding-thumbstick_x"', html)
+        self.assertIn("teleop-binding-thumbstick_x-label", html)
+        self.assertIn("Thumbstick Left / Right", html)
+        for label in ("Grip", "Trigger", "A / X", "B / Y"):
+            self.assertIn(label, html)
+        for legacy_label in (
+            ">Thumbstick Left<",
+            ">Thumbstick Right<",
+            ">Thumbstick Up<",
+            ">Thumbstick Down<",
+        ):
+            self.assertNotIn(legacy_label, html)
+
+    def test_clutch_wording_pins(self):
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        script = _dashboard_script()
+        # No selector label anywhere; the holder row reads "<base> — Clutch".
+        self.assertNotIn(_CLUTCH_SELECTOR_NEEDLE, html)
+        self.assertNotIn(_CLUTCH_SELECTOR_NEEDLE, script)
+        self.assertNotIn("Clutch / Engage Input", html)
+        self.assertNotIn("Clutch / Engage Input", script)
+        self.assertIn("— Clutch", script)
+
+    def test_wrist_pivot_row_has_a_toggleable_id(self):
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="teleop-wrist-pivot-row"', html)
+
 
 class ControllerMappingRenderTests(unittest.TestCase):
     def test_scheme_and_bindings_render_from_snapshot_options(self):
@@ -112,37 +248,111 @@ class ControllerMappingRenderTests(unittest.TestCase):
             "options.control_binding_compatibility",
             "options.control_binding_actions",
             "options.control_action_labels",
+            "options.control_binding_input_labels",
             "settings.control_scheme",
             "settings.control_bindings",
         ):
             self.assertIn(key, script)
         self.assertIn("function renderControlMapping(settings, options, revision", script)
 
+    def test_snapshot_metadata_carries_analog_and_preset_tables(self):
+        script = _dashboard_script()
+        # The dashboard consumes presets for whole-scheme draft fills; the
+        # analog list is backend/resolver metadata (duplicates are legal, so
+        # the dashboard enforces no analog rule and reads no analog table).
+        self.assertIn("control_scheme_presets", script)
+        self.assertNotIn("control_analog_actions", script)
+        snapshot = (PROJECT_ROOT / "launcher" / "supervisor_snapshot.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"control_analog_actions"', snapshot)
+        self.assertIn('"control_scheme_presets"', snapshot)
+        # The removed selector's label table must not come back.
+        self.assertNotIn("control_clutch_choice_labels", snapshot)
+        self.assertNotIn("control_clutch_choice_labels", script)
+
     def test_dashboard_does_not_hard_code_compatibility_or_validation(self):
         script = _dashboard_script()
         self.assertNotIn("CONTROL_BINDING_COMPATIBILITY", script)
+        self.assertNotIn("CONTROL_ANALOG_ACTIONS", script)
         self.assertNotIn("exactly one input must map to engage", script)
         self.assertNotIn("must be none when thumbstick_left", script)
         self.assertIn("settings.control_bindings_valid", script)
-        self.assertIn("settings.control_bindings_errors", script)
         self.assertIn("settings.effective_control_bindings", script)
         # The editor warning follows the desired-draft validity, exposed
         # separately from the applied validity above.
         self.assertIn("settings.draft_control_bindings_valid", script)
-        self.assertIn("settings.draft_control_bindings_errors", script)
+        # Closed-page fallback is id-free (Quest parity): backend error
+        # entries carry raw input/action ids, so the closed status renders no
+        # per-error detail suffix — and reads no per-error list. Reasons
+        # surface in the open editor through the snapshot-metadata draft
+        # validator (app.js) instead.
+        self.assertNotIn("settings.control_bindings_errors", script)
+        self.assertNotIn("settings.draft_control_bindings_errors", script)
+        self.assertNotIn("${entry.input}: ${entry.message}", script)
 
     def test_editor_and_contextual_visibility_rules_are_snapshot_driven(self):
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
         render = view.split("function renderControlMapping")[1].split(
             "function renderTeleop", 1
         )[0]
-        # Custom-only editor follows the selected (guard-owned DOM) scheme.
-        self.assertIn('editor.hidden = schemeSelect.value !== "Custom"', render)
+        # Draft-aware Custom-only editor: follows the draft scheme while the
+        # sub-page is open, the applied scheme otherwise.
+        self.assertIn("schemeSelect.value", render)
+        self.assertIn('"Custom"', render)
+        self.assertIn("state.mappingDraftActive", render)
+        # Every row offers its full snapshot compatibility list: no engage
+        # split in the option lists, no locked holder row. The only engage
+        # comparison left is the holder-row detection for the label suffix.
+        self.assertIn("compatible.map((action)", render)
+        self.assertIn('|| "") === "engage"', render)
+        self.assertNotIn('!== "engage"', render)
+        self.assertNotIn("select.disabled = true", render)
         # Contextual gripper rows follow the backend-computed effective mapping.
         self.assertIn('effectiveActions.includes("gripper_analog")', render)
         self.assertIn('"gripper_open"', render)
         self.assertIn('"gripper_close"', render)
-        self.assertIn("triggerRow.hidden = !hasAnalogGripper", render)
+        # Preference reversal: the trigger row never hides (visible +
+        # disabled without analog); the speed row keeps hiding.
+        self.assertIn("triggerRow.hidden = false", render)
+        self.assertNotIn("triggerRow.hidden = !hasAnalogGripper", render)
+        self.assertIn("speedRow.hidden = !hasAnyGripperMotion", render)
+        # Gripper derivation reads the backend EFFECTIVE mapping, never the
+        # draft DOM: the effective source precedes the row visibility writes.
+        self.assertIn("settings.effective_control_bindings", render)
+        self.assertLess(
+            render.index("settings.effective_control_bindings"),
+            render.index("triggerRow.hidden"),
+        )
+
+    def test_arc_on_disables_but_never_hides_the_pivot_row(self):
+        view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
+        teleop = view.split("function renderTeleop")[1].split(
+            "function syncClampCustomVisibility", 1
+        )[0]
+        # Preference reversal: the row stays VISIBLE in both states; Arc On
+        # only disables the select (non-interactive) with the hint shown.
+        self.assertIn("teleop-wrist-pivot-row", teleop)
+        self.assertIn("pivotRow.hidden = false", teleop)
+        self.assertNotIn("pivotRow.hidden = arcExcluding", teleop)
+        self.assertIn("teleop-wrist-pivot-hint", teleop)
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        arc_handler = app.split('if (target.id === "teleop-natural-wrist-arc")')[1].split(
+            "teleopChanged(event);", 1
+        )[0]
+        self.assertIn("pivotRow.hidden = false", arc_handler)
+        self.assertNotIn("pivotRow.hidden = true", arc_handler)
+
+    def test_non_analog_gripper_disables_but_never_hides_the_trigger_row(self):
+        view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
+        render = view.split("function renderControlMapping")[1].split(
+            "function renderTeleop", 1
+        )[0]
+        # Preference reversal: the trigger-direction row stays VISIBLE with
+        # its select disabled when no analog gripper is effective; the speed
+        # row keeps its historical hide behavior.
+        self.assertIn("triggerRow.hidden = false", render)
+        self.assertNotIn("triggerRow.hidden = !hasAnalogGripper", render)
         self.assertIn("speedRow.hidden = !hasAnyGripperMotion", render)
 
     def test_invalid_draft_fallback_message_rendering(self):
@@ -151,6 +361,29 @@ class ControllerMappingRenderTests(unittest.TestCase):
             "Mapping invalid — Standard fallback is currently effective", view
         )
         self.assertIn("Custom mapping valid.", view)
+
+    def test_applied_flash_status_after_confirm(self):
+        view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
+        # Brief post-Apply confirmation (Quest parity): the closed mapping
+        # status reads "Mapping applied" while the flash flag is set.
+        self.assertIn("state.mappingAppliedFlash", view)
+        self.assertIn('"Mapping applied"', view)
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("state.mappingAppliedFlash = true", app)
+        self.assertIn("state.mappingAppliedFlash = false", app)
+        core = (DASHBOARD / "dashboard_core.js").read_text(encoding="utf-8")
+        self.assertIn("mappingAppliedFlash", core)
+
+    def test_draft_apply_control_is_owned_by_the_draft_validator(self):
+        view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
+        render = view.split("function renderControlMapping")[1].split(
+            "function renderTeleop", 1
+        )[0]
+        # A snapshot render must never re-enable Apply under an invalid
+        # draft: while the draft is active only an in-flight save may force
+        # the control disabled.
+        self.assertIn("refreshMappingDraftUI", view)
+        self.assertNotIn("applyButton.disabled = state.teleopPending || !draftActive", render)
 
     def test_mapping_controls_share_the_teleop_guard_transaction(self):
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
@@ -161,44 +394,369 @@ class ControllerMappingRenderTests(unittest.TestCase):
 
 
 class ControllerMappingPayloadTests(unittest.TestCase):
-    def test_mapping_controls_join_teleop_ids_and_read_logic(self):
+    def test_mapping_ids_are_draft_scoped_while_autosave_covers_the_rest(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        teleop_ids = app.split("const TELEOP_IDS", 1)[1].split("];", 1)[0]
-        self.assertIn('"teleop-control-scheme"', teleop_ids)
+        self.assertIn("const TELEOP_MAPPING_IDS", app)
+        self.assertIn("const TELEOP_AUTO_IDS", app)
+        mapping_literal = app.split("const TELEOP_MAPPING_IDS", 1)[1].split("];", 1)[0]
+        self.assertIn('"teleop-control-scheme"', mapping_literal)
         for binding_id in BINDING_IDS:
-            self.assertIn(f'"{binding_id}"', teleop_ids)
-        read_values = app.split("function readTeleopValues()", 1)[1].split(
-            "function teleopChanged()", 1
-        )[0]
-        self.assertIn('"teleop-control-scheme": readControlValue', read_values)
-        self.assertIn("CONTROL_BINDING_IDS", read_values)
-        # Hidden rows are read unconditionally: no hidden/disabled gate here.
-        self.assertNotIn("hidden", read_values)
+            self.assertIn(f'"{binding_id}"', mapping_literal)
+        # Exactly the scheme plus the six binding selects, in editor order.
+        self.assertEqual(mapping_literal.count("teleop-binding-"), len(BINDING_IDS))
+        positions = [mapping_literal.index(f'"{binding_id}"') for binding_id in BINDING_IDS]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('"teleop-binding-thumbstick_y"', mapping_literal)
+        self.assertIn('"teleop-binding-thumbstick_x"', mapping_literal)
+        # No selector id and no selector branch in the change router.
+        self.assertNotIn(_CLUTCH_ID_NEEDLE, app)
+        self.assertNotIn("onClutchChange", app)
+        # Draft controls never enter the auto-save transaction.
+        self.assertIn("TELEOP_MAPPING_IDS.includes(target.id)", app)
+        self.assertIn("TELEOP_AUTO_IDS.includes(target.id)", app)
 
-    def test_save_payload_appends_mapping_keys_without_reordering(self):
+    def test_binding_input_order_is_the_six_key_model(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        save_teleop = app.split("async function saveTeleop()")[1].split(
+        view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
+        order_literal = view.split("const CONTROL_BINDING_INPUT_ORDER", 1)[1].split("];", 1)[0]
+        for input_id in BINDING_ORDER:
+            self.assertIn(f'"{input_id}"', order_literal)
+        positions = [order_literal.index(f'"{input_id}"') for input_id in BINDING_ORDER]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn('"thumbstick_left"', order_literal)
+        # CONTROL_BINDING_INPUTS derives from the mapping ids: scheme plus
+        # six rows, nothing else.
+        self.assertIn("CONTROL_BINDING_IDS.map((id)", app)
+        self.assertNotIn("function fullBindingsForPayload(", app)
+        self.assertNotIn("function draftClutchChoices(", app)
+        # No hard-coded legacy clutch fallback remains.
+        self.assertNotIn("stick reserved for clutch", app)
+        self.assertNotIn("stickClutch", app)
+        self.assertNotIn("stickDirections", app)
+
+    def test_non_mapping_autosave_reads_mapping_from_applied_state(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        read_values = app.split("function readTeleopValues()", 1)[1].split(
+            "function readTeleopValuesForApply", 1
+        )[0]
+        self.assertIn("state.appliedMapping", read_values)
+        self.assertNotIn('"teleop-control-scheme": readControlValue', read_values)
+        # A missing applied key must never fall back to the hidden draft DOM:
+        # the loop defaults to the Standard preset value, else "none".
+        self.assertNotIn("readControlValue(byId(id))", read_values)
+        self.assertIn("control_scheme_presets", read_values)
+        self.assertIn('"none"', read_values)
+        # Only the explicit Apply path builds mapping fields from the draft.
+        self.assertIn("function readTeleopValuesForApply(draftMapping)", app)
+        self.assertIn("function applyMappingDraft()", app)
+
+    def test_payload_carries_exactly_the_six_keys_with_no_special_casing(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function fullTeleopPayloadBindings(values, mappingOverride)", app)
+        payload_fn = app.split("function fullTeleopPayloadBindings(values, mappingOverride)")[1].split(
+            "function ", 1
+        )[0]
+        # Straight six-key map, presets included: no per-scheme branches.
+        self.assertNotIn("thumbstick_x", payload_fn)
+        self.assertNotIn('scheme === "Custom"', payload_fn)
+        self.assertNotIn("standardPreset", payload_fn)
+
+    def test_binding_edits_are_non_destructive(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        handler = app.split("function onDraftBindingChange(event)")[1].split(
+            "async function ", 1
+        )[0]
+        # The edit sets ONLY the edited row (already in the DOM select) and
+        # refreshes the draft UI: no other row is ever reassigned, no notice
+        # is written, nothing is sent.
+        self.assertIn("guard.noteUserEdit(target)", handler)
+        self.assertIn("refreshMappingDraftUI()", handler)
+        self.assertNotIn('= "none"', handler)
+        self.assertNotIn("setBindingRowOptions", handler)
+        self.assertNotIn("Clutch moved", handler)
+        self.assertNotIn("Clutch set to", handler)
+        self.assertNotIn("setMappingNotice", handler)
+        self.assertNotIn("saveTeleop", handler)
+        self.assertNotIn("postCommand", handler)
+
+    def test_validation_enforces_only_exactly_one_engage(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        validate = app.split("function validateMappingDraftLocal(scheme, bindings)")[1].split(
+            "function ", 1
+        )[0]
+        # Generic over the snapshot metadata: all six keys, per-input
+        # compat/known-action checks, and exactly-one engage. Duplicate
+        # holders of any other action are LEGAL (they only warn), so the
+        # analog-uniqueness rule is gone.
+        self.assertIn("options.control_binding_compatibility", validate)
+        self.assertIn("Choose one Clutch before applying", validate)
+        self.assertIn("Clutch is assigned to multiple controls", validate)
+        self.assertIn("mappingCannotUseReason(input, action)", validate)
+        cannot_use = app.split("function mappingCannotUseReason(input, action)")[1].split(
+            "function ", 1
+        )[0]
+        self.assertIn("cannot use", cannot_use)
+        self.assertNotIn("at most one input may map to", validate)
+        self.assertNotIn("engage mappings", validate)
+        self.assertNotIn("choose a single clutch input", validate)
+        self.assertNotIn("unknown action", validate)
+        self.assertNotIn("control_analog_actions", validate)
+
+    def test_user_facing_status_model_matches_quest(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        # Quiet pristine, dirty-valid, and brief applied lines (Quest parity).
+        self.assertIn('"No unsaved changes"', app)
+        self.assertIn('"Unsaved changes — Apply to save"', app)
+        self.assertIn('"Mapping applied"', app)
+        # Amber non-blocking warnings: duplicates, mixed analog+button, with
+        # the concise join/collapse form.
+        self.assertIn("function mappingDraftWarnings(bindings)", app)
+        self.assertIn("is mapped to multiple controls", app)
+        self.assertIn("Warning: Gripper has both analog and button controls", app)
+        self.assertIn("Warning: Wrist Roll has both analog and button controls", app)
+        self.assertIn("(+${", app)
+        # The removed narration never appears.
+        self.assertNotIn("Custom mapping valid — Apply to send it.", app)
+        self.assertNotIn("Mapping invalid — fix and Apply", app)
+        self.assertNotIn("preset loaded into the draft", app)
+
+    def test_no_auto_repair_on_open_or_scheme_switch(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        # Drafts seed verbatim; nothing sanitizes them on open, on scheme
+        # switch, or on row edits.
+        self.assertNotIn("sanitizeCustomDraftBindings", app)
+        self.assertNotIn("engageCapableInputs", app)
+        self.assertNotIn("sanitizeNoticeText", app)
+        self.assertNotIn("Custom draft sanitized", app)
+        self.assertIn("function openMappingSubpage()", app)
+        opener = app.split("function openMappingSubpage()")[1].split("function ", 1)[0]
+        self.assertIn("(applied.bindings || {})[input]", opener)
+        scheme_body = app.split("function onDraftSchemeChange()")[1].split("function ", 1)[0]
+        self.assertNotIn("sanitizeCustomDraftBindings", scheme_body)
+        self.assertNotIn("setMappingNotice", scheme_body)
+
+    def test_scheme_selection_never_opens_the_mapping_subpage(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn(
+            'byId("teleop-mapping-open").addEventListener("click", openMappingSubpage);',
+            app,
+        )
+        scheme_body = app.split("function onDraftSchemeChange()")[1].split("function ", 1)[0]
+        self.assertNotIn("openMappingSubpage", scheme_body)
+        self.assertNotIn("mappingDraftActive = true", scheme_body)
+        self.assertIn("if (!state.mappingDraftActive) return;", scheme_body)
+
+    def test_save_payload_appends_mapping_keys_through_one_endpoint(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        save_teleop = app.split("async function saveTeleop(")[1].split(
             "async function ", 1
         )[0]
         self.assertIn('control_scheme: values["teleop-control-scheme"]', save_teleop)
-        self.assertIn("control_bindings: Object.fromEntries(CONTROL_BINDING_IDS.map", save_teleop)
-        self.assertIn("elements: TELEOP_IDS", save_teleop)
+        self.assertIn("control_bindings: fullTeleopPayloadBindings(values, mappingOverride)", save_teleop)
+        self.assertIn('postCommand("/api/v1/teleop/settings"', save_teleop)
+        self.assertEqual(save_teleop.count('"/api/v1/teleop/settings"'), 1)
+        # Zero-arg signature preserved; the Apply path stages its draft in
+        # shared state for exactly-once consumption (leak prevention).
+        self.assertIn("const mappingOverride = state.pendingMappingDraft || null", save_teleop)
         workspace = save_teleop.index('workspace_scale: values["teleop-workspace-scale"]')
         frequency = save_teleop.index('teleop_frequency: values["teleop-frequency"]')
         scheme = save_teleop.index('control_scheme: values["teleop-control-scheme"]')
-        bindings = save_teleop.index("control_bindings: Object.fromEntries")
+        bindings = save_teleop.index("control_bindings: fullTeleopPayloadBindings")
         self.assertLess(workspace, frequency)
         self.assertLess(frequency, scheme)
         self.assertLess(scheme, bindings)
 
-    def test_scheme_change_syncs_the_editor_through_the_teleop_listener(self):
+    def test_draft_handlers_validate_before_posting(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        self.assertIn("function syncControlMappingVisibility()", app)
-        self.assertIn('if (target.id === "teleop-control-scheme") {', app)
-        self.assertIn("syncControlMappingVisibility();", app)
+        self.assertIn("function validateMappingDraftLocal(scheme, bindings)", app)
+        self.assertIn("options.control_binding_compatibility", app)
+        apply = app.split("async function applyMappingDraft()")[1].split(
+            "async function ", 1
+        )[0]
+        self.assertIn("validateMappingDraftLocal", apply)
+        # The validated draft is staged for the zero-arg saveTeleop, which
+        # consumes it exactly once; saveTeleop keeps its historical signature
+        # so neighboring suites' wiring pins stay meaningful.
+        self.assertIn("state.pendingMappingDraft = { scheme, bindings:", apply)
+        self.assertIn("await saveTeleop()", apply)
+        self.assertNotIn("await saveTeleop(draft)", apply)
+        # The staged draft is exactly the six editor rows: no payload
+        # special-casing on the Apply path.
+        self.assertIn("const bindings = draftBindingsFromDom();", apply)
+        # Invalid drafts return before any save: the only post call in the
+        # apply path sits after the validity early-return.
+        self.assertLess(apply.index("if (!valid)"), apply.index("await saveTeleop()"))
+
+    def test_validation_fails_closed_without_rules_metadata(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        validate = app.split("function validateMappingDraftLocal(scheme, bindings)")[1].split(
+            "function ", 1
+        )[0]
+        # Custom with missing compat/action metadata is invalid with an
+        # inline reason; presets stay valid without metadata.
+        self.assertIn("mapping rules unavailable", validate)
+        self.assertIn("return { valid: false, reasons }", validate)
+
+    def test_apply_rejects_while_a_save_is_in_flight(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        apply = app.split("async function applyMappingDraft()")[1].split(
+            "async function ", 1
+        )[0]
+        # No silent early-return: a pending save rejects Apply with a retry
+        # notice and stages nothing, so no draft can strand for a later save.
+        self.assertIn("state.teleopPending", apply)
+        self.assertIn("retry", apply)
+        self.assertLess(apply.index("retry"), apply.index("validateMappingDraftLocal"))
+
+    def test_scheme_and_row_changes_stay_in_the_draft(self):
+        app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function onDraftSchemeChange()", app)
+        self.assertIn("function onDraftBindingChange(", app)
+        self.assertIn("function openMappingSubpage()", app)
+        self.assertIn("function discardMappingDraft()", app)
+        self.assertNotIn("function onClutchChange(", app)
+        scheme_body = app.split("function onDraftSchemeChange()")[1].split("function ", 1)[0]
+        row_body = app.split("function onDraftBindingChange(event)")[1].split("async function ", 1)[0]
+        for body in (scheme_body, row_body):
+            self.assertNotIn("saveTeleop", body)
+            self.assertNotIn("postCommand", body)
 
 
-APP_WIRING_HARNESS = r'''
+class ControllerMappingSnapshotMetadataTests(unittest.TestCase):
+    def _teleop_options(self):
+        from launcher.browser_recording_target import RecordingTargetDescription
+        from launcher.launcher_settings import LauncherSettings
+        from launcher.runtime_telemetry import RuntimeTelemetry
+        from launcher.supervisor_snapshot import project_supervisor_observation
+
+        observation = project_supervisor_observation(
+            lifecycle={"status": "idle"},
+            settings=LauncherSettings(),
+            recording=RecordingTargetDescription(
+                enabled=False, decision="new", dataset_name="probe"
+            ),
+            runtime_telemetry=RuntimeTelemetry(),
+            assignment=None,
+            supported_commands=set(),
+            supported_reads=set(),
+            profile_requires_new_dataset=False,
+            validation={"status": "idle"},
+            selected_dataset=None,
+            dataset_library=[],
+            training_snapshot=None,
+            trained_runs={},
+            system_health=None,
+            calibration=None,
+            policy_snapshot=None,
+            cameras=[],
+            last_error=None,
+        )
+        return observation["settings"]["desired"]["teleop_options"]
+
+    def test_teleop_options_carry_draft_validation_metadata(self):
+        options = self._teleop_options()
+        self.assertEqual(
+            list(options["control_engage_inputs"]),
+            ["grip", "trigger", "face_primary", "face_secondary"],
+        )
+        self.assertNotIn("thumbstick_x", options["control_engage_inputs"])
+        self.assertNotIn("thumbstick_y", options["control_engage_inputs"])
+        for stick in _LEGACY_DIRECTION_IDS:
+            self.assertNotIn(stick, options["control_engage_inputs"])
+        # The dashboard stays metadata-driven for the analog-arbitration
+        # list: the canonical analog action list is exposed.
+        from launcher.control_bindings import CONTROL_ANALOG_ACTIONS
+
+        self.assertEqual(
+            list(options["control_analog_actions"]), list(CONTROL_ANALOG_ACTIONS)
+        )
+        self.assertEqual(
+            list(options["control_analog_actions"]),
+            ["gripper_analog", "wrist_roll_analog"],
+        )
+        self.assertEqual(
+            options["control_binding_input_labels"]["thumbstick_x"],
+            "Thumbstick Left / Right",
+        )
+        self.assertEqual(
+            options["control_binding_input_labels"]["thumbstick_y"],
+            "Thumbstick Up / Down",
+        )
+        for input_id, label in (
+            ("grip", "Grip button"),
+            ("trigger", "Trigger"),
+            ("face_primary", "Face button A (primary)"),
+            ("face_secondary", "Face button B (secondary)"),
+        ):
+            self.assertEqual(options["control_binding_input_labels"][input_id], label)
+        self.assertEqual(options["control_action_labels"]["engage"], "Clutch")
+        from launcher.control_bindings import (
+            alternative_control_bindings,
+            standard_control_bindings,
+        )
+
+        self.assertEqual(
+            options["control_scheme_presets"]["Standard"], standard_control_bindings()
+        )
+        self.assertEqual(
+            options["control_scheme_presets"]["Alternative"],
+            alternative_control_bindings(),
+        )
+
+    def test_teleop_options_cover_the_six_key_model(self):
+        from launcher.control_bindings import CONTROL_BINDING_COMPATIBILITY
+
+        options = self._teleop_options()
+        self.assertEqual(
+            list(options["control_binding_inputs"]),
+            ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"],
+        )
+        self.assertEqual(
+            {key: list(value) for key, value in options["control_binding_compatibility"].items()},
+            {key: list(value) for key, value in CONTROL_BINDING_COMPATIBILITY.items()},
+        )
+        # The removed selector's label table must not come back.
+        self.assertNotIn("control_clutch_choice_labels", options)
+        for scheme, bindings in options["control_scheme_presets"].items():
+            self.assertEqual(
+                sorted(bindings.keys()),
+                ["face_primary", "face_secondary", "grip", "thumbstick_x", "thumbstick_y", "trigger"],
+                scheme,
+            )
+
+    def test_grip_offers_analog_not_open_close(self):
+        from launcher.control_bindings import CONTROL_BINDING_COMPATIBILITY
+
+        options = self._teleop_options()
+        # Snapshot behavior pin: grip offers None/Clutch/Gripper Analog —
+        # the removed Grip Open/Close actions must never appear on grip.
+        self.assertEqual(
+            list(options["control_binding_compatibility"]["grip"]),
+            ["none", "engage", "gripper_analog"],
+        )
+        self.assertEqual(
+            list(CONTROL_BINDING_COMPATIBILITY["grip"]),
+            ["none", "engage", "gripper_analog"],
+        )
+        for removed in ("gripper_open", "gripper_close"):
+            self.assertNotIn(
+                removed, options["control_binding_compatibility"]["grip"]
+            )
+            self.assertNotIn(removed, CONTROL_BINDING_COMPATIBILITY["grip"])
+        # Source pin: the dashboard stays metadata-driven — no hard-coded
+        # grip option list may reintroduce the removed digital actions.
+        script = _dashboard_script()
+        self.assertNotIn("CONTROL_BINDING_COMPATIBILITY", script)
+        for name, source in _dashboard_sources().items():
+            if name not in SCRIPT_FILES:
+                continue
+            for line in source.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("grip:") or '"grip"' in line or "'grip'" in line:
+                    self.assertNotIn("gripper_open", line, f"{name}: {line}")
+                    self.assertNotIn("gripper_close", line, f"{name}: {line}")
+
+DRAFT_LIFECYCLE_HARNESS = r'''
 const BINDING_ORDER = __BINDING_ORDER__;
 const posts = [];
 const registry = new Map();
@@ -206,10 +764,36 @@ const documentListeners = new Map();
 const teleopPanel = { contains: (target) => typeof target?.id === "string" && target.id.startsWith("teleop-") };
 class FakeElement {
   constructor(id, tag = "DIV", type = "") {
-    this.id = id; this.tagName = tag; this.type = type; this.value = "";
+    this.id = id; this.tagName = tag; this.type = type;
+    this._value = "";
     this.checked = false; this.disabled = false; this.hidden = false;
     this.textContent = ""; this.dataset = {}; this.options = [];
     this.listeners = {}; this.classList = { toggle() {}, add() {}, remove() {} };
+    // Real <select> option semantics (the physical clutch-switch defect hid
+    // behind a stub that accepted any assignment): assigning a value with no
+    // matching <option> drops the selection to "", and reading an empty
+    // single-select falls back to its first option (the "none" reset that
+    // wiped mappings in a real browser). With no options yet (harness
+    // seeding before app.js builds any list) any value is accepted.
+    Object.defineProperty(this, "value", {
+      get: () => {
+        if (this.tagName === "SELECT" && this._value === "" && this.options.length) {
+          return String(this.options[0].value);
+        }
+        return this._value;
+      },
+      set: (next) => {
+        const text = next === undefined || next === null ? "" : String(next);
+        if (text !== "" && this.tagName === "SELECT" && this.options.length
+            && !this.options.some((option) => String(option.value) === text)) {
+          this._value = "";
+          return;
+        }
+        this._value = text;
+      },
+      configurable: true,
+    });
+    this._value = "";
   }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   dispatchEvent(event) {
@@ -237,13 +821,73 @@ globalThis.window = {
   addEventListener() {}, confirm: () => true, open: () => null,
   clearTimeout() {}, setTimeout() { return 0; },
 };
-const STANDARD = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_x: "wrist_roll_analog", thumbstick_left: "none", thumbstick_right: "none", thumbstick_up: "none", thumbstick_down: "none" };
+// Stub-fidelity probe: the upgraded FakeElement must emulate a real browser
+// <select> (stale-list assignments drop to "", empty reads fall back to the
+// first option). The old lenient stub accepted anything and masked the
+// physical clutch-switch wipe.
+{
+  const probe = byId("teleop-probe-select"); probe.tagName = "SELECT";
+  probe.replaceChildren();
+  for (const action of ["engage"]) {
+    const option = document.createElement("option");
+    option.value = action; option.textContent = action; probe.append(option);
+  }
+  probe.value = "none"; // no such option in the fresh list: must drop
+  if (probe._value !== "") { console.log("MAPPING-DRAFT FAIL stub accepts a stale-list assignment"); process.exit(1); }
+  if (probe.value !== "engage") { console.log("MAPPING-DRAFT FAIL stub misses the first-option fallback"); process.exit(1); }
+  registry.delete("teleop-probe-select");
+}
+// Canonical editor universe: six rows (grip, trigger, A/X, B/Y, two
+// thumbstick axes) under the production compatibility table (axes never
+// engage; exactly the four eligible rows do). Row lists start as the union
+// of every action so legacy seeds stick, exactly like a DOM built under an
+// older table; the product rebuilds them strictly on open/refresh.
+// Production labels throughout: input labels name the rows, action labels
+// name the reasons and warnings (never raw ids).
+const STANDARD = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+const ALL_ACTIONS = ["none", "engage", "gripper_analog", "gripper_open", "gripper_close", "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"];
+const COMPAT = {
+  grip: ["none", "engage", "gripper_analog"],
+  trigger: ["none", "engage", "gripper_analog"],
+  face_primary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+  face_secondary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+  thumbstick_y: ["none", "gripper_analog", "wrist_roll_analog"],
+  thumbstick_x: ["none", "gripper_analog", "wrist_roll_analog"],
+};
+const ANALOG_ACTIONS = ["gripper_analog", "wrist_roll_analog"];
+const ACTION_LABELS = { none: "None (no action)", engage: "Clutch", gripper_analog: "Gripper (analog)", gripper_open: "Gripper open (digital)", gripper_close: "Gripper close (digital)", wrist_roll_analog: "Wrist roll (analog)", wrist_roll_left: "Wrist roll left (digital)", wrist_roll_right: "Wrist roll right (digital)" };
+const INPUT_LABELS = { grip: "Grip button", trigger: "Trigger", face_primary: "Face button A (primary)", face_secondary: "Face button B (secondary)", thumbstick_y: "Thumbstick Up / Down", thumbstick_x: "Thumbstick Left / Right" };
 function seedSelect(id, value) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; el.value = value; }
+function buildRowOptions(id, values) {
+  const el = byId(id);
+  el.replaceChildren();
+  for (const action of values) {
+    const option = document.createElement("option");
+    option.value = action; option.textContent = action; el.append(option);
+  }
+}
 seedSelect("teleop-workspace-scale", "1:1 (Normal)");
+seedSelect("teleop-gripper-trigger", "Press Trigger to Open");
+seedSelect("teleop-motion-smoothing", "Balanced");
+seedSelect("teleop-gripper-speed", "Normal");
+seedSelect("teleop-wrist-pivot-compensation", "Off");
+seedSelect("teleop-natural-wrist-arc", "Off");
+seedSelect("teleop-joint-movement-clamp", "High");
+seedSelect("teleop-end-effector-movement-clamp", "High");
+byId("teleop-joint-custom-deg").value = "10";
+byId("teleop-end-effector-custom-cm").value = "100";
+byId("teleop-frequency").value = "30";
 seedSelect("teleop-control-scheme", "Standard");
 for (const input of BINDING_ORDER) seedSelect(`teleop-binding-${input}`, STANDARD[input]);
+// Union option lists (see above); there is no clutch selector: clutch is an
+// ordinary action on the eligible rows.
+for (const input of BINDING_ORDER) buildRowOptions(`teleop-binding-${input}`, ALL_ACTIONS);
+byId("teleop-controls-main").hidden = false;
+byId("teleop-mapping-subpage").hidden = true;
 byId("teleop-control-bindings").hidden = true;
 byId("teleop-status").textContent = "";
+byId("teleop-control-mapping-status").textContent = "";
+byId("teleop-mapping-notice").textContent = "";
 globalThis.fetch = async (url, options = {}) => {
   if ((options.method || "GET").toUpperCase() === "POST") {
     posts.push({ url: String(url), body: JSON.parse(String(options.body || "{}")) });
@@ -251,58 +895,638 @@ globalThis.fetch = async (url, options = {}) => {
   }
   throw new Error("poll intentionally offline in this DOM harness");
 };
+const core = await import("./dashboard_core.js");
 const { guard } = await import("./edit_guard.js");
 await import("./app.js");
-const fail = (message) => { console.log(`MAPPING-POST FAIL ${message}`); process.exit(1); };
-const ALL_TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", ...BINDING_ORDER.map((input) => `teleop-binding-${input}`)];
-const domValues = () => Object.fromEntries(ALL_TELEOP_IDS.map((id) => [id, byId(id).value]));
-let revision = 0;
-const settle = async (label) => {
-  for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
-  const result = guard.confirmPendingGroup(domValues(), ++revision);
-  if (!result.confirmed) fail(`${label} did not confirm its pending edit`);
-  for (const id of ALL_TELEOP_IDS) if (guard.phaseOf(byId(id)) !== "clean") fail(`${id} remained ${guard.phaseOf(byId(id))}`);
-  for (const id of ALL_TELEOP_IDS) byId(id).disabled = false;
+const fail = (message) => { console.log(`MAPPING-DRAFT FAIL ${message}`); process.exit(1); };
+const drain = async (turns = 25) => { for (let turn = 0; turn < turns; turn += 1) await Promise.resolve(); };
+// The import-time refresh() fails its poll and disables controls; the draft
+// starts from an enabled, snapshot-seeded baseline instead.
+await drain();
+core.state.serverStatus = "idle";
+core.state.revision = 1;
+core.state.teleopOptions = {
+  control_scheme: ["Standard", "Alternative", "Custom"],
+  control_scheme_labels: { Standard: "Standard", Alternative: "Alternative", Custom: "Custom" },
+  control_binding_actions: ["none", "engage", "gripper_analog", "gripper_open", "gripper_close", "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"],
+  control_action_labels: { ...ACTION_LABELS },
+  control_binding_input_labels: { ...INPUT_LABELS },
+  control_binding_compatibility: COMPAT,
+  control_analog_actions: ANALOG_ACTIONS,
+  control_scheme_presets: {
+    Standard: { ...STANDARD },
+    Alternative: { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
+  },
 };
-const sendChange = async (id, value) => {
+core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD } };
+core.state.mappingDraftActive = false;
+for (const el of registry.values()) el.disabled = false;
+byId("teleop-controls-main").hidden = false;
+byId("teleop-mapping-subpage").hidden = true;
+const click = async (id) => {
+  const before = posts.length;
+  byId(id).dispatchEvent({ type: "click", target: byId(id), isTrusted: true });
+  await drain();
+  return posts.length - before;
+};
+const change = async (id, value) => {
   const before = posts.length;
   const el = byId(id);
   el.value = value;
   el.dispatchEvent({ type: "change", target: el, isTrusted: true });
-  for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
-  if (posts.length !== before + 1) fail(`${id}=${value} expected exactly one POST, saw ${posts.length - before}`);
-  const post = posts.at(-1);
-  if (post.url !== "/api/v1/teleop/settings") fail(`${id} posted to ${post.url}`);
-  return post.body.payload;
+  await drain();
+  return posts.length - before;
 };
-// 1: picking Custom posts the scheme plus the full 9-input bindings object.
-{
-  const payload = await sendChange("teleop-control-scheme", "Custom");
-  if (payload?.control_scheme !== "Custom") fail(`scheme missing/wrong: ${JSON.stringify(payload)}`);
+const draftBindings = () => Object.fromEntries(BINDING_ORDER.map((input) => [input, byId(`teleop-binding-${input}`).value]));
+const expectDraft = (expected, where) => {
+  const after = draftBindings();
   for (const input of BINDING_ORDER) {
-    if (payload?.control_bindings?.[input] !== STANDARD[input]) fail(`binding ${input} missing/wrong: ${JSON.stringify(payload?.control_bindings)}`);
+    if (after[input] !== expected[input]) fail(`${where}: ${input}=${after[input]}, expected ${expected[input]}`);
   }
-  if (byId("teleop-control-bindings").hidden !== false) fail("editor did not open for Custom");
-  await settle("scheme Custom");
-}
-// 2: editing one binding posts the updated object; the scheme rides along.
+};
+const labelHasClutchSuffix = (input) => byId(`teleop-binding-${input}-label`).textContent.includes("Clutch");
+const mappingStatus = () => byId("teleop-control-mapping-status").textContent;
+const mappingNotice = () => byId("teleop-mapping-notice").textContent;
+// 0: scheme selection outside the draft opens nothing and posts nothing.
 {
-  const payload = await sendChange("teleop-binding-trigger", "none");
-  if (payload?.control_bindings?.trigger !== "none") fail(`trigger edit missing: ${JSON.stringify(payload?.control_bindings)}`);
-  if (payload?.control_scheme !== "Custom") fail(`scheme lost on binding edit: ${JSON.stringify(payload)}`);
-  await settle("binding trigger=none");
+  const delta = await change("teleop-control-scheme", "Custom");
+  if (delta !== 0) fail(`scheme selection outside the draft posted ${delta}`);
+  if (byId("teleop-mapping-subpage").hidden !== true) fail("scheme selection opened the mapping sub-page");
+  if (byId("teleop-controls-main").hidden !== false) fail("scheme selection hid the main page");
+  if (core.state.mappingDraftActive !== false) fail("scheme selection entered draft mode");
+  byId("teleop-control-scheme")._value = "Standard";
 }
-// 3: leaving Custom hides the editor but still submits the hidden values.
+// 1: opening the sub-page copies applied state into the draft VERBATIM; no
+// POST, no sanitize, no notice. Every row offers its full compat list
+// (eligible rows offer engage, axes do not); only the holder row carries
+// the Clutch suffix; no row is locked. A pristine draft is quiet.
 {
-  const payload = await sendChange("teleop-control-scheme", "Standard");
-  if (payload?.control_scheme !== "Standard") fail(`scheme missing/wrong: ${JSON.stringify(payload)}`);
-  if (payload?.control_bindings?.trigger !== "none") fail(`hidden binding value lost: ${JSON.stringify(payload?.control_bindings)}`);
-  if (byId("teleop-control-bindings").hidden !== true) fail("editor did not hide for Standard");
-  await settle("scheme Standard");
+  const delta = await click("teleop-mapping-open");
+  if (delta !== 0) fail(`open posted ${delta}`);
+  if (byId("teleop-mapping-subpage").hidden !== false) fail("sub-page did not open");
+  if (byId("teleop-controls-main").hidden !== true) fail("main page did not hide");
+  if (core.state.mappingDraftActive !== true) fail("draft flag not set");
+  expectDraft(STANDARD, "open seed");
+  for (const [input, actions] of Object.entries(COMPAT)) {
+    const seen = byId(`teleop-binding-${input}`).options.map((option) => String(option.value));
+    for (const action of actions) {
+      if (!seen.includes(action)) fail(`open row ${input} misses ${action}: [${seen}]`);
+    }
+    if (seen.length !== actions.length) fail(`open row ${input} has [${seen}], expected [${actions}]`);
+  }
+  if (byId("teleop-binding-trigger").options.every((option) => String(option.value) !== "engage")) {
+    fail("eligible trigger row does not offer engage");
+  }
+  if (byId("teleop-binding-thumbstick_x").options.some((option) => String(option.value) === "engage")) {
+    fail("axis row offers engage");
+  }
+  if (byId("teleop-binding-grip-label").textContent !== "Grip button — Clutch") {
+    fail(`holder suffix wrong: ${byId("teleop-binding-grip-label").textContent}`);
+  }
+  for (const input of BINDING_ORDER) {
+    if (input === "grip") continue;
+    if (labelHasClutchSuffix(input)) fail(`non-holder ${input} carries the Clutch suffix`);
+    if (byId(`teleop-binding-${input}`).disabled !== false) fail(`row ${input} locked`);
+  }
+  if (byId("teleop-binding-grip").disabled !== false) fail("holder row locked");
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for a pristine draft");
+  if (mappingStatus() !== "No unsaved changes") fail(`pristine status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "") fail(`pristine notice wrong: ${mappingNotice()}`);
 }
-console.log(`MAPPING-POST PASS posts=${posts.length} guard=clean editor=ok hidden-submit=ok`);
+// 1b: switching the draft to Custom keeps the rows verbatim (no sanitize,
+// no notice); the editor follows the draft scheme and the scheme difference
+// alone makes the draft dirty.
+{
+  if (await change("teleop-control-scheme", "Custom") !== 0) fail("scheme switch posted");
+  expectDraft(STANDARD, "custom switch seed");
+  if (byId("teleop-control-bindings").hidden !== false) fail("Custom editor hidden for a Custom draft");
+  if (mappingNotice() !== "") fail(`switch notice wrong: ${mappingNotice()}`);
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`switch status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for a valid Custom draft");
+}
+// 2: draft row edits mutate ONLY the edited row and post nothing; the
+// clutch is preserved and the draft turns dirty (amber prompt, no warning).
+{
+  if (await change("teleop-binding-face_primary", "gripper_close") !== 0) fail("row edit posted");
+  expectDraft({ ...STANDARD, face_primary: "gripper_close" }, "single-row edit");
+  if (await change("teleop-binding-trigger", "none") !== 0) fail("row edit posted");
+  expectDraft({ grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" }, "second row edit");
+  if (byId("teleop-binding-grip").value !== "engage") fail("clutch disappeared while editing other rows");
+  if (byId("teleop-binding-grip-label").textContent !== "Grip button — Clutch") fail("holder suffix lost while editing other rows");
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`dirty status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "") fail(`unexpected warning: ${mappingNotice()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for a dirty-valid draft");
+}
+// 3: NON-DESTRUCTIVE walk. Setting a second row to engage keeps the
+// previous holder: every other key stays byte-identical, zero POSTs, and
+// the draft reports the two-Clutch block (Apply disabled) instead of
+// transferring anything.
+{
+  if (await change("teleop-binding-face_secondary", "gripper_open") !== 0) fail("seed edit posted");
+  const SEED = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+  expectDraft(SEED, "walk seed");
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`seed status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "") fail(`seed notice wrong: ${mappingNotice()}`);
+  if (await change("teleop-binding-trigger", "engage") !== 0) fail("second engage posted");
+  expectDraft({ ...SEED, trigger: "engage" }, "two-clutch draft");
+  if (byId("teleop-binding-grip").value !== "engage") fail("previous holder was cleared (auto-transfer)");
+  if (mappingStatus() !== "Clutch is assigned to multiple controls") {
+    fail(`two-clutch status wrong: ${mappingStatus()}`);
+  }
+  if (byId("teleop-mapping-apply").disabled !== true) fail("Apply stayed enabled for a two-clutch draft");
+  if (mappingNotice() !== "") fail(`unexpected warning alongside the block: ${mappingNotice()}`);
+  if (byId("teleop-binding-grip-label").textContent !== "Grip button — Clutch") {
+    fail(`first holder suffix: ${byId("teleop-binding-grip-label").textContent}`);
+  }
+  if (labelHasClutchSuffix("trigger")) fail("second holder carries the Clutch suffix");
+  const before = posts.length;
+  if (await click("teleop-mapping-apply") !== 0 || posts.length - before !== 0) fail("two-clutch Apply posted");
+  if (core.state.mappingDraftActive !== true) fail("invalid Apply left the editor");
+}
+// 4: repairing through the rows alone (previous holder to none) restores a
+// valid dirty draft; the suffix follows the single holder.
+{
+  if (await change("teleop-binding-grip", "none") !== 0) fail("repair edit posted");
+  expectDraft({ grip: "none", trigger: "engage", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" }, "repaired draft");
+  if (byId("teleop-binding-trigger-label").textContent !== "Trigger — Clutch") {
+    fail(`new holder suffix: ${byId("teleop-binding-trigger-label").textContent}`);
+  }
+  if (labelHasClutchSuffix("grip")) fail("stale holder kept the Clutch suffix");
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`repaired status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply stayed disabled for the repaired draft");
+}
+// 5: cycling the holder row away from engage leaves a zero-clutch draft:
+// invalid with the human-readable reason, Apply disabled, Apply posts
+// nothing. No row is ever locked, so the draft recovers through the rows.
+{
+  const before = posts.length;
+  if (await change("teleop-binding-trigger", "none") !== 0) fail("cycle-away edit posted");
+  expectDraft({ grip: "none", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" }, "cycle away");
+  if (mappingStatus() !== "Choose one Clutch before applying") fail(`zero-clutch status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== true) fail("Apply stayed enabled for a zero-clutch draft");
+  if (await click("teleop-mapping-apply") !== 0 || posts.length - before !== 0) fail("zero-clutch Apply posted");
+  for (const input of BINDING_ORDER) {
+    if (byId(`teleop-binding-${input}`).disabled !== false) fail(`row ${input} locked in an invalid draft`);
+    if (labelHasClutchSuffix(input)) fail(`zero-clutch draft still shows a Clutch suffix on ${input}`);
+  }
+}
+// 6: a duplicate non-Clutch action warns without blocking: Apply stays
+// enabled and sends exactly once with exactly the six keys.
+{
+  if (await change("teleop-binding-face_secondary", "gripper_close") !== 0) fail("duplicate edit posted");
+  expectDraft({ grip: "none", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_close", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" }, "duplicate draft");
+  if (mappingNotice() !== "Warning: Gripper close (digital) is mapped to multiple controls") {
+    fail(`duplicate warning wrong: ${mappingNotice()}`);
+  }
+  if (mappingStatus() !== "Choose one Clutch before applying") fail(`blocked status wrong: ${mappingStatus()}`);
+  if (await change("teleop-binding-grip", "engage") !== 0) fail("clutch repair posted");
+  if (mappingNotice() !== "Warning: Gripper close (digital) is mapped to multiple controls") {
+    fail(`duplicate warning wrong after repair: ${mappingNotice()}`);
+  }
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`dirty status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled alongside a mere warning");
+  expectDraft({ grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_close", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" }, "warned valid draft");
+  if (mappingNotice() !== "Warning: Gripper close (digital) is mapped to multiple controls") {
+    fail(`warning wrong for the warned draft: ${mappingNotice()}`);
+  }
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`status wrong for the warned draft: ${mappingStatus()}`);
+  const before = posts.length;
+  const applyDelta = await click("teleop-mapping-apply");
+  if (posts.length - before !== 1 || applyDelta !== 1) fail(`warned Apply posted ${posts.length - before}, expected exactly one`);
+  const payload = posts.at(-1).body.payload;
+  if (posts.at(-1).url !== "/api/v1/teleop/settings") fail(`Apply posted to ${posts.at(-1).url}`);
+  if (payload?.control_scheme !== "Custom") fail(`Apply scheme wrong: ${JSON.stringify(payload)}`);
+  const postedKeys = Object.keys(payload?.control_bindings || {}).sort();
+  if (JSON.stringify(postedKeys) !== JSON.stringify([...BINDING_ORDER].sort())) {
+    fail(`Apply keys wrong: ${JSON.stringify(postedKeys)}`);
+  }
+  const VALID = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_close", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+  for (const input of BINDING_ORDER) {
+    if (payload?.control_bindings?.[input] !== VALID[input]) fail(`Apply binding ${input} wrong: ${JSON.stringify(payload?.control_bindings)}`);
+  }
+}
+// 7: mixed analog+button warnings; complementary digital pairs stay silent.
+// Two warnings collapse to first + count; Apply stays enabled throughout.
+{
+  if (await change("teleop-binding-trigger", "gripper_analog") !== 0) fail("mix edit posted");
+  if (mappingNotice() !== "Warning: Gripper close (digital) is mapped to multiple controls (+1 more)") {
+    fail(`collapsed warnings wrong: ${mappingNotice()}`);
+  }
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`mixed status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled alongside mixed warnings");
+  if (await change("teleop-binding-trigger", "none") !== 0) fail("mix clear posted");
+  if (mappingNotice() !== "Warning: Gripper close (digital) is mapped to multiple controls") {
+    fail(`single warning wrong: ${mappingNotice()}`);
+  }
+  if (await change("teleop-binding-face_primary", "gripper_open") !== 0) fail("complement edit posted");
+  if (mappingNotice() !== "") fail(`complementary Open+Close pair warns: ${mappingNotice()}`);
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`complement status wrong: ${mappingStatus()}`);
+  if (await change("teleop-binding-face_primary", "wrist_roll_left") !== 0) fail("roll mix edit posted");
+  if (mappingNotice() !== "Warning: Wrist Roll has both analog and button controls") {
+    fail(`roll mix warning wrong: ${mappingNotice()}`);
+  }
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled alongside the roll warning");
+  if (await change("teleop-binding-thumbstick_x", "none") !== 0) fail("roll clear posted");
+  if (mappingNotice() !== "") fail(`warning did not clear: ${mappingNotice()}`);
+  if (await change("teleop-binding-face_secondary", "wrist_roll_right") !== 0) fail("roll pair edit posted");
+  if (mappingNotice() !== "") fail(`complementary Roll Left+Right pair warns: ${mappingNotice()}`);
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`pair status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for the complementary pair");
+}
+// 8: Back discards the draft and re-renders from applied state; no POST.
+{
+  const delta = await click("teleop-mapping-back");
+  if (delta !== 0) fail(`back posted ${delta}`);
+  if (byId("teleop-mapping-subpage").hidden !== true) fail("sub-page did not close on Back");
+  if (byId("teleop-controls-main").hidden !== false) fail("main page did not return on Back");
+  expectDraft(STANDARD, "back discard");
+  if (byId("teleop-control-scheme").value !== "Standard") fail("back did not restore the applied scheme");
+}
+// 9: reopening a pristine draft is quiet again.
+{
+  if (await click("teleop-mapping-open") !== 0) fail("reopen posted");
+  expectDraft(STANDARD, "reopen seed");
+  if (mappingStatus() !== "No unsaved changes") fail(`reopen status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "") fail(`reopen notice wrong: ${mappingNotice()}`);
+}
+// 10: non-mapping auto-save never picks up hidden draft values: the applied
+// Standard truth (six keys) rides along untouched.
+{
+  if (await change("teleop-binding-face_primary", "gripper_close") !== 0) fail("leak draft edit posted");
+  const draft = draftBindings();
+  if (draft.face_primary === STANDARD.face_primary) fail("draft was unexpectedly clean for the leak probe");
+  const before = posts.length;
+  const el = byId("teleop-workspace-scale");
+  el.value = "2:1 (Far)";
+  el.dispatchEvent({ type: "change", target: el, isTrusted: true });
+  await drain();
+  if (posts.length - before !== 1) fail(`non-mapping save posted ${posts.length - before}, expected one`);
+  const payload = posts.at(-1).body.payload;
+  const postedKeys = Object.keys(payload?.control_bindings || {}).sort();
+  if (JSON.stringify(postedKeys) !== JSON.stringify([...BINDING_ORDER].sort())) {
+    fail(`leak payload keys wrong: ${JSON.stringify(postedKeys)}`);
+  }
+  for (const input of BINDING_ORDER) {
+    if (payload?.control_bindings?.[input] !== STANDARD[input]) fail(`leak: draft ${input}=${draft[input]} reached the backend (got ${payload?.control_bindings?.[input]})`);
+  }
+  if (payload?.control_scheme !== "Standard") fail(`leak: draft scheme reached the backend: ${payload?.control_scheme}`);
+  if (await click("teleop-mapping-back") !== 0) fail("leak back posted");
+}
+// 11: a confirmed Apply briefly reports "Mapping applied" and closes the
+// editor; reopening re-seeds verbatim from the adopted map and is quiet.
+{
+  if (await click("teleop-mapping-open") !== 0) fail("apply-sequence open posted");
+  if (await change("teleop-control-scheme", "Custom") !== 0) fail("apply-sequence scheme posted");
+  if (await change("teleop-binding-face_primary", "gripper_close") !== 0) fail("apply-sequence edit posted");
+  if (await change("teleop-binding-face_secondary", "gripper_open") !== 0) fail("apply-sequence edit posted");
+  const VALID_CUSTOM = { grip: "engage", trigger: "gripper_analog", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+  expectDraft(VALID_CUSTOM, "apply-sequence draft");
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`pre-Apply status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "Warning: Gripper has both analog and button controls") {
+    fail(`pre-Apply notice wrong: ${mappingNotice()}`);
+  }
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for the pre-Apply draft");
+  const before = posts.length;
+  if (await click("teleop-mapping-apply") !== 1 || posts.length - before !== 1) {
+    fail(`Apply posted ${posts.length - before}, expected exactly one`);
+  }
+  if (mappingStatus() !== "Saving mapping…") fail(`post-Apply status wrong: ${mappingStatus()}`);
+  // Drive the authoritative confirm exactly like renderSnapshot does: the
+  // pending group confirms against its submitted values on a newer
+  // revision, then the confirmed callbacks run (atomic accept + flash).
+  const pending = guard.groupFor(byId("teleop-workspace-scale"));
+  if (!pending) fail("Apply left no pending teleop save");
+  const confirmed = guard.confirmPendingGroup({ ...pending.submittedValues }, pending.submitRevision + 1);
+  if (confirmed.confirmedGroups.length !== 1) fail(`confirm settled ${confirmed.confirmedGroups.length} groups, expected one`);
+  for (const group of confirmed.confirmedGroups) {
+    if (typeof group.onConfirmed === "function") group.onConfirmed();
+  }
+  if (core.state.mappingDraftActive !== false) fail("confirm did not close the editor");
+  if (byId("teleop-mapping-subpage").hidden !== true) fail("confirm did not hide the sub-page");
+  if (byId("teleop-controls-main").hidden !== false) fail("confirm did not return the main page");
+  if (mappingStatus() !== "Mapping applied") fail(`applied flash wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "") fail(`applied notice wrong: ${mappingNotice()}`);
+  // The next snapshot adopts the confirmed map (renderControlMapping copies
+  // settings into state.appliedMapping); reopening then re-seeds verbatim
+  // from the adopted map, clears the flash, and is quiet.
+  core.state.appliedMapping = { scheme: "Custom", bindings: { ...VALID_CUSTOM } };
+  if (await click("teleop-mapping-open") !== 0) fail("post-apply reopen posted");
+  expectDraft(VALID_CUSTOM, "post-apply reopen seed");
+  if (mappingStatus() !== "No unsaved changes") fail(`post-apply reopen status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "Warning: Gripper has both analog and button controls") {
+    fail(`post-apply reopen notice wrong: ${mappingNotice()}`);
+  }
+  if (await click("teleop-mapping-back") !== 0) fail("post-apply back posted");
+}
+console.log(`MAPPING-DRAFT PASS posts=${posts.length} draft=local nondestructive walk=two-clutch-blocked zero-clutch=blocked dupe=warned-once mixed=warned pairs=silent back=discard applied=flash leak=none`);
 '''
-
+MAPPING_EDGE_HARNESS = r'''
+const BINDING_ORDER = __BINDING_ORDER__;
+const posts = [];
+const registry = new Map();
+const documentListeners = new Map();
+const teleopPanel = { contains: (target) => typeof target?.id === "string" && target.id.startsWith("teleop-") };
+class FakeElement {
+  constructor(id, tag = "DIV", type = "") {
+    this.id = id; this.tagName = tag; this.type = type;
+    this._value = "";
+    this.checked = false; this.disabled = false; this.hidden = false;
+    this.textContent = ""; this.dataset = {}; this.options = [];
+    this.listeners = {}; this.classList = { toggle() {}, add() {}, remove() {} };
+    // Real <select> option semantics (see the lifecycle harness): stale-list
+    // assignments drop to "", empty reads fall back to the first option.
+    Object.defineProperty(this, "value", {
+      get: () => {
+        if (this.tagName === "SELECT" && this._value === "" && this.options.length) {
+          return String(this.options[0].value);
+        }
+        return this._value;
+      },
+      set: (next) => {
+        const text = next === undefined || next === null ? "" : String(next);
+        if (text !== "" && this.tagName === "SELECT" && this.options.length
+            && !this.options.some((option) => String(option.value) === text)) {
+          this._value = "";
+          return;
+        }
+        this._value = text;
+      },
+      configurable: true,
+    });
+    this._value = "";
+  }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  dispatchEvent(event) {
+    for (const fn of documentListeners.get(event.type) ?? []) fn.call(document, event);
+    for (const fn of this.listeners[event.type] ?? []) fn.call(this, event);
+    return true;
+  }
+  matches(selector) { return selector.split(",").map((item) => item.trim()).includes(this.tagName.toLowerCase()) || selector.includes(this.tagName.toLowerCase()); }
+  setAttribute() {} removeAttribute() {} closest() { return null; }
+  replaceChildren(...items) { this.options = []; for (const item of items) this.append(item); }
+  append(...items) { for (const item of items) { if (item?.tagName === "OPTION") this.options.push(item); } }
+  remove() {} click() {}
+}
+function byId(id) { if (!registry.has(id)) registry.set(id, new FakeElement(id)); return registry.get(id); }
+globalThis.document = {
+  getElementById: byId,
+  addEventListener(type, fn) { (documentListeners.get(type) ?? documentListeners.set(type, []).get(type)).push(fn); },
+  createElement: (tag) => new FakeElement("", String(tag).toUpperCase()),
+  createTextNode: (value) => ({ textContent: value }),
+  querySelector: (selector) => selector === "#control-panel > details.panel" ? teleopPanel : null,
+  querySelectorAll: () => [],
+  body: new FakeElement("body"), title: "",
+};
+globalThis.window = {
+  addEventListener() {}, confirm: () => true, open: () => null,
+  clearTimeout() {}, setTimeout() { return 0; },
+};
+// Six editor rows under the production compatibility table (axes never
+// engage; exactly the four eligible rows do); applied/preset maps stay six
+// keys so the analog axes are exercised end to end. Production labels
+// throughout (reasons and warnings never carry raw ids).
+const STANDARD = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+const ALL_ACTIONS = ["none", "engage", "gripper_analog", "gripper_open", "gripper_close", "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"];
+const COMPAT = {
+  grip: ["none", "engage", "gripper_analog"],
+  trigger: ["none", "engage", "gripper_analog"],
+  face_primary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+  face_secondary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+  thumbstick_y: ["none", "gripper_analog", "wrist_roll_analog"],
+  thumbstick_x: ["none", "gripper_analog", "wrist_roll_analog"],
+};
+const FULL_OPTIONS = {
+  control_scheme: ["Standard", "Alternative", "Custom"],
+  control_scheme_labels: { Standard: "Standard", Alternative: "Alternative", Custom: "Custom" },
+  control_binding_actions: ["none", "engage", "gripper_analog", "gripper_open", "gripper_close", "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"],
+  control_action_labels: { none: "None (no action)", engage: "Clutch", gripper_analog: "Gripper (analog)", gripper_open: "Gripper open (digital)", gripper_close: "Gripper close (digital)", wrist_roll_analog: "Wrist roll (analog)", wrist_roll_left: "Wrist roll left (digital)", wrist_roll_right: "Wrist roll right (digital)" },
+  control_binding_input_labels: { grip: "Grip button", trigger: "Trigger", face_primary: "Face button A (primary)", face_secondary: "Face button B (secondary)", thumbstick_y: "Thumbstick Up / Down", thumbstick_x: "Thumbstick Left / Right" },
+  control_binding_compatibility: COMPAT,
+  control_analog_actions: ["gripper_analog", "wrist_roll_analog"],
+  control_scheme_presets: {
+    Standard: { ...STANDARD },
+    Alternative: { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
+  },
+};
+function seedSelect(id, value) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; el.value = value; }
+function buildRowOptions(id, values) {
+  const el = byId(id);
+  el.replaceChildren();
+  for (const action of values) {
+    const option = document.createElement("option");
+    option.value = action; option.textContent = action; el.append(option);
+  }
+}
+seedSelect("teleop-workspace-scale", "1:1 (Normal)");
+seedSelect("teleop-gripper-trigger", "Press Trigger to Open");
+seedSelect("teleop-motion-smoothing", "Balanced");
+seedSelect("teleop-gripper-speed", "Normal");
+seedSelect("teleop-wrist-pivot-compensation", "Off");
+seedSelect("teleop-natural-wrist-arc", "Off");
+seedSelect("teleop-joint-movement-clamp", "High");
+seedSelect("teleop-end-effector-movement-clamp", "High");
+byId("teleop-joint-custom-deg").value = "10";
+byId("teleop-end-effector-custom-cm").value = "100";
+byId("teleop-frequency").value = "30";
+seedSelect("teleop-control-scheme", "Standard");
+for (const input of BINDING_ORDER) seedSelect(`teleop-binding-${input}`, STANDARD[input]);
+// Union row lists (legacy seeds stick); there is no clutch selector.
+for (const input of BINDING_ORDER) buildRowOptions(`teleop-binding-${input}`, ALL_ACTIONS);
+byId("teleop-controls-main").hidden = false;
+byId("teleop-mapping-subpage").hidden = true;
+byId("teleop-control-bindings").hidden = true;
+byId("teleop-status").textContent = "";
+byId("teleop-control-mapping-status").textContent = "";
+byId("teleop-mapping-notice").textContent = "";
+globalThis.fetch = async (url, options = {}) => {
+  if ((options.method || "GET").toUpperCase() === "POST") {
+    posts.push({ url: String(url), body: JSON.parse(String(options.body || "{}")) });
+    return { ok: true, status: 202, json: async () => ({ status: "accepted" }) };
+  }
+  throw new Error("poll intentionally offline in this DOM harness");
+};
+const core = await import("./dashboard_core.js");
+const { guard } = await import("./edit_guard.js");
+await import("./app.js");
+const fail = (message) => { console.log(`MAPPING-EDGE FAIL ${message}`); process.exit(1); };
+const drain = async (turns = 25) => { for (let turn = 0; turn < turns; turn += 1) await Promise.resolve(); };
+await drain();
+core.state.serverStatus = "idle";
+core.state.revision = 1;
+core.state.teleopOptions = JSON.parse(JSON.stringify(FULL_OPTIONS));
+core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD } };
+core.state.mappingDraftActive = false;
+core.state.teleopPending = false;
+core.state.pendingMappingDraft = null;
+for (const el of registry.values()) el.disabled = false;
+byId("teleop-controls-main").hidden = false;
+byId("teleop-mapping-subpage").hidden = true;
+const click = async (id) => {
+  const before = posts.length;
+  byId(id).dispatchEvent({ type: "click", target: byId(id), isTrusted: true });
+  await drain();
+  return posts.length - before;
+};
+const change = async (id, value) => {
+  const before = posts.length;
+  const el = byId(id);
+  el.value = value;
+  el.dispatchEvent({ type: "change", target: el, isTrusted: true });
+  await drain();
+  return posts.length - before;
+};
+const draftOf = () => Object.fromEntries(BINDING_ORDER.map((input) => [input, byId(`teleop-binding-${input}`).value]));
+const mappingStatus = () => byId("teleop-control-mapping-status").textContent;
+const mappingNotice = () => byId("teleop-mapping-notice").textContent;
+// EDGE 1: auto-save with a missing applied key posts the Standard preset
+// value — never the hidden draft DOM, never undefined — across six keys.
+{
+  const partial = { ...STANDARD };
+  delete partial.trigger;
+  core.state.appliedMapping = { scheme: "Standard", bindings: partial };
+  byId("teleop-binding-trigger").value = "none"; // divergent hidden draft value
+  const before = posts.length;
+  const el = byId("teleop-workspace-scale");
+  el.value = "2:1 (Far)";
+  el.dispatchEvent({ type: "change", target: el, isTrusted: true });
+  await drain();
+  if (posts.length - before !== 1) fail(`missing-key save posted ${posts.length - before}, expected one`);
+  const payload = posts.at(-1).body.payload;
+  if (payload?.control_bindings?.trigger !== STANDARD.trigger) {
+    fail(`missing-key leak: trigger posted as ${payload?.control_bindings?.trigger}, expected Standard preset ${STANDARD.trigger}`);
+  }
+  const postedKeys = Object.keys(payload?.control_bindings || {}).sort();
+  if (JSON.stringify(postedKeys) !== JSON.stringify([...BINDING_ORDER].sort())) {
+    fail(`missing-key save keys wrong: ${JSON.stringify(postedKeys)}`);
+  }
+  if (payload?.control_scheme !== "Standard") fail(`missing-key save scheme wrong: ${payload?.control_scheme}`);
+}
+// EDGE 1b: with no preset metadata either, the fallback is "none" (still
+// never the draft DOM, never undefined).
+{
+  core.state.teleopOptions = {};
+  core.state.appliedMapping = { scheme: "Standard", bindings: {} };
+  byId("teleop-binding-trigger").value = "engage"; // divergent hidden draft value
+  const before = posts.length;
+  const el = byId("teleop-workspace-scale");
+  el.value = "1:1 (Normal)";
+  el.dispatchEvent({ type: "change", target: el, isTrusted: true });
+  await drain();
+  if (posts.length - before !== 1) fail(`no-preset save posted ${posts.length - before}, expected one`);
+  const payload = posts.at(-1).body.payload;
+  for (const input of BINDING_ORDER) {
+    if (payload?.control_bindings?.[input] !== "none") {
+      fail(`no-preset fallback leak: ${input} posted as ${payload?.control_bindings?.[input]}, expected "none"`);
+    }
+  }
+  core.state.teleopOptions = JSON.parse(JSON.stringify(FULL_OPTIONS));
+  core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD } };
+  byId("teleop-binding-trigger").value = STANDARD.trigger;
+}
+// EDGE 2: missing rules metadata fails Custom closed (invalid + no POST);
+// presets need no metadata.
+{
+  core.state.teleopOptions = {};
+  if (await click("teleop-mapping-open") !== 0) fail("open posted");
+  if (await change("teleop-control-scheme", "Custom") !== 0) fail("scheme draft posted");
+  const reason = mappingStatus();
+  if (reason !== "mapping rules unavailable — reconnect/refresh") fail(`no fail-closed reason: ${reason}`);
+  if (byId("teleop-mapping-apply").disabled !== true) fail("Apply stayed enabled without rules metadata");
+  if (await click("teleop-mapping-apply") !== 0) fail("Apply without rules metadata posted");
+  if (core.state.pendingMappingDraft !== null && core.state.pendingMappingDraft !== undefined) {
+    fail("Apply without rules metadata staged a draft");
+  }
+  core.state.teleopOptions = JSON.parse(JSON.stringify(FULL_OPTIONS));
+  if (await click("teleop-mapping-back") !== 0) fail("back posted");
+}
+// EDGE 2b: a stored two-Clutch Custom seed opens VERBATIM (no auto-repair,
+// no sanitize notice): the draft holds both engages and validation blocks
+// Apply with the human-readable reason and zero POSTs.
+{
+  for (const input of BINDING_ORDER) buildRowOptions(`teleop-binding-${input}`, ALL_ACTIONS);
+  const SEED = { grip: "engage", trigger: "engage", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+  core.state.appliedMapping = { scheme: "Custom", bindings: { ...SEED } };
+  if (await click("teleop-mapping-open") !== 0) fail("verbatim open posted");
+  const seed = draftOf();
+  for (const input of BINDING_ORDER) {
+    if (seed[input] !== SEED[input]) fail(`seed not verbatim: ${input}=${seed[input]}, expected ${SEED[input]}`);
+  }
+  if (mappingNotice() !== "") fail(`verbatim seed should carry no repair notice: ${mappingNotice()}`);
+  if (mappingStatus() !== "Clutch is assigned to multiple controls") {
+    fail(`verbatim two-clutch status wrong: ${mappingStatus()}`);
+  }
+  if (byId("teleop-mapping-apply").disabled !== true) fail("Apply stayed enabled for the verbatim two-clutch seed");
+  if (await click("teleop-mapping-apply") !== 0) fail("verbatim two-clutch Apply posted");
+  if (await click("teleop-mapping-back") !== 0) fail("back posted");
+}
+// EDGE 2c: a duplicate-analog Custom seed is LEGAL (exactly-one-engage is
+// the only hard rule): it opens verbatim, stays quiet-but-warned, keeps
+// Apply enabled, and Applies exactly once.
+{
+  for (const input of BINDING_ORDER) buildRowOptions(`teleop-binding-${input}`, ALL_ACTIONS);
+  const DUPE = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "gripper_analog", thumbstick_x: "wrist_roll_analog" };
+  core.state.appliedMapping = { scheme: "Custom", bindings: { ...DUPE } };
+  if (await click("teleop-mapping-open") !== 0) fail("dupe open posted");
+  const seed = draftOf();
+  for (const input of BINDING_ORDER) {
+    if (seed[input] !== DUPE[input]) fail(`dupe seed not verbatim: ${input}=${seed[input]}, expected ${DUPE[input]}`);
+  }
+  if (mappingNotice() !== "Warning: Gripper (analog) is mapped to multiple controls") {
+    fail(`dupe warning wrong: ${mappingNotice()}`);
+  }
+  if (mappingStatus() !== "No unsaved changes") fail(`pristine dupe status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for a legal duplicate draft");
+  const before = posts.length;
+  if (await click("teleop-mapping-apply") !== 1 || posts.length - before !== 1) {
+    fail(`dupe Apply posted ${posts.length - before}, expected exactly one`);
+  }
+  const payload = posts.at(-1).body.payload;
+  if (payload?.control_scheme !== "Custom") fail(`dupe Apply scheme wrong: ${JSON.stringify(payload)}`);
+  for (const input of BINDING_ORDER) {
+    if (payload?.control_bindings?.[input] !== DUPE[input]) fail(`dupe Apply binding ${input} wrong`);
+  }
+  if (await click("teleop-mapping-back") !== 0) fail("back posted");
+  core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD } };
+}
+// EDGE 3: Apply while a teleop save is in flight rejects loudly with
+// nothing staged; retry after the flight posts exactly once (six keys).
+{
+  await click("teleop-mapping-open");
+  await change("teleop-control-scheme", "Custom");
+  if (mappingNotice() !== "") fail(`preset switch should warn nothing: ${mappingNotice()}`);
+  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`preset-switch status wrong: ${mappingStatus()}`);
+  const VALID = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+  for (const input of BINDING_ORDER) {
+    if (input === "grip") continue;
+    if (await change(`teleop-binding-${input}`, VALID[input]) !== 0) fail(`valid draft edit ${input} posted`);
+  }
+  core.state.teleopPending = true; // a save is in flight
+  const before = posts.length;
+  if (await click("teleop-mapping-apply") !== 0) fail("in-flight Apply posted");
+  if (posts.length - before !== 0) fail("in-flight Apply posted");
+  const notice = mappingStatus();
+  if (!notice || !notice.includes("retry")) fail(`in-flight Apply gave no retry notice: ${notice}`);
+  if (core.state.pendingMappingDraft !== null && core.state.pendingMappingDraft !== undefined) {
+    fail("in-flight Apply stranded a staged draft");
+  }
+  core.state.teleopPending = false; // the flight lands; retry posts exactly once
+  const retryBefore = posts.length;
+  if (await click("teleop-mapping-apply") !== 1) fail(`retry Apply posted ${posts.length - retryBefore}, expected one`);
+  const payload = posts.at(-1).body.payload;
+  if (payload?.control_scheme !== "Custom") fail(`retry Apply scheme wrong: ${JSON.stringify(payload)}`);
+  const postedKeys = Object.keys(payload?.control_bindings || {}).sort();
+  if (JSON.stringify(postedKeys) !== JSON.stringify([...BINDING_ORDER].sort())) {
+    fail(`retry Apply keys wrong: ${JSON.stringify(postedKeys)}`);
+  }
+  for (const input of BINDING_ORDER) {
+    if (payload?.control_bindings?.[input] !== VALID[input]) fail(`retry Apply binding ${input} wrong`);
+  }
+  if (core.state.pendingMappingDraft !== null && core.state.pendingMappingDraft !== undefined) {
+    fail("retry Apply left a staged draft behind");
+  }
+}
+console.log(`MAPPING-EDGE PASS posts=${posts.length} missing-key=preset no-preset=none fail-closed=invalid verbatim=seed+dupe race=rejected-then-once`);
+'''
 VIEW_RENDER_HARNESS = r'''
 const registry = new Map();
 class El {
@@ -311,77 +1535,159 @@ class El {
   append(...children) { for (const child of children) { (this.children ??= []).push(child); if (child.tagName === "OPTION") this.options.push(child); } }
 }
 const byId = (id) => { if (!registry.has(id)) registry.set(id, new El(id)); return registry.get(id); };
-globalThis.document = { getElementById: byId, createElement: (tag) => new El("", tag.toUpperCase()), querySelectorAll: () => [] };
+globalThis.document = { getElementById: byId, createElement: (tag) => new El("", tag.toUpperCase()), querySelectorAll: () => [], querySelector: () => null };
 globalThis.window = {};
+const core = await import("./dashboard_core.js");
 const { renderTeleop } = await import("./dashboard_view.js");
 const fail = (message) => { console.log(`MAPPING-VIEW FAIL ${message}`); process.exit(1); };
-for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_x", "teleop-binding-thumbstick_left", "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up", "teleop-binding-thumbstick_down"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
+for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
+for (const id of ["teleop-binding-grip-label", "teleop-binding-trigger-label", "teleop-binding-face_primary-label", "teleop-binding-face_secondary-label", "teleop-binding-thumbstick_y-label", "teleop-binding-thumbstick_x-label"]) byId(id);
 for (const id of ["teleop-joint-custom-deg", "teleop-end-effector-custom-cm", "teleop-frequency"]) { const el = byId(id); el.tagName = "INPUT"; el.type = "number"; }
-for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-wrist-pivot-hint", "teleop-control-bindings", "teleop-gripper-trigger-row", "teleop-gripper-speed-row", "teleop-control-mapping-status", "teleop-status"]) byId(id);
+for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-wrist-pivot-row", "teleop-wrist-pivot-hint", "teleop-controls-main", "teleop-mapping-open", "teleop-mapping-subpage", "teleop-mapping-back", "teleop-mapping-apply", "teleop-mapping-notice", "teleop-control-bindings", "teleop-mapping-summary", "teleop-gripper-trigger-row", "teleop-gripper-speed-row", "teleop-control-mapping-status", "teleop-status"]) byId(id);
 const OPTIONS = {
   workspace_scale: ["1:1 (Normal)"], gripper_trigger_mode: ["Press Trigger to Open"], motion_smoothing: ["Balanced"], gripper_speed_mode: ["Normal"],
-  wrist_pivot_compensation: ["Off"], natural_wrist_arc: ["Off"], joint_movement_clamp: ["High"], end_effector_movement_clamp: ["High"],
+  wrist_pivot_compensation: ["Off"], natural_wrist_arc: ["Off", "On"], joint_movement_clamp: ["High"], end_effector_movement_clamp: ["High"],
   control_scheme: ["Standard", "Alternative", "Custom"],
-  control_scheme_labels: { Standard: "Standard (grip clutch, analog trigger/roll)", Alternative: "Alternative (grip clutch, face-button gripper)", Custom: "Custom (user-defined bindings)" },
+  control_scheme_labels: { Standard: "Standard", Alternative: "Alternative", Custom: "Custom" },
+  control_binding_inputs: ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"],
+  control_binding_input_labels: { grip: "Grip button", trigger: "Trigger", face_primary: "Face button A (primary)", face_secondary: "Face button B (secondary)", thumbstick_y: "Thumbstick Up / Down", thumbstick_x: "Thumbstick Left / Right" },
   control_binding_actions: ["none", "engage", "gripper_analog", "gripper_open", "gripper_close", "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"],
-  control_action_labels: { none: "None (no action)", engage: "Engage/disengage teleoperation", gripper_analog: "Gripper (analog)", gripper_open: "Gripper open (digital)", gripper_close: "Gripper close (digital)", wrist_roll_analog: "Wrist roll (analog)", wrist_roll_left: "Wrist roll left (digital)", wrist_roll_right: "Wrist roll right (digital)" },
+  control_action_labels: { none: "None (no action)", engage: "Clutch", gripper_analog: "Gripper (analog)", gripper_open: "Gripper open (digital)", gripper_close: "Gripper close (digital)", wrist_roll_analog: "Wrist roll (analog)", wrist_roll_left: "Wrist roll left (digital)", wrist_roll_right: "Wrist roll right (digital)" },
   control_binding_compatibility: {
-    grip: ["none", "engage", "gripper_open", "gripper_close"],
+    grip: ["none", "engage", "gripper_analog"],
     trigger: ["none", "engage", "gripper_analog"],
     face_primary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
     face_secondary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
-    thumbstick_x: ["none", "wrist_roll_analog"],
-    thumbstick_left: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
-    thumbstick_right: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
-    thumbstick_up: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
-    thumbstick_down: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+    thumbstick_y: ["none", "gripper_analog", "wrist_roll_analog"],
+    thumbstick_x: ["none", "gripper_analog", "wrist_roll_analog"],
+  },
+  control_analog_actions: ["gripper_analog", "wrist_roll_analog"],
+  control_engage_inputs: ["grip", "trigger", "face_primary", "face_secondary"],
+  control_scheme_presets: {
+    Standard: { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
+    Alternative: { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
   },
 };
 const BASE = { workspace_scale: "1:1 (Normal)", gripper_trigger_mode: "Press Trigger to Open", motion_smoothing: "Balanced", gripper_speed_mode: "Normal", wrist_pivot_compensation: "Off", natural_wrist_arc: "Off", joint_movement_clamp: "High", joint_movement_clamp_custom_deg: 10, end_effector_movement_clamp: "High", end_effector_movement_clamp_custom_cm: 10, teleop_frequency: 30 };
-const STANDARD_BINDINGS = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_x: "wrist_roll_analog", thumbstick_left: "none", thumbstick_right: "none", thumbstick_up: "none", thumbstick_down: "none" };
-const ALTERNATIVE_BINDINGS = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_x: "wrist_roll_analog", thumbstick_left: "none", thumbstick_right: "none", thumbstick_up: "none", thumbstick_down: "none" };
-// 1: Standard — analog trigger row and speed row visible, editor hidden, no mapping notice.
+const STANDARD_BINDINGS = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+const ALTERNATIVE_BINDINGS = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+core.state.serverStatus = "idle";
+core.state.mappingDraftActive = false;
+// 1: Standard — every row offers its full compat list (eligible rows offer
+// engage, axes do not); the engage action reads "Clutch"; only the holder
+// row carries the suffix; no row is locked; the summary names no clutch;
+// the pivot and trigger rows stay visible and interactive with Arc Off /
+// analog gripper.
 renderTeleop({ ...BASE, control_scheme: "Standard", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 1);
-if (byId("teleop-control-scheme").value !== "Standard") fail("scheme value not applied");
-if (byId("teleop-binding-trigger").options.length !== 3) fail(`trigger options not from compatibility: ${byId("teleop-binding-trigger").options.length}`);
-if (byId("teleop-binding-trigger").value !== "gripper_analog") fail("trigger binding not applied");
-if (byId("teleop-control-bindings").hidden !== true) fail("editor shown for Standard");
-if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for Standard");
-if (byId("teleop-gripper-speed-row").hidden !== false) fail("speed row hidden for Standard");
-if (byId("teleop-control-mapping-status").textContent !== "") fail("mapping notice shown for Standard");
-// 2: Alternative — no analog gripper: trigger row hides, speed row stays.
-renderTeleop({ ...BASE, control_scheme: "Alternative", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Alternative", effective_control_bindings: { ...ALTERNATIVE_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 2);
-if (byId("teleop-gripper-trigger-row").hidden !== true) fail("trigger row shown for Alternative");
+{
+  const gripOptions = Object.fromEntries(byId("teleop-binding-grip").options.map((option) => [option.value, option.textContent]));
+  for (const action of ["none", "engage", "gripper_analog"]) {
+    if (!(action in gripOptions)) fail(`grip row misses ${action}`);
+  }
+  if (Object.keys(gripOptions).length !== 3) fail(`grip row options wrong: ${JSON.stringify(Object.keys(gripOptions))}`);
+  for (const removed of ["gripper_open", "gripper_close"]) {
+    if (removed in gripOptions) fail(`grip row exposes removed ${removed}`);
+  }
+  if (gripOptions.engage !== "Clutch") fail(`engage action label: ${gripOptions.engage}`);
+  const triggerOptions = byId("teleop-binding-trigger").options.map((option) => option.value);
+  if (!triggerOptions.includes("engage")) fail("eligible trigger row does not offer engage");
+  for (const axis of ["thumbstick_y", "thumbstick_x"]) {
+    const axisOptions = byId(`teleop-binding-${axis}`).options.map((option) => option.value);
+    if (axisOptions.includes("engage")) fail(`${axis} row offers engage`);
+    if (axisOptions.length !== 3) fail(`${axis} row options wrong: ${JSON.stringify(axisOptions)}`);
+  }
+  if (byId("teleop-binding-grip-label").textContent !== "Grip button — Clutch") fail(`holder suffix: ${byId("teleop-binding-grip-label").textContent}`);
+  for (const [input, label] of [["trigger", "Trigger"], ["face_primary", "Face button A (primary)"], ["face_secondary", "Face button B (secondary)"], ["thumbstick_y", "Thumbstick Up / Down"], ["thumbstick_x", "Thumbstick Left / Right"]]) {
+    if (byId(`teleop-binding-${input}-label`).textContent !== label) fail(`${input} label: ${byId(`teleop-binding-${input}-label`).textContent}`);
+  }
+  for (const input of ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"]) {
+    if (byId(`teleop-binding-${input}`).disabled !== true) fail(`row ${input} interactive outside the draft`);
+  }
+  if (byId("teleop-mapping-summary").textContent !== "Applied: Standard. Custom controller mapping is edited on a dedicated page.") {
+    fail(`summary wrong: ${byId("teleop-mapping-summary").textContent}`);
+  }
+  if (registry.has("teleop-clutch-input") || registry.has("teleop-clutch-input-label")) fail("view touched the removed clutch selector");
+  if (byId("teleop-wrist-pivot-row").hidden !== false) fail("pivot row hidden with Arc Off");
+  if (byId("teleop-wrist-pivot-compensation").disabled !== false) fail("pivot select disabled with Arc Off");
+  if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for Standard");
+  if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select disabled for Standard");
+  if (byId("teleop-gripper-speed-row").hidden !== false) fail("speed row hidden for Standard");
+  if (byId("teleop-mapping-subpage").hidden !== true) fail("sub-page shown outside the draft");
+  if (byId("teleop-controls-main").hidden !== false) fail("main page hidden outside the draft");
+}
+// 2: Arc On keeps the pivot row VISIBLE but disables its select; hint shows.
+renderTeleop({ ...BASE, natural_wrist_arc: "On", wrist_pivot_compensation: "Off", control_scheme: "Standard", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 2);
+if (byId("teleop-wrist-pivot-row").hidden !== false) fail("pivot row hidden with Arc On (must stay visible)");
+if (byId("teleop-wrist-pivot-compensation").disabled !== true) fail("pivot select interactive with Arc On");
+if (byId("teleop-wrist-pivot-hint").hidden !== false) fail("pivot hint hidden with Arc On");
+if (byId("teleop-wrist-pivot-compensation").value !== "Off") fail("pivot value not preserved with Arc On");
+// 3: Alternative — no analog gripper: trigger row stays VISIBLE with its
+// select disabled (never hidden); speed row stays visible as before.
+renderTeleop({ ...BASE, control_scheme: "Alternative", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Alternative", effective_control_bindings: { ...ALTERNATIVE_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 3);
+if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for Alternative (must stay visible)");
+if (byId("teleop-gripper-trigger").disabled !== true) fail("trigger select interactive without an analog gripper");
 if (byId("teleop-gripper-speed-row").hidden !== false) fail("speed row hidden for Alternative");
-if (byId("teleop-control-bindings").hidden !== true) fail("editor shown for Alternative");
-// 3: Custom invalid draft — Standard fallback effective, editor open, fallback notice names the error.
-renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS, grip: "none" }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: false, control_bindings_errors: [{ input: "grip", message: "exactly one input must map to engage, found 0" }] }, OPTIONS, 3);
-if (byId("teleop-control-bindings").hidden !== false) fail("editor hidden for Custom");
+// 4: Custom invalid draft — Standard fallback effective, fallback notice;
+// the trigger row follows the fallback (visible AND interactive again).
+renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS, grip: "none" }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: false, control_bindings_errors: [{ input: "grip", message: "exactly one input must map to engage, found 0" }] }, OPTIONS, 4);
 if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden under Standard fallback");
-const invalidText = byId("teleop-control-mapping-status").textContent;
-if (!invalidText.startsWith("Mapping invalid — Standard fallback is currently effective")) fail(`fallback notice wrong: ${invalidText}`);
-if (!invalidText.includes("grip")) fail(`fallback notice lost the error detail: ${invalidText}`);
-// 4: Custom valid analog draft — neutral confirmation, both gripper rows visible.
-const CUSTOM_ANALOG = { ...STANDARD_BINDINGS, face_primary: "gripper_close" };
-renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...CUSTOM_ANALOG }, effective_control_scheme: "Custom", effective_control_bindings: { ...CUSTOM_ANALOG }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 4);
-if (byId("teleop-control-mapping-status").textContent !== "Custom mapping valid.") fail("valid Custom notice wrong");
-if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for analog Custom");
-if (byId("teleop-gripper-speed-row").hidden !== false) fail("speed row hidden for analog Custom");
-// 5: Custom valid draft with no gripper motion — both contextual rows hide.
-const NO_GRIPPER = { grip: "engage", trigger: "none", face_primary: "none", face_secondary: "none", thumbstick_x: "wrist_roll_analog", thumbstick_left: "none", thumbstick_right: "none", thumbstick_up: "none", thumbstick_down: "none" };
-renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...NO_GRIPPER }, effective_control_scheme: "Custom", effective_control_bindings: { ...NO_GRIPPER }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 5);
-if (byId("teleop-gripper-trigger-row").hidden !== true) fail("trigger row shown without analog gripper");
-if (byId("teleop-gripper-speed-row").hidden !== true) fail("speed row shown without gripper motion");
-// 6: Quest-applied Standard with an invalid desired Custom draft — the
-// contextual rows follow the APPLIED effective mapping (trigger visible)
-// while the editor still warns about the DESIRED draft.
-renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS, grip: "none" }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [], draft_control_bindings_valid: false, draft_control_bindings_errors: [{ input: "grip", message: "exactly one input must map to engage, found 0" }] }, OPTIONS, 6);
-if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden under applied Standard");
-if (byId("teleop-control-bindings").hidden !== false) fail("editor hidden for Custom draft");
-const draftText = byId("teleop-control-mapping-status").textContent;
-if (!draftText.startsWith("Mapping invalid — Standard fallback is currently effective")) fail(`draft warning wrong: ${draftText}`);
-if (!draftText.includes("grip")) fail(`draft warning lost the error detail: ${draftText}`);
-console.log("MAPPING-VIEW PASS standard/alternative/custom-invalid/custom-valid/no-gripper ok");
+if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select disabled under the analog Standard fallback");
+{
+  const invalidText = byId("teleop-control-mapping-status").textContent;
+  if (!invalidText.startsWith("Mapping invalid — Standard fallback is currently effective")) fail(`fallback notice wrong: ${invalidText}`);
+  // Closed-page fallback stays id-free (Quest parity): backend error entries
+  // carry raw input/action ids, so no detail suffix — and no raw
+  // underscore id — may appear in the closed text.
+  if (invalidText !== "Mapping invalid — Standard fallback is currently effective.") fail(`fallback notice carries detail: ${invalidText}`);
+  for (const raw of ["face_primary", "face_secondary", "thumbstick_x", "thumbstick_y", "gripper_analog", "wrist_roll_analog", "engage", "grip"]) {
+    if (invalidText.includes(raw)) fail(`closed fallback leaks raw id ${raw}: ${invalidText}`);
+  }
+  if (/_/.test(invalidText)) fail(`closed fallback leaks an underscore id: ${invalidText}`);
+}
+// 4b: brief post-Apply confirmation — the closed status reads
+// "Mapping applied" while the flash flag is set, then falls through again.
+core.state.mappingAppliedFlash = true;
+renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 41);
+if (byId("teleop-control-mapping-status").textContent !== "Mapping applied") {
+  fail(`applied flash wrong: ${byId("teleop-control-mapping-status").textContent}`);
+}
+core.state.mappingAppliedFlash = false;
+renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 42);
+if (byId("teleop-control-mapping-status").textContent !== "Custom mapping valid.") {
+  fail(`flash clear wrong: ${byId("teleop-control-mapping-status").textContent}`);
+}
+// 5: draft mode — holder row carries the suffix but is NOT locked, every
+// eligible row still offers engage, gripper rows stay effective-derived,
+// inline status owned by the draft.
+core.state.mappingDraftActive = true;
+byId("teleop-control-mapping-status").textContent = "DRAFT-OWNED";
+byId("teleop-binding-grip").value = "engage";
+byId("teleop-binding-trigger").value = "gripper_analog";
+byId("teleop-binding-face_primary").value = "none";
+byId("teleop-binding-face_secondary").value = "none";
+byId("teleop-binding-thumbstick_y").value = "none";
+byId("teleop-binding-thumbstick_x").value = "wrist_roll_analog";
+renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: false, control_bindings_errors: [{ input: "grip", message: "exactly one input must map to engage, found 0" }] }, OPTIONS, 5);
+if (byId("teleop-mapping-subpage").hidden !== false) fail("sub-page hidden in draft mode");
+if (byId("teleop-controls-main").hidden !== true) fail("main page shown in draft mode");
+if (byId("teleop-binding-grip-label").textContent !== "Grip button — Clutch") fail(`holder suffix missing: ${byId("teleop-binding-grip-label").textContent}`);
+if (byId("teleop-binding-grip").disabled !== false) fail("holder row locked in draft mode");
+if (byId("teleop-binding-grip").value !== "engage") fail("holder row lost engage");
+if (!byId("teleop-binding-trigger").options.some((option) => option.value === "engage")) fail("eligible row stopped offering engage in draft mode");
+if (byId("teleop-binding-thumbstick_x").options.some((option) => option.value === "engage")) fail("axis row offers engage in draft mode");
+if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row stopped following the effective mapping in draft mode");
+if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select stopped following the effective mapping in draft mode");
+if (byId("teleop-wrist-pivot-row").hidden !== false) fail("pivot row hidden in draft mode (must stay visible)");
+if (byId("teleop-control-mapping-status").textContent !== "DRAFT-OWNED") fail("snapshot render overwrote the draft-owned inline status");
+if (registry.has("teleop-clutch-input") || registry.has("teleop-clutch-input-label")) fail("view touched the removed clutch selector in draft mode");
+// 6: draft mode with zero engage — no row carries the suffix.
+byId("teleop-binding-grip").value = "gripper_analog";
+renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: false, control_bindings_errors: [{ input: "grip", message: "exactly one input must map to engage, found 0" }] }, OPTIONS, 6);
+for (const input of ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"]) {
+  if (byId(`teleop-binding-${input}-label`).textContent.includes("Clutch")) fail(`zero-engage draft shows a Clutch suffix on ${input}`);
+}
+core.state.mappingDraftActive = false;
+console.log("MAPPING-VIEW PASS standard/arc-disable/alternative/invalid/applied-flash/draft/zero-engage ok");
 '''
 
 
@@ -408,19 +1714,19 @@ def _run_harness(harness: str) -> subprocess.CompletedProcess[str]:
 
 
 class ControllerMappingNodeTests(unittest.TestCase):
-    def test_mapping_posts_through_the_real_app_wiring(self):
+    def test_draft_lifecycle_through_the_real_app_wiring(self):
         if shutil.which("node") is None:
             self.skipTest("node is not available")
         import json
 
-        harness = APP_WIRING_HARNESS.replace(
+        harness = DRAFT_LIFECYCLE_HARNESS.replace(
             "__BINDING_ORDER__", json.dumps(list(BINDING_ORDER))
         )
         completed = _run_harness(harness)
         self.assertEqual(
             completed.returncode, 0, completed.stdout + completed.stderr
         )
-        self.assertIn("MAPPING-POST PASS", completed.stdout)
+        self.assertIn("MAPPING-DRAFT PASS", completed.stdout)
 
     def test_mapping_render_rules_with_the_real_view(self):
         if shutil.which("node") is None:
@@ -430,6 +1736,20 @@ class ControllerMappingNodeTests(unittest.TestCase):
             completed.returncode, 0, completed.stdout + completed.stderr
         )
         self.assertIn("MAPPING-VIEW PASS", completed.stdout)
+
+    def test_mapping_edge_cases_through_the_real_app_wiring(self):
+        if shutil.which("node") is None:
+            self.skipTest("node is not available")
+        import json
+
+        harness = MAPPING_EDGE_HARNESS.replace(
+            "__BINDING_ORDER__", json.dumps(list(BINDING_ORDER))
+        )
+        completed = _run_harness(harness)
+        self.assertEqual(
+            completed.returncode, 0, completed.stdout + completed.stderr
+        )
+        self.assertIn("MAPPING-EDGE PASS", completed.stdout)
 
 
 if __name__ == "__main__":

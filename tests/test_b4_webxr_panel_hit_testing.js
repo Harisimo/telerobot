@@ -177,8 +177,9 @@ function yOf(entity) {
 /* Top-edge anchor: the ROOT a-box carries the fitted height h =
  * max(0.84, 0.40 - bottom) with position.y + h/2 === topAnchor (1.92) on
  * every fit. The content wrapper y = h/2 - 0.42 glues content to that edge:
- * title world y = topAnchor - 0.065 and content top = topAnchor - 0.02 stay
- * constant while growth extends purely downward. */
+ * content top = topAnchor - 0.02 stays constant while growth extends purely
+ * downward. The Teleoperation top title is removed: no title entity exists
+ * and the status row + tab strip sit directly under the top edge. */
 function panelHeight() {
   return Number(panel.panel.getAttribute('height'));
 }
@@ -188,9 +189,11 @@ function panelPosY() {
 function wrapperY() {
   return Number(panel.contentWrapper.getAttribute('position').split(' ')[1]);
 }
-function titleEntity() {
-  return panel.contentWrapper.children.find((child) =>
+function assertNoPanelTitle(label) {
+  assert.equal(panel.panelTitleText, undefined, `${label}: Teleoperation title entity removed`);
+  const stray = panel.contentWrapper.children.find((child) =>
     child.tagName === 'a-text' && child.getAttribute('value') === 'Teleoperation');
+  assert.equal(stray, undefined, `${label}: no Teleoperation title text anywhere`);
 }
 function assertTopAnchored(height, label, expectedTop = 1.92) {
   const posY = panelPosY();
@@ -200,10 +203,7 @@ function assertTopAnchored(height, label, expectedTop = 1.92) {
     `${label}: topAnchor stays constant at ${expectedTop}`);
   assert.ok(Math.abs(wrapperY() - (height / 2 - 0.42)) < 1e-9,
     `${label}: wrapper y === h/2 - 0.42`);
-  const titleLocalY = Number(titleEntity().getAttribute('position').split(' ')[1]);
-  const titleWorldY = posY + wrapperY() + titleLocalY;
-  assert.ok(Math.abs(titleWorldY - (panel.topAnchor - 0.065)) < 1e-9,
-    `${label}: title sits at a constant offset below the top edge`);
+  assertNoPanelTitle(label);
   const contentTopWorld = posY + wrapperY() + 0.40;
   assert.ok(Math.abs(contentTopWorld - (panel.topAnchor - 0.02)) < 1e-9,
     `${label}: content top anchor stays constant`);
@@ -457,7 +457,7 @@ assert.ok(raycaster.components.raycaster.refreshes >= initialRefreshes + 16,
 // raycast targets and their values remain available when selected again.
 raycastClick(panel.tabControlButton);
 const compactControlHeight = panelHeight();
-assert.ok(Math.abs(compactControlHeight - 0.99) < 1e-9, 'Control uses its fitted compact height (0.91 + one B7 scheme row)');
+assert.ok(Math.abs(compactControlHeight - 1.035) < 1e-9, 'Control uses its fitted compact height (0.955 + one mapping nav row)');
 assertTopAnchored(compactControlHeight, 'Control compact');
 // Pivot and Natural Arc each own a full-width row: x=0, full button width,
 // consecutive slots at the compact control cadence.
@@ -469,7 +469,7 @@ for (const [button, slot] of [
   assert.equal(xOf(button), 0, `${buttonData.text} owns a full-width row at x=0`);
   assert.ok(Math.abs(buttonData.width - 0.86 * 0.78) < 1e-9,
     `${buttonData.text} uses the full button width`);
-  assert.ok(Math.abs(yOf(button) - (0.055 - slot * 0.070)) < 1e-9,
+  assert.ok(Math.abs(yOf(button) - (0.090 - slot * 0.070)) < 1e-9,
     `${buttonData.text} sits in consecutive slot ${slot}`);
   assertInsidePanel(button, 0.066 / 2, compactControlHeight, `${buttonData.text} row`);
 }
@@ -480,22 +480,22 @@ assert.ok(Math.abs(yOf(panel.wristPivotCompensationButton) - yOf(panel.naturalWr
 const pivotPostsBefore = settingsPosts;
 raycastClick(panel.wristPivotCompensationButton);
 assert.equal(panel.wristPivotCompensation, 'On', 'Wrist Pivot toggles to On through the raycast path');
-assert.match(panel.wristPivotCompensationButton.getAttribute('vr-button').text, /^Wrist Pivot: On/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('vr-button').text, /^Wrist Pivot Compensation: On/);
 assert.equal(settingsPosts, pivotPostsBefore + 1, 'On emits exactly one settings update');
 raycastClick(panel.wristPivotCompensationButton);
 assert.equal(panel.wristPivotCompensation, 'Off', 'Wrist Pivot cycles back to Off through the raycast path');
-assert.match(panel.wristPivotCompensationButton.getAttribute('vr-button').text, /^Wrist Pivot: Off/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('vr-button').text, /^Wrist Pivot Compensation: Off/);
 assert.equal(settingsPosts, pivotPostsBefore + 2, 'Off emits exactly one settings update');
 // The label states the EFFECTIVE behavior: this harness calibrations record
 // ({right: {sample_count: 7}}) carries no valid offset_m for the selected
 // hand, so an armed mode advertises the Off baseline it actually runs.
 raycastClick(panel.wristPivotCompensationButton);
 assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-  'Wrist Pivot: On (no calibration → Off)');
+  'Wrist Pivot Compensation: On (no calibration → Off)');
 panel.calibrationState = { right: { offset_m: [0.04, 0.03, 0.05], sample_count: 7 } };
 panel.updateControlControls();
 assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-  'Wrist Pivot: On (Calibrated)');
+  'Wrist Pivot Compensation: On (Calibrated)');
 panel.calibrationState = { right: { sample_count: 7 } };
 panel.wristPivotCompensation = 'Off';
 panel.updateControlControls();
@@ -506,7 +506,7 @@ panel.updateControlControls();
   window.webSocketManager.isConnected = false;
   raycastClick(panel.wristPivotCompensationButton);
   assert.equal(panel.wristPivotCompensation, 'Off', 'disconnected raycast toggle keeps the authoritative mode');
-  assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, 'Wrist Pivot: Off');
+  assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, 'Wrist Pivot Compensation: Off');
   assert.equal(settingsPosts, postsBeforeDisconnect, 'disconnected raycast toggle sends nothing');
   // The Natural Arc toggle refuses while disconnected too: the mode stays
   // Off and nothing is sent (same guard shape as the pivot handler).
@@ -546,7 +546,7 @@ raycastClick(panel.naturalWristArcButton);
 assert.equal(panel.naturalWristArc, 'On', 'Natural Arc toggles through the raycast path');
 assert.equal(panel.wristPivotCompensation, 'Off', 'enabling Arc forces pivot Off');
 assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-  'Wrist Pivot: Off (Unavailable with Natural Wrist Arc)');
+  'Wrist Pivot Compensation: Unavailable');
 assert.equal(panel.wristPivotCompensationButton.classList.contains('clickable'), false,
   'excluded pivot is not a raycast target');
 // The fake element collapses 3-arg material writes, so the grey paint itself
@@ -582,7 +582,7 @@ assert.equal(panel.wristPivotCompensationButton.classList.contains('clickable'),
   'pivot is clickable again after Arc Off');
 assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').disabled, false,
   'pivot is re-enabled after Arc Off');
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, 'Wrist Pivot: Off');
+assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, 'Wrist Pivot Compensation: Off');
 raycastClick(panel.wristPivotCompensationButton);
 assert.equal(panel.wristPivotCompensation, 'On', 'pivot toggles again after Arc Off');
 panel.wristPivotCompensation = 'Off';
@@ -598,8 +598,8 @@ assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampBut
 assert.ok(Math.abs(yOf(panel.endEffectorCustomButton) - (yOf(panel.jointCustomButton) - 0.080)) < 1e-9);
 const bothCustomHeight = panelHeight();
 assert.ok(bothCustomHeight > compactControlHeight);
-assert.ok(Math.abs(bothCustomHeight - 1.23) < 1e-9,
-  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height (1.15 + one B7 scheme row)');
+assert.ok(Math.abs(bothCustomHeight - 1.275) < 1e-9,
+  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height (1.195 + one mapping nav row)');
 assertTopAnchored(bothCustomHeight, 'both-Custom');
 for (const row of panel.controlRows) {
   assertInsidePanel(row, 0.066 / 2, bothCustomHeight, 'both-Custom Control row');
@@ -643,12 +643,12 @@ for (const [joint, ee] of [['Custom', 'Off'], ['Off', 'Custom']]) {
   }
 }
 const jointOnlyHeight = panelHeight();
-assert.ok(Math.abs(jointOnlyHeight - 1.15) < 1e-9,
-  'single-Custom plus the shared block fits the measured single height (1.07 + one B7 scheme row)');
+assert.ok(Math.abs(jointOnlyHeight - 1.195) < 1e-9,
+  'single-Custom plus the shared block fits the measured single height (1.115 + one mapping nav row)');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
-assert.ok(Math.abs(panelHeight() - 1.23) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.275) < 1e-9,
   'both-Custom restores the measured both height');
 
 // Custom entities stay visible as stateful controls while General is active,
@@ -663,7 +663,7 @@ assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.endEffectorCustomButton.classList.contains('clickable'), true);
 
 // Leaving Custom hides both rows, removes both hit targets, and restores the
-// compact eight-row Control geometry with no reserved empty space.
+// compact ten-row Control geometry with no reserved empty space.
 panel.jointClampMode = 'Off';
 panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
@@ -774,8 +774,8 @@ assert.equal(panel.activeTab, 'control');
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.tabGeneralButton.classList.contains('clickable'), true);
 assert.equal(keypadKey('Apply').classList.contains('clickable'), false);
-assert.ok(Math.abs(panelHeight() - 1.15) < 1e-9,
-  'single-Custom help layout restores the fitted panel height (1.07 + one B7 scheme row)');
+assert.ok(Math.abs(panelHeight() - 1.195) < 1e-9,
+  'single-Custom help layout restores the fitted panel height (1.115 + one mapping nav row)');
 assertTopAnchored(panelHeight(), 'single-Custom');
 
 // The modal fits without clipping.
@@ -867,7 +867,7 @@ assertTopAnchored(compactControlHeight, 'compact restore');
 // A grabbed (user-moved) panel keeps its top edge across fits instead of
 // snapping back to the default anchor. The move re-pins through grab-end
 // (the only live position read); fits then use component-owned pose state.
-// The control compact height is 0.99 (0.91 + one B7 scheme row), so the moved top edge is 1.995.
+// The control compact height is 1.035 (0.955 + one mapping nav row), so the moved top edge is 2.0175.
 const movedTop = 1.5 + compactControlHeight / 2;
 panel.panel.setAttribute('position', '-1 1.5 -1.2');
 panel.panel.emit('grab-end');
@@ -912,6 +912,36 @@ assert.ok(Math.abs(recordingTab) + tabWidth / 2 <= 0.86 / 2);
 for (const button of [...interactiveTargets(panel.controlGroup), ...interactiveTargets(panel.generalGroup)]) {
   assertInsidePanel(button, 0.066 / 2, compactControlHeight, 'active control');
 }
+// B7 mapping nav hardening: the Custom Controller Mapping nav row is a
+// Control-tab-only entry. On General/Recording it hides (visible===false)
+// and leaves the raycast set, and even a direct emit is a no-op (mapping
+// stays closed, activeTab unchanged); on Control it stays visible/clickable.
+raycastClick(panel.tabGeneralButton);
+assert.equal(panel.activeTab, 'general');
+assert.equal(panel.mappingNavButton.getAttribute('visible'), false,
+  'nav hides on General');
+assert.equal(panel.mappingNavButton.classList.contains('clickable'), false,
+  'nav is not a raycast target on General');
+panel.mappingNavButton.emit('button-action');
+assert.equal(panel.mappingOpen, false, 'stale nav event on General opens nothing');
+assert.equal(panel._mappingDraft, null, 'stale nav event on General seeds no draft');
+assert.equal(panel.activeTab, 'general', 'stale nav event on General switches no tab');
+raycastClick(panel.tabRecordingButton);
+assert.equal(panel.activeTab, 'recording');
+assert.equal(panel.mappingNavButton.getAttribute('visible'), false,
+  'nav hides on Recording');
+assert.equal(panel.mappingNavButton.classList.contains('clickable'), false,
+  'nav is not a raycast target on Recording');
+panel.mappingNavButton.emit('button-action');
+assert.equal(panel.mappingOpen, false, 'stale nav event on Recording opens nothing');
+assert.equal(panel._mappingDraft, null, 'stale nav event on Recording seeds no draft');
+assert.equal(panel.activeTab, 'recording', 'stale nav event on Recording switches no tab');
+raycastClick(panel.tabControlButton);
+assert.equal(panel.activeTab, 'control');
+assert.equal(panel.mappingNavButton.getAttribute('visible'), true,
+  'nav stays visible on Control');
+assert.equal(panel.mappingNavButton.classList.contains('clickable'), true,
+  'nav stays clickable on Control');
 const actionButtons = [
   panel.scaleButton, panel.connectButton, panel.tabGeneralButton,
   panel.tabRecordingButton, panel.recordButton, panel.discardButton, panel.finalizeButton,
@@ -988,9 +1018,9 @@ hostileB.updateControlControls();
 heightB = rawHeight(hostileB);
 assert.ok(Math.abs(rawPosY(hostileB) + heightB / 2 - 1.92) < 1e-9,
   'tB: collapsed top edge stays 1.92 under hostile reads');
-// The control compact height is 0.99 (pivot + natural rows + one B7 scheme
-// row), so the collapsed pose keeps x/z exactly while y follows h/2 below
-// the anchor.
+// The control compact height is 1.035 (pivot + natural rows + one B7 scheme
+// row + one mapping nav row), so the collapsed pose keeps x/z exactly
+// while y follows h/2 below the anchor.
 {
   const parts = rawPos(hostileB).split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'tB: collapse restores x exactly under hostile reads');

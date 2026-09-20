@@ -147,7 +147,7 @@ assertion at every step:
 11. no action produced solely by the switch
 12. A/X Close through the synthetic gamepad -> close-direction gripper excursion
 13. release -> neutral/hold
-14. Trigger-as-Clutch Custom map through the real Edit Mapping modal
+14. Trigger-as-Clutch Custom map through the real Controller Mapping nav
 15. UI interaction (real panel-button click + real panel grab-drag) while held
 16. no motion while the UI interaction is active (clutch suppressed)
 17. socket disconnect through the real UI (General tab Disconnect toggle;
@@ -169,6 +169,154 @@ and server log. Suite phase windows (`smoke_engaged_move`,
 `smoke_alt_neutral`, `smoke_ui_suppressed`, `smoke_reconnect_hold`,
 `smoke_reengaged_move`) are the server-side evidence for the steps.
 
+## Clutch regression: `browser_custom_matrix` + `browser_clutch_stress`
+## + `browser_gripper_precedence` + `browser_mapping_suppression`
+
+6-row row-based Clutch model (the harness asserts this end to end):
+
+- Clutch is a normal action on eligible rows (grip/trigger/faces): cycling
+  a row through its compatibility actions includes Clutch, and landing on
+  it surgically transfers (previous holder → none, chosen → engage, all
+  other keys byte-identical); cycling the holder away yields an invalid
+  draft (inline reason, Apply blocked). Exactly one clutch is the only hard
+  rule; duplicate holders of any other (analog) action are legal —
+  warning-only (amber, Apply stays enabled) and arbitrated deterministically
+  at runtime (compat: grip = none/Clutch/Gripper Analog; trigger
+  = none/Clutch/Gripper Analog; faces = none/Clutch/Open/Close/Roll L/R;
+  axes = none/Gripper Analog/Wrist Roll Analog).
+- No `Clutch Input:` selector anywhere (single Clutch representation); the
+  holder row reads `<base> — Clutch` (no action suffix).
+- 6 binding rows (`grip, trigger, face_primary, face_secondary,
+  thumbstick_y, thumbstick_x`), all visible in every draft.
+- Nav-only opener, no auto-open: the single `Controller Mapping  >` nav row
+  is the only way to open the mapping editor (the old Custom-only Edit
+  Mapping row is removed); scheme cycling never auto-opens the editor.
+- Visible + disabled rows: the Trigger row (non-analog effective mapping)
+  and the Arc/Pivot rows (Natural Arc On) stay visible but greyed/disabled
+  and never raycast targets; the mapping nav row stays always visible.
+- Concise status/layout: the mapping status/notice lines stay short (the
+  suite asserts <= 80 chars); title 0.12 / inputs from 0.02 with dynamic
+  notice/status/Apply/Back seats, no overlap, and no mapping row is
+  duplicated or clipped.
+- Grip probe readout: `window.__telerobotGripProbe.<hand>()` exposes the
+  read-only grip-analog snapshot (min/cur/max/changes, logged per change as
+  `[telerobot][grip-probe]`); `browser_custom_clutch` captures it after a
+  deliberate unbound-grip press and the suite asserts its presence + shape.
+
+Two permanent production-code-driven browser regressions for the physical
+clutch failures (the harness previously missed them: no browser scenario
+pressed Grip and asserted `enabled:true` + motion under Alternative/Custom,
+no scenario drove Custom face/stick clutches, UI suppression was a momentary
+pulse, and draft edits were unobserved):
+
+- `browser_custom_matrix` (one backend + page lifetime, 9 Custom maps (MX-A, MX-B, MX-C, MX-D, MX-E, MX-G, MX-J, MX-H, MX-I) each
+  built via real row cycling + real Apply, each asserted Custom-effective
+  with no fallback and zero `invalid control bindings` backend warnings):
+  (a) Grip clutch + A=close/B=open + Thumbstick L/R = Wrist Roll Analog
+  (grip press proves `enabled:true` + arm travel; A/B prove gripper
+  excursions; stick X drives `joystickX` with correct sign);
+  (b) Trigger clutch with the A/B + L/R mappings built FIRST in the same
+  draft, then the Grip→Trigger clutch move with the A/B + L/R bindings
+  proven byte-identical via page snapshot before/after; trigger 1.0 proves
+  `enabled:true` + travel with the packet trigger pinned at 0.5, A/B
+  excursions, release disengages;
+  (c) clutch move walk Grip→Trigger→A/X→B/Y with EVERY transition
+  snapshotted page-side: only the old holder became `none` and the new
+  holder became `engage`, all other keys byte-identical (the real-browser
+  regression for mappings being cleared); then B/Y engage + move;
+  (d) Thumbstick U/D = Gripper Analog under a Grip clutch: stick Y drives
+  wire `trigger` (up → open, down → close), neutral 0.5 at rest;
+  (e) Thumbstick L/R = Wrist Roll Analog under a Grip clutch: stick X
+  drives `joystickX` both directions;
+   (f) Grip-clutch analog isolation + grip action cycle: the squeeze
+   sweep never leaks onto the wire trigger (pinned 0.5 neutral) and the
+   grip row cycles exactly None/Clutch/Gripper Analog (Open/Close absent)
+   with no `Clutch Input:` selector (walk discarded via Back, zero backend
+   traffic);
+  (g) exactly one Clutch: holder-away → invalid draft (inline reason,
+  Apply sends zero); repair on another eligible row → exactly one Apply,
+  then trigger engage + move (MX-G);
+   (g2) analog-conflict rejects: grip+trigger and grip+axis double-Gripper-Analog drafts rejected with inline reason + blocked Apply (zero backend traffic); repair as MX-J (A/X clutch + Grip analog) with exactly one Apply, then face-engage + move;
+   (h) MX-H Grip-analog sweep: Trigger clutch + Grip=Gripper Analog sweep 0/0.25/0.5/0.75/1 (malformed 2.5 → 0.5 neutral) with the wire trigger following the sanitized grip per frame, matching the Trigger-analog reference;
+   (i) MX-I Trigger-analog reference: Grip clutch + Trigger=Gripper Analog driven with the same values; the H and I wire series match exactly (parity exact for real gamepad inputs (numbers); the mirror additionally coerces numeric strings via float() while the browser resolver treats non-numbers as malformed → neutral — pre-existing, unreachable from hardware, pinned by tests on both sides);
+   (j) draft-editing hygiene: the run's ack delta is exactly the 9 Applies
+   with zero `invalid control bindings` console/backend warnings.
+- `browser_clutch_stress` (resolver-state stress for the controller-axes UI
+  gate; ~120 bounded engage/release cycles: 60 Alternative grip + 60 Custom
+  trigger): `uiHoldStart`/`uiHoldStream`/`uiHoldEnd` driver primitives keep a
+  REAL manager UI interaction genuinely active for ~600ms windows while clutch
+  presses stream on the real path. Asserts 100% intended-engage and release
+  rates page-side, server-side `enabled:true` + motion on sampled windows
+  (including Alternative exemption windows under live UI holds), zero motion
+  during genuine Custom suppression windows, and poll-lease drain + working
+  re-engage after every trigger release.
+- `browser_gripper_precedence` (kept out of the matrix so the matrix
+  ack/phase shape stays stable; 4 Custom maps GP-A/B/C/D, ack delta exactly
+  4): real-gamepad gripper arbitration precedence end to end — a digital
+  gripper press INTERRUPTS analog ownership (rising edge clears the owner):
+  (A) Trigger analog 0.25 active under a Grip clutch, digital Open takes
+  over at 1.0 while held, release falls to exactly 0.5 neutral hold (no
+  resume), deliberate re-move to 0.6 reacquires, back to 0.25 closes;
+  (B) Thumbstick U/D analog 0.75 under a Grip clutch, digital Close takes
+  over at 0.0, release falls to exactly 0.5 neutral hold (no resume),
+  deliberate re-move to 0.25 reacquires, back to 0.75 re-opens;
+  (C) Grip analog under a Trigger clutch: 0.75 active, close-drive to 0.0,
+  Open takes over at 1.0 from fully closed, release falls to exactly 0.5
+  neutral hold (no resume), deliberate re-move to 0.75 reacquires, grip 0.0
+  closes (also proves the Grip analog feed end to end: fake button[1]
+  value → production `gripAnalogValue` → wire trigger);
+  (D) Trigger clutch with Grip + U/D analog holders plus A/X Open and B/Y
+  Close: grip 0.25 owns and closes fully, stick 0.75 steals as last mover
+  and opens from closed, grip 0.0 steals back and closes fully, digital
+  wins while held from closed, release falls to exactly 0.5 neutral hold
+  with ownership cancelled, deliberate grip re-move to 0.25 reacquires and
+  closes, both digitals hold neutral 0.5, single digital still wins on
+  partial release, final release falls to neutral 0.5 and a final
+  deliberate grip re-move to 0.0 reacquires and closes. Exact wire values
+  page-side per step; open/close directions from the server JSONL
+  excursion (same metric as `browser_alternative`) — excursions are
+  asserted only for post-re-move drive phases, while the release windows
+  use a tail-free steadiness selector so post-window re-moves cannot
+  contaminate them. Note: the backend gripper is velocity-driven
+  (wire > 0.5 opens, < 0.5 closes, == 0.5 holds), which is why every
+  open-excursion is preceded by a full close-drive — a sustained 0.75
+  would otherwise saturate the gripper at 100 before the Open press and
+  leave zero excursion.
+- `browser_mapping_suppression` (mapping-editor suspension, Standard scheme
+  throughout A-D so the no-Standard-exemption rule is proven; the Custom
+  scheme switch precedes part E exactly like the matrix preamble, then the
+  ack delta is exactly the single MS-A Apply): (A) engage → open the editor via the real nav row with
+  the clutch held → immediate release, robot holds (`engaged===false`,
+  `enabled:false`, trigger 0.5, joystickX 0, no motion frames); (B) Grip +
+  Trigger 1.0 + A/X + B/Y + both stick axes held at once while open → zero
+  robot control output (wire pins page-side, server-side zero/hold);
+  (C) exit via Back with the clutch held → still no motion, release + fresh
+  press → motion resumes; (D) same exit discipline via the Control/General/
+  Recording tabs (discard loop: zero backend traffic, applied map unchanged,
+  no motion until release + fresh press each time); (E) one Custom map
+  (MS-A: Grip clutch, Trigger analog, A/X Open): analog 0.75 + digital 1.0
+  takeover, then neutral 0.5 while open, resume after exit + fresh press.
+
+Corrected contract (phase b proved the old one wrong): with the trigger as
+the clutch, digital gripper actions on OTHER inputs still synthesize — the
+single-action-per-input rule already keeps the engage-bound trigger out of
+every gripper set, so no pin is needed (`bindings.js sample()` + the
+`resolver.py` mirror; fuzz oracle updated to match). With no digital active
+the wire still rests at 0.5, and the manager still neutralizes the wire
+trigger to 0.5 while a VR-button interaction is held (panel-grab holds
+suppress engage without neutralizing). Revert: restore the
+`bindings.trigger === 'engage'` → `0.5` first branch in both files and the
+two `pin`/`0.5` oracles in `tests/test_b7_resolver_fuzz.js`.
+
+Also covered elsewhere: Alternative A/B/both/neutral + analog roll + unused
+trigger (`browser_alternative`, incl. the grip-engage + travel window);
+Standard frozen parity (`browser_standard`); scheme-switch engaged release
+(`browser_scheme_switch`); reconnect-while-held fresh engage (smoke steps
+17-19). Known gap (noted, not covered): the left-hand X/Y face inputs are not
+driven directly -- they share the `face_primary`/`face_secondary` binding IDs
+with the right-hand A/B inputs the matrix does drive, so the bindings are
+proven but the per-hand event routing is not.
+
 ## Failure artifacts
 
 On failure a compact artifact directory is written under a gitignored path
@@ -179,6 +327,59 @@ smoke-step table on smoke failures), `exception.txt`, plus -- for browser
 scenarios -- the driver output JSON, server JSONL, and both stdout captures
 (first attempt and SwiftShader retry where applicable). Fast and soak runs
 stop on the first violation.
+
+## B7 visual inspection artifacts
+
+The permanent `b7_visual` browser scenario captures the same real production
+`src/telerobot/web_ui/` page used by the functional scenarios. Only XR input
+is synthetic; the A-Frame scene, production components, WebSocket, backend,
+and settings UI are not replaced. Run it from native Windows (the browser
+orchestrator owns the WSL backend):
+
+```powershell
+python tests/integration/teleop/browser_suite.py --scenario b7_visual --swiftshader
+```
+
+The successful run is retained under
+`_runtime/teleop_artifacts/<timestamp>-b7_visual-<seed>/visual/` and contains:
+
+- `visual_manifest.json`: one entry per PNG with scenario/state, viewport,
+  mapping/Arc/Pivot state, draft/applied mapping summary, timestamp, semantic
+  element geometry, visibility/disabled/interactivity, computed style/color,
+  and layout warnings;
+- `visual_report.html`: a dependency-free contact sheet/report that opens all
+  captured images and exposes each entry's metadata; and
+- PNGs for Controls Standard/Alternative/Custom, each Custom clutch row
+  state, the analog-axis draft, the long axis-label preset mapping, and
+  Natural Arc Off/On.
+
+To review a run, open `visual_report.html` in a browser or open the individual
+PNGs from the same directory in an image viewer. The intended agent workflow
+is: run the visual scenario, open the report/contact sheet, visually inspect
+for duplicate controls, clipping, overlap, spacing, selected/disabled style,
+and then use the manifest's DOM/world-position metadata and warnings as
+objective supporting evidence. Browser failure artifacts also include
+`visual/failure-current.png`, the current layout metadata, and the existing
+driver/server/action logs.
+
+The driver fixes the render/audit viewport at 1280x900 (1x), frames the active
+production panel, and uses CDP `Page.captureScreenshot` to emit a padded
+panel-only close-up at 2x scale. The manifest records both the viewport and the
+exact screenshot clip/output dimensions. Capture is reusable from any browser
+scenario via the page-side `captureVisual(name, metadata)` helper. The visual sanity pass
+checks duplicate visible labels/nav rows, mapping-row world-position overlap,
+Apply/Back ordering, Natural Arc's disabled Pivot convention, and records
+selected/normal/disabled styles without brittle pixel comparisons. There is
+no baseline or pixel-perfect CI gate yet; approved references and tolerant
+opt-in diffs can be added later without making renderer differences flaky.
+
+Headless Chrome/SwiftShader is useful for DOM layout, clipping/overlap,
+relative positioning, CSS colors, enabled/disabled state, and panel
+organization, but it is not proof of exact Quest appearance, stereoscopic
+comfort, physical size, headset antialiasing, Quest Browser quirks, ray
+comfort, or human ergonomics. A future B8 visualization suite can reuse the
+same CDP capture/manifest/report seam and add scenario-specific states or
+approved references without changing production UI logic.
 
 ## No-hardware guarantee
 

@@ -69,11 +69,8 @@ def _valid_custom():
         "trigger": "none",
         "face_primary": "gripper_close",
         "face_secondary": "gripper_open",
-        "thumbstick_x": "none",
-        "thumbstick_left": "wrist_roll_left",
-        "thumbstick_right": "wrist_roll_right",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
+        "thumbstick_y": "none",
+        "thumbstick_x": "wrist_roll_analog",
     }
 
 
@@ -1369,7 +1366,7 @@ class SupervisorPlumbingTests(unittest.TestCase):
             self.assertEqual(
                 options["control_scheme"], ["Standard", "Alternative", "Custom"]
             )
-            self.assertEqual(len(options["control_binding_inputs"]), 9)
+            self.assertEqual(len(options["control_binding_inputs"]), 6)
             self.assertEqual(len(options["control_binding_actions"]), 8)
             self.assertEqual(
                 options["control_binding_compatibility"]["trigger"],

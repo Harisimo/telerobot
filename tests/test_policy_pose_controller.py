@@ -149,6 +149,82 @@ class PolicyPoseControllerTests(unittest.TestCase):
         self.assertEqual(self.controller.snapshot().pose_state, "not_prepared")
         self.assertIn("no helper", self.controller.snapshot().error)
 
+    def test_reset_admits_without_any_dataset_selected(self):
+        # Normal teleop with no validated dataset must still reach the
+        # server-start pose: the reset slot is bound to the backend session,
+        # not to the dataset context.
+        context = ready(
+            checkpoint_valid=False, dataset_valid=False,
+            dataset_path="", dataset_digest="", compatible=False,
+        )
+        result = self.controller.request_server_reset(context, pose_notice_acknowledged=True)
+        self.assertTrue(result.accepted)
+        self.reset.assert_called_once_with(context)
+        self.assertEqual(self.controller.snapshot().reset_state, "preparing")
+        self.assertTrue(self.controller.complete_server_reset(context, verified=True).accepted)
+        self.assertEqual(self.controller.snapshot().reset_state, "verified")
+
+    def test_reset_still_requires_notice_session_authorization_and_slot(self):
+        context = ready(
+            checkpoint_valid=False, dataset_valid=False,
+            dataset_path="", dataset_digest="", compatible=False,
+        )
+        self.assertEqual(
+            self.controller.request_server_reset(context, pose_notice_acknowledged=False).reason_code,
+            "pose_notice_required",
+        )
+        self.assertEqual(
+            self.controller.request_server_reset(
+                ready(dataset_path="", dataset_digest="", backend_ready=False),
+                pose_notice_acknowledged=True,
+            ).reason_code,
+            "server_not_running",
+        )
+        self.assertEqual(
+            self.controller.request_server_reset(
+                ready(dataset_path="", dataset_digest="", backend_session_id=None),
+                pose_notice_acknowledged=True,
+            ).reason_code,
+            "server_not_running",
+        )
+        self.assertEqual(
+            self.controller.request_server_reset(
+                ready(dataset_path="", dataset_digest="", action_authorized=False),
+                pose_notice_acknowledged=True,
+            ).reason_code,
+            "action_not_authorized",
+        )
+        self.assertEqual(
+            self.controller.request_server_reset(
+                ready(dataset_path="", dataset_digest="", operation_busy=True),
+                pose_notice_acknowledged=True,
+            ).reason_code,
+            "robot_operation_active",
+        )
+        self.assertEqual(self.reset.call_count, 0)
+        self.assertEqual(self.controller.snapshot().reset_state, "idle")
+
+    def test_reset_completion_is_bound_to_the_backend_session_not_the_dataset(self):
+        admitted = ready(dataset_path="", dataset_digest="")
+        self.assertTrue(
+            self.controller.request_server_reset(admitted, pose_notice_acknowledged=True).accepted
+        )
+        # A backend restart invalidates the pending reset.
+        self.assertFalse(
+            self.controller.complete_server_reset(
+                ready(dataset_path="", dataset_digest="", backend_session_id="session-2"),
+                verified=True,
+            ).accepted
+        )
+        self.assertEqual(self.controller.snapshot().reset_state, "preparing")
+        # Selecting a dataset on the same session afterwards neither
+        # completes a foreign reset nor poisons this one: the same-session
+        # dataset-bound readiness still completes the pending reset.
+        self.assertTrue(
+            self.controller.complete_server_reset(ready(), verified=True).accepted
+        )
+        self.assertEqual(self.controller.snapshot().reset_state, "verified")
+
 
 if __name__ == "__main__":
     unittest.main()

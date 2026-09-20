@@ -257,6 +257,13 @@ function makeInstance(hand) {
       offset: { x: 0, y: 0, z: 0 }, showPosition: true, showRotation: false,
     },
   });
+  // Production mirror: the live page resolves the sibling hand through
+  // sceneEl.querySelector('#<other>-hand').components['controller-axes'],
+  // which the poll lease (_uiLeaseAnyTriggerDown) uses so one hand's tick
+  // cannot drain a genuine UI drag the other hand still holds. sceneEl
+  // itself is wired once both hands exist (see the setup below); the
+  // component link is registered here per instance.
+  el.components['controller-axes'] = inst;
   // FIX1 harness support: expose a fake WebXR gamepad that mirrors the
   // event-driven fields, so per-tick pollGamepadInputs() reads back the same
   // values production polling would (instead of seeing a missing gamepad and
@@ -381,6 +388,20 @@ async function main() {
   assert.equal(await connected, true, 'setup connect succeeds');
   right = makeInstance('right');
   left = makeInstance('left');
+  // Shared scene stub linking both hands (production mirror, see
+  // makeInstance): only querySelector is provided; renderer/xr/frame stay
+  // undefined so all XR-gated reads behave exactly as before.
+  {
+    const sceneStub = {
+      querySelector: (sel) => {
+        if (sel === '#right-hand') return right.el;
+        if (sel === '#left-hand') return left.el;
+        return null;
+      },
+    };
+    right.el.sceneEl = sceneStub;
+    left.el.sceneEl = sceneStub;
+  }
   assert.ok(right.controlResolver && left.controlResolver,
     'REAL init wires a binding resolver per component');
   updateLog.length = 0;
@@ -482,16 +503,14 @@ async function main() {
   console.log('ok 1 - Alternative scheme via runtime-settings event');
 
   // ================= Scenario 2: trigger-as-clutch Custom map =================
+  // Six-key map: the thumbstick is two analog axes (Y Up/Down, X Left/Right).
   const clutchMap = {
     grip: 'none',
     trigger: 'engage',
     face_primary: 'none',
     face_secondary: 'none',
-    thumbstick_x: 'wrist_roll_analog',
-    thumbstick_left: 'none',
-    thumbstick_right: 'none',
-    thumbstick_up: 'none',
-    thumbstick_down: 'none',
+    thumbstick_y: 'none',
+    thumbstick_x: 'none',
   };
   sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   assert.equal(right.controlResolver.getEffectiveConfig().scheme, 'Custom',
@@ -839,11 +858,8 @@ async function main() {
     trigger: 'engage', // second engage: invalid (exactly one engage required)
     face_primary: 'none',
     face_secondary: 'none',
+    thumbstick_y: 'none',
     thumbstick_x: 'wrist_roll_analog',
-    thumbstick_left: 'none',
-    thumbstick_right: 'none',
-    thumbstick_up: 'none',
-    thumbstick_down: 'none',
   };
   const warnsBefore = fallbackWarns;
   sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: invalidMap });
@@ -886,6 +902,11 @@ async function main() {
   assert.equal(stored('right').trigger, 1.0, 's7: B press opens => 1.0 before UI interaction');
   const uiButton = { id: 'ui-test-button' };
   manager.beginUiButtonInteraction(uiButton);
+  // Genuine-active shape: the UI press holds the physical trigger, so the
+  // poll lease (which drains only trigger-released entries) leaves the set
+  // intact. Alternative maps trigger to nothing, so the hold changes no
+  // resolved output.
+  triggerOn(right, 0.9);
   tickBoth();
   assert.equal(stored('right').trigger, 0.5,
     's7: UI interaction forces stored/transmitted trigger to 0.5 while B held');
@@ -900,6 +921,7 @@ async function main() {
   assert.ok(lastFrame, 's7: a wire frame was emitted');
   assert.equal(lastFrame.right.trigger, 0.5, 's7: wire frame carries trigger 0.5');
   manager.endUiButtonInteraction(uiButton);
+  triggerOn(right, 0);
   tickBoth();
   assert.equal(stored('right').trigger, 1.0, 's7: end restores normal mapping (B still held)');
   bUp(right);
@@ -1069,6 +1091,10 @@ async function main() {
   assert.equal(right.isGrabbing, true, 's10d: Standard grip engages');
   const s10dEdges = { ...right.__edgeCounts };
   manager.beginUiButtonInteraction(uiClutchButton);
+  // Genuine-active shape (see s7): the UI press holds the trigger, so the
+  // poll lease leaves the set intact for the neutralization assertions.
+  // Standard maps trigger to analog, so the 0.9 hold is pinned to 0.5.
+  triggerOn(right, 0.9);
   setPose(right, [P0R[0] + 0.02, P0R[1], P0R[2]], yQuat(10));
   tickBoth();
   assert.equal(right.isGrabbing, true, 's10d: Standard stays engaged during UI interaction');
@@ -1078,6 +1104,7 @@ async function main() {
   assert.equal(stored('right').trigger, 0.5, 's10d: Standard trigger still neutralized to 0.5');
   assert.deepEqual(right.__edgeCounts, s10dEdges, 's10d: no edges from the interaction under Standard');
   manager.endUiButtonInteraction(uiClutchButton);
+  triggerOn(right, 0);
   gripUp(right);
   tickBoth();
   releaseAll();
@@ -1135,10 +1162,13 @@ async function main() {
   tickBoth();
   assert.equal(right.isGrabbing, true, 's12a: Standard grip engaged');
   assert.equal(stored('right').enabled, true, 's12a: enabled true while engaged');
+  assert.equal(right.gripAnalogValue, 1, 's12a: squeeze source held at 1 before disconnect');
   const s12a = { ...right.__edgeCounts };
   definition.onControllerDisconnected.call(right);
   assert.equal(right.gripPressed, false, 's12a: disconnect clears the event-only grip state');
   assert.equal(right.triggerValue, 0, 's12a: disconnect clears the trigger state');
+  assert.equal(right.gripAnalogValue, 0, 's12a: disconnect clears the squeeze source to raw 0 (finger-off, not 0.5 hold-neutral)');
+  assert.equal(right.gripAnalogValue, right.triggerValue, 's12a: analog reset parity (both raw 0)');
   assert.equal(right.buttonA, false, 's12a: disconnect clears the face-button state');
   assert.equal(right.joystickX, 0, 's12a: disconnect clears the stick axes');
   tickBoth();
@@ -1166,10 +1196,18 @@ async function main() {
   triggerOn(right, 0.9);
   tickBoth();
   assert.equal(right.isGrabbing, true, 's12b: clutch engaged');
+  // Hold the squeeze source too so the loss-path reset is non-vacuous
+  // (the clutch map leaves grip unbound, so this cannot engage or move).
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's12b: squeeze hold does not disturb the clutch');
+  assert.equal(right.gripAnalogValue, 1, 's12b: squeeze source held at 1 before loss');
   const s12b = { ...right.__edgeCounts };
   right.__gamepadAvailable = false; // simulate controller loss: polls see no gamepad
   tickBoth();
   assert.equal(right.triggerValue, 0, 's12b: missing gamepad resets the polled trigger');
+  assert.equal(right.gripAnalogValue, 0, 's12b: missing gamepad resets the squeeze source to raw 0 (finger-off, not 0.5 hold-neutral)');
+  assert.equal(right.gripAnalogValue, right.triggerValue, 's12b: analog reset parity (both raw 0)');
   assert.equal(right.isGrabbing, false, 's12b: the next sample emits the falling edge');
   assert.equal(right.__edgeCounts.falling, s12b.falling + 1, 's12b: exactly one falling edge');
   assert.equal(stored('right').enabled, false, 's12b: transmits enabled=false');
@@ -1191,35 +1229,34 @@ async function main() {
   tickBoth();
   releaseAll();
   console.log('ok 12b - trigger-clutch stuck-engage cleared by missing gamepad');
-  // 12c: thumbstick-direction engage -> missing gamepad -> falling edge.
-  const stickEngageMap = {
-    grip: 'none', trigger: 'none', face_primary: 'none', face_secondary: 'none',
-    thumbstick_x: 'none', thumbstick_left: 'none', thumbstick_right: 'engage',
-    thumbstick_up: 'none', thumbstick_down: 'none',
+  // 12c: face-engage -> missing gamepad -> falling edge.
+  const faceEngageMap12 = {
+    grip: 'none', trigger: 'none', face_primary: 'engage', face_secondary: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: stickEngageMap });
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceEngageMap12 });
   tickBoth();
   releaseAll();
-  stickOn(right, 0);
+  aUp(right);
   tickBoth();
-  stickOn(right, 0.9);
+  aDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's12c: stick-right engaged');
+  assert.equal(right.isGrabbing, true, 's12c: face engaged');
   const s12c = { ...right.__edgeCounts };
   right.__gamepadAvailable = false;
   tickBoth();
-  assert.equal(right.joystickX, 0, 's12c: missing gamepad resets the stick axes');
+  assert.equal(right.buttonA, false, 's12c: missing gamepad resets the polled face button');
   assert.equal(right.isGrabbing, false, 's12c: the next sample emits the falling edge');
   assert.equal(right.__edgeCounts.falling, s12c.falling + 1, 's12c: exactly one falling edge');
   assert.equal(stored('right').enabled, false, 's12c: transmits enabled=false');
   right.__gamepadAvailable = true;
-  stickOn(right, 0);
+  aUp(right);
   tickBoth();
-  stickOn(right, 0.9);
+  aDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's12c: a fresh deflect re-engages');
+  assert.equal(right.isGrabbing, true, 's12c: a fresh press re-engages');
   releaseAll();
-  console.log('ok 12c - thumbstick-direction stuck-engage cleared by missing gamepad');
+  console.log('ok 12c - face-engage stuck-engage cleared by missing gamepad');
 
   // ================= Scenario 13: object3D loss mid-engage (FIX2) =================
   // Without a pose the tick cannot sample; the engaged latch must release
@@ -1336,8 +1373,7 @@ async function main() {
   // across a mapping change (FIX5 hold armed + vr-button press => 0.5).
   const analogMap = {
     grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
-    thumbstick_x: 'wrist_roll_analog', thumbstick_left: 'none', thumbstick_right: 'none',
-    thumbstick_up: 'none', thumbstick_down: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
   };
   sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: analogMap });
   tickBoth();
@@ -1363,18 +1399,16 @@ async function main() {
   console.log('ok 14e - UI-interaction neutralization wins over a held gripper value');
 
   // ================= Scenario 15: UI interactions suppress non-Standard engage =================
-  // Face-engage and stick-direction-engage Custom maps cannot engage while a
+  // Face-engage Custom maps cannot engage while a
   // UI interaction is active (vr-button or panel-grab set) and need a fresh
   // transition afterwards. Standard stays exempt (s10d).
   const faceEngageMap = {
     grip: 'none', trigger: 'none', face_primary: 'engage', face_secondary: 'none',
-    thumbstick_x: 'wrist_roll_analog', thumbstick_left: 'none', thumbstick_right: 'none',
-    thumbstick_up: 'none', thumbstick_down: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'none',
   };
-  const stickRightEngageMap = {
-    grip: 'none', trigger: 'none', face_primary: 'none', face_secondary: 'none',
-    thumbstick_x: 'none', thumbstick_left: 'none', thumbstick_right: 'engage',
-    thumbstick_up: 'none', thumbstick_down: 'none',
+  const faceSecondaryEngageMap = {
+    grip: 'none', trigger: 'none', face_primary: 'none', face_secondary: 'engage',
+    thumbstick_y: 'none', thumbstick_x: 'none',
   };
   // 15a: a face-engage press entirely inside a vr-button interaction never engages.
   sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceEngageMap });
@@ -1383,6 +1417,9 @@ async function main() {
   setPose(right, P0R, yQuat(0));
   const uiFaceButton = { id: 'ui-face-button' };
   manager.beginUiButtonInteraction(uiFaceButton);
+  // Genuine-active shape (see s7): hold the trigger so the poll lease keeps
+  // the set. The face-engage map leaves trigger unmapped, so the hold is inert.
+  triggerOn(right, 0.9);
   const s15a = { ...right.__edgeCounts };
   aDown(right);
   tickBoth();
@@ -1393,6 +1430,7 @@ async function main() {
   assert.deepEqual(plain(stored('right').pos), [0, 0, 0], 's15a: no motion frames during UI click');
   // 15b: a panel-grab start mid-hold force-releases the engaged face clutch.
   manager.endUiButtonInteraction(uiFaceButton);
+  triggerOn(right, 0);
   aUp(right);
   tickBoth();
   aDown(right);
@@ -1401,6 +1439,8 @@ async function main() {
   const s15b = { ...right.__edgeCounts };
   const panelFaceEl = { id: 'test-panel-face' };
   manager.beginUiGrabInteraction(panelFaceEl);
+  // The drag itself holds the trigger (genuine-active shape, see s7).
+  triggerOn(right, 0.9);
   tickBoth();
   assert.equal(right.isGrabbing, false, 's15b: a mid-hold panel drag forces release');
   assert.equal(right.__edgeCounts.falling, s15b.falling + 1, 's15b: exactly one falling edge');
@@ -1412,6 +1452,7 @@ async function main() {
   assert.equal(right.isGrabbing, false, 's15c: ending the drag does not auto-engage');
   assert.equal(right.__edgeCounts.rising, s15b.rising, 's15c: still no rising edge while held');
   aUp(right);
+  triggerOn(right, 0);
   tickBoth();
   aDown(right);
   tickBoth();
@@ -1419,35 +1460,39 @@ async function main() {
   aUp(right);
   tickBoth();
   console.log('ok 15a-c - face-engage inert during UI interactions, fresh press required');
-  // 15d: stick-direction engage is suppressed by a panel-grab interaction.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: stickRightEngageMap });
+  // 15d: face-secondary engage is suppressed by a panel-grab interaction.
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceSecondaryEngageMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
-  stickOn(right, 0);
+  bUp(right);
   tickBoth();
   const panelStickEl = { id: 'test-panel-stick' };
   manager.beginUiGrabInteraction(panelStickEl);
+  // Genuine-active shape (see s7): the drag holds the trigger; the face
+  // map leaves trigger unmapped so the hold is inert.
+  triggerOn(right, 0.9);
   const s15d = { ...right.__edgeCounts };
-  stickOn(right, 0.9);
+  bDown(right);
   tickBoth();
   tickBoth();
-  assert.equal(right.isGrabbing, false, 's15d: stick deflect inside the drag never engages');
+  assert.equal(right.isGrabbing, false, 's15d: B press inside the drag never engages');
   assert.equal(right.__edgeCounts.rising, s15d.rising, 's15d: no rising edge applied');
   assert.equal(stored('right').enabled, false, 's15d: enabled never true');
   manager.endUiGrabInteraction(panelStickEl);
+  triggerOn(right, 0);
   tickBoth();
   tickBoth();
   assert.equal(right.isGrabbing, false, 's15d: ending the drag does not auto-engage');
-  stickOn(right, 0);
+  bUp(right);
   tickBoth();
-  stickOn(right, 0.9);
+  bDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's15d: a fresh deflect after release engages');
+  assert.equal(right.isGrabbing, true, 's15d: a fresh press after release engages');
   assert.equal(stored('right').enabled, true, 's15d: enabled true after fresh engage');
   releaseAll();
   manager.endUiGrabInteraction(panelStickEl); // safe no-op after the clear
-  console.log('ok 15d - stick-direction engage inert during panel drags, fresh deflect required');
+  console.log('ok 15d - face-secondary engage inert during panel drags, fresh press required');
 
   // ================= Scenario 16: debounced grip-release reconciliation =================
   // A dropped gripup/squeezeend with a live gamepad (button 1 released while
@@ -1558,11 +1603,8 @@ async function main() {
     trigger: 'none',
     face_primary: 'engage',
     face_secondary: 'none',
-    thumbstick_x: 'wrist_roll_analog',
-    thumbstick_left: 'none',
-    thumbstick_right: 'none',
-    thumbstick_up: 'none',
-    thumbstick_down: 'none',
+    thumbstick_y: 'none',
+    thumbstick_x: 'none',
   };
   sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceClutchMap });
   tickBoth();
@@ -1585,11 +1627,449 @@ async function main() {
   releaseAll();
   console.log('ok 17b - post-scheme-change tick-sample face engage: first frame zero, zero on release');
 
-  console.log('B7 controller-axes mapping: all 17 scenarios passed '
+  // ================= Scenario 18: grip-engage is never suppressed =================
+  // The physical failure signature (Alternative, engageInput=grip, grip=true,
+  // uiButtonActive=true => enabled=false) must no longer occur: with a UI
+  // interaction active — stranded (trigger released, no release event) or
+  // genuinely held — a grip press still produces enabled=true + a rising
+  // edge and is NOT force-released. Covers both the vr-button set and the
+  // panel-grab set.
+  sendSettingsState({
+    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+  });
+  tickBoth();
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  const uiGripButton = { id: 'ui-grip-button' };
+  const uiGripPanel = { id: 'ui-grip-panel' };
+  // 18a: stranded entries (trigger released): the synchronous grip press
+  // observes the still-active sets and must engage anyway; later ticks drain
+  // the ghosts via the lease.
+  manager.beginUiButtonInteraction(uiGripButton);
+  manager.beginUiGrabInteraction(uiGripPanel);
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's18a: stranded entries active');
+  assert.equal(right.controlResolver.getEngageInputId(), 'grip', 's18a: engage input is grip');
+  const s18a = { ...right.__edgeCounts };
+  // The press observes the still-stranded sets synchronously (stored frames
+  // are only written by ticks): the resolver must latch, not force-release.
+  gripDown(right);
+  assert.equal(right.isGrabbing, true, 's18a: grip engages while stranded entries are active');
+  assert.equal(right.__edgeCounts.rising, s18a.rising + 1, 's18a: exactly one rising edge');
+  assert.equal(right.__edgeCounts.falling, s18a.falling, 's18a: no force-release falling edge');
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), false, 's18a: poll lease drains the ghosts');
+  assert.equal(right.isGrabbing, true, 's18a: still engaged after the drain (failure signature gone)');
+  assert.equal(stored('right').enabled, true, 's18a: stored enabled true');
+  assert.equal(lastUpdateFor('right').enabled, true, 's18a: update args carry enabled true');
+  setPose(right, [P0R[0] + 0.02, P0R[1], P0R[2]], yQuat(10));
+  tickBoth();
+  assert.ok(stored('right').pos.some((v) => v !== 0), 's18a: motion flows after the drain');
+  assert.equal(right.isGrabbing, true, 's18a: still engaged while moving');
+  gripUp(right);
+  tickBoth();
+  manager.endUiButtonInteraction(uiGripButton); // safe no-op after the drain
+  manager.endUiGrabInteraction(uiGripPanel); // safe no-op after the drain
+  // 18b: genuinely held interaction (trigger held by the UI press): grip
+  // engages and stays engaged across ticks, with motion, and no edges from
+  // the interaction itself.
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  manager.beginUiButtonInteraction(uiGripButton);
+  manager.beginUiGrabInteraction(uiGripPanel);
+  triggerOn(right, 0.9); // the UI press holds the trigger (Alternative: inert)
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's18b: held interaction stays active');
+  const s18b = { ...right.__edgeCounts };
+  gripDown(right);
+  tickBoth();
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's18b: grip engages during a held UI interaction');
+  assert.equal(right.__edgeCounts.rising, s18b.rising + 1, 's18b: exactly one rising edge');
+  assert.equal(right.__edgeCounts.falling, s18b.falling, 's18b: no force-release while held');
+  assert.equal(stored('right').enabled, true, 's18b: enabled true while held');
+  setPose(right, [P0R[0] + 0.02, P0R[1], P0R[2]], yQuat(10));
+  tickBoth();
+  assert.ok(stored('right').pos.some((v) => v !== 0), 's18b: motion flows during a held UI interaction');
+  manager.endUiButtonInteraction(uiGripButton);
+  manager.endUiGrabInteraction(uiGripPanel);
+  triggerOn(right, 0);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's18b: ending the interaction does not disengage grip');
+  gripUp(right);
+  tickBoth();
+  releaseAll();
+  console.log('ok 18 - grip-engage never suppressed (stranded + held UI interactions)');
+  // 18c: Custom grip-engage map is exempt too (no scheme-name branching).
+  const gripEngageMap = {
+    grip: 'engage', trigger: 'none', face_primary: 'none', face_secondary: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'none',
+  };
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: gripEngageMap });
+  tickBoth();
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  const uiCustomGrip = { id: 'ui-custom-grip' };
+  manager.beginUiButtonInteraction(uiCustomGrip);
+  assert.equal(right.controlResolver.getEngageInputId(), 'grip', 's18c: custom engage input is grip');
+  const s18c = { ...right.__edgeCounts };
+  gripDown(right);
+  assert.equal(right.isGrabbing, true, 's18c: custom grip-engage works with a stranded entry active');
+  assert.equal(right.__edgeCounts.rising, s18c.rising + 1, 's18c: exactly one rising edge');
+  assert.equal(right.__edgeCounts.falling, s18c.falling, 's18c: no force-release');
+  gripUp(right);
+  tickBoth();
+  releaseAll();
+  manager.endUiButtonInteraction(uiCustomGrip); // safe no-op after the drain
+  console.log('ok 18c - Custom grip-engage map exempt from the gate');
+
+  // ================= Scenario 19: lease drains ghosts, keeps genuine suppression =================
+  // Custom trigger-clutch: stranded entries drain once the trigger is
+  // released; a genuinely held UI press keeps trigger engage suppressed with
+  // zero motion, and re-engage needs release<=0.4 plus a fresh press (a
+  // partial release to 0.5 is neither).
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  tickBoth();
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  triggerOn(right, 0);
+  tickBoth();
+  // 19a: strand both sets with the trigger released -> drained by the lease.
+  const ghostButton = { id: 'ghost-button' };
+  const ghostPanel = { id: 'ghost-panel' };
+  manager.beginUiButtonInteraction(ghostButton);
+  manager.beginUiGrabInteraction(ghostPanel);
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's19a: ghost entries active');
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), false, 's19a: lease drains ghost entries');
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), false, 's19a: drain is stable');
+  // 19b: genuine held press keeps suppression with zero motion.
+  triggerOn(right, 0);
+  tickBoth();
+  const heldButton = { id: 'held-button' };
+  manager.beginUiButtonInteraction(heldButton);
+  triggerOn(right, 0.9); // the UI press holds the trigger
+  tickBoth();
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's19b: held interaction survives ticks');
+  const s19b = { ...right.__edgeCounts };
+  triggerOn(right, 0.9); // press the clutch into the active interaction
+  tickBoth();
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's19b: clutch press during the hold never engages');
+  assert.equal(right.__edgeCounts.rising, s19b.rising, 's19b: no rising edge applied');
+  assert.equal(stored('right').enabled, false, 's19b: enabled never true');
+  assert.deepEqual(plain(stored('right').pos), [0, 0, 0], 's19b: no motion frames during the hold');
+  // 19c: partial release to 0.5 (above the 0.4 release threshold, still held
+  // for the lease) clears neither the latch nor the set; a re-press cannot
+  // engage until a full release<=0.4 plus a fresh press.
+  triggerOn(right, 0.5);
+  tickBoth();
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's19c: 0.5 still counts as held for the lease');
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's19c: re-press without a <=0.4 release cannot engage');
+  assert.equal(right.__edgeCounts.rising, s19b.rising, 's19c: still no rising edge');
+  manager.endUiButtonInteraction(heldButton);
+  triggerOn(right, 0);
+  tickBoth();
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), false, 's19c: end clears the interaction');
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's19c: fresh press after full release engages');
+  assert.equal(right.__edgeCounts.rising, s19b.rising + 1, 's19c: exactly one fresh rising edge');
+  assert.equal(stored('right').enabled, true, 's19c: enabled true after fresh engage');
+  triggerOn(right, 0);
+  tickBoth();
+  releaseAll();
+  console.log('ok 19 - poll lease drains ghosts, held UI keeps trigger-clutch suppression + fresh-press rule');
+
+  // ================= Scenario 20: effective-config change clears stranded sets =================
+  // A stranded entry does not survive a scheme switch (the switch already
+  // force-releases + re-arms fresh-engage, so clearing cannot auto-engage).
+  // A no-op rebroadcast (changed=false) leaves a genuine held interaction alone.
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Alternative' });
+  tickBoth();
+  releaseAll();
+  const strandButton = { id: 'strand-button' };
+  manager.beginUiButtonInteraction(strandButton); // stranded: trigger released
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's20: stranded entry active');
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' }); // effective change
+  assert.equal(manager.hasActiveUiButtonInteraction(), false, 's20: scheme change clears stranded entries');
+  // No-op rebroadcast keeps a genuine held interaction.
+  const heldButton2 = { id: 'held-button-2' };
+  manager.beginUiButtonInteraction(heldButton2);
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's20: held interaction active');
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' }); // same effective mapping
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true,
+    's20: no-op rebroadcast keeps a genuine held interaction');
+  manager.endUiButtonInteraction(heldButton2);
+  triggerOn(right, 0);
+  tickBoth();
+  releaseAll();
+  console.log('ok 20 - effective-config change clears stranded sets, no-op keeps held ones');
+
+  // ================= Scenario 21: effective change keeps a genuine pin =================
+  // Standard, grip-engaged, UI button genuinely held (trigger 0.9, manager
+  // pins wire trigger to 0.5): an effective mapping change to a Custom map
+  // with an ANALOG trigger must NOT drop the pin, or the next frame would
+  // transmit the raw held 0.9 to the gripper. After the trigger releases,
+  // the lease drains and a fresh grip engage works.
+  const analogGripMap = {
+    grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'none',
+  };
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  tickBoth();
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's21: Standard grip engaged');
+  const pinButton = { id: 'pin-button' };
+  manager.beginUiButtonInteraction(pinButton);
+  triggerOn(right, 0.9); // the UI press holds the trigger
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's21: genuine interaction active');
+  assert.equal(stored('right').trigger, 0.5, 's21: pin neutralizes the held raw trigger');
+  const s21 = { ...right.__edgeCounts };
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: analogGripMap });
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true,
+    's21: effective change preserves the genuinely held interaction');
+  assert.equal(lastUpdateFor('right').extra.trigger, 0.9,
+    's21: the new analog map still resolves the held 0.9 underneath');
+  assert.equal(stored('right').trigger, 0.5,
+    's21: wire trigger stays pinned at 0.5, raw 0.9 never reaches the gripper');
+  assert.equal(right.__edgeCounts.rising, s21.rising, 's21: no arm engage from the change');
+  assert.equal(right.__edgeCounts.falling, s21.falling + 1,
+    's21: exactly one falling edge (mapping-change release)');
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true,
+    's21: still held across ticks');
+  assert.equal(stored('right').trigger, 0.5, 's21: pin holds while the trigger is held');
+  // Release the trigger: the lease drains on the next poll, and a fresh grip
+  // engage works afterwards.
+  manager.endUiButtonInteraction(pinButton);
+  triggerOn(right, 0);
+  tickBoth();
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), false, 's21: drained after release');
+  gripUp(right);
+  tickBoth();
+  setPose(right, P0R, yQuat(0));
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's21: fresh grip engage works after the drain');
+  assert.equal(stored('right').enabled, true, 's21: enabled true after fresh engage');
+  gripUp(right);
+  tickBoth();
+  releaseAll();
+  console.log('ok 21 - effective change preserves a genuine pin, lease drains after release');
+
+  // ================= Scenario 22: sibling-hand lease =================
+  // Own trigger released, sibling trigger held >0.1 with an active
+  // interaction: the lease must NOT drain; sibling release drains.
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  tickBoth();
+  releaseAll();
+  triggerOn(right, 0);
+  triggerOn(left, 0);
+  tickBoth();
+  const sibButton = { id: 'sibling-button' };
+  manager.beginUiButtonInteraction(sibButton);
+  triggerOn(left, 0.9); // sibling hand holds its trigger
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true, 's22: interaction active');
+  tickBoth();
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), true,
+    's22: sibling-held trigger keeps the lease (no drain)');
+  assert.equal(right._reconcileStrandedUiInteractions(), false,
+    's22: reconcile reports no drain while the sibling holds');
+  triggerOn(left, 0); // sibling releases
+  tickBoth();
+  assert.equal(manager.hasActiveUiButtonInteraction(), false,
+    's22: sibling release drains the lease');
+  manager.endUiButtonInteraction(sibButton); // safe no-op after the drain
+  releaseAll();
+  console.log('ok 22 - sibling-held trigger keeps the lease, sibling release drains');
+
+  // ================= Scenario 23: mapping-editor suspension =================
+  // While the Custom Controller Mapping sub-page is open
+  // (manager.mappingEditorActive, set by the panel entry/exit hooks),
+  // robot teleoperation is SUSPENDED for every scheme (Standard included)
+  // and every engage input (grip included): immediate release, neutral
+  // gripper/roll output, zero motion frames. Leaving the editor restores
+  // normal sampling but stays released/rearmed: a Clutch held through the
+  // exit needs release + a fresh press before motion (existing B5
+  // semantics via the requireFreshEngage latch). Uses the existing
+  // release/rearm/suppression machinery (forceRelease + the shared sample
+  // gate + updateControllerData neutralization); no parallel state machine.
+  assert.equal(manager.setMappingEditorActive(true), true, 's23: enabling flips the flag');
+  assert.equal(manager.setMappingEditorActive(true), false, 's23: enabling is idempotent');
+  assert.equal(manager.setMappingEditorActive(false), true, 's23: disabling flips the flag back');
+  assert.equal(manager.setMappingEditorActive(false), false, 's23: disabling is idempotent');
+  // 23a: Alternative grip engaged -> editor opens -> immediate release.
+  sendSettingsState({
+    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+  });
+  tickBoth();
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's23a: engaged before the editor opens');
+  assert.equal(stored('right').enabled, true, 's23a: enabled true before the editor opens');
+  const s23a = { ...right.__edgeCounts };
+  manager.setMappingEditorActive(true);
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23a: opening the editor releases immediately');
+  assert.equal(right.__edgeCounts.falling, s23a.falling + 1, 's23a: exactly one falling edge');
+  assert.equal(right.__edgeCounts.rising, s23a.rising, 's23a: no rising edge from the open');
+  assert.equal(stored('right').enabled, false, 's23a: stored enabled false');
+  assert.equal(stored('right').trigger, 0.5, 's23a: stored trigger neutral 0.5');
+  assert.equal(stored('right').joystickX, 0, 's23a: stored joystickX neutral');
+  assert.deepEqual(plain(stored('right').pos), [0, 0, 0], 's23a: release commands no motion');
+  // 23b: while open, every motion source is suppressed with neutral pins.
+  const s23b = { ...right.__edgeCounts };
+  gripDown(right);
+  triggerOn(right, 0.9);
+  aDown(right);
+  bDown(right);
+  stickOn(right, 0.8);
+  right.joystickY = -0.6;
+  tickBoth();
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23b: Grip squeeze never engages while open');
+  assert.deepEqual(right.__edgeCounts, s23b, 's23b: no edges from any input while open');
+  assert.equal(stored('right').enabled, false, 's23b: enabled never true');
+  assert.equal(lastUpdateFor('right').enabled, false, 's23b: update args carry enabled false');
+  assert.equal(right._resolvedTrigger, 0.5, 's23b: resolved trigger pinned 0.5');
+  assert.equal(right._resolvedJoystickX, 0, 's23b: resolved joystickX pinned 0');
+  assert.equal(lastUpdateFor('right').extra.trigger, 0.5, 's23b: update args carry trigger 0.5');
+  assert.equal(lastUpdateFor('right').joystickX, 0, 's23b: update args carry joystickX 0');
+  assert.deepEqual(plain(stored('right').pos), [0, 0, 0], 's23b: no motion frames while open');
+  gripUp(right);
+  aUp(right);
+  bUp(right);
+  triggerOn(right, 0);
+  stickOn(right, 0);
+  right.joystickY = 0;
+  tickBoth();
+  // 23c: Standard (grip engage) is suspended too — no Standard exemption.
+  manager.setMappingEditorActive(false);
+  tickBoth();
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  tickBoth();
+  releaseAll();
+  setPose(right, P0R, yQuat(0));
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's23c: Standard grip engages outside the editor');
+  const s23c = { ...right.__edgeCounts };
+  manager.setMappingEditorActive(true);
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23c: Standard releases when the editor opens');
+  assert.equal(right.__edgeCounts.falling, s23c.falling + 1, 's23c: exactly one falling edge');
+  triggerOn(right, 0.9);
+  setPose(right, [P0R[0] + 0.02, P0R[1], P0R[2]], yQuat(10));
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23c: Standard cannot re-engage while open');
+  assert.equal(stored('right').enabled, false, 's23c: Standard enabled false while open');
+  assert.ok(plain(stored('right').pos).every((v) => v === 0), 's23c: Standard motion blocked while open');
+  assert.equal(stored('right').trigger, 0.5, 's23c: Standard trigger neutralized while open');
+  assert.deepEqual(right.__edgeCounts, { rising: s23c.rising, falling: s23c.falling + 1 },
+    's23c: no further edges while open');
+  triggerOn(right, 0);
+  tickBoth();
+  // 23d: exit while the Clutch is physically held -> still no motion;
+  // release + fresh press -> motion resumes.
+  gripDown(right); // Clutch physically held through the exit
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23d: still disengaged with the Clutch held inside');
+  manager.setMappingEditorActive(false); // Back-equivalent exit (draft discard)
+  tickBoth();
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23d: exit while held does not auto-engage');
+  assert.equal(stored('right').enabled, false, 's23d: enabled false after exit while held');
+  assert.deepEqual(plain(stored('right').pos), [0, 0, 0], 's23d: no motion after exit while held');
+  assert.deepEqual(right.__edgeCounts, { rising: s23c.rising, falling: s23c.falling + 1 },
+    's23d: no edges from the exit itself');
+  gripUp(right);
+  tickBoth();
+  setPose(right, P0R, yQuat(0));
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's23d: fresh press after release re-engages');
+  assert.equal(right.__edgeCounts.rising, s23c.rising + 1, 's23d: exactly one fresh rising edge');
+  assert.equal(stored('right').enabled, true, 's23d: enabled true after fresh engage');
+  setPose(right, [P0R[0] + 0.01, P0R[1], P0R[2]], yQuat(0));
+  tickBoth();
+  assert.ok(stored('right').pos.some((v) => v !== 0), 's23d: motion resumes after fresh engage');
+  gripUp(right);
+  tickBoth();
+  console.log('ok 23a-d - mapping editor suspends every scheme incl. Standard, exit needs a fresh press');
+  // 23e: gripper mappings (analog + digital combo) stay neutral while open.
+  const gripperComboMap = {
+    grip: 'engage', trigger: 'gripper_analog', face_primary: 'gripper_open',
+    face_secondary: 'none', thumbstick_y: 'none', thumbstick_x: 'none',
+  };
+  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: gripperComboMap });
+  tickBoth();
+  releaseAll();
+  triggerOn(right, 0);
+  tickBoth();
+  setPose(right, P0R, yQuat(0));
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's23e: engaged before the editor opens');
+  triggerOn(right, 0.8);
+  tickBoth();
+  assert.equal(stored('right').trigger, 0.8, 's23e: analog trigger drives the gripper engaged');
+  aDown(right);
+  tickBoth();
+  assert.equal(stored('right').trigger, 1.0, 's23e: digital Open takes over while engaged');
+  const s23e = { ...right.__edgeCounts };
+  manager.setMappingEditorActive(true);
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23e: opening releases');
+  assert.equal(right.__edgeCounts.falling, s23e.falling + 1, 's23e: exactly one falling edge');
+  assert.equal(right._resolvedTrigger, 0.5, 's23e: analog+digital combo pinned 0.5 while open');
+  assert.equal(stored('right').trigger, 0.5, 's23e: stored trigger 0.5 while open');
+  assert.equal(lastUpdateFor('right').extra.trigger, 0.5, 's23e: update args carry 0.5 while open');
+  tickBoth();
+  assert.deepEqual(right.__edgeCounts, { rising: s23e.rising, falling: s23e.falling + 1 },
+    's23e: no further edges while open');
+  manager.setMappingEditorActive(false);
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's23e: exit while held does not auto-engage');
+  aUp(right);
+  gripUp(right);
+  triggerOn(right, 0);
+  tickBoth();
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's23e: fresh press re-engages after exit');
+  triggerOn(right, 0.8);
+  tickBoth();
+  assert.equal(stored('right').trigger, 0.8, 's23e: analog resumes after fresh engage');
+  releaseAll();
+  manager.setMappingEditorActive(false); // safe no-op (already closed)
+  console.log('ok 23e - analog + digital gripper combo neutral while open, resumes after');
+
+  console.log('B7 controller-axes mapping: all 23 scenarios passed '
     + '(Alternative, clutch-custom, mapping-change x2, continuity, calibration, '
     + 'fallback warn-once, UI precedence, unknown-scheme, no-base-behavior, ui-click-clutch, '
     + 'disconnect-clears-ui-latch, stale-input-reset, object3d-loss-release, panel-drag-suppression, '
-    + 'nonstandard-ui-suppression, grip-release-debounce, tick-sample-engage-race)');
+    + 'nonstandard-ui-suppression, grip-release-debounce, tick-sample-engage-race, '
+    + 'grip-never-suppressed, poll-lease-ghosts-vs-held, config-change-clears-stranded, '
+    + 'config-change-keeps-genuine-pin, sibling-lease, mapping-editor-suspension)');
 }
 
 main().then(

@@ -2,7 +2,7 @@
 
 This module is the single durable-side source of truth for ``control_scheme``
 (``"Standard"`` | ``"Alternative"`` | ``"Custom"``) and ``control_bindings``
-(a mapping of the 9 input ids to action id strings).  It mirrors the
+(a mapping of the 6 input ids to action id strings).  It mirrors the
 browser resolver (``src/telerobot/web_ui/js/bindings.js``) exactly: the same
 input/action ids, compatibility table, presets, validation rules, and
 whole-preset fallback semantics.
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
@@ -30,17 +31,16 @@ logger = logging.getLogger(__name__)
 CONTROL_SCHEMES = ("Standard", "Alternative", "Custom")
 DEFAULT_CONTROL_SCHEME = "Standard"
 
-# Canonical input ids (9 total).
+# Canonical input ids (6 total, in UI order).  The thumbstick is two
+# analog axes: ``thumbstick_y`` (Up / Down) and ``thumbstick_x``
+# (Left / Right, id kept stable across the round-3 reshape).
 CONTROL_INPUT_IDS = (
     "grip",
     "trigger",
     "face_primary",
     "face_secondary",
+    "thumbstick_y",
     "thumbstick_x",
-    "thumbstick_left",
-    "thumbstick_right",
-    "thumbstick_up",
-    "thumbstick_down",
 )
 
 # Canonical action ids.
@@ -58,8 +58,19 @@ CONTROL_ACTION_IDS = (
 # Compatibility: input -> allowed actions.  One action per input is inherent
 # to the bindings shape, so "trigger cannot be both clutch and analog" needs
 # no extra rule beyond this table plus the exactly-one-engage check.
+#
+# There is no global clutch selector: ``engage`` (Clutch) is an ordinary
+# action offered only on the eligible inputs (grip, trigger, face_primary,
+# face_secondary).  The thumbstick rows are exactly two analog axes with no
+# ``engage`` and no digital pseudo-buttons.
+#
+# Compatibility-table seam: a future ``base_rotation_analog`` action can be
+# added to either axis here with one tuple entry + label + synthesis, without
+# redesigning Custom mappings.
 CONTROL_BINDING_COMPATIBILITY = {
-    "grip": ("none", "engage", "gripper_open", "gripper_close"),
+    # Grip carries ``gripper_analog``: Meta Quest Grip/squeeze confirmed
+    # analog 0.0-1.0 (no longer evidence-pending).
+    "grip": ("none", "engage", "gripper_analog"),
     "trigger": ("none", "engage", "gripper_analog"),
     "face_primary": (
         "none",
@@ -77,40 +88,14 @@ CONTROL_BINDING_COMPATIBILITY = {
         "wrist_roll_left",
         "wrist_roll_right",
     ),
-    "thumbstick_x": ("none", "wrist_roll_analog"),
-    "thumbstick_left": (
-        "none",
-        "engage",
-        "gripper_open",
-        "gripper_close",
-        "wrist_roll_left",
-        "wrist_roll_right",
-    ),
-    "thumbstick_right": (
-        "none",
-        "engage",
-        "gripper_open",
-        "gripper_close",
-        "wrist_roll_left",
-        "wrist_roll_right",
-    ),
-    "thumbstick_up": (
-        "none",
-        "engage",
-        "gripper_open",
-        "gripper_close",
-        "wrist_roll_left",
-        "wrist_roll_right",
-    ),
-    "thumbstick_down": (
-        "none",
-        "engage",
-        "gripper_open",
-        "gripper_close",
-        "wrist_roll_left",
-        "wrist_roll_right",
-    ),
+    "thumbstick_y": ("none", "gripper_analog", "wrist_roll_analog"),
+    "thumbstick_x": ("none", "gripper_analog", "wrist_roll_analog"),
 }
+
+# Analog actions: duplicate holders are LEGAL (resolved at runtime by
+# deterministic per-action analog arbitration in the resolver).  Kept as a
+# constant so arbitration, UI metadata, and snapshots share one action list.
+CONTROL_ANALOG_ACTIONS = ("gripper_analog", "wrist_roll_analog")
 
 
 def standard_control_bindings() -> dict[str, str]:
@@ -120,11 +105,8 @@ def standard_control_bindings() -> dict[str, str]:
         "trigger": "gripper_analog",
         "face_primary": "none",
         "face_secondary": "none",
+        "thumbstick_y": "none",
         "thumbstick_x": "wrist_roll_analog",
-        "thumbstick_left": "none",
-        "thumbstick_right": "none",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
     }
 
 
@@ -135,11 +117,8 @@ def alternative_control_bindings() -> dict[str, str]:
         "trigger": "none",
         "face_primary": "gripper_close",
         "face_secondary": "gripper_open",
+        "thumbstick_y": "none",
         "thumbstick_x": "wrist_roll_analog",
-        "thumbstick_left": "none",
-        "thumbstick_right": "none",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
     }
 
 
@@ -157,15 +136,26 @@ CONTROL_INPUT_LABELS = {
     "trigger": "Trigger",
     "face_primary": "Face button A (primary)",
     "face_secondary": "Face button B (secondary)",
-    "thumbstick_x": "Thumbstick X axis (analog roll)",
-    "thumbstick_left": "Thumbstick left direction",
-    "thumbstick_right": "Thumbstick right direction",
-    "thumbstick_up": "Thumbstick up direction",
-    "thumbstick_down": "Thumbstick down direction",
+    "thumbstick_y": "Thumbstick Up / Down",
+    "thumbstick_x": "Thumbstick Left / Right",
+}
+# Inputs that can carry the engage (clutch) action, derived from the
+# compatibility table so UIs never hard-code the clutch choices.  Clutch is
+# an ordinary action on these eligible inputs only (no global selector).
+CONTROL_ENGAGE_CAPABLE_INPUTS = tuple(
+    input_id
+    for input_id in CONTROL_INPUT_IDS
+    if "engage" in CONTROL_BINDING_COMPATIBILITY.get(input_id, ())
+)
+# Whole-preset scheme bindings for UIs that need them without duplicating
+# the preset builders.
+CONTROL_SCHEME_PRESETS = {
+    "Standard": standard_control_bindings(),
+    "Alternative": alternative_control_bindings(),
 }
 CONTROL_ACTION_LABELS = {
     "none": "None (no action)",
-    "engage": "Engage/disengage teleoperation",
+    "engage": "Clutch",
     "gripper_analog": "Gripper (analog)",
     "gripper_open": "Gripper open (digital)",
     "gripper_close": "Gripper close (digital)",
@@ -225,11 +215,11 @@ def validate_control_bindings(
 ) -> tuple[bool, list[dict[str, str]]]:
     """Validate a bindings mapping; mirrors ``validateBindings`` in JS.
 
-    Rules: all 9 input keys present exactly (missing/unknown keys invalid),
-    every action a known id, every pair compatible, exactly one ``engage``
-    binding, and the thumbstick stick-reserve rule (any thumbstick direction
-    as engage requires ``thumbstick_x`` and the other three directions to be
-    ``none``).  Errors mirror the JS ``{input, message}`` shape.
+    Rules: all 6 input keys present exactly (missing/unknown keys invalid),
+    every action a known id, every pair compatible, and exactly one
+    ``engage`` binding among the eligible inputs.  Duplicate non-Clutch
+    (analog) holders are legal; only exactly-one-engage is a uniqueness
+    rule.  Errors mirror the JS ``{input, message}`` shape.
     """
     errors: list[dict[str, str]] = []
     if bindings is None or isinstance(bindings, bool) or not isinstance(bindings, Mapping):
@@ -271,54 +261,29 @@ def validate_control_bindings(
                 "message": f"exactly one input must map to engage, found {engage_count}",
             }
         )
-    # Safety (stick reserve): all four direction predicates read the same
-    # stick axes, so a diagonal deflection could fire an engage direction and
-    # another direction's action in the same frame. When ANY thumbstick
-    # direction holds engage, the whole stick is reserved for the clutch:
-    # thumbstick_x and the other three directions must all be none.
-    try:
-        stick_engage = next(
-            (
-                direction
-                for direction in (
-                    "thumbstick_left",
-                    "thumbstick_right",
-                    "thumbstick_up",
-                    "thumbstick_down",
-                )
-                if bindings.get(direction) == "engage"
-            ),
-            None,
-        )
-    except (AttributeError, TypeError):
-        stick_engage = None
-    if stick_engage is not None:
-        try:
-            reserved_violated = any(
-                entry != stick_engage and bindings.get(entry) != "none"
-                for entry in (
-                    "thumbstick_x",
-                    "thumbstick_left",
-                    "thumbstick_right",
-                    "thumbstick_up",
-                    "thumbstick_down",
-                )
-            )
-        except (AttributeError, TypeError):
-            reserved_violated = False
-        if reserved_violated:
-            errors.append(
-                {
-                    "input": "thumbstick_x",
-                    "message": "thumbstick_x and other thumbstick directions must be none when a thumbstick direction is the engage input",
-                }
-            )
     return (len(errors) == 0), errors
 
 
-# Fallback log de-dupe: one logger warning per distinct invalid signature so
-# a per-frame/per-poll resolver path cannot spam the log.
+# Fallback log: per-signature de-dupe plus a bounded rate limit so a burst
+# of distinct invalid configs cannot spam the log. At most
+# _FALLBACK_WARN_MAX_PER_WINDOW individual warnings are emitted per rolling
+# _FALLBACK_WARN_WINDOW_SECONDS window; further distinct invalid configs in
+# the same window are suppressed and counted, and the first suppression in
+# a window emits exactly one summary line carrying the suppressed count and
+# the last reason (corruption is never hidden silently). The window resets
+# after it elapses. The clock is injectable for deterministic tests.
+_FALLBACK_WARN_MAX_PER_WINDOW = 5
+_FALLBACK_WARN_WINDOW_SECONDS = 60.0
+# Longest reason text kept in a single warning line (payloads are
+# attacker-influenced; reasons are truncated, never multi-line).
+_FALLBACK_WARN_MAX_REASON_CHARS = 300
+
 _logged_fallback_signatures: set[str] = set()
+_fallback_warn_window_start: float | None = None
+_fallback_warn_count_in_window = 0
+_fallback_suppressed_in_window = 0
+_fallback_summary_emitted_in_window = False
+_fallback_warn_clock = time.monotonic
 
 
 def _fallback_signature(scheme: object, bindings: object) -> str:
@@ -329,6 +294,23 @@ def _fallback_signature(scheme: object, bindings: object) -> str:
     return f"{scheme}|{encoded}"
 
 
+def _fallback_reason(scheme: object, errors: list[dict[str, str]]) -> str:
+    """Return the one-line human reason carried by a fallback warning."""
+    if not isinstance(scheme, str) or scheme not in CONTROL_SCHEMES:
+        reason = f"unknown scheme: {scheme!r}"
+    elif errors:
+        first = errors[0].get("message", "") if isinstance(errors[0], dict) else str(errors[0])
+        reason = str(first)
+        if len(errors) > 1:
+            reason = f"{reason} (+{len(errors) - 1} more errors)"
+    else:
+        reason = "invalid bindings"
+    reason = reason.replace("\r", " ").replace("\n", " ")
+    if len(reason) > _FALLBACK_WARN_MAX_REASON_CHARS:
+        reason = reason[: _FALLBACK_WARN_MAX_REASON_CHARS - 1] + "…"
+    return reason
+
+
 def _warn_fallback_once(
     scheme: object, bindings: object, errors: list[dict[str, str]]
 ) -> None:
@@ -336,19 +318,73 @@ def _warn_fallback_once(
     if signature in _logged_fallback_signatures:
         return
     _logged_fallback_signatures.add(signature)
+    reason = _fallback_reason(scheme, errors)
+    global \
+        _fallback_warn_window_start, \
+        _fallback_warn_count_in_window, \
+        _fallback_suppressed_in_window, \
+        _fallback_summary_emitted_in_window
     try:
+        now = _fallback_warn_clock()
+    except Exception:  # a broken test clock must never break teleop
+        now = None
+    if now is not None:
+        start = _fallback_warn_window_start
+        if start is None or (now - start) >= _FALLBACK_WARN_WINDOW_SECONDS:
+            _fallback_warn_window_start = now
+            _fallback_warn_count_in_window = 0
+            _fallback_suppressed_in_window = 0
+            _fallback_summary_emitted_in_window = False
+    if now is None or _fallback_warn_count_in_window < _FALLBACK_WARN_MAX_PER_WINDOW:
+        if now is not None:
+            _fallback_warn_count_in_window += 1
+        try:
+            logger.warning(
+                "invalid control bindings (%s), using Standard preset",
+                reason,
+            )
+        except Exception:  # logging must never break teleop
+            pass
+        return
+    _fallback_suppressed_in_window += 1
+    if _fallback_summary_emitted_in_window:
+        return
+    _fallback_summary_emitted_in_window = True
+    try:
+        count = _fallback_suppressed_in_window
+        unit = "warning" if count == 1 else "warnings"
         logger.warning(
-            "invalid control bindings, using Standard preset: %s %s",
-            signature,
-            errors,
+            "invalid control bindings: %d further %s suppressed "
+            "in the last %ds (last reason: %s), using Standard preset",
+            count,
+            unit,
+            int(_FALLBACK_WARN_WINDOW_SECONDS),
+            reason,
         )
     except Exception:  # logging must never break teleop
         pass
 
 
 def clear_fallback_log_for_tests() -> None:
-    """Reset the once-per-signature fallback log (tests only)."""
+    """Reset the fallback log (signatures, rate-limit window, clock)."""
+    global \
+        _fallback_warn_window_start, \
+        _fallback_warn_count_in_window, \
+        _fallback_suppressed_in_window, \
+        _fallback_summary_emitted_in_window, \
+        _fallback_warn_clock
     _logged_fallback_signatures.clear()
+    _fallback_warn_window_start = None
+    _fallback_warn_count_in_window = 0
+    _fallback_suppressed_in_window = 0
+    _fallback_summary_emitted_in_window = False
+    _fallback_warn_clock = time.monotonic
+
+
+def set_fallback_warn_clock_for_tests(clock: object) -> None:
+    """Inject the rate-limit clock (tests only); None restores the default."""
+    global _fallback_warn_clock
+    _fallback_warn_clock = clock if clock is not None else time.monotonic
 
 
 def effective_control_config(
@@ -359,8 +395,10 @@ def effective_control_config(
     Standard/Alternative resolve to their presets (bindings ignored);
     Custom resolves to the validated draft when valid; anything else
     (unknown scheme, invalid Custom draft) falls back to the ENTIRE
-    Standard preset, never a partial map.  Fallbacks log once per
-    distinct invalid signature.
+    Standard preset, never a partial map.  Fallbacks log one concise line
+    (reason + fallback) once per distinct invalid signature, rate-limited
+    to a bounded number of individual warnings per rolling window with a
+    single suppression summary thereafter.
     """
     if not isinstance(scheme, str) or scheme not in CONTROL_SCHEMES:
         _warn_fallback_once(scheme, bindings, [])

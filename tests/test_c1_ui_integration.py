@@ -87,11 +87,14 @@ _TELEOP_SEMANTICS = {
     # The UI deliberately displays mm while preserving the cm payload key.
     "Custom End-Effector Step (mm/tick @ 30 Hz)": ("end_effector_movement_clamp_custom_cm", "75", "100"),
     "Target Robot Control Frequency (Hz)": ("teleop_frequency", "45", "30"),
-    # B7 Phase C: the Control Scheme label-control joins the same real
-    # app.js change path and teleop save transaction as the other settings.
-    # (The nine Custom binding selects are intentionally NOT labels: they
-    # submit as the single control_bindings object, which this per-control
-    # payload contract cannot express. See tests/test_b7_control_mapping_dashboard.py.)
+    # B7 draft contract: the Control Scheme select lives on the mapping
+    # sub-page and never auto-saves; it only rides the explicit Apply payload
+    # together with the six Custom binding selects (intentionally NOT labels:
+    # they submit as the single control_bindings object, which this
+    # per-control payload contract cannot express).
+    # See tests/test_b7_control_mapping_dashboard.py. The M1 harness below
+    # proves the draft scoping (a scheme change posts nothing) instead of a
+    # per-control payload.
     "Control Scheme": ("control_scheme", "Custom", "Standard"),
 }
 
@@ -152,7 +155,12 @@ await import("./app.js");
 const fail = (message) => { console.log(`M1 FAIL ${message}`); process.exit(1); };
 const valuesById = () => Object.fromEntries(controls.map((item) => [item.id, byId(item.id).type === "number" ? Number(byId(item.id).value) : byId(item.id).value]));
 let revision = 0;
-for (const item of controls) {
+// The Control Scheme select is draft-scoped (mapping sub-page, explicit
+// Apply only) and must never auto-save; every other label control posts.
+const autoControls = controls.filter((item) => item.payload_key !== "control_scheme");
+const schemeControl = controls.find((item) => item.payload_key === "control_scheme");
+if (!schemeControl) fail("control_scheme missing from discovered controls");
+for (const item of autoControls) {
   const payloadKey = item.payload_key;
   const requestedValue = item.requested_value;
   const el = byId(item.id); const before = posts.length;
@@ -235,7 +243,18 @@ const mainPosts = posts.length;
   if (hint.hidden !== true) fail("arc Off did not hide the pivot helper text");
   if (pivotEl.value !== "Off") fail(`arc Off auto-enabled the pivot to ${pivotEl.value}`);
 }
-console.log(`M1 PASS discovered=${controls.length} posts=${mainPosts + 1} guard=clean exclusion=ok`);
+// B7 draft scoping proof, placed after every guard phase check: changing the
+// scheme outside an open draft posts nothing; the mapping only leaves the
+// dashboard through Apply. (The dispatch marks the scheme dirty in the edit
+// guard, so it must not run before the clean-phase assertions above.)
+{
+  const el = byId(schemeControl.id); const before = posts.length;
+  el.value = schemeControl.requested_value;
+  el.dispatchEvent({type: "change", target: el, isTrusted: true});
+  for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+  if (posts.length !== before) fail(`control_scheme auto-saved its draft (${posts.length - before} POSTs)`);
+}
+console.log(`M1 PASS discovered=${controls.length} posts=${posts.length} guard=clean exclusion=ok draft-scope=ok`);
 '''
 
 
@@ -255,7 +274,9 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             _copy_dashboard(directory)
             completed = self._run_m1(directory)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("M1 PASS discovered=12 posts=13 guard=clean", completed.stdout)
+        # 11 auto-save loop posts + arc Off (settle) + pivot On + arc On +
+        # arc Off; the draft-scoped scheme change posts nothing.
+        self.assertIn("M1 PASS discovered=12 posts=15 guard=clean", completed.stdout)
 
     def test_m1_fault_injection_missing_listener_fails(self):
         if _node() is None:
@@ -264,12 +285,13 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
         target_id = next(item["id"] for item in _teleop_controls_from_html() if item["payload_key"] == "joint_movement_clamp")
         # Fault-inject a missing branch in the delegated listener. This keeps
         # the test tied to the actual production event path rather than to a
-        # duplicated listener-shaped string in the source.
-        marker = 'if (!event.isTrusted || !target || !TELEOP_IDS.includes(target.id)) return;'
+        # duplicated listener-shaped string in the source. Clamp fields ride
+        # the auto-save branch, so the injected hole targets that gate.
+        marker = 'if (!TELEOP_AUTO_IDS.includes(target.id)) return;'
         self.assertIn(marker, original)
         faulty = original.replace(
             marker,
-            f'if (!event.isTrusted || !target || (!TELEOP_IDS.includes(target.id) || target.id === "{target_id}")) return;',
+            f'if (!TELEOP_AUTO_IDS.includes(target.id) || target.id === "{target_id}") return;',
             1,
         )
         self.assertNotEqual(original, faulty)
@@ -287,7 +309,7 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
         # wrist-pivot wiring exactly.
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
-        self.assertIn('"teleop-natural-wrist-arc"', app.split("const TELEOP_IDS", 1)[1].split("];", 1)[0])
+        self.assertIn('"teleop-natural-wrist-arc"', app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0])
         self.assertIn(
             '"teleop-natural-wrist-arc": readControlValue(byId("teleop-natural-wrist-arc"))',
             app.split("function readTeleopValues()", 1)[1].split("function teleopChanged()", 1)[0],

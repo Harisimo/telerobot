@@ -123,10 +123,22 @@ assert.equal(panel.jointClampMode, 'High', 'joint clamp defaults to High');
 assert.equal(panel.endEffectorClampMode, 'High', 'EE clamp defaults to High');
 assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: High',
   'joint button label shows the High default');
-assert.equal(panel.controlGroup.children.length, 15, 'eight settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the B7 Custom-only Edit Mapping row');
+assert.equal(panel.controlGroup.children.length, 15, 'eight settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the always-visible mapping nav row');
 assert.equal(panel.generalGroup.children.length, 7, 'connection, display, refresh, lock, reset, and wrist-pivot controls');
 assert.equal(panel.recordingGroup.children.length, 5, 'recording status, auto-return, and three dataset actions');
 assert.equal(panel.tabRecordingButton.getAttribute('vr-button').text, 'Recording');
+// The Teleoperation top title is removed entirely: no title entity exists,
+// and the status row + tab strip moved up into the reclaimed title band
+// (status 0.335, tabs 0.225) while the tab content starts one row-step
+// below the tabs (firstRowY 0.090).
+assert.equal(panel.panelTitleText, undefined, 'Teleoperation title entity removed');
+for (const child of panel.contentWrapper.children) {
+  assert.ok(child.getAttribute('value') !== 'Teleoperation', 'no Teleoperation title text anywhere');
+}
+assert.ok(Math.abs(Number(String(panel.statusText.getAttribute('position')).split(' ')[1]) - 0.335) < 1e-9,
+  'status row reclaims the title band');
+assert.ok(Math.abs(Number(String(panel.tabControlButton.getAttribute('position')).split(' ')[1]) - 0.225) < 1e-9,
+  'tab strip reclaims the title band');
 
 // Before authoritative runtime state arrives, do not send the panel's
 // default HIGH clamps over persisted user values. Once hydrated, include the
@@ -313,7 +325,7 @@ const controlsBeforePivotToggle = {
 // Pivot is a 2-state toggle Off <-> On, publishing each token.
 panel.wristPivotCompensationButton.emit('button-action');
 assert.equal(panel.wristPivotCompensation, 'On');
-assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot: On/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot Compensation: On/);
 assert.equal(sent.at(-1)[5], 'On', 'toggle publishes wrist_pivot_compensation=On');
 assert.deepEqual({
   workspace: panel.workspaceScale,
@@ -325,14 +337,14 @@ assert.deepEqual({
 }, controlsBeforePivotToggle, 'pivot toggle leaves other teleop controls unchanged');
 panel.wristPivotCompensationButton.emit('button-action');
 assert.equal(panel.wristPivotCompensation, 'Off');
-assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot: Off/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot Compensation: Off/);
 assert.equal(sent.at(-1)[5], 'Off', 'toggle publishes wrist_pivot_compensation=Off');
 // Inbound state accepts Off/On plus legacy aliases ("Full" == On,
 // "Roll Only" == Off) and falls back to "Off" for invalid values instead
 // of going stale.
 panel.onRuntimeSettingsState({ detail: { revision: 3, wrist_pivot_compensation: 'Full' } });
 assert.equal(panel.wristPivotCompensation, 'On', 'legacy Full normalizes to On');
-assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot: On/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot Compensation: On/);
 panel.onRuntimeSettingsState({ detail: { revision: 3, wrist_pivot_compensation: 'full' } });
 assert.equal(panel.wristPivotCompensation, 'On', 'lowercase full normalizes to On (backend alias contract)');
 panel.onRuntimeSettingsState({ detail: { revision: 3, wrist_pivot_compensation: 'On' } });
@@ -341,7 +353,7 @@ panel.onRuntimeSettingsState({ detail: { revision: 3, wrist_pivot_compensation: 
 assert.equal(panel.wristPivotCompensation, 'Off', 'removed Roll Only token falls back to Off');
 panel.onRuntimeSettingsState({ detail: { revision: 3, wrist_pivot_compensation: 'bogus' } });
 assert.equal(panel.wristPivotCompensation, 'Off', 'invalid token falls back to Off');
-assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot: Off/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot Compensation: Off/);
 // A mode toggle while disconnected is refused: the control must not
 // advertise a mode that was never delivered, and nothing is sent.
 {
@@ -351,7 +363,7 @@ assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wr
   panel.updateControlControls();
   panel.wristPivotCompensationButton.emit('button-action');
   assert.equal(panel.wristPivotCompensation, 'Off', 'disconnected toggle keeps the authoritative mode');
-  assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'), 'Wrist Pivot: Off');
+  assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'), 'Wrist Pivot Compensation: Off');
   assert.equal(sent.length, sendsBefore, 'disconnected toggle sends nothing');
   // The Natural Arc toggle carries the same disconnected guard: the mode
   // stays Off and nothing is sent.
@@ -373,35 +385,35 @@ panel.calibrationHand = 'right';
 panel.calibrationState = {};
 panel.updateControlControls();
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'),
-  'Wrist Pivot: On (no calibration → Off)');
+  'Wrist Pivot Compensation: On (no calibration → Off)');
 panel.calibrationState = { left: { offset_m: [0.04, 0.03, 0.05], sample_count: 9 } };
 panel.updateControlControls();
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'),
-  'Wrist Pivot: On (no calibration → Off)', 'the other hand record never substitutes');
+  'Wrist Pivot Compensation: On (no calibration → Off)', 'the other hand record never substitutes');
 panel.calibrationState = { right: { offset_m: [0.04, 0.03, 0.05], sample_count: 9 } };
 panel.updateControlControls();
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'),
-  'Wrist Pivot: On (Calibrated)');
+  'Wrist Pivot Compensation: On (Calibrated)');
 panel.calibrationState = { right: { offset_m: [0.04, NaN, 0.05], sample_count: 9 } };
 panel.updateControlControls();
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'),
-  'Wrist Pivot: On (no calibration → Off)', 'a malformed offset is still the Off baseline');
+  'Wrist Pivot Compensation: On (no calibration → Off)', 'a malformed offset is still the Off baseline');
 panel.calibrationState = {};
 panel.wristPivotCompensation = 'Off';
 panel.updateControlControls();
-assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'), 'Wrist Pivot: Off');
+assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'), 'Wrist Pivot Compensation: Off');
 // Mutual exclusion: enabling Natural Arc forces pivot Off, disables the
 // pivot row (grey), and never sends Arc On + Pivot On. Disabling Arc
 // re-enables the row but pivot stays Off (never auto-to-On).
 panel.wristPivotCompensation = 'On';
 panel.calibrationState = { right: { offset_m: [0.04, 0.03, 0.05], sample_count: 9 } };
 panel.updateControlControls();
-assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot: On \(Calibrated\)/);
+assert.match(panel.wristPivotCompensationButton.getAttribute('buttonText'), /^Wrist Pivot Compensation: On \(Calibrated\)/);
 panel.naturalWristArcButton.emit('button-action');
 assert.equal(panel.naturalWristArc, 'On');
 assert.equal(panel.wristPivotCompensation, 'Off', 'enabling Arc forces pivot Off');
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'),
-  'Wrist Pivot: Off (Unavailable with Natural Wrist Arc)');
+  'Wrist Pivot Compensation: Unavailable');
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonDisabled'), true,
   'pivot row is disabled (grey) while Arc is On');
 assert.equal(sent.at(-1)[5], 'Off', 'arc-enable send carries pivot Off (never Arc On + Pivot On)');
@@ -413,7 +425,7 @@ assert.equal(sent.at(-1)[6], 'On', 'arc-enable send carries arc On');
   panel.wristPivotCompensationButton.emit('button-action');
   assert.equal(panel.wristPivotCompensation, 'Off', 'stray pivot toggle while Arc On stays Off');
   assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'),
-    'Wrist Pivot: Off (Unavailable with Natural Wrist Arc)');
+    'Wrist Pivot Compensation: Unavailable');
   assert.equal(sent.length, sendsBeforeStray, 'stray pivot toggle sends nothing');
 }
 panel.naturalWristArcButton.emit('button-action');
@@ -421,7 +433,7 @@ assert.equal(panel.naturalWristArc, 'Off');
 assert.equal(panel.wristPivotCompensation, 'Off', 'disabling Arc never auto-enables pivot');
 assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonDisabled'), false,
   'pivot row is re-enabled after Arc Off');
-assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'), 'Wrist Pivot: Off');
+assert.equal(panel.wristPivotCompensationButton.getAttribute('buttonText'), 'Wrist Pivot Compensation: Off');
 panel.calibrationState = {};
 panel.updateControlControls();
 panel.naturalWristArcButton.emit('button-action');
@@ -657,7 +669,7 @@ panel.jointClampMode = 'High';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
 for (const line of helpLines()) assert.equal(line.getAttribute('visible'), false);
-assert.equal(Number(panel.panel.getAttribute('height')), 0.99, 'no-Custom restores the control compact height (0.91 + one B7 scheme row)');
+assert.equal(Number(panel.panel.getAttribute('height')), 1.035, 'no-Custom restores the control compact height (0.955 + one mapping nav row)');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
@@ -670,18 +682,18 @@ panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
 const expandedH = Number(panel.panel.getAttribute('height'));
-assert.ok(expandedH > 0.99, 'custom expand grows the fitted height');
+assert.ok(expandedH > 1.035, 'custom expand grows the fitted height');
 panel.jointClampMode = 'Off';
 panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
-assert.equal(Number(panel.panel.getAttribute('height')), 0.99, 'collapse restores the control compact height (0.91 + one B7 scheme row)');
+assert.equal(Number(panel.panel.getAttribute('height')), 1.035, 'collapse restores the control compact height (0.955 + one mapping nav row)');
 {
   // The top edge stays pinned at topAnchor while the taller control tab
   // grows downward: x/z return exactly, y follows h/2 below the anchor.
   const parts = panel.panel.getAttribute('position').split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'after expand -> collapse x returns exactly');
   assert.equal(parts[2], -1.5, 'after expand -> collapse z returns exactly');
-  assert.ok(Math.abs(parts[1] + 0.99 / 2 - panel.topAnchor) < 1e-9,
+  assert.ok(Math.abs(parts[1] + 1.035 / 2 - panel.topAnchor) < 1e-9,
     'after expand -> collapse the top edge stays pinned');
 }
 console.log('B4 unified WebXR panel wiring check passed');

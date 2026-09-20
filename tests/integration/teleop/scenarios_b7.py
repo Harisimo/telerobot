@@ -241,11 +241,17 @@ def b7_standard(ctx):
     ctx.check(roll_delta < 0.0, "positive stick must roll monotonically")
     ctx.pump(ctx.neutral(), pos=base)
 
-    mark = len(stack.robot.log)
     out = ctx.pump(ctx.press(), pos=base, action="reset")
     ctx.check(out["outcome"] == "reset_seen", "reset pulse must be observed")
     ctx.check(len(stack.reset_observed) == 1, "reset must be recorded once")
-    ctx.check(len(stack.robot.log) == mark, "reset pulse must not emit motion")
+    # The pump runs the real bounded soft_reset trajectory (production
+    # VR-loop parity): the pulse must converge to the connect-time start
+    # pose within the backend 2.0 verification tolerance.
+    obs = stack.robot.get_observation()
+    ctx.check(
+        stack.max_arm_delta(obs, stack.controller.initial_obs) <= 2.0,
+        "reset pulse must converge to the connect-time start pose",
+    )
     ctx.pump(ctx.neutral(), pos=base)
     ctx.engage(pos=base)
     mark = len(stack.robot.log)
@@ -305,8 +311,21 @@ def b7_alternative_digital(ctx):
             control_scheme="Alternative", control_bindings=alternative_control_bindings(),
             gripper_speed_mode=speed_mode)
         ctx.check(accepted and acked, f"{speed_mode}: apply rejected")
-        ctx.engage(pos=[0.0, 0.0, 0.0])
+        # Physical-regression gap (Quest 3 Alternative grip clutch): the
+        # engage itself must report enabled AND move the arm, not just feed
+        # the digital-gripper steps below.
+        engage_out = ctx.engage(pos=[0.0, 0.0, 0.0])
+        ctx.check(engage_out["outcome"] == "dispatched", f"{speed_mode}: engage frame must dispatch")
+        ctx.check(engage_out["packet_enabled"] is True,
+                  f"{speed_mode}: Alternative grip press must enable the packet")
         pressed = {"grip": True, "trigger": 0.5, "buttonA": False, "buttonB": False, "joystickX": 0.0}
+        pre_move = dict(stack.robot.log[-1])
+        move_out = ctx.pump(pressed, pos=[0.02, 0.0, 0.0])
+        ctx.check(move_out["outcome"] == "dispatched", f"{speed_mode}: engage move must dispatch")
+        ctx.check(move_out["packet_enabled"] is True,
+                  f"{speed_mode}: held Alternative grip must stay enabled")
+        ctx.assert_moved(pre_move, stack.robot.log[-1],
+                         f"{speed_mode}: Alternative grip engage + move must move the arm")
         ctx.pump(pressed, pos=[0.0, 0.0, 0.0])
 
         def step(physical):
@@ -322,7 +341,7 @@ def b7_alternative_digital(ctx):
         both = step({"grip": True, "trigger": 0.5, "buttonA": True, "buttonB": True, "joystickX": 0.0})
         ctx.check(abs(both) < GRIP_ZERO_EPS, "A+B must be neutral")
         none = step(pressed)
-        ctx.check(abs(none) < GRIP_ZERO_EPS, "release must be neutral")
+        ctx.check(abs(none) < GRIP_ZERO_EPS, "digital release (both buttons off) must be neutral")
         if speed_mode == "Normal":
             normal_step = abs(close_delta)
         else:
@@ -840,7 +859,9 @@ def b7_long_run(ctx):
             stack.resolver._digital_active(entry, physical)
             for entry in (stack.resolver._inputs_for_action("wrist_roll_left")
                           + stack.resolver._inputs_for_action("wrist_roll_right")))
-        if not digital_roll and bindings.get("thumbstick_x") != "wrist_roll_analog":
+        if (not digital_roll
+                and bindings.get("thumbstick_x") != "wrist_roll_analog"
+                and bindings.get("thumbstick_y") != "wrist_roll_analog"):
             violations = INV.check_all("no_stale_wrist_roll_command",
                                        packet_joystickX=out["packet_joystickX"])
             if violations:
@@ -920,11 +941,12 @@ def b7_long_run(ctx):
                 stats["suspended_noop"] += 1
             else:
                 pump_action = "reset" if rng.random() < 0.004 else "none"
-                before = len(stack.robot.log)
                 out = do_motion(pump_action)
-                if out["outcome"] == "reset_seen" and len(stack.robot.log) != before:
-                    raise Violation(f"frame {frame}: reset pulse emitted motion",
-                                    context={"frame": frame})
+                if out["outcome"] == "reset_seen":
+                    obs = stack.robot.get_observation()
+                    if stack.max_arm_delta(obs, stack.controller.initial_obs) > 2.0:
+                        raise Violation(f"frame {frame}: reset did not converge to start pose",
+                                        context={"frame": frame})
         elif roll < 0.65:
             if stack.owner(owner_name) in stack.server._calibration_suspension_sockets:
                 stack.logical_frames += 1

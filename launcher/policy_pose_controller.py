@@ -51,6 +51,21 @@ class PolicyPoseReadiness:
             return None
         return (self.backend_session_id, self.dataset_path, self.dataset_digest)
 
+    def reset_context_key(self) -> tuple[str] | None:
+        """Session-only binding for the server-start reset slot.
+
+        The reset returns the robot to the connect-time start pose and
+        never touches dataset state, so admission must not require a
+        validated dataset selection — only the live backend session.
+        Policy and pose paths keep using the dataset-bound context_key().
+        """
+        if (
+            not isinstance(self.backend_session_id, str)
+            or not self.backend_session_id
+        ):
+            return None
+        return (self.backend_session_id,)
+
 
 @dataclass(frozen=True)
 class PolicyPoseResult:
@@ -105,7 +120,7 @@ class PolicyPoseController:
         self._prepared_context: tuple[str, str, str] | None = None
         self._pending_policy_context: tuple[str, str, str] | None = None
         self._pose_context: tuple[str, str, str] | None = None
-        self._reset_context: tuple[str, str, str] | None = None
+        self._reset_context: tuple[str] | None = None
 
     def snapshot(self) -> PolicyPoseSnapshot:
         with self._lock:
@@ -222,13 +237,13 @@ class PolicyPoseController:
         with self._lock:
             if not pose_notice_acknowledged:
                 return PolicyPoseResult(False, "pose_notice_required", self._snapshot.reset_state)
-            if not readiness.backend_ready or readiness.context_key() is None:
+            if not readiness.backend_ready or readiness.reset_context_key() is None:
                 return PolicyPoseResult(False, "server_not_running", self._snapshot.reset_state)
             if not readiness.action_authorized:
                 return PolicyPoseResult(False, "action_not_authorized", self._snapshot.reset_state)
             if readiness.operation_busy or self._snapshot.policy_state != "idle" or self._snapshot.pose_state == "preparing" or self._snapshot.reset_state != "idle":
                 return PolicyPoseResult(False, "robot_operation_active", self._snapshot.reset_state)
-            self._reset_context = readiness.context_key()
+            self._reset_context = readiness.reset_context_key()
             self._snapshot = PolicyPoseSnapshot(
                 policy_state="idle", pose_state=self._snapshot.pose_state, reset_state="preparing"
             )
@@ -238,7 +253,7 @@ class PolicyPoseController:
         self, readiness: PolicyPoseReadiness, *, verified: bool, error: str | None = None
     ) -> PolicyPoseResult:
         with self._lock:
-            if self._snapshot.reset_state != "preparing" or readiness.context_key() != self._reset_context:
+            if self._snapshot.reset_state != "preparing" or readiness.reset_context_key() != self._reset_context:
                 return PolicyPoseResult(False, "stale_reset_completion", self._snapshot.reset_state)
             self._reset_context = None
             self._snapshot = PolicyPoseSnapshot(

@@ -30,6 +30,13 @@ const FUSION_OPERATION_ADOPTION_MS = 8000;
 function syncControlMappingVisibility() {
   const scheme = byId("teleop-control-scheme");
   const editor = byId("teleop-control-bindings");
+  // The mapping editor lives on the dedicated sub-page. Outside the draft it
+  // stays hidden with the sub-page; inside the draft it follows the draft
+  // scheme selection immediately, without waiting for a snapshot round-trip.
+  if (!state.mappingDraftActive) {
+    if (editor) editor.hidden = true;
+    return;
+  }
   if (editor) editor.hidden = !scheme || scheme.value !== "Custom";
 }
 function syncClampCustomVisibility() {
@@ -198,7 +205,9 @@ async function resetServerPose() {
   byId("server-reset-status").textContent = "Preparing and verifying the server-start pose reset...";
   try {
     await postCommand("/api/v1/server/reset-pose", { pose_notice_acknowledged: true }, (snapshot) => Boolean(snapshot.server?.ready));
-    byId("server-reset-status").textContent = "Reset accepted. Progress is shown in the Activity Log.";
+    // Admission only starts the reset; the verified/failed outcome arrives
+    // through the polled policy.reset_status rendered by renderResetAction.
+    byId("server-reset-status").textContent = "Reset started. Waiting for the robot to reach the start pose…";
     window.clearTimeout(state.timer); state.timer = window.setTimeout(refresh, 150);
   } catch (error) { byId("server-reset-status").textContent = `Reset rejected: ${error.message}`; }
 }
@@ -476,13 +485,20 @@ async function cancelCameraAssignment() {
     state.cameraAssignmentCancelPending = false;
   }
 }
-const TELEOP_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_left", "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up", "teleop-binding-thumbstick_down", "teleop-binding-thumbstick_x"];
-// B7 binding selects, in editor display order (matches TELEOP_IDS above).
-const CONTROL_BINDING_IDS = TELEOP_IDS.filter((id) => id.startsWith("teleop-binding-"));
+const TELEOP_MAPPING_IDS = ["teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"];
+// Clutch (engage) is an ordinary action on the eligible binding rows, so
+// there is no separate selector: the mapping draft is exactly the scheme
+// plus the six binding rows below.
+const TELEOP_AUTO_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency"];
+const TELEOP_IDS = [...TELEOP_AUTO_IDS, ...TELEOP_MAPPING_IDS];
+// B7 binding selects, in editor display order.
+const CONTROL_BINDING_IDS = TELEOP_MAPPING_IDS.filter((id) => id.startsWith("teleop-binding-"));
+const CONTROL_BINDING_INPUTS = CONTROL_BINDING_IDS.map((id) => id.replace("teleop-binding-", ""));
 const SAFETY_CUSTOM_IDS = ["teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm"];
 // Keep the legacy declaration stable for older dashboard consumers/tests while
 // including the launch-time B2 controls in the same edit-guard transaction.
 TELEOP_IDS.push(...SAFETY_CUSTOM_IDS);
+TELEOP_AUTO_IDS.push(...SAFETY_CUSTOM_IDS);
 function readTeleopValues() {
   const values = {
     "teleop-workspace-scale": readControlValue(byId("teleop-workspace-scale")),
@@ -496,12 +512,54 @@ function readTeleopValues() {
     "teleop-end-effector-movement-clamp": readControlValue(byId("teleop-end-effector-movement-clamp")),
     "teleop-end-effector-custom-cm": readControlValue(byId("teleop-end-effector-custom-cm")),
     "teleop-frequency": readControlValue(byId("teleop-frequency")),
-    "teleop-control-scheme": readControlValue(byId("teleop-control-scheme")),
   };
-  // Hidden rows (the Custom editor, the contextual gripper rows) keep their
-  // DOM values and are always read, so they persist when relevant again.
-  for (const id of CONTROL_BINDING_IDS) values[id] = readControlValue(byId(id));
+  // Leak prevention: mapping fields ALWAYS come from the applied snapshot
+  // truth (state.appliedMapping), never from the hidden draft DOM. Only the
+  // explicit Apply action posts draft values (via readTeleopValuesForApply).
+  const applied = state.appliedMapping || {};
+  values["teleop-control-scheme"] = applied.scheme || "Standard";
+  const appliedBindings = applied.bindings || {};
+  // Missing/empty/corrupt applied keys must never fall back to the hidden
+  // draft DOM (which can hold unapplied edits): default to the canonical
+  // Standard preset value for the input, else "none".
+  const standardPreset = ((state.teleopOptions || {}).control_scheme_presets || {}).Standard || {};
+  for (const id of CONTROL_BINDING_IDS) {
+    const input = id.replace("teleop-binding-", "");
+    if (appliedBindings[input] !== undefined) {
+      values[id] = appliedBindings[input];
+    } else if (standardPreset[input] !== undefined) {
+      values[id] = standardPreset[input];
+    } else {
+      values[id] = "none";
+    }
+  }
   return values;
+}
+function readTeleopValuesForApply(draftMapping) {
+  const values = readTeleopValues();
+  values["teleop-control-scheme"] = draftMapping.scheme;
+  const staged = (draftMapping && draftMapping.bindings) || {};
+  for (const id of CONTROL_BINDING_IDS) {
+    const input = id.replace("teleop-binding-", "");
+    if (staged[input] !== undefined) values[id] = staged[input];
+  }
+  return values;
+}
+function standardPresetBindings() {
+  return ((state.teleopOptions || {}).control_scheme_presets || {}).Standard || {};
+}
+// Payload bindings: exactly the six editor rows. The explicit Apply path
+// stages a six-key draft; plain auto-saves replay the applied snapshot truth
+// so a hidden draft can never leak into an unrelated field save. Preset
+// schemes ride the same six keys: there is no per-scheme special-casing.
+function fullTeleopPayloadBindings(values, mappingOverride) {
+  const bindings = Object.fromEntries(CONTROL_BINDING_IDS.map((id) => [id.replace("teleop-binding-", ""), values[id]]));
+  if (mappingOverride && mappingOverride.bindings) {
+    for (const input of CONTROL_BINDING_INPUTS) {
+      if (mappingOverride.bindings[input] !== undefined) bindings[input] = mappingOverride.bindings[input];
+    }
+  }
+  return bindings;
 }
 function teleopChanged() {
   state.teleopDirty = true;
@@ -509,7 +567,7 @@ function teleopChanged() {
   if (state.teleopPending) {
     // A save is in flight: arm the latest-wins follow-up instead of dropping
     // this edit (RACE C). The delegated listener already stashed the value.
-    armPanelRetrigger(TELEOP_IDS.map((id) => byId(id)));
+    armPanelRetrigger(TELEOP_AUTO_IDS.map((id) => byId(id)));
     return;
   }
   void saveTeleop();
@@ -517,13 +575,21 @@ function teleopChanged() {
 async function saveTeleop() {
   if (!state.teleopDirty || state.teleopPending) return;
   state.teleopPending = true;
-  for (const id of TELEOP_IDS) byId(id).disabled = true;
+  // The mapping selects live on the draft sub-page. The explicit Apply action
+  // stages its validated draft in state.pendingMappingDraft, which this save
+  // consumes exactly once; plain auto-saves only touch non-mapping controls
+  // so a hidden draft can never leak into an unrelated field save.
+  const mappingOverride = state.pendingMappingDraft || null;
+  state.pendingMappingDraft = null;
+  const saveElements = mappingOverride ? [...TELEOP_AUTO_IDS, ...TELEOP_MAPPING_IDS] : [...TELEOP_AUTO_IDS];
+  const readForSave = mappingOverride ? () => readTeleopValuesForApply(mappingOverride) : readTeleopValues;
+  for (const id of TELEOP_AUTO_IDS) { const node = byId(id); if (node) node.disabled = true; }
   byId("teleop-status").textContent = state.serverStatus === "running" ? "Applying live teleoperation settings..." : "Saving teleoperation settings...";
   try {
     await submitPanelSave({
       key: "teleop",
-      elements: TELEOP_IDS,
-      readValues: readTeleopValues,
+      elements: saveElements,
+      readValues: readForSave,
       post: (values) => postCommand("/api/v1/teleop/settings", {
         workspace_scale: values["teleop-workspace-scale"],
         gripper_trigger_mode: values["teleop-gripper-trigger"],
@@ -541,23 +607,416 @@ async function saveTeleop() {
         end_effector_movement_clamp_custom_cm: Number(values["teleop-end-effector-custom-cm"]) / 10,
         teleop_frequency: values["teleop-frequency"],
         control_scheme: values["teleop-control-scheme"],
-        control_bindings: Object.fromEntries(CONTROL_BINDING_IDS.map((id) => [id.replace("teleop-binding-", ""), values[id]])),
+        control_bindings: fullTeleopPayloadBindings(values, mappingOverride),
       }, () => true),
       onConfirmed: () => {
         state.teleopDirty = false;
         byId("teleop-status").textContent = state.serverStatus === "running" ? "Teleoperation settings applied live." : "Teleoperation settings saved.";
+        if (mappingOverride && state.mappingDraftActive) {
+          // Atomic accept: the snapshot confirmed the exact draft payload, so
+          // leave the sub-page and let renders follow applied state again.
+          // The closed mapping status briefly reads "Mapping applied"
+          // (Quest parity); reopening clears the flash and re-seeds verbatim.
+          state.mappingDraftActive = false;
+          state.mappingAppliedFlash = true;
+          if (state.mappingAppliedFlashTimer) window.clearTimeout(state.mappingAppliedFlashTimer);
+          state.mappingAppliedFlashTimer = window.setTimeout(() => {
+            state.mappingAppliedFlashTimer = null;
+            state.mappingAppliedFlash = false;
+          }, 3000);
+          setMappingNotice("");
+          const mappingStatus = byId("teleop-control-mapping-status");
+          if (mappingStatus) mappingStatus.textContent = "Mapping applied";
+          const main = byId("teleop-controls-main");
+          const subpage = byId("teleop-mapping-subpage");
+          if (main) main.hidden = false;
+          if (subpage) subpage.hidden = true;
+        }
       },
       onExpired: () => {
         state.teleopDirty = false;
         byId("teleop-status").textContent = "Teleoperation settings not confirmed; showing current server value.";
+        if (mappingOverride && state.mappingDraftActive) {
+          const statusNode = byId("teleop-control-mapping-status");
+          if (statusNode) statusNode.textContent = "Mapping not confirmed; showing current server value.";
+        }
       },
       onFailure: (error) => {
         byId("teleop-status").textContent = `Teleoperation settings rejected: ${error.message}`;
+        if (mappingOverride && state.mappingDraftActive) {
+          const statusNode = byId("teleop-control-mapping-status");
+          if (statusNode) statusNode.textContent = `Mapping rejected: ${error.message}`;
+        }
       },
     });
   } finally {
     state.teleopPending = false;
   }
+}
+// ---- Controller Mapping draft sub-page (LOCAL DRAFT, explicit Apply) ----
+// Entering the sub-page copies the effective/applied {scheme, bindings} into
+// a dashboard-local draft. Row/scheme edits mutate only the draft DOM:
+// no POST, no snapshot mutation, no backend message until Apply validates
+// locally and posts exactly once. Back discards the draft and re-renders
+// from applied state. Validation is generic over the snapshot teleop_options
+// metadata (compatibility, known actions, analog actions, presets):
+// no compatibility table is duplicated here.
+function draftBindingsFromDom() {
+  const bindings = {};
+  for (const input of CONTROL_BINDING_INPUTS) {
+    bindings[input] = readControlValue(byId(`teleop-binding-${input}`));
+  }
+  return bindings;
+}
+// Human-readable labels for draft validation/warnings (Quest parity):
+// never raw action ids in user-facing text. Input labels fall back to the
+// input id (mirroring the panel helper); unknown actions fall back to the
+// generic "that action" so a raw action id can never leak into a reason.
+function mappingInputLabel(input) {
+  const labels = (state.teleopOptions || {}).control_binding_input_labels || {};
+  if (labels[input] !== undefined) return String(labels[input]);
+  return String(input);
+}
+function mappingActionLabel(action) {
+  const labels = (state.teleopOptions || {}).control_action_labels || {};
+  if (action === undefined || action === null || action === "") return "that action";
+  if (labels[action] !== undefined) return String(labels[action]);
+  return "that action";
+}
+function mappingCannotUseReason(input, action) {
+  return `${mappingInputLabel(input)} cannot use ${mappingActionLabel(action)}`;
+}
+// Blocking reason line for an invalid draft (Quest parity): the first
+// reason, plus a (+N more) count when several apply.
+function mappingBlockReason(reasons) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  let value = list[0] || "invalid mapping";
+  if (list.length > 1) value += ` (+${list.length - 1} more)`;
+  return value;
+}
+function validateMappingDraftLocal(scheme, bindings) {
+  const options = state.teleopOptions || {};
+  const reasons = [];
+  // Only Custom carries user bindings; the presets are always valid and
+  // need no rules metadata.
+  if (scheme !== "Custom") return { valid: true, reasons };
+  // Fail closed: without the snapshot rules metadata a Custom draft cannot
+  // be proven valid (an empty table would otherwise accept anything with a
+  // single engage). Standard/Alternative need no metadata and stay valid.
+  const compatibility = options.control_binding_compatibility || {};
+  const actionList = options.control_binding_actions || [];
+  if (Object.keys(compatibility).length === 0 || actionList.length === 0) {
+    reasons.push("mapping rules unavailable — reconnect/refresh");
+    return { valid: false, reasons };
+  }
+  const knownActions = new Set((options.control_binding_actions || []).map(String));
+  for (const input of CONTROL_BINDING_INPUTS) {
+    const action = bindings[input];
+    if (action === undefined || action === null || action === "") {
+      reasons.push(mappingCannotUseReason(input, action));
+      continue;
+    }
+    if (knownActions.size && !knownActions.has(String(action))) {
+      reasons.push(mappingCannotUseReason(input, action));
+      continue;
+    }
+    const allowed = compatibility[input];
+    if (Array.isArray(allowed) && !allowed.map(String).includes(String(action))) {
+      reasons.push(mappingCannotUseReason(input, action));
+    }
+  }
+  // Exactly-one-engage is the only hard rule (Quest parity): duplicate
+  // holders of any other action are legal and only warn (see
+  // mappingDraftWarnings); the resolver arbitrates them deterministically.
+  const engageCount = CONTROL_BINDING_INPUTS.filter((input) => bindings[input] === "engage").length;
+  if (engageCount === 0) {
+    reasons.push("Choose one Clutch before applying");
+  } else if (engageCount > 1) {
+    reasons.push("Clutch is assigned to multiple controls");
+  }
+  return { valid: reasons.length === 0, reasons };
+}
+// Amber NON-BLOCKING warnings computed from the draft (Quest parity, Apply
+// stays enabled): (a) any non-Clutch, non-None action held by 2+ inputs,
+// and (b) a mixed analog+button pairing of the same function. Complementary
+// digital pairs alone (Open+Close, Roll Left+Roll Right) never warn.
+function mappingDraftWarnings(bindings) {
+  const order = CONTROL_BINDING_INPUTS;
+  const warnings = [];
+  const byAction = {};
+  for (const input of order) {
+    const action = bindings[input];
+    if (!action || action === "none" || action === "engage") continue;
+    if (!byAction[action]) byAction[action] = [];
+    byAction[action].push(input);
+  }
+  for (const action of Object.keys(byAction)) {
+    if (byAction[action].length >= 2) {
+      warnings.push(`Warning: ${mappingActionLabel(action)} is mapped to multiple controls`);
+    }
+  }
+  const holdsAny = (actions) => {
+    for (const input of order) {
+      if (actions.indexOf(bindings[input]) !== -1) return true;
+    }
+    return false;
+  };
+  if (holdsAny(["gripper_analog"]) && holdsAny(["gripper_open", "gripper_close"])) {
+    warnings.push("Warning: Gripper has both analog and button controls");
+  }
+  if (holdsAny(["wrist_roll_analog"]) && holdsAny(["wrist_roll_left", "wrist_roll_right"])) {
+    warnings.push("Warning: Wrist Roll has both analog and button controls");
+  }
+  return warnings;
+}
+// One concise warning line for the amber notice row (Quest parity): joined
+// when short, otherwise the first warning plus a (+N more) count.
+function mappingWarningText(warnings) {
+  const list = Array.isArray(warnings) ? warnings : [];
+  if (!list.length) return "";
+  const joined = list.join(" · ");
+  if (joined.length <= 80) return joined;
+  return `${list[0]} (+${list.length - 1} more)`;
+}
+// True when the local draft differs from the authoritative applied mapping
+// (scheme or any row), i.e. there is something to Apply (Quest parity).
+function mappingDraftDirty(scheme, bindings) {
+  const applied = state.appliedMapping || {};
+  if (scheme !== (applied.scheme || "Standard")) return true;
+  const appliedBindings = applied.bindings || {};
+  for (const input of CONTROL_BINDING_INPUTS) {
+    if (bindings[input] !== appliedBindings[input]) return true;
+  }
+  return false;
+}
+function setMappingNotice(message) {
+  state.mappingNotice = message || "";
+  const node = byId("teleop-mapping-notice");
+  if (node) node.textContent = state.mappingNotice;
+}
+// Row option lists carry the row's FULL snapshot compatibility list:
+// engage is an ordinary action on the eligible rows. Rebuilding a row's
+// option list BEFORE assigning a value is the root-cause fix for transfers
+// wiping mappings: assigning a value that is not present in a real browser
+// <select> drops it to "", and a follow-up re-read then falls back to the
+// row's first option ("none").
+function rowActionsFor(input) {
+  const options = state.teleopOptions || {};
+  const compatibility = options.control_binding_compatibility || {};
+  const compatible = compatibility[input] || options.control_binding_actions || [];
+  return compatible.map(String);
+}
+function setBindingRowOptions(input) {
+  const select = byId(`teleop-binding-${input}`);
+  if (!select) return;
+  const options = state.teleopOptions || {};
+  const actionLabels = options.control_action_labels || {};
+  const list = rowActionsFor(input);
+  const key = list.join("");
+  if (select.dataset.optionsKey !== key) {
+    select.dataset.optionsKey = key;
+    select.replaceChildren();
+    for (const action of list) {
+      const option = document.createElement("option");
+      option.value = action;
+      option.textContent = String(actionLabels[action] || action);
+      select.append(option);
+    }
+  }
+}
+function refreshMappingDraftUI() {
+  if (!state.mappingDraftActive) return;
+  const scheme = readControlValue(byId("teleop-control-scheme"));
+  const bindings = draftBindingsFromDom();
+  syncControlMappingVisibility();
+  // The engage holder in display order (or null when the draft holds no
+  // engage): only the holder row carries the suffix below, and no row is
+  // ever locked. Cycling the holder away from engage is allowed; the draft
+  // is then invalid and the local validator reports it with Apply disabled.
+  const options = state.teleopOptions || {};
+  const inputLabels = options.control_binding_input_labels || {};
+  const holder = CONTROL_BINDING_INPUTS.find((input) => bindings[input] === "engage") || null;
+  const mappingDisabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
+  for (const input of CONTROL_BINDING_INPUTS) {
+    const select = byId(`teleop-binding-${input}`);
+    if (!select) continue;
+    setBindingRowOptions(input);
+    // Re-assert the draft value after the list rebuild (strict-select
+    // semantics): the draft value survives the rebuild untouched.
+    if (select.value !== bindings[input]) {
+      try { select.value = bindings[input]; } catch (error) { /* keep DOM */ }
+    }
+    const labelNode = byId(`teleop-binding-${input}-label`);
+    if (labelNode) {
+      const base = String(inputLabels[input] || labelNode.textContent || input).replace(/\s+—\s+Clutch$/, "");
+      labelNode.textContent = input === holder ? `${base} — Clutch` : base;
+    }
+    select.disabled = mappingDisabled;
+  }
+  const draft = draftBindingsFromDom();
+  const { valid, reasons } = validateMappingDraftLocal(scheme, draft);
+  // Amber non-blocking warnings on the separate notice line (Apply stays
+  // enabled while only warnings are present).
+  setMappingNotice(mappingWarningText(mappingDraftWarnings(draft)));
+  // Status model (Quest parity): quiet ("No unsaved changes") when the
+  // draft matches the applied state, "Unsaved changes — Apply to save" for
+  // a dirty valid draft, and the blocking reason while the draft is invalid
+  // (Apply disabled). No internal ids, no scheme narration.
+  const statusNode = byId("teleop-control-mapping-status");
+  if (statusNode) {
+    if (!valid) {
+      statusNode.textContent = mappingBlockReason(reasons);
+    } else if (mappingDraftDirty(scheme, draft)) {
+      statusNode.textContent = "Unsaved changes — Apply to save";
+    } else {
+      statusNode.textContent = "No unsaved changes";
+    }
+  }
+  const applyButton = byId("teleop-mapping-apply");
+  // Apply is disabled while the open draft is invalid; mapping rows stay
+  // live so the draft can be repaired. Warnings never disable Apply.
+  if (applyButton) applyButton.disabled = state.teleopPending || !valid;
+}
+function openMappingSubpage() {
+  const applied = state.appliedMapping || { scheme: "Standard", bindings: {} };
+  const appliedScheme = applied.scheme || "Standard";
+  state.mappingDraftActive = true;
+  // Reopening clears the applied flash and re-seeds verbatim from the
+  // applied map (Quest parity).
+  state.mappingAppliedFlash = false;
+  if (state.mappingAppliedFlashTimer) {
+    window.clearTimeout(state.mappingAppliedFlashTimer);
+    state.mappingAppliedFlashTimer = null;
+  }
+  setMappingNotice("");
+  const schemeSelect = byId("teleop-control-scheme");
+  if (schemeSelect) {
+    try { schemeSelect.value = appliedScheme; } catch (error) { /* keep DOM */ }
+    guard.noteUserEdit(schemeSelect);
+  }
+  // Seed the panel-local draft VERBATIM from the applied mapping (Quest
+  // parity): no sanitization, no auto-repair. A legacy/invalid seed stays
+  // as-is and validation reports the problem. Rebuild every row's option
+  // list BEFORE assigning (strict-select semantics), so seeding a value
+  // the stale lists do not offer cannot drop it.
+  for (const input of CONTROL_BINDING_INPUTS) setBindingRowOptions(input);
+  for (const input of CONTROL_BINDING_INPUTS) {
+    const select = byId(`teleop-binding-${input}`);
+    if (!select) continue;
+    try { select.value = (applied.bindings || {})[input] || "none"; } catch (error) { /* keep DOM */ }
+    guard.noteUserEdit(select);
+  }
+  const main = byId("teleop-controls-main");
+  const subpage = byId("teleop-mapping-subpage");
+  if (main) main.hidden = true;
+  if (subpage) subpage.hidden = false;
+  refreshMappingDraftUI();
+}
+function discardMappingDraft() {
+  state.mappingDraftActive = false;
+  setMappingNotice("");
+  // Discard: restore every draft select from the applied snapshot truth, then
+  // hand visibility back to the snapshot renderer on the next poll.
+  const applied = state.appliedMapping || { scheme: "Standard", bindings: {} };
+  const schemeSelect = byId("teleop-control-scheme");
+  if (schemeSelect) {
+    try { schemeSelect.value = applied.scheme || "Standard"; } catch (error) { /* keep DOM */ }
+  }
+  // Rebuild every row's option list BEFORE restoring values (strict-select
+  // semantics): the draft may hold values the current lists do not offer.
+  for (const input of CONTROL_BINDING_INPUTS) setBindingRowOptions(input);
+  for (const input of CONTROL_BINDING_INPUTS) {
+    const select = byId(`teleop-binding-${input}`);
+    if (!select) continue;
+    try { select.value = (applied.bindings || {})[input] || ""; } catch (error) { /* keep DOM */ }
+  }
+  const main = byId("teleop-controls-main");
+  const subpage = byId("teleop-mapping-subpage");
+  if (main) main.hidden = false;
+  if (subpage) subpage.hidden = true;
+  const statusNode = byId("teleop-control-mapping-status");
+  if (statusNode) statusNode.textContent = "";
+  window.clearTimeout(state.timer);
+  state.timer = window.setTimeout(refresh, 150);
+}
+function onDraftSchemeChange() {
+  if (!state.mappingDraftActive) return;
+  const schemeSelect = byId("teleop-control-scheme");
+  guard.noteUserEdit(schemeSelect);
+  const scheme = readControlValue(schemeSelect);
+  // Selecting a whole-preset scheme fills the draft from the snapshot preset
+  // so the draft never holds a half-preset mix (presets display as-is).
+  // In-editor scheme switches mutate ONLY the local draft: they never send
+  // and never sanitize (Quest parity). Switching the draft TO Custom keeps
+  // the current rows verbatim; validation reports any problem instead of
+  // auto-repairing it. Scheme selection never opens the mapping sub-page:
+  // this handler early-returns unless the draft is already active.
+  if (scheme !== "Custom") {
+    const presets = (state.teleopOptions || {}).control_scheme_presets || {};
+    const preset = presets[scheme];
+    if (preset) {
+      // Rebuild every row's option list BEFORE assigning (strict-select
+      // semantics), so cross-holder preset switches cannot drop values the
+      // old lists did not offer.
+      for (const input of CONTROL_BINDING_INPUTS) setBindingRowOptions(input);
+      for (const input of CONTROL_BINDING_INPUTS) {
+        const select = byId(`teleop-binding-${input}`);
+        if (!select || preset[input] === undefined) continue;
+        if (select.value !== preset[input]) {
+          try { select.value = preset[input]; } catch (error) { /* keep DOM */ }
+          guard.noteUserEdit(select);
+        }
+      }
+    }
+  }
+  refreshMappingDraftUI();
+}
+function onDraftBindingChange(event) {
+  if (!state.mappingDraftActive) return;
+  const target = event ? event.target : null;
+  if (target) guard.noteUserEdit(target);
+  // NON-DESTRUCTIVE editing (Quest parity): the edit sets ONLY the edited
+  // row to its new value (already in the DOM select). No other row ever
+  // changes: no auto-transfer, no clearing, no notice. The draft may
+  // transiently hold zero or multiple Clutches; validation then shows the
+  // blocking reason and disables Apply until the draft holds exactly one.
+  refreshMappingDraftUI();
+}
+async function applyMappingDraft() {
+  if (!state.mappingDraftActive) return;
+  if (state.teleopPending) {
+    // A teleop save is in flight: saveTeleop would early-return and strand
+    // the staged draft for a later auto-save, so reject loudly with nothing
+    // staged instead of queuing a divergent send behind the in-flight one.
+    const statusNode = byId("teleop-control-mapping-status");
+    if (statusNode) statusNode.textContent = "Save in flight — retry Apply.";
+    return;
+  }
+  const scheme = readControlValue(byId("teleop-control-scheme"));
+  // The staged draft carries exactly the six editor rows; preset drafts ride
+  // the same six keys, so the single POST below always sends six keys with
+  // no per-scheme special-casing.
+  const bindings = draftBindingsFromDom();
+  const { valid, reasons } = validateMappingDraftLocal(scheme, bindings);
+  if (!valid) {
+    // Invalid draft: send nothing and stay in the editor. The concise
+    // blocking reason is already shown by refreshMappingDraftUI; restate it
+    // here so the failed Apply cannot leave a stale line behind.
+    const statusNode = byId("teleop-control-mapping-status");
+    if (statusNode) statusNode.textContent = mappingBlockReason(reasons);
+    const applyButton = byId("teleop-mapping-apply");
+    if (applyButton) applyButton.disabled = true;
+    return;
+  }
+  state.teleopDirty = true;
+  state.pendingMappingDraft = { scheme, bindings: { ...bindings } };
+  const statusNode = byId("teleop-control-mapping-status");
+  if (statusNode) statusNode.textContent = state.serverStatus === "running" ? "Applying mapping…" : "Saving mapping…";
+  // Exactly one POST through the existing teleop settings endpoint; the
+  // in-flight/snapshot-confirm path (plus sub-page close on confirm) lives in
+  // saveTeleop, which consumes the staged draft. Invalid drafts return above
+  // with zero POSTs.
+  await saveTeleop();
 }
 async function requestQuestCapture(enabled) {
   const statusNode = byId("quest-capture-status");
@@ -1481,7 +1940,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_left", "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up", "teleop-binding-thumbstick_down", "teleop-binding-thumbstick_x", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -1512,18 +1971,28 @@ byId("camera-assignment-dialog").addEventListener("cancel", (event) => { event.p
 // Keep one delegated listener for the whole teleoperation panel.  The
 // document-level input/change ownership listener above still runs first, so
 // the edit guard records the user's value before the panel save is admitted.
-// Scoping by both the existing TELEOP_IDS and the panel prevents unrelated
-// controls from entering the whole-panel save transaction.
+// Mapping draft controls are routed to the local draft (no auto-save); only
+// TELEOP_AUTO_IDS enter the auto-save transaction, so a hidden draft can
+// never leak into an unrelated field save. Scoping by the panel prevents
+// unrelated controls from entering the transaction.
 const teleopPanel = document.querySelector("#control-panel > details.panel");
 document.addEventListener("change", (event) => {
   const target = event.target;
-  if (!event.isTrusted || !target || !TELEOP_IDS.includes(target.id)) return;
+  if (!event.isTrusted || !target || typeof target.id !== "string") return;
   if (!teleopPanel || !teleopPanel.contains(target)) return;
+  // Mapping draft controls never auto-save: they mutate only the local draft.
+  if (TELEOP_MAPPING_IDS.includes(target.id)) {
+    if (!state.mappingDraftActive) return;
+    if (target.id === "teleop-control-scheme") {
+      onDraftSchemeChange();
+    } else {
+      onDraftBindingChange(event);
+    }
+    return;
+  }
+  if (!TELEOP_AUTO_IDS.includes(target.id)) return;
   if (target.id === "teleop-joint-movement-clamp" || target.id === "teleop-end-effector-movement-clamp") {
     syncClampCustomVisibility();
-  }
-  if (target.id === "teleop-control-scheme") {
-    syncControlMappingVisibility();
   }
   if (target.id === "teleop-natural-wrist-arc") {
     // Canonical exclusion in the UI: changing Arc to On immediately sets the
@@ -1533,14 +2002,20 @@ document.addEventListener("change", (event) => {
     // revert it before the save is admitted.
     const pivot = byId("teleop-wrist-pivot-compensation");
     const hint = byId("teleop-wrist-pivot-hint");
+    const pivotRow = byId("teleop-wrist-pivot-row");
+    // Preference reversal: the pivot row stays VISIBLE in both states; Arc On
+    // only disables the select (non-interactive) with the helper hint shown.
+    // The pivot value itself is forced Off (canonical exclusion) and persists.
     if (target.value === "On") {
       if (pivot) {
         pivot.value = "Off";
         guard.noteUserEdit(pivot);
         pivot.disabled = true;
       }
+      if (pivotRow) pivotRow.hidden = false;
       if (hint) hint.hidden = false;
     } else {
+      if (pivotRow) pivotRow.hidden = false;
       if (hint) hint.hidden = true;
       // Re-enable only when the settled render would: while a save is in
       // flight, or while live teleop is unavailable with the server running,
@@ -1550,6 +2025,9 @@ document.addEventListener("change", (event) => {
   }
   teleopChanged(event);
 }, false);
+byId("teleop-mapping-open").addEventListener("click", openMappingSubpage);
+byId("teleop-mapping-back").addEventListener("click", discardMappingDraft);
+byId("teleop-mapping-apply").addEventListener("click", () => { void applyMappingDraft(); });
 for (const id of ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"]) byId(id).addEventListener("change", recordingChanged);
 byId("dataset-choose-open").addEventListener("click", openDatasetDialog);
 byId("dataset-fusion-open").addEventListener("click", openFusionDialog);

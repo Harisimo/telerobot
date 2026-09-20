@@ -35,6 +35,7 @@ WSL_VENV_PYTHON = "/home/pavlo/telerobot-venv-0.6/bin/python"
 BACKEND_PORT = 8080  # the production page hardcodes ws(s)://<host>:8080
 
 BROWSER_ORDER = [
+    "b7_visual",
     "browser_load",
     "browser_standard",
     "browser_alternative",
@@ -42,10 +43,24 @@ BROWSER_ORDER = [
     "browser_scheme_switch",
     "browser_invalid_fallback",
     "browser_ui_precedence",
+    "browser_gripper_precedence",
+    "browser_mapping_suppression",
+    "browser_custom_matrix",
+    "browser_clutch_stress",
     "full_stack_smoke",
 ]
 
 BROWSER_SCENARIOS = {
+    "b7_visual": {
+        "description": "real production-page B7 visual inspection: (A) Controls without Teleoperation, (B) valid mapping draft, (C) two-clutch block, (D) duplicate-analog warning, (E) mixed-wrist warning, (F) Arc-On greyed pivot, plus layout metadata",
+        "expects": {
+            "visual_min": 6,
+        },
+        "invariants": [
+            "mapping_change_alone_causes_no_motion",
+            "sequence_numbers_monotonic",
+        ],
+    },
     "browser_load": {
         "description": "page + CDN load; UI connect; neutral handshake; arc state; scheme row",
         "expects": {
@@ -80,7 +95,7 @@ BROWSER_SCENARIOS = {
         ],
     },
     "browser_custom_clutch": {
-        "description": "trigger-engage Custom map via real Edit Mapping modal",
+        "description": "trigger-engage Custom map via real Controller Mapping nav + grip probe readout",
         "expects": {
             "clutch_pin": True,
         },
@@ -91,7 +106,7 @@ BROWSER_SCENARIOS = {
         ],
     },
     "browser_scheme_switch": {
-        "description": "Standard->Alternative->Custom->Standard via real UI, engaged + disengaged",
+        "description": "Standard->Alternative->Custom->Standard via real UI, engaged + disengaged; scheme taps never auto-open the editor",
         "expects": {
             "applies_min": 3,
             "arc_pivot_survive": True,
@@ -103,22 +118,116 @@ BROWSER_SCENARIOS = {
         ],
     },
     "browser_invalid_fallback": {
-        "description": "invalid Custom draft via real UI: fallback display + Standard behavior",
+        "description": "NON-DESTRUCTIVE Custom editing: single holder suffix, "
+        "6 rows with no selector, single-tap-per-row cycling walk where "
+        "only the tapped row changes (transient 0/2-Clutch included), "
+        "two-Clutch red block + zero-Clutch choose-one line (Apply "
+        "disabled, zero sends), repair + single Apply, tab discard x3 "
+        "(General/Recording/Control, zero applies, applied unchanged), "
+        "quiet/unsaved/blocked status lines, no Teleoperation text, "
+        "new-seat layout, zero backend traffic until Apply",
         "expects": {
-            "fallback_standard": True,
+            "mapping_clutch": True,
         },
         "invariants": [
-            "invalid_custom_full_standard_fallback",
             "mapping_change_alone_causes_no_motion",
+            "sequence_numbers_monotonic",
         ],
     },
     "browser_ui_precedence": {
-        "description": "UI-interaction engage suppression for trigger/A-X/stick/grip sources",
+        "description": "UI-interaction engage suppression for trigger/A-X/B-Y sources; "
+        "grip-engage exemption (stays engaged + moving during UI holds); "
+        "stale-interaction poll-lease drain + grip re-engage",
         "expects": {
             "suppression": True,
         },
         "invariants": [
             "no_motion_without_valid_fresh_engage",
+            "sequence_numbers_monotonic",
+        ],
+    },
+    "browser_gripper_precedence": {
+        "description": "gripper arbitration precedence via real gamepad "
+        "injection (4 Custom maps, exactly 4 Applies): digital Open/Close "
+        "wins over analog holders while held, the press interrupts analog "
+        "ownership, release falls to neutral 0.5 with no resume, and only "
+        "a deliberate post-release re-move reacquires; both digitals hold "
+        "neutral; Grip-analog feed proven end-to-end",
+        "expects": {
+            "applies_min": 4,
+            "gripper_precedence": True,
+        },
+        "invariants": [
+            "no_motion_without_valid_fresh_engage",
+            "no_stale_gripper_command",
+            "trigger_as_clutch_keeps_gripper_neutral",
+            "no_duplicate_engage_rising_edge",
+            "mapping_change_alone_causes_no_motion",
+            "sequence_numbers_monotonic",
+        ],
+    },
+    "browser_mapping_suppression": {
+        "description": "mapping-editor suspension under Standard (exactly "
+        "1 Apply): engage -> open editor -> immediate release + neutral "
+        "hold; all inputs while open -> zero output; Back + Control + "
+        "General + Recording exits with clutch held -> no motion until "
+        "release + fresh press; analog + digital gripper combo neutral "
+        "while open",
+        "expects": {
+            "applies_min": 1,
+            "mapping_suppression": True,
+        },
+        "invariants": [
+            "no_motion_without_valid_fresh_engage",
+            "mapping_change_alone_causes_no_motion",
+            "sequence_numbers_monotonic",
+        ],
+    },
+    "browser_custom_matrix": {
+        "description": "Custom clutch matrix via real Custom Controller "
+        "Mapping nav (6-row model, NON-DESTRUCTIVE row cycling + Apply; "
+        "exactly-one-Clutch is the only hard rule, duplicate non-Clutch "
+        "and mixed analog+button are amber warnings with Apply enabled): "
+        "A Grip clutch + A/B + L/R roll analog; B Trigger None->Clutch->"
+        "Analog cycle with Grip + other rows untouched, then Trigger "
+        "clutch + digital A/B; C Grip->Trigger->A/X->B/Y walk changing "
+        "only the tapped row per tap; D U/D gripper analog; E L/R roll "
+        "analog; F probe silence-while-disabled + runtime opt-in, "
+        "Grip-clutch analog isolation (no wire leak) + grip cycle exactly "
+        "None/Clutch/Gripper Analog, no Open/Close, no selector, Back "
+        "discards; G zero-Clutch choose-one line + two-Clutch "
+        "(Grip+Trigger) red block (Apply disabled, zero sends), cycle-away "
+        "repair + Apply; J mixed analog+button wrist warning + Apply; H "
+        "duplicate Grip+L/R Grip-analog warning + Apply, Trigger-clutch + "
+        "Grip-analog sweep incl. malformed 2.5->0.5; I Trigger-analog "
+        "reference series match; ack delta exactly 9 Applies (A/B/C/D/E/"
+        "G/J/H/I); every map Custom-effective, no fallback",
+        "expects": {
+            "applies_min": 9,
+            "matrix": True,
+        },
+        "invariants": [
+            "no_motion_without_valid_fresh_engage",
+            "no_stale_gripper_command",
+            "no_stale_wrist_roll_command",
+            "trigger_as_clutch_keeps_gripper_neutral",
+            "no_duplicate_engage_rising_edge",
+            "mapping_change_alone_causes_no_motion",
+            "sequence_numbers_monotonic",
+        ],
+    },
+    "browser_clutch_stress": {
+        "description": "resolver-state stress: 60 Alternative grip cycles + 60 Custom "
+        "trigger cycles interleaved with genuinely-active UI holds; 100% "
+        "engage/release rate, zero motion while suppressed, lease drain + "
+        "post-drain re-engage",
+        "expects": {
+            "applies_min": 2,
+            "stress": True,
+        },
+        "invariants": [
+            "no_motion_without_valid_fresh_engage",
+            "no_duplicate_engage_rising_edge",
             "sequence_numbers_monotonic",
         ],
     },

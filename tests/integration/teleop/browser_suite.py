@@ -28,6 +28,7 @@ import argparse
 import http.server
 import json
 import queue
+import secrets
 import shutil
 import socket
 import subprocess
@@ -55,6 +56,12 @@ ARM_POS_KEYS = ["shoulder_pan.pos", "shoulder_lift.pos", "elbow_flex.pos", "wris
 ARM_HOLD_DEG = 1.0
 ARM_MOVED_DEG = 0.5
 GRIP_EPS = 1e-6
+# Log-order tail for the excursion-series selectors below: the wall-clock
+# +0.2s tail's log-order equivalent (~0.2s of pump/frame traffic at the
+# observed ~65 log lines/s). Covers the one-tick pump lag between the last
+# window frame and its action without reaching the next phase (inter-phase
+# sleeps are 200-450ms of log traffic).
+LOG_TAIL_ENTRIES = 16
 READY_TIMEOUT_S = 240
 NODE_TIMEOUT_S = 600
 THREAD_JOIN_S = 10
@@ -190,6 +197,7 @@ class BrowserRun:
         self.workdir = Path(workdir)
         self.server_log = self.workdir / "server.jsonl"
         self.driver_out = self.workdir / "driver_out.json"
+        self.visual_dir = self.workdir / "visual"
         self.serve_stdout = self.workdir / "serve_stdout.txt"
         self.node_stdout = self.workdir / "node_stdout.txt"
         self.node_stderr = self.workdir / "node_stderr.txt"
@@ -201,11 +209,39 @@ class BrowserRun:
         self.swiftshader_used = False
 
     def start_backend(self):
-        if not check_port_free(self.args.backend_port):
-            raise ScenarioFailure(
-                f"backend port {self.args.backend_port} is occupied on Windows; "
-                "the production page hardcodes ws://<host>:8080 so a foreign "
-                "listener would corrupt the run")
+        # Port gate with TIME_WAIT grace: rapid sequential runs leave the
+        # closed page<->backend socket in TIME_WAIT, which fails a plain
+        # bind on Windows without SO_REUSEADDR for a while. Distinguish
+        # residue (connect refused: nobody listening) from a REAL foreign
+        # listener (connect succeeds: fail fast, it would corrupt the run
+        # since the production page hardcodes ws://<host>:8080).
+        deadline = time.monotonic() + 120
+        while True:
+            if check_port_free(self.args.backend_port):
+                break
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.settimeout(3)
+            try:
+                probe.connect(("127.0.0.1", self.args.backend_port))
+            except OSError:
+                is_listener = False
+            else:
+                is_listener = True
+            finally:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+            if is_listener:
+                raise ScenarioFailure(
+                    f"backend port {self.args.backend_port} is occupied on Windows; "
+                    "the production page hardcodes ws://<host>:8080 so a foreign "
+                    "listener would corrupt the run")
+            if time.monotonic() >= deadline:
+                raise ScenarioFailure(
+                    f"backend port {self.args.backend_port} never freed "
+                    "(TIME_WAIT residue did not expire within 120s)")
+            time.sleep(5)
         wsl_repo = win_to_wsl(REPO_ROOT)
         wsl_serve = f"{wsl_repo}/tests/integration/teleop/serve_browser.py"
         cmd = ["wsl.exe", "-e", WSL_VENV_PYTHON, wsl_serve,
@@ -238,6 +274,18 @@ class BrowserRun:
         self.http_thread.start()
 
     def run_driver(self, swiftshader):
+        # Hygiene: a previous load-failure attempt in this same workdir
+        # (the SwiftShader retry reuses workdir/visual_dir) can leave a
+        # stale failure-current.png that a later green run must not carry
+        # (it is not in the manifest, so it reads as a misleading failure
+        # image). Drop it at driver start; the real failure capture in the
+        # driver finish() path is unchanged and rewrites it on failure.
+        try:
+            stale = self.visual_dir / "failure-current.png"
+            if stale.exists():
+                stale.unlink()
+        except Exception:
+            pass
         debug_port = pick_free_port()
         node_cmd = shutil.which("node") or "node"
         cmd = [node_cmd, str(REPO_ROOT / "tests" / "integration" / "teleop" / "browser_driver.mjs"),
@@ -245,7 +293,14 @@ class BrowserRun:
                "--scenario", self.scenario,
                "--seed", str(self.args.seed),
                "--out", str(self.driver_out),
+               "--visual-dir", str(self.visual_dir),
                "--debug-port", str(debug_port)]
+        # Grip-probe opt-in (pre-load injection) for the sweep scenarios
+        # only: the production snapshot accessor is exposed at component
+        # init when the flag is set. Every other scenario runs with the
+        # production default-OFF silence.
+        if self.scenario in ("browser_custom_matrix", "browser_custom_clutch"):
+            cmd += ["--grip-probe"]
         if self.args.chrome:
             cmd += ["--chrome", self.args.chrome]
         if swiftshader:
@@ -337,6 +392,190 @@ def check(name, condition, message, failures, context=None):
         failures.append({"check": name, "message": message, "context": context})
 
 
+# Objective visual-framing invariants (b7_visual inspection captures; no
+# pixel diffs). Thresholds are calibrated from the green straight-on run
+# and guardbanded so ordinary layout growth does not flake the suite,
+# while a genuinely oblique, off-center, or postage-stamp capture still
+# fails: facing dot is 1.0, center offset ~0, min row height 38px+,
+# corner margin 43px+. Occupancy floor is 22% (NOT 30/35%: the real
+# panels are tall and narrow -- content aspect ~0.41-0.47 in a 1280x900
+# viewport -- so even a perfect margin-hugging close-up is height-capped
+# at ~24-29% area; controls-standard caps at ~28.8% even full-bleed at
+# zero margin, proven geometrically. Green straight-on close-ups with
+# 38-41px rows measure 23.7-26.6%; the old oblique captures measured
+# 15-20.3%. The framing numbers are pure projection math on a
+# deterministic seeded layout, so run-to-run variance is sub-pp and the
+# floor separates good from bad with margin on both sides; row height,
+# corners, facing, and centering gate readability redundantly).
+VISUAL_FRAMING_FACING_DOT_MIN = 0.995
+VISUAL_FRAMING_CENTER_DIAG_MAX = 0.05
+VISUAL_FRAMING_OCCUPANCY_MIN_PCT = 22.0
+VISUAL_FRAMING_OCCUPANCY_MAX_PCT = 85.0
+VISUAL_FRAMING_ROW_HEIGHT_MIN_PX = 24.0
+VISUAL_FRAMING_CORNER_MARGIN_MIN_PX = 24.0
+VISUAL_FRAMING_CLIP_TOLERANCE_PX = 2.0
+
+
+def _framing_entries(visual):
+    visual = visual or {}
+    entries = visual.get("entries") or visual.get("screenshots") or []
+    return [e for e in entries if isinstance(e, dict)]
+
+
+def analyze_visual_framing(visual, failures, expected_names=None,
+                           manifest_path=None):
+    """Objective framing invariants over inspection captures.
+
+    Same check() style as analyze(). Marks offending in-memory entries with
+    recapture=True and, when manifest_path points at a visual_manifest.json,
+    persists top-level recaptureRequired plus per-entry recapture flags.
+    Returns True when recapture is required (a simple flag the
+    orchestrator/visual analyst must honor, not a protocol).
+    """
+    entries = _framing_entries(visual)
+    by_name = {e.get("name"): e for e in entries}
+    names = sorted(expected_names) if expected_names else sorted(by_name)
+    offenders = {name: [] for name in names}
+    details = {}
+
+    def _num(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number == number else None  # reject NaN
+
+    for name in names:
+        entry = by_name.get(name) or {}
+        framing = entry.get("framing") or {}
+        capture = framing.get("capture") or {}
+        clip = capture.get("clip") or {}
+        fallback = capture.get("fallback") or framing.get("fallback")
+        detail = {"view": entry.get("view") or framing.get("view"),
+                  "fallback": fallback}
+        details[name] = detail
+        if not framing.get("ok") or fallback:
+            offenders[name].append("framing-ok")
+            detail["ok"] = framing.get("ok")
+        if (entry.get("view") or framing.get("view")) != "inspection":
+            offenders[name].append("framing-ok")
+            detail["view_ok"] = False
+        dot = _num(framing.get("facingDot"))
+        detail["facingDot"] = dot
+        if dot is None or dot < VISUAL_FRAMING_FACING_DOT_MIN:
+            offenders[name].append("framing-facing")
+        offset = _num(framing.get("centerOffsetDiag"))
+        detail["centerOffsetDiag"] = offset
+        if offset is None or offset > VISUAL_FRAMING_CENTER_DIAG_MAX:
+            offenders[name].append("framing-centered")
+        occupancy = _num(framing.get("occupancyPct"))
+        detail["occupancyPct"] = occupancy
+        if (occupancy is None
+                or occupancy < VISUAL_FRAMING_OCCUPANCY_MIN_PCT
+                or occupancy > VISUAL_FRAMING_OCCUPANCY_MAX_PCT):
+            offenders[name].append("framing-occupancy")
+        row_height = _num(framing.get("minRowHeightPx"))
+        detail["minRowHeightPx"] = row_height
+        if row_height is None or row_height < VISUAL_FRAMING_ROW_HEIGHT_MIN_PX:
+            offenders[name].append("framing-row-height")
+        margin = _num(framing.get("cornerMarginPx"))
+        detail["cornerMarginPx"] = margin
+        if (not framing.get("cornersInside")
+                or margin is None
+                or margin < VISUAL_FRAMING_CORNER_MARGIN_MIN_PX):
+            offenders[name].append("framing-corners")
+        out_w = _num(capture.get("outputWidth"))
+        out_h = _num(capture.get("outputHeight"))
+        clip_w = _num(clip.get("width"))
+        clip_h = _num(clip.get("height"))
+        scale = _num(clip.get("scale")) or 1.0
+        detail["clip"] = {"output": [out_w, out_h],
+                          "clip": [clip_w, clip_h], "scale": scale}
+        if (out_w is None or out_h is None or clip_w is None
+                or clip_h is None
+                or abs(out_w - clip_w * scale) > VISUAL_FRAMING_CLIP_TOLERANCE_PX
+                or abs(out_h - clip_h * scale) > VISUAL_FRAMING_CLIP_TOLERANCE_PX):
+            offenders[name].append("framing-clip")
+
+    for short in ("framing-ok", "framing-facing", "framing-centered",
+                  "framing-occupancy", "framing-row-height",
+                  "framing-corners", "framing-clip"):
+        bad = sorted(n for n in names if short in offenders[n])
+        check(f"visual:{short}", not bad,
+              f"inspection framing invariant failed ({short})", failures,
+              {"offenders": bad,
+               "details": {n: details[n] for n in bad}})
+
+    recapture_required = any(offenders[n] for n in names)
+    for name in names:
+        if offenders[name] and by_name.get(name) is not None:
+            by_name[name]["recapture"] = True
+    if recapture_required:
+        check("visual:recapture-required", False,
+              "framing invariant failed: recapture the inspection views",
+              failures, {"offenders": {n: offenders[n] for n in names
+                                       if offenders[n]}})
+        for name in names:
+            if by_name.get(name) is not None:
+                by_name[name]["recapture"] = True
+    if manifest_path is not None:
+        propagate_recapture_required(manifest_path, entries,
+                                     recapture_required)
+    return recapture_required
+
+
+def propagate_recapture_required(manifest_path, entries,
+                                 recapture_required=None):
+    """Persist RECAPTURE_REQUIRED into a visual_manifest.json on disk.
+
+    Simple flag only: sets top-level recaptureRequired and per-entry
+    recapture for the offending (or, when unknown, all inspection) entries.
+    Never raises; reports what it did.
+    """
+    from pathlib import Path as _Path
+    path = _Path(str(manifest_path))
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"persisted": False, "error": repr(exc)}
+    items = manifest.get("entries")
+    if not isinstance(items, list):
+        items = manifest.get("screenshots") or []
+    flagged = set()
+    if recapture_required is None:
+        recapture_required = bool(manifest.get("recaptureRequired"))
+    if recapture_required:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            memory = next((e for e in (entries or [])
+                           if isinstance(e, dict)
+                           and e.get("name") == item.get("name")), None)
+            if memory is not None:
+                if memory.get("recapture"):
+                    item["recapture"] = True
+                    flagged.add(item.get("name"))
+            elif (item.get("view") or (item.get("framing") or {}).get("view")) == "inspection":
+                item["recapture"] = True
+                flagged.add(item.get("name"))
+        manifest["recaptureRequired"] = True
+        if isinstance(manifest.get("entries"), list):
+            manifest["entries"] = items
+        if isinstance(manifest.get("screenshots"), list):
+            for item in manifest["screenshots"]:
+                if isinstance(item, dict) and item.get("name") in flagged:
+                    item["recapture"] = True
+    else:
+        manifest.setdefault("recaptureRequired", False)
+    try:
+        path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    except Exception as exc:
+        return {"persisted": False, "error": repr(exc)}
+    return {"persisted": True,
+            "recaptureRequired": bool(manifest.get("recaptureRequired")),
+            "flagged": sorted(flagged)}
+
+
 def phase_window(frames, seq_start, seq_end, failures, phase_name,
                  epoch=1, span_reset=False):
     # Production resets controllerSequence to 0 on every (re)connect
@@ -387,6 +626,21 @@ def max_key_delta(first, second, keys):
 def analyze(scenario, driver, entries, failures):
     frames = accepted_frames(entries)
     actions = robot_actions(entries)
+    # Log-order causality map (evidence, 20260919 full_stack_smoke
+    # artifacts 021453/021843): the server JSONL wall clock stepped
+    # backwards 1.5-2.3s exactly once per run inside the alt-close
+    # measurement area (every 20260919 log shows such steps; no
+    # 20260917-18 log does: environmental WSL/host clock behavior, not
+    # product). Wall-clock action windows then pull in unrelated actions
+    # and the entry-anchored excursion metric collapses to 0. Log
+    # position is the causal signal: each robot_action is logged in the
+    # same pump iteration as its dispatch, strictly after the frame it
+    # consumed. The excursion-series selectors below therefore window by
+    # log position, not wall clock.
+    _entry_idx = {id(e): i for i, e in enumerate(entries)}
+    _action_entry_idx = [i for i, e in enumerate(entries)
+                         if e.get("kind") == "robot_action"
+                         and isinstance(e.get("record"), dict)]
     applies = [e for e in entries if e.get("kind") == "apply"]
     acked = [e for e in applies if e.get("ack_ok")]
     stats = {
@@ -468,6 +722,305 @@ def analyze(scenario, driver, entries, failures):
     if "applies_min" in expects:
         check("server:applies", len(acked) >= expects["applies_min"],
               "too few acked runtime applies", failures, stats)
+    if "visual_min" in expects:
+        visual = driver.get("visual") or {}
+        entries = visual.get("entries") or []
+        check("visual:manifest-captures", len(entries) >= expects["visual_min"],
+              "visual scenario captured too few screenshots", failures,
+              {"captured": len(entries), "minimum": expects["visual_min"]})
+        warnings = visual.get("warnings") or []
+        check("visual:layout-sanity", not warnings,
+              "visual layout sanity warnings observed", failures,
+              {"warnings": warnings[:20]})
+        by_name = {entry.get("name"): entry for entry in entries}
+        expected_names = {
+            "controls-standard",
+            "mapping-valid", "mapping-two-clutch",
+            "mapping-duplicate-analog", "mapping-mixed-wrist",
+            "arc-on-pivot-disabled",
+        }
+        check("visual:exact-capture-names", set(by_name) == expected_names,
+              "visual scenario did not produce the exact named capture set",
+              failures, {"expected": sorted(expected_names), "actual": sorted(by_name)})
+
+        def element(entry, name):
+            return next((item for item in (entry.get("layout", {}).get("elements") or [])
+                         if item.get("name") == name), None)
+
+        def state_is(name, *, scheme=None, mapping_open=None, arc=None):
+            entry = by_name.get(name) or {}
+            state = entry.get("state") or {}
+            ok = True
+            if scheme is not None:
+                ok = ok and state.get("scheme") == scheme
+            if mapping_open is not None:
+                ok = ok and state.get("mappingOpen") is mapping_open
+            if arc is not None:
+                ok = ok and str(state.get("naturalArc", "")).lower() == arc.lower()
+            return ok
+
+        for name, scheme, mapping_open in (
+            ("controls-standard", "Standard", False),
+            ("mapping-valid", "Custom", True),
+            ("mapping-two-clutch", "Custom", True),
+            ("mapping-duplicate-analog", "Custom", True),
+            ("mapping-mixed-wrist", "Custom", True),
+        ):
+            check(f"visual:state:{name}", state_is(name, scheme=scheme, mapping_open=mapping_open),
+                  f"{name} has the wrong scheme/mapping page state", failures,
+                  (by_name.get(name) or {}).get("state"))
+
+        # Forbidden strings scene-wide: no removed Quest title, no retired
+        # transfer/draft narration, no selector text, no internal ids.
+        forbidden = ("Teleoperation", "Clutch moved", "Draft scheme",
+                      "Apply to send", "Clutch Input:")
+        for name in sorted(expected_names):
+            entry = by_name.get(name) or {}
+            texts = [(item.get("text") or "")
+                     for item in ((entry.get("layout") or {}).get("elements") or [])]
+            texts.append(str(((entry.get("state") or {}).get("status")) or ""))
+            texts.append(str(((entry.get("state") or {}).get("notice")) or ""))
+            pins = ((driver.get("snapshots") or {}).get("visualStates") or {}).get(name) or {}
+            texts.append(str(pins.get("status") or ""))
+            texts.append(str(pins.get("notice") or ""))
+            hit = [t for t in texts if any(f in t for f in forbidden)]
+            check(f"visual:no-forbidden:{name}", not hit,
+                  f"{name} exposes a removed/retired string", failures, hit[:4])
+
+        # (A) main Controls: no Teleoperation (covered above), and the nav
+        # row reads 'Custom Controller Mapping  >'.
+        nav_el = element(by_name.get("controls-standard") or {}, "mapping-nav")
+        check("visual:A-nav-label",
+              bool(nav_el and nav_el.get("visible")
+                   and nav_el.get("text") == "Custom Controller Mapping  >"),
+              "main Controls nav is not 'Custom Controller Mapping  >'", failures, nav_el)
+
+        # (B) mapping page: title, six rows, valid dirty draft, concise
+        # unsaved status,Apply enabled, title seated above the rows.
+        pins_b = ((driver.get("snapshots") or {}).get("visualStates") or {}).get("mapping-valid") or {}
+        layout_b = pins_b.get("layout") or {}
+        check("visual:B-title",
+              layout_b.get("title") == "Custom Controller Mapping",
+              "mapping page title is wrong", failures, layout_b.get("title"))
+        rows_b = [r for r in (layout_b.get("rows") or []) if r.get("visible", True)]
+        check("visual:B-six-rows", len(rows_b) == 6,
+              "mapping page does not show six rows", failures, rows_b)
+        try:
+            title_y = layout_b.get("titleY")
+            top_row_y = max(r.get("y") for r in rows_b
+                            if isinstance(r.get("y"), (int, float)))
+            gap_ok = (isinstance(title_y, (int, float))
+                      and title_y - top_row_y >= 0.04)
+        except Exception:
+            gap_ok = False
+        check("visual:B-title-gap", gap_ok,
+              "title/row spacing is missing", failures, layout_b)
+        status_b = (by_name.get("mapping-valid") or {}).get("state", {}).get("status") or ""
+        check("visual:B-status",
+              status_b in ("Unsaved changes — Apply to save", "No unsaved changes")
+              and len(status_b) <= 80,
+              "valid draft status is not the concise unsaved/quiet line",
+              failures, {"status": status_b})
+        check("visual:B-apply-enabled",
+              bool(pins_b.get("afford") and pins_b["afford"].get("disabled") is False),
+              "Apply is not enabled on the valid draft", failures, pins_b.get("afford"))
+
+        # (C) two Clutches: red block + Apply visibly disabled.
+        pins_c = ((driver.get("snapshots") or {}).get("visualStates") or {}).get("mapping-two-clutch") or {}
+        layout_c = pins_c.get("layout") or {}
+        check("visual:C-block",
+              isinstance(pins_c.get("status"), str)
+              and "Clutch is assigned to multiple controls" in pins_c["status"],
+              "two-Clutch draft lacks the red block line", failures, pins_c.get("status"))
+        check("visual:C-block-red",
+              (layout_c.get("statusColor") or "").lower() == "#ef9a9a",
+              "two-Clutch block line is not the red style", failures,
+              layout_c.get("statusColor"))
+        check("visual:C-apply-disabled",
+              bool(pins_c.get("afford") and pins_c["afford"].get("disabled") is True),
+              "Apply is not disabled on the two-Clutch draft", failures,
+              pins_c.get("afford"))
+
+        # (D) duplicate Gripper Analog: amber warning + Apply enabled.
+        pins_d = ((driver.get("snapshots") or {}).get("visualStates") or {}).get("mapping-duplicate-analog") or {}
+        layout_d = pins_d.get("layout") or {}
+        check("visual:D-warning",
+              isinstance(pins_d.get("notice"), str)
+              and "Warning" in pins_d["notice"]
+              and "multiple controls" in pins_d["notice"],
+              "duplicate draft lacks the amber warning", failures, pins_d.get("notice"))
+        check("visual:D-warning-amber",
+              (layout_d.get("noticeColor") or "").lower() == "#ffe082",
+              "duplicate warning line is not the amber style", failures,
+              layout_d.get("noticeColor"))
+        check("visual:D-apply-enabled",
+              bool(pins_d.get("afford") and pins_d["afford"].get("disabled") is False),
+              "Apply is not enabled on the duplicate warning draft", failures,
+              pins_d.get("afford"))
+
+        # (E) mixed digital+analog wrist roll: amber warning + Apply enabled.
+        pins_e = ((driver.get("snapshots") or {}).get("visualStates") or {}).get("mapping-mixed-wrist") or {}
+        layout_e = pins_e.get("layout") or {}
+        check("visual:E-warning",
+              isinstance(pins_e.get("notice"), str)
+              and "Wrist Roll has both analog and button controls" in pins_e["notice"],
+              "mixed-wrist draft lacks the analog+button warning",
+              failures, pins_e.get("notice"))
+        check("visual:E-warning-amber",
+              (layout_e.get("noticeColor") or "").lower() == "#ffe082",
+              "mixed-wrist warning line is not the amber style", failures,
+              layout_e.get("noticeColor"))
+        check("visual:E-apply-enabled",
+              bool(pins_e.get("afford") and pins_e["afford"].get("disabled") is False),
+              "Apply is not enabled on the mixed-wrist warning draft", failures,
+              pins_e.get("afford"))
+
+        # Warning vs error styles are distinct (amber notice vs red status).
+        check("visual:warning-vs-error-style",
+              (layout_d.get("noticeColor") or "").lower() != (layout_c.get("statusColor") or "").lower()
+              and (layout_e.get("noticeColor") or "").lower() != (layout_c.get("statusColor") or "").lower(),
+              "warning and error line styles are not distinct", failures,
+              {"warning": layout_d.get("noticeColor"), "error": layout_c.get("statusColor")})
+
+        # Disabled Apply is distinguishable from the enabled one.
+        apply_b = element(by_name.get("mapping-valid") or {}, "mapping-apply")
+        apply_c = element(by_name.get("mapping-two-clutch") or {}, "mapping-apply")
+        check("visual:disabled-apply-distinct",
+              bool(apply_b and apply_c
+                   and apply_c.get("disabled") is True and apply_b.get("disabled") is False
+                   and (apply_b.get("style") or {}).get("materialColor")
+                   != (apply_c.get("style") or {}).get("materialColor")),
+              "disabled Apply is not distinguishable from enabled Apply",
+              failures, {"enabled": apply_b, "disabled": apply_c})
+
+        # (F) Arc ON: 'Wrist Pivot Compensation' stays visible but greyed
+        # (disabled, non-interactive) with a readable label; its style must
+        # differ from the enabled pivot on the main Controls capture.
+        std_pivot = element(by_name.get("controls-standard") or {}, "wrist-pivot")
+        arc_on_pivot = element(by_name.get("arc-on-pivot-disabled") or {}, "wrist-pivot")
+        check("visual:F-pivot-greyed",
+              state_is("arc-on-pivot-disabled", scheme="Standard", mapping_open=False, arc="On")
+              and bool(arc_on_pivot and arc_on_pivot.get("visible")
+                       and arc_on_pivot.get("disabled") and not arc_on_pivot.get("interactive")
+                       and isinstance(arc_on_pivot.get("text"), str)
+                       and arc_on_pivot["text"].startswith("Wrist Pivot Compensation")),
+              "Arc On must leave Wrist Pivot Compensation visible but disabled",
+              failures, arc_on_pivot)
+        if std_pivot and arc_on_pivot:
+            check("visual:F-disabled-style-distinct",
+                  bool(std_pivot.get("visible") and not std_pivot.get("disabled"))
+                  and (std_pivot.get("style") or {}).get("materialColor")
+                  != (arc_on_pivot.get("style") or {}).get("materialColor"),
+                  "disabled Wrist Pivot style must differ from enabled style", failures,
+                  {"off": std_pivot.get("style"), "on": arc_on_pivot.get("style")})
+        selected_tab = element(by_name.get("controls-standard") or {}, "tab-control")
+        normal_tab = element(by_name.get("controls-standard") or {}, "tab-general")
+        if selected_tab and normal_tab:
+            check("visual:selected-tab-style-distinct",
+                  (selected_tab.get("style") or {}).get("materialColor")
+                  != (normal_tab.get("style") or {}).get("materialColor"),
+                  "selected Control tab style must differ from an unselected tab", failures,
+                  {"selected": selected_tab.get("style"), "normal": normal_tab.get("style")})
+
+        ROW_ELEMENTS = ("mapping-grip", "mapping-trigger",
+                        "mapping-face_primary", "mapping-face_secondary",
+                        "mapping-thumbstick_y", "mapping-thumbstick_x")
+
+        def row_elements(entry):
+            layout = (entry.get("layout") or {}).get("elements") or []
+            return [item for item in layout if item.get("name") in ROW_ELEMENTS]
+
+        def holders(entry):
+            return [item for item in row_elements(entry)
+                    if isinstance(item.get("text"), str)
+                    and item.get("text", "").endswith("— Clutch")]
+
+        # 6-row Clutch layout per mapping state: exactly 6 visible rows,
+        # the `<base> — Clutch` suffix on the expected (first-holder) row,
+        # the draft-level engage count per state (two for the red
+        # two-Clutch block: only the first holder carries the suffix, the
+        # second renders '<base>: Clutch'), no `Clutch Input:` selector
+        # text, and page-side pin agreement from the manifest.
+        CLUTCH_STATES = {
+            "mapping-valid": ("mapping-grip", "Grip — Clutch", 1),
+            "mapping-two-clutch": ("mapping-grip", "Grip — Clutch", 2),
+            "mapping-duplicate-analog": ("mapping-grip", "Grip — Clutch", 1),
+            "mapping-mixed-wrist": ("mapping-grip", "Grip — Clutch", 1),
+        }
+        for name, (row, label, want) in CLUTCH_STATES.items():
+            entry = by_name.get(name) or {}
+            rows = row_elements(entry)
+            seen = holders(entry)
+            holder = element(entry, row)
+            draft_bindings = ((entry.get("state") or {}).get("draft") or {}).get("bindings") or {}
+            engages = [k for k, v in draft_bindings.items() if v == "engage"]
+            check(f"visual:rows:{name}",
+                  len(rows) == 6 and all(r.get("visible") for r in rows),
+                  f"{name} does not show exactly 6 visible mapping rows", failures,
+                  [{"name": r.get("name"), "text": r.get("text"),
+                    "visible": r.get("visible")} for r in rows])
+            check(f"visual:clutch:{name}",
+                  len(seen) == 1
+                  and holder is not None and holder.get("visible")
+                  and holder.get("text") == label
+                  and len(engages) == want,
+                  f"{name} does not show the holder suffix with {want} draft clutch(es)",
+                  failures, {"holders": [(h.get("name"), h.get("text")) for h in seen],
+                             "engages": engages, "expected": (row, label)})
+            texts = [(item.get("text") or "")
+                     for item in ((entry.get("layout") or {}).get("elements") or [])]
+            check(f"visual:no-selector:{name}",
+                  not any("Clutch Input:" in text for text in texts),
+                  f"{name} still exposes a Clutch Input selector", failures, texts)
+            pins = ((driver.get("snapshots") or {}).get("visualStates") or {}).get(name) or {}
+            pin_rows = pins.get("rows") or []
+            check(f"visual:pins:{name}",
+                  pins.get("holdersOk") is True
+                  and pins.get("selectorAbsent") is True
+                  and not (pins.get("oldDirectionLabels") or [])
+                  and len(pin_rows) == 6 and all(r.get("label") for r in pin_rows)
+                  and pins.get("holder") == row.replace("mapping-", ""),
+                  f"{name} page-side pins disagree with the manifest", failures, pins)
+        # (D) draft bindings: Grip clutch, Trigger + U/D both Gripper
+        # Analog (the duplicate), L/R untouched.
+        dup_state = (by_name.get("mapping-duplicate-analog") or {}).get("state") or {}
+        dup_bindings = (dup_state.get("draft") or {}).get("bindings") or {}
+        check("visual:D-draft",
+              dup_bindings.get("grip") == "engage"
+              and dup_bindings.get("trigger") == "gripper_analog"
+              and dup_bindings.get("thumbstick_y") == "gripper_analog",
+              "duplicate draft does not carry Grip clutch + Trigger/U/D analog",
+              failures, dup_bindings)
+        # (E) draft bindings: Grip clutch, L/R Wrist Roll Analog, A/X
+        # Wrist Roll Right (the mixed pair).
+        mixed_state = (by_name.get("mapping-mixed-wrist") or {}).get("state") or {}
+        mixed_bindings = (mixed_state.get("draft") or {}).get("bindings") or {}
+        check("visual:E-draft",
+              mixed_bindings.get("grip") == "engage"
+              and mixed_bindings.get("thumbstick_x") == "wrist_roll_analog"
+              and mixed_bindings.get("face_primary") == "wrist_roll_right",
+              "mixed draft does not carry Grip clutch + analog/digital wrist",
+              failures, mixed_bindings)
+        # Grip compatibility pin: no mapping state's grip row may show
+        # Gripper Open/Close (grip offers only None/Clutch/Gripper Analog).
+        for map_name in ("mapping-valid", "mapping-two-clutch",
+                         "mapping-duplicate-analog", "mapping-mixed-wrist"):
+            grip_el = element(by_name.get(map_name) or {}, "mapping-grip")
+            grip_text = (grip_el or {}).get("text") or ""
+            check(f"visual:grip-no-open-close:{map_name}",
+                  "Gripper Open" not in grip_text
+                  and "Gripper Close" not in grip_text,
+                  f"{map_name} grip row shows Open/Close", failures,
+                  {"text": grip_text})
+        discard = (driver.get("snapshots") or {}).get("draftDiscard") or {}
+        check("visual:draft-discard", discard.get("mappingOpen") is False
+              and discard.get("appliedUnchanged") is True,
+              "Back must discard the draft without changing applied bindings", failures, discard)
+        # Straight-on inspection framing invariants (no pixel diffs); a
+        # failure here sets visual:recapture-required plus per-entry
+        # recapture flags the orchestrator/visual analyst must honor.
+        analyze_visual_framing(visual, failures,
+                               expected_names=expected_names)
     if expects.get("state_has"):
         states_ok = any(
             all(isinstance((a.get("settings") or {}).get(k), str)
@@ -476,26 +1029,176 @@ def analyze(scenario, driver, entries, failures):
         check("server:state_fields", states_ok,
               f"no acked apply carries {expects['state_has']}", failures, {})
 
+    # NON-DESTRUCTIVE Custom editing (browser_invalid_fallback, 6-row
+    # model): Clutch is a normal action on eligible rows (no `Clutch Input:`
+    # selector); the editor shows exactly 6 rows with a single '— Clutch'
+    # holder on open; a single-tap-per-row cycling walk changes ONLY the
+    # tapped row at every step (transient 0/2-Clutch drafts included);
+    # two-Clutch red-blocks with Apply disabled and zero sends; zero-Clutch
+    # asks for a Clutch with Apply disabled and zero sends; repair + Apply
+    # commits exactly once with the map effective; tab discard x3 sends
+    # nothing and keeps the applied mapping. Status lines are the concise
+    # quiet/unsaved/applied/blocked strings (no retired narration).
+    # Layout seats follow title 0.08 / inputs from 0.015 / dynamic
+    # notice/status/Apply/Back with no overlap. Zero backend traffic until
+    # Apply (the driver proves this page-side via frozen ack/state counts);
+    # the server JSONL must show no fallback-inducing apply at all.
+    if expects.get("mapping_clutch"):
+        clutch = ((driver.get("snapshots") or {}).get("clutchEnforced") or {})
+        nav = clutch.get("navAudit") or {}
+        check("nav:single-entry", nav.get("navCount") == 1,
+              "mapping nav entry is not exactly one", failures, nav)
+        check("nav:no-edit-mapping", not (nav.get("editMappingHits") or []),
+              "'Edit Mapping' text still present", failures, nav)
+        check("nav:no-teleoperation", not (nav.get("teleopHits") or []),
+              "'Teleoperation' text still present", failures, nav)
+        inv = clutch.get("inventory") or {}
+        rows = inv.get("rows") or []
+        check("editor:six-rows",
+              inv.get("open") is True and len(rows) == 6
+              and all(r.get("label") for r in rows),
+              "mapping editor is not exactly 6 labeled rows", failures, inv)
+        check("editor:no-selector", clutch.get("selectorAbsent") is True,
+              "'Clutch Input:' selector still present", failures, inv)
+        check("editor:no-old-directions", not (clutch.get("oldDirectionLabels") or []),
+              "old thumbstick-direction rows still present", failures,
+              {"old": clutch.get("oldDirectionLabels")})
+        check("clutch:single-holder", clutch.get("singleHolder") is True,
+              "editor does not show exactly one Clutch holder", failures,
+              {"holders": clutch.get("holderLabels"),
+               "holder": clutch.get("holderStart")})
+        check("editor:pristine-status",
+              clutch.get("pristineStatus") == "No unsaved changes",
+              "pristine draft status is not the quiet line", failures,
+              {"status": clutch.get("pristineStatus")})
+        transitions = clutch.get("transitions") or []
+        check("clutch:walk-non-destructive",
+              len(transitions) >= 6
+              and all(t.get("onlyTappedChanged") for t in transitions),
+              "cycling walk changed a row it did not tap",
+              failures, {"transitions": transitions})
+        two = clutch.get("twoClutchProbe") or {}
+        check("clutch:two-blocked", clutch.get("twoClutchBlocked") is True,
+              "two-Clutch draft did not red-block with Apply disabled",
+              failures, two)
+        repaired = clutch.get("twoClutchRepairedDraft") or {}
+        check("clutch:two-repaired",
+              repaired.get("grip") == "engage" and repaired.get("trigger") != "engage",
+              "cycling Trigger away did not leave Grip as the only Clutch",
+              failures, repaired)
+        probe = clutch.get("invalidProbe") or {}
+        check("clutch:zero-blocked", clutch.get("invalidBlocked") is True,
+              "zero-Clutch draft did not block Apply with the choose-one line",
+              failures, probe)
+        # Silence is proven only when the driver reached the snapshot (an
+        # early throw leaves no snapshot; the cascade below already fails
+        # the run, so a missing snapshot must not add a misleading probe
+        # failure). The driver also fails page-side if exposed.
+        if clutch.get("probeSilence") is not None:
+            silence = clutch.get("probeSilence") or {}
+            check("probe:silence", silence.get("present") is False,
+                  "grip probe exposed without opt-in (production must be silent)",
+                  failures, silence)
+        discards = clutch.get("tabDiscard") or []
+        check("tab:discard-x3",
+              len(discards) == 3
+              and all(d.get("mappingOpen") is False for d in discards)
+              and all(d.get("acksSame") is True and d.get("statesSame") is True
+                      for d in discards)
+              and all(d.get("appliedUnchanged") is True for d in discards),
+              "tab discard did not drop the draft with zero applies intact",
+              failures, {"discards": discards})
+        check("tab:reopened-pristine",
+              clutch.get("reopenedStatus") == "No unsaved changes",
+              "reopened editor is not pristine", failures,
+              {"status": clutch.get("reopenedStatus")})
+        layout = clutch.get("layout") or {}
+        status = layout.get("status") or ""
+        notice = layout.get("notice") or ""
+        check("layout:concise-text",
+              layout.get("open") is True
+              and len(status) <= 80 and len(notice) <= 80,
+              "mapping status/notice text is not concise", failures,
+              {"status": status, "notice": notice})
+        try:
+            title_y = layout.get("titleY")
+            first_y = None
+            for row in (layout.get("rows") or []):
+                if isinstance(row.get("y"), (int, float)):
+                    first_y = row.get("y") if first_y is None else max(first_y, row.get("y"))
+            seats = (isinstance(title_y, (int, float)) and abs(title_y - 0.08) < 1e-9
+                     and isinstance(first_y, (int, float)) and abs(first_y - 0.015) < 1e-9)
+        except Exception:
+            seats = False
+        check("layout:new-seats", seats,
+              "mapping title/inputs are not at the 0.08/0.015 seats", failures, layout)
+        try:
+            status_y = layout.get("statusY")
+            apply_y = layout.get("applyY")
+            back_y = layout.get("backY")
+            notice_y = layout.get("noticeY")
+            last_row_y = None
+            for row in (layout.get("rows") or []):
+                if isinstance(row.get("y"), (int, float)):
+                    last_row_y = row.get("y") if last_row_y is None else min(last_row_y, row.get("y"))
+            ordered = (isinstance(last_row_y, (int, float))
+                       and isinstance(apply_y, (int, float))
+                       and isinstance(back_y, (int, float))
+                       and isinstance(status_y, (int, float))
+                       and last_row_y - status_y >= 0.05
+                       and status_y - apply_y >= 0.05
+                       and apply_y - back_y >= 0.05)
+            if isinstance(notice_y, (int, float)) and isinstance(notice, str) and notice:
+                ordered = ordered and last_row_y - notice_y >= 0.05 \
+                    and notice_y - status_y >= -1e-9
+        except Exception:
+            ordered = False
+        check("layout:apply-back-ordered", ordered,
+              "notice/status/Apply/Back overlap the rows or each other", failures, layout)
+        try:
+            # All 6 rows stay visible in every draft; seats are dynamic, so
+            # every row + status + Apply + Back Y must be distinct.
+            ys = [r.get("y") for r in (layout.get("rows") or [])
+                  if r.get("visible", True) and isinstance(r.get("y"), (int, float))]
+            ys += [y for y in (notice_y, status_y, apply_y, back_y)
+                   if isinstance(y, (int, float))]
+            distinct = len(ys) == len({round(y, 3) for y in ys})
+            spread = (max(ys) - min(ys)) if ys else 0
+            no_clip = distinct and spread > 0.3 and all(
+                (back_y is None or not isinstance(y, (int, float)) or y >= back_y - 1e-9)
+                for y in ys)
+        except Exception:
+            no_clip = False
+        check("layout:no-overlap-or-clip", no_clip,
+              "mapping rows overlap or are clipped", failures, layout)
+        check("clutch:zero-apply-until-apply",
+              clutch.get("acksAfterEdits") is not None
+              and clutch.get("acksAfterEdits") == clutch.get("acksBefore")
+              and clutch.get("statesAfterEdits") is not None
+              and clutch.get("statesAfterEdits") == clutch.get("statesBefore"),
+              "clutch edits reached the backend", failures, clutch)
+        check("clutch:exactly-one-apply",
+              (clutch.get("applyAcksAfter") or -1) == (clutch.get("applyAcksBefore") or -1) + 1,
+              "Apply did not produce exactly one apply", failures, clutch)
+        no_fallback = all(not (a.get("effective") or {}).get("fallback") for a in acked)
+        check("clutch:no-fallback-apply", no_fallback,
+              "an invalid draft fell back server-side", failures,
+              {"applies": len(acked)})
+
     # Driver-vs-server agreement on the effective config: the last
     # server-logged effective scheme must equal the driver's final panel
-    # scheme (valid maps), or be the Standard fallback (invalid draft).
+    # scheme. (Invalid drafts never reach the server under the draft UX, so
+    # no fallback branch is needed; backend fallback-on-invalid-external
+    # input stays covered by the fast b7_invalid_fallback scenario.)
     final_scheme = ((driver.get("snapshots") or {}).get("final") or {}).get("scheme")
     scheme_applies = [a for a in acked if (a.get("settings") or {}).get("control_scheme")]
     if scheme_applies and final_scheme:
         last = scheme_applies[-1]
         eff = last.get("effective") or {}
         requested = (last.get("settings") or {}).get("control_scheme")
-        if scenario == "browser_invalid_fallback":
-            check("agree:fallback", eff.get("scheme") == "Standard" and eff.get("fallback") is True,
-                  "invalid draft did not fall back server-side", failures, {"effective": eff})
-            std_bindings = (driver.get("snapshots") or {}).get("fallback", {}).get("effective", {}).get("bindings")
-            check("agree:fallback-bindings", eff.get("bindings") == std_bindings,
-                  "server/driver Standard fallback bindings disagree", failures,
-                  {"server": eff.get("bindings"), "driver": std_bindings})
-        else:
-            check("agree:effective-scheme", eff.get("scheme") == final_scheme,
-                  "server/driver effective scheme disagree", failures,
-                  {"server": eff, "driver_final": final_scheme, "requested": requested})
+        check("agree:effective-scheme", eff.get("scheme") == final_scheme,
+              "server/driver effective scheme disagree", failures,
+              {"server": eff, "driver_final": final_scheme, "requested": requested})
 
     # Phase windows: transmitted packet fields must match the browser
     # resolver's effective logical output; motion/hold from robot actions.
@@ -563,6 +1266,12 @@ def analyze(scenario, driver, entries, failures):
             check(f"phase:{name}:roll", roll < -1e-4,
                   f"sustained +X roll did not move wrist_roll ({roll:.4f})",
                   failures, {})
+        if expect.get("rollPositive") and len(win_actions) >= 2:
+            roll = (float(win_actions[-1]["action"]["wrist_roll.pos"])
+                    - float(win_actions[0]["action"]["wrist_roll.pos"]))
+            check(f"phase:{name}:roll", roll > 1e-4,
+                  f"sustained -X roll did not move wrist_roll ({roll:.4f})",
+                  failures, {})
 
     # Gripper direction metric (evidence, browser_standard sweep trace):
     # the gripper travels ~20 units/frame, so a window's first->last delta
@@ -572,11 +1281,6 @@ def analyze(scenario, driver, entries, failures):
     # proves via max-entry, close via entry-min. Threshold 5 units (5% of
     # the 0..100 range) is far above float noise and far below the
     # observed full travels (80-100).
-    def gripper_series(window):
-        acts = actions_between(
-            actions, min(f["t"] for f in window), max(f["t"] for f in window) + 0.2)
-        return [float(a["action"]["gripper.pos"]) for a in acts]
-
     def gripper_series_raw(seq_start, seq_end, epoch=1):
         # UNTRIMMED seq window (evidence, browser_alternative): the gripper
         # saturates in ~70ms while phase_window trims 150ms per edge, so a
@@ -585,12 +1289,39 @@ def analyze(scenario, driver, entries, failures):
         # edge-robust (trigger constancy is proven separately on trimmed
         # windows), so raw windows are correct here. Epoch-scoped like
         # phase_window so a reconnect sequence reset cannot contaminate.
+        # LOG-ORDER action selection (evidence, 20260919 full_stack_smoke):
+        # the server wall clock stepped backwards ~2s mid-run, so a
+        # wall-clock action window pulls in unrelated earlier actions and
+        # the entry-anchored excursion collapses to 0 even though the
+        # log-order transient (open 0->100, close 100->0) is complete.
+        # Actions are selected by log position between the window's first
+        # and last frame logs plus a LOG_TAIL_ENTRIES pump-lag tail.
         window = [f for f in frames
                   if isinstance(f.get("seq"), int) and f.get("_epoch", 1) == epoch
                   and seq_start < f["seq"] <= seq_end]
         if len(window) < 3:
             return []
-        return gripper_series(window)
+        lo = min(_entry_idx[id(f)] for f in window)
+        hi = max(_entry_idx[id(f)] for f in window) + LOG_TAIL_ENTRIES
+        sel = [a for a_i, a in zip(_action_entry_idx, actions) if lo <= a_i <= hi]
+        return [float(a["action"]["gripper.pos"]) for a in sel]
+
+    def joint_series_raw(key, seq_start, seq_end, epoch=1):
+        # Same raw-window excursion source as the gripper metric, but for an
+        # arbitrary action joint (wrist_roll.pos for the matrix roll phases).
+        # Log-order selection for the same wall-clock-step reason as above.
+        window = [f for f in frames
+                  if isinstance(f.get("seq"), int) and f.get("_epoch", 1) == epoch
+                  and seq_start < f["seq"] <= seq_end]
+        if len(window) < 3:
+            return []
+        lo = min(_entry_idx[id(f)] for f in window)
+        hi = max(_entry_idx[id(f)] for f in window) + LOG_TAIL_ENTRIES
+        sel = [a for a_i, a in zip(_action_entry_idx, actions) if lo <= a_i <= hi]
+        return [float(a["action"][key]) for a in sel]
+
+    def roll_series_raw(seq_start, seq_end, epoch=1):
+        return joint_series_raw("wrist_roll.pos", seq_start, seq_end, epoch)
 
     # Scenario-specific server-side effects.
     if scenario == "browser_standard":
@@ -658,6 +1389,19 @@ def analyze(scenario, driver, entries, failures):
         check("switch:arc-pivot", len(arcs) == 1 and len(pivots) == 1,
               "Arc/Pivot values changed across switches", failures,
               {"arcs": sorted(arcs), "pivots": sorted(pivots)})
+        check("switch:no-auto-open",
+              ((driver.get("snapshots") or {}).get("schemeNoAutoOpen") is True),
+              "scheme cycling auto-opened the mapping editor", failures,
+              {"schemeNoAutoOpen": (driver.get("snapshots") or {}).get("schemeNoAutoOpen")})
+    if scenario == "browser_custom_clutch":
+        probe = ((driver.get("snapshots") or {}).get("gripProbe") or {})
+        check("probe:present", probe.get("present") is True,
+              "window.__telerobotGripProbe is not exposed", failures, probe)
+        right = probe.get("right") or {}
+        check("probe:snapshot-shape",
+              all(k in right for k in ("min", "cur", "max", "changes")),
+              "grip probe snapshot lacks min/cur/max/changes", failures,
+              {"right": right})
     if scenario == "full_stack_smoke":
         schemes = [(a.get("settings") or {}).get("control_scheme") for a in acked]
         check("smoke:schemes", "Alternative" in schemes and "Custom" in schemes,
@@ -699,6 +1443,589 @@ def analyze(scenario, driver, entries, failures):
                 any_on = any(f["right"].get("enabled") is True for f in window)
                 check(f"phase:{phase['name']}:anyEnabled", any_on,
                       "never re-engaged after fresh press", failures, {})
+    if scenario == "browser_mapping_suppression":
+        sup = ((driver.get("snapshots") or {}).get("mappingSuppression") or {})
+        # A: opening the editor with the Standard clutch held releases
+        # immediately and pins the wire neutral (generic phase loop proves
+        # mapping_open_hold: enabled false, trigger 0.5, joystickX 0, hold).
+        opener = sup.get("openRelease") or {}
+        check("suppression:open-release",
+              opener.get("mappingOpen") is True
+              and opener.get("engaged") is False
+              and abs(float(opener.get("trigger", -1)) - 0.5) < 1e-9
+              and opener.get("joystickX") == 0,
+              "editor open did not release + pin neutral", failures, opener)
+        # B: every motion source held at once while open, still suppressed
+        # (mapping_open_inputs_blocked window in the generic loop).
+        blocked = sup.get("inputsBlocked") or {}
+        check("suppression:inputs-blocked",
+              blocked.get("engaged") is False
+              and abs(float(blocked.get("trigger", -1)) - 0.5) < 1e-9
+              and blocked.get("joystickX") == 0,
+              "held inputs moved the robot while open", failures, blocked)
+        # C + D: all four exits (Back, Control, General, Recording) close
+        # the editor with the clutch held, send nothing, keep the applied
+        # map, and stay disengaged until release + fresh press.
+        exits = sup.get("exits") or []
+        check("suppression:exits",
+              len(exits) == 4
+              and sorted(e.get("route") for e in exits)
+              == ["Control", "General", "Recording", "back"],
+              "expected Back + 3 tab exits", failures,
+              {"routes": [e.get("route") for e in exits]})
+        for ex in exits:
+            check(f"suppression:exit:{ex.get('route')}:closed",
+                  ex.get("mappingOpen") is False,
+                  "exit left the editor open", failures, ex)
+            check(f"suppression:exit:{ex.get('route')}:held",
+                  ex.get("engaged") is False,
+                  "exit auto-engaged while held", failures, ex)
+            check(f"suppression:exit:{ex.get('route')}:silent",
+                  ex.get("acksSame") is True and ex.get("statesSame") is True
+                  and ex.get("appliedUnchanged") is True,
+                  "exit reached the backend or changed the map",
+                  failures, ex)
+        reengaged = [p for p in driver.get("phases") or []
+                     if p.get("name", "").startswith("mapping_")
+                     and p.get("name", "").endswith("_reengaged")]
+        check("suppression:reengaged", len(reengaged) == 4,
+              "expected 4 editor-exit re-engagements", failures,
+              {"cases": [p.get("name") for p in driver.get("phases") or []]})
+        for phase in reengaged:
+            window = phase_window(frames, phase.get("seqStart"), phase.get("seqEnd"),
+                                  failures, phase["name"] + ":exists")
+            if window:
+                any_on = any(f["right"].get("enabled") is True for f in window)
+                check(f"phase:{phase['name']}:anyEnabled", any_on,
+                      "never re-engaged after fresh press", failures, {})
+        # E: the analog + digital combo map is Custom-effective with the
+        # intended bindings, stayed neutral while open (generic
+        # mapping_editor_gripper_neutral window + excursion wobble below),
+        # and resumed after exit + fresh press.
+        ms_maps = [m for m in ((driver.get("snapshots") or {}).get("mx_maps") or [])
+                   if m.get("name") == "MS-A"]
+        check("suppression:msa-map", len(ms_maps) == 1,
+              "MS-A map record missing", failures,
+              {"maps": len(((driver.get("snapshots") or {}).get("mx_maps") or []))})
+        if ms_maps:
+            m = ms_maps[0]
+            eff = m.get("effective") or {}
+            b = eff.get("bindings") or {}
+            check("suppression:msa-effective",
+                  eff.get("scheme") == "Custom" and not m.get("fallback"),
+                  "MS-A not Custom-effective without fallback", failures, m)
+            check("suppression:msa-bindings",
+                  b.get("grip") == "engage"
+                  and b.get("trigger") == "gripper_analog"
+                  and b.get("face_primary") == "gripper_open",
+                  "MS-A is not Grip-clutch + Trigger-analog + A/X-Open",
+                  failures, {"MS-A": b})
+            check("suppression:msa-dirty-valid",
+                  m.get("preStatus") == "Unsaved changes — Apply to save"
+                  and m.get("applyEnabled") is True,
+                  "MS-A was not applied from the dirty-valid gate",
+                  failures, m)
+        check("suppression:msa-neutral",
+              (sup.get("gripperNeutral") or {}).get("engaged") is False
+              and abs(float((sup.get("gripperNeutral") or {}).get("trigger", -1)) - 0.5) < 1e-9,
+              "combo map not neutral while open", failures,
+              sup.get("gripperNeutral"))
+        check("suppression:msa-resumed",
+              (sup.get("gripperResumed") or {}).get("engaged") is True
+              and abs(float((sup.get("gripperResumed") or {}).get("trigger", -1)) - 0.75) < 1e-9,
+              "analog did not resume after exit + fresh press", failures,
+              sup.get("gripperResumed"))
+        check("suppression:one-apply", (sup.get("applyDelta") or -1) == 1,
+              "scenario did not produce exactly 1 Apply", failures, sup)
+        check("suppression:no-fallback-apply",
+              all(not (a.get("effective") or {}).get("fallback") for a in acked),
+              "an apply fell back server-side", failures,
+              {"applies": len(acked)})
+        # The gripper-neutral hold window must be perfectly steady
+        # server-side (same excursion metric as browser_alternative).
+        for phase in driver.get("phases") or []:
+            if phase.get("name") != "mapping_editor_gripper_neutral":
+                continue
+            series = gripper_series_raw(phase.get("seqStart"), phase.get("seqEnd"))
+            if len(series) < 2:
+                failures.append({"check": "phase:mapping_editor_gripper_neutral:dir",
+                                 "message": "too few actions for direction check",
+                                 "context": {}})
+                continue
+            half = series[len(series) // 2:]
+            wobble = max(half) - min(half)
+            check("phase:mapping_editor_gripper_neutral:dir", wobble < 5,
+                  f"neutral gripper not steady (wobble={wobble:.2f})",
+                  failures, {})
+    if scenario == "browser_gripper_precedence":
+        gp_maps = [m for m in ((driver.get("snapshots") or {}).get("mx_maps") or [])
+                   if str(m.get("name") or "").startswith("GP-")]
+        check("precedence:maps", len(gp_maps) == 4,
+              "expected 4 precedence maps (GP-A/B/C/D)", failures,
+              {"maps": len(gp_maps)})
+        for m in gp_maps:
+            eff = m.get("effective") or {}
+            check(f"precedence:map:{m.get('name')}:effective",
+                  eff.get("scheme") == "Custom" and not m.get("fallback"),
+                  "map not Custom-effective without fallback", failures, m)
+            b = eff.get("bindings") or {}
+            holders = [inp for inp, act in b.items() if act == "engage"]
+            check(f"precedence:map:{m.get('name')}:one-clutch",
+                  len(holders) == 1 and holders[0] in ("grip", "trigger"),
+                  "map does not carry exactly one grip/trigger clutch",
+                  failures, b)
+            check(f"precedence:map:{m.get('name')}:dirty-valid",
+                  m.get("preStatus") == "Unsaved changes — Apply to save"
+                  and m.get("applyEnabled") is True,
+                  "map was not applied from the dirty-valid gate",
+                  failures, m)
+        by_name = {m.get("name"): ((m.get("effective") or {}).get("bindings") or {})
+                   for m in gp_maps}
+        check("precedence:A-bindings",
+              by_name.get("GP-A", {}).get("grip") == "engage"
+              and by_name.get("GP-A", {}).get("trigger") == "gripper_analog"
+              and by_name.get("GP-A", {}).get("face_primary") == "gripper_open",
+              "GP-A is not Grip-clutch + Trigger-analog + A/X-Open",
+              failures, {"GP-A": by_name.get("GP-A")})
+        check("precedence:B-bindings",
+              by_name.get("GP-B", {}).get("grip") == "engage"
+              and by_name.get("GP-B", {}).get("face_secondary") == "gripper_close"
+              and by_name.get("GP-B", {}).get("thumbstick_y") == "gripper_analog",
+              "GP-B is not Grip-clutch + B/Y-Close + U/D-analog",
+              failures, {"GP-B": by_name.get("GP-B")})
+        check("precedence:C-bindings",
+              by_name.get("GP-C", {}).get("trigger") == "engage"
+              and by_name.get("GP-C", {}).get("grip") == "gripper_analog"
+              and by_name.get("GP-C", {}).get("face_primary") == "gripper_open",
+              "GP-C is not Trigger-clutch + Grip-analog + A/X-Open",
+              failures, {"GP-C": by_name.get("GP-C")})
+        check("precedence:D-bindings",
+              by_name.get("GP-D", {}).get("trigger") == "engage"
+              and by_name.get("GP-D", {}).get("grip") == "gripper_analog"
+              and by_name.get("GP-D", {}).get("thumbstick_y") == "gripper_analog"
+              and by_name.get("GP-D", {}).get("face_primary") == "gripper_open"
+              and by_name.get("GP-D", {}).get("face_secondary") == "gripper_close",
+              "GP-D is not Trigger-clutch + Grip/U/D-analog + A/X-Open + B/Y-Close",
+              failures, {"GP-D": by_name.get("GP-D")})
+        check("precedence:no-fallback-apply",
+              all(not (a.get("effective") or {}).get("fallback") for a in acked),
+              "a precedence apply fell back server-side", failures,
+              {"applies": len(acked)})
+        check("precedence:four-applies",
+              ((driver.get("snapshots") or {}).get("gripperPrecedence") or {}).get("applyDelta") == 4,
+              "scenario did not produce exactly 4 Applies", failures,
+              driver.get("snapshots") or {})
+        # Direction proof from the server JSONL excursion (same metric as
+        # browser_alternative): digitals move the gripper, post-digital
+        # releases hold neutral (no analog resume), and deliberate re-moves
+        # reacquire and move the gripper again. The backend gripper is
+        # velocity-driven, so every open window is preceded by a close-drive
+        # in the driver. The neutral-hold windows use a tail-free selector:
+        # post-window re-moves legitimately move the gripper again, so the
+        # pump-lag tail (which exists to catch lagging actions) would
+        # contaminate the steadiness metric; actions strictly inside the
+        # window prove the hold itself.
+        wants = {"prec_trig_open": "open", "prec_stick_close": "close",
+                 "prec_grip_close": "close", "prec_grip_open": "open",
+                 "prec_multi_grip": "close", "prec_multi_stick": "open",
+                 "prec_multi_regrip": "close", "prec_multi_open": "open",
+                 "prec_trig_release": "neutral-hold",
+                 "prec_stick_release": "neutral-hold",
+                 "prec_grip_release": "neutral-hold",
+                 "prec_multi_release": "neutral-hold",
+                 "prec_multi_final_release": "neutral-hold",
+                 "prec_trig_reacquire_close": "close",
+                 "prec_stick_reacquire_open": "open",
+                 "prec_grip_reacquire_close": "close",
+                 "prec_multi_reacquire": "close",
+                 "prec_multi_final_reacquire": "close",
+                 "prec_multi_both": "neutral-hold"}
+        for phase in driver.get("phases") or []:
+            name = phase.get("name")
+            if name not in wants:
+                continue
+            if wants[name] == "neutral-hold":
+                window = [f for f in frames
+                          if isinstance(f.get("seq"), int) and f.get("_epoch", 1) == 1
+                          and phase.get("seqStart") < f["seq"] <= phase.get("seqEnd")]
+                if len(window) < 3:
+                    failures.append({"check": f"phase:{name}:dir",
+                                     "message": "too few actions for direction check",
+                                     "context": {}})
+                    continue
+                lo = min(_entry_idx[id(f)] for f in window)
+                hi = max(_entry_idx[id(f)] for f in window)
+                sel = [a for a_i, a in zip(_action_entry_idx, actions) if lo <= a_i <= hi]
+                series = [float(a["action"]["gripper.pos"]) for a in sel]
+                if len(series) < 2:
+                    failures.append({"check": f"phase:{name}:dir",
+                                     "message": "too few actions for direction check",
+                                     "context": {}})
+                    continue
+                half = series[len(series) // 2:]
+                wobble = max(half) - min(half)
+                check(f"phase:{name}:dir", wobble < 5,
+                      f"both-digital gripper not steady (wobble={wobble:.2f})",
+                      failures, {})
+                continue
+            series = gripper_series_raw(phase.get("seqStart"), phase.get("seqEnd"))
+            if len(series) < 2:
+                failures.append({"check": f"phase:{name}:dir",
+                                 "message": "too few actions for direction check",
+                                 "context": {}})
+                continue
+            kind = wants[name]
+            if kind == "close":
+                excursion = series[0] - min(series)
+                check(f"phase:{name}:dir", excursion > 5,
+                      f"close did not move the gripper (excursion={excursion:.2f})",
+                      failures, {})
+            elif kind == "open":
+                excursion = max(series) - series[0]
+                check(f"phase:{name}:dir", excursion > 5,
+                      f"open did not move the gripper (excursion={excursion:.2f})",
+                      failures, {})
+            else:
+                half = series[len(series) // 2:]
+                wobble = max(half) - min(half)
+                check(f"phase:{name}:dir", wobble < 5,
+                      f"both-digital gripper not steady (wobble={wobble:.2f})",
+                      failures, {})
+    if scenario == "browser_custom_matrix":
+        maps = ((driver.get("snapshots") or {}).get("mx_maps") or [])
+        check("matrix:maps", len(maps) >= 9,
+              "expected 9 Custom maps (MX-A/B/C/D/E/G/J/H/I)", failures, {"maps": len(maps)})
+        for m in maps:
+            eff = m.get("effective") or {}
+            check(f"matrix:map:{m.get('name')}:effective",
+                  eff.get("scheme") == "Custom" and not m.get("fallback"),
+                  "map not Custom-effective without fallback", failures, m)
+        check("matrix:no-fallback-apply",
+              all(not (a.get("effective") or {}).get("fallback") for a in acked),
+              "a matrix apply fell back server-side", failures,
+              {"applies": len(acked)})
+        stats["mx_maps"] = len(maps)
+        # Row-based model: exactly one clutch on an eligible row
+        # (grip/trigger/faces — never an axis) per map, and at most one
+        # holder per analog action. Axis rows carry only none/analog
+        # actions; grip carries only None/Clutch/Gripper Analog (it offers
+        # analog, never Open/Close).
+        eligible = {"grip", "trigger", "face_primary", "face_secondary"}
+        for m in maps:
+            b = ((m.get("effective") or {}).get("bindings") or {})
+            holders = [inp for inp, act in b.items() if act == "engage"]
+            check(f"matrix:map:{m.get('name')}:one-clutch",
+                  len(holders) == 1 and holders[0] in eligible,
+                  "map does not carry exactly one eligible clutch", failures, b)
+            for axis in ("thumbstick_y", "thumbstick_x"):
+                check(f"matrix:map:{m.get('name')}:{axis}-no-digital",
+                      b.get(axis) in ("none", "gripper_analog", "wrist_roll_analog"),
+                      "axis row carries a non-analog action", failures, b)
+            check(f"matrix:map:{m.get('name')}:grip-compatible",
+                  b.get("grip") in ("none", "engage", "gripper_analog"),
+                  "grip row carries an incompatible action (never Open/Close/digital/roll)",
+                  failures, b)
+        by_name = {m.get("name"): ((m.get("effective") or {}).get("bindings") or {})
+                   for m in maps}
+        check("matrix:A-bindings",
+              by_name.get("MX-A", {}).get("grip") == "engage"
+              and by_name.get("MX-A", {}).get("thumbstick_x") == "wrist_roll_analog",
+              "MX-A is not Grip-clutch + L/R roll analog", failures,
+              {"MX-A": by_name.get("MX-A")})
+        check("matrix:D-bindings",
+              by_name.get("MX-D", {}).get("thumbstick_y") == "gripper_analog",
+              "MX-D is not U/D gripper analog", failures,
+              {"MX-D": by_name.get("MX-D")})
+        check("matrix:E-bindings",
+              by_name.get("MX-E", {}).get("thumbstick_x") == "wrist_roll_analog",
+              "MX-E is not L/R roll analog", failures,
+              {"MX-E": by_name.get("MX-E")})
+        # Every applied map went through the dirty-valid gate: the amber
+        # 'Unsaved changes — Apply to save' status with Apply enabled
+        # (duplicates / mixed analog+button included — warnings never block).
+        for m in maps:
+            check(f"matrix:map:{m.get('name')}:dirty-valid",
+                  m.get("preStatus") == "Unsaved changes — Apply to save"
+                  and m.get("applyEnabled") is True,
+                  "map was not applied from the dirty-valid gate", failures, m)
+        # B (regression a): Trigger None -> Clutch -> Gripper Analog with
+        # Grip untouched and all other rows byte-identical at every step;
+        # the middle step is the transient two-Clutch red block.
+        cycle_b = ((driver.get("snapshots") or {}).get("mx_trigger_cycle") or {})
+        check("matrix:B-non-destructive",
+              cycle_b.get("gripUntouched") is True
+              and cycle_b.get("othersUntouched") is True
+              and cycle_b.get("twoClutchMiddle") is True
+              and all(t.get("onlyTappedChanged")
+                      for t in (cycle_b.get("transitions") or [])),
+              "B: Trigger cycle changed a row it did not tap", failures, cycle_b)
+        check("matrix:B-two-blocked",
+              isinstance((cycle_b.get("affords") or [{}])[0], dict)
+              and (cycle_b.get("affords") or [{}])[0].get("disabled") is True
+              and "Clutch is assigned to multiple controls"
+              in str((cycle_b.get("affords") or [{}])[0].get("status") or ""),
+              "B: two-Clutch middle step is not red-blocked with Apply disabled",
+              failures, cycle_b.get("affords"))
+        check("matrix:B-bindings",
+              by_name.get("MX-B", {}).get("trigger") == "engage"
+              and by_name.get("MX-B", {}).get("grip") == "none"
+              and by_name.get("MX-B", {}).get("face_primary") == "gripper_close"
+              and by_name.get("MX-B", {}).get("face_secondary") == "gripper_open",
+              "MX-B is not Trigger-clutch + digital A/B", failures,
+              {"MX-B": by_name.get("MX-B")})
+        # C: Grip->Trigger->A/X->B/Y walk changes ONLY the tapped row at
+        # every single tap (transient 0/2-Clutch drafts included).
+        walk = ((driver.get("snapshots") or {}).get("mx_clutch_walk") or [])
+        check("matrix:C-walk-non-destructive",
+              len(walk) >= 3 and all(t.get("onlyTappedChanged") for t in walk),
+              "C: clutch walk tap changed a row it did not tap",
+              failures, {"walk": walk})
+        # F: grip cycle is exactly None/Clutch/Gripper Analog (Open/Close
+        # absent, analog present); no selector anywhere.
+        cycle = ((driver.get("snapshots") or {}).get("mx_grip_cycle") or {})
+        check("matrix:F-grip-cycle",
+              cycle.get("cycle") == ["Grip — Clutch", "Grip: Gripper Analog",
+                                     "Grip: None"]
+              and cycle.get("hasGripperAnalog") is True
+              and cycle.get("hasOpenClose") is False,
+              "F: grip row cycle is not exactly None/Clutch/Gripper Analog",
+              failures, cycle)
+        check("matrix:F-no-selector", cycle.get("selectorAbsent") is True,
+              "F: Clutch Input selector still present", failures, cycle)
+        # G (regression b): zero-Clutch asks for a Clutch; two Clutches
+        # (Grip+Trigger) red-block with Apply disabled and zero sends;
+        # cycling Trigger away repairs immediately with Grip still Clutch;
+        # repair applies exactly once as MX-G.
+        zero = ((driver.get("snapshots") or {}).get("mx_zero_probe") or {})
+        check("matrix:G-zero-blocked",
+              zero.get("acksSame") is True
+              and zero.get("statesSame") is True and zero.get("stillOpen") is True
+              and zero.get("applyDisabled") is True
+              and isinstance(zero.get("status"), str)
+              and "Choose one Clutch before applying" in zero.get("status"),
+              "G: zero-Clutch draft did not block Apply with the choose-one line",
+              failures, zero)
+        two = ((driver.get("snapshots") or {}).get("mx_two_probe") or {})
+        check("matrix:G-two-blocked",
+              two.get("acksSame") is True
+              and two.get("statesSame") is True and two.get("stillOpen") is True
+              and two.get("applyDisabled") is True
+              and isinstance(two.get("status"), str)
+              and "Clutch is assigned to multiple controls" in two.get("status"),
+              "G: two-Clutch draft did not red-block with Apply disabled",
+              failures, two)
+        two_fixed = ((driver.get("snapshots") or {}).get("mx_two_repaired") or {}).get("draft") or {}
+        check("matrix:G-two-repaired",
+              two_fixed.get("grip") == "engage" and two_fixed.get("trigger") != "engage",
+              "G: cycling Trigger away did not leave Grip as the only Clutch",
+              failures, two_fixed)
+        check("matrix:MX-G-bindings",
+              by_name.get("MX-G", {}).get("grip") == "engage"
+              and by_name.get("MX-G", {}).get("trigger") == "gripper_analog",
+              "MX-G is not Grip-clutch + Trigger-analog", failures,
+              {"MX-G": by_name.get("MX-G")})
+        # H (regression c): duplicate non-Clutch (Grip + L/R both Gripper
+        # Analog under a Trigger clutch) warns amber with Apply enabled and
+        # applies successfully. J: mixed analog+button wrist roll warns
+        # amber with Apply enabled and applies successfully.
+        mx_h = next((m for m in maps if m.get("name") == "MX-H"), {})
+        check("matrix:H-warning-apply",
+              isinstance(mx_h.get("preNotice"), str)
+              and "Warning: Gripper Analog is mapped to multiple controls" in mx_h["preNotice"]
+              and mx_h.get("applyEnabled") is True,
+              "H: duplicate draft did not warn amber with Apply enabled",
+              failures, mx_h)
+        mx_j = next((m for m in maps if m.get("name") == "MX-J"), {})
+        check("matrix:J-warning-apply",
+              isinstance(mx_j.get("preNotice"), str)
+              and "Warning: Wrist Roll has both analog and button controls" in mx_j["preNotice"]
+              and mx_j.get("applyEnabled") is True,
+              "J: mixed-wrist draft did not warn amber with Apply enabled",
+              failures, mx_j)
+        # H/I maps: MX-H is Trigger-clutch + Grip-analog (+ L/R duplicate);
+        # MX-I is the Grip-clutch + Trigger-analog reference; MX-J is Grip
+        # clutch + mixed wrist (A/X digital + L/R analog).
+        check("matrix:MX-H-bindings",
+              by_name.get("MX-H", {}).get("trigger") == "engage"
+              and by_name.get("MX-H", {}).get("grip") == "gripper_analog"
+              and by_name.get("MX-H", {}).get("thumbstick_x") == "gripper_analog",
+              "MX-H is not Trigger-clutch + Grip/LR-analog duplicate", failures,
+              {"MX-H": by_name.get("MX-H")})
+        check("matrix:MX-I-bindings",
+              by_name.get("MX-I", {}).get("grip") == "engage"
+              and by_name.get("MX-I", {}).get("trigger") == "gripper_analog",
+              "MX-I is not Grip-clutch + Trigger-analog", failures,
+              {"MX-I": by_name.get("MX-I")})
+        check("matrix:MX-J-bindings",
+              by_name.get("MX-J", {}).get("grip") == "engage"
+              and by_name.get("MX-J", {}).get("face_primary") == "wrist_roll_right"
+              and by_name.get("MX-J", {}).get("thumbstick_x") == "wrist_roll_analog",
+              "MX-J is not Grip-clutch + mixed wrist", failures,
+              {"MX-J": by_name.get("MX-J")})
+        # E vs I: the grip-analog wire series must match the trigger-analog
+        # reference series exactly (same values, same sanitizer band,
+        # malformed 2.5 -> 0.5 neutral). Per-value server frames are proven
+        # separately by the generic phase-window trigger checks.
+        grip_series = ((driver.get("snapshots") or {}).get("mx_grip_series") or [])
+        trig_series = ((driver.get("snapshots") or {}).get("mx_trig_series") or [])
+        expected_wires = [0.0, 0.25, 0.5, 0.75, 1.0, 0.5]
+        grip_wires = [g.get("wire") for g in grip_series]
+        trig_wires = [g.get("wire") for g in trig_series]
+        check("matrix:E-grip-analog-series",
+              [g.get("value") for g in grip_series] == [0.0, 0.25, 0.5, 0.75, 1.0, 2.5]
+              and all(isinstance(w, (int, float)) and abs(w - e) < 1e-9
+                      for w, e in zip(grip_wires, expected_wires)),
+              "E: grip-analog wire series does not follow the driven values",
+              failures, {"series": grip_series})
+        check("matrix:I-trig-analog-series",
+              [g.get("value") for g in trig_series] == [0.0, 0.25, 0.5, 0.75, 1.0, 2.5]
+              and all(isinstance(w, (int, float)) and abs(w - e) < 1e-9
+                      for w, e in zip(trig_wires, expected_wires)),
+              "I: trigger-analog wire series does not follow the driven values",
+              failures, {"series": trig_series})
+        check("matrix:E-matches-reference",
+              len(grip_wires) == len(trig_wires) == 6
+              and all(isinstance(a, (int, float)) and isinstance(b, (int, float))
+                      and abs(a - b) < 1e-9
+                      for a, b in zip(grip_wires, trig_wires)),
+              "E: grip-analog series does not match the trigger-analog reference",
+              failures, {"grip": grip_wires, "trig": trig_wires})
+        # F: Grip-clutch sweep never leaks: every wire reads the 0.5
+        # neutral while genuinely engaged, and the grip-probe spread proves
+        # the physical squeeze really swept 0.0..1.0.
+        clutch_sweep = ((driver.get("snapshots") or {}).get("mx_clutch_sweep") or {})
+        sweep_values = clutch_sweep.get("values") or []
+        probe_after = clutch_sweep.get("probeAfter") or {}
+        try:
+            probe_spread = float(probe_after.get("max", 0)) - float(probe_after.get("min", 0))
+        except (TypeError, ValueError):
+            probe_spread = 0.0
+        check("matrix:F-no-analog-leak",
+              len(sweep_values) == 5
+              and all(isinstance(v.get("wire"), (int, float))
+                      and abs(v["wire"] - 0.5) < 1e-9 for v in sweep_values)
+              and all(v.get("engaged") is True for v in sweep_values),
+              "F: wire trigger followed the grip-analog sweep or dropped engage",
+              failures, {"values": sweep_values})
+        check("matrix:F-sweep-physical",
+              probe_spread >= 0.99,
+              "F: grip-probe spread does not prove a 0.0..1.0 squeeze sweep",
+              failures, {"probeAfter": probe_after})
+        # F probe silence: production emits no grip-probe console text
+        # while the probe is disabled (default); the sweep opt-in is
+        # explicit and runtime-scoped.
+        silence = ((driver.get("snapshots") or {}).get("mx_probe_silence") or {})
+        check("matrix:F-probe-silence", not (silence.get("hits") or []),
+              "grip probe emitted while disabled", failures, silence)
+        # H/I: the pre-existing axis-analog drive phases (D = U/D gripper
+        # analog, E = L/R roll analog) must still be present; their wire
+        # direction is proven by the excursion checks below.
+        phase_names = {p.get("name") for p in driver.get("phases") or []}
+        check("matrix:HI-axis-phases",
+              {"mx_d_open_up", "mx_d_close_down",
+               "mx_e_roll_left", "mx_e_roll_right"} <= phase_names,
+              "H/I: axis-analog drive phases are missing", failures,
+              {"phases": sorted(phase_names)})
+        # J: ack delta is exactly the 9 Applies; no invalid-bindings noise.
+        edit_walk = ((driver.get("snapshots") or {}).get("mx_edit_walk") or {})
+        check("matrix:J-apply-atomicity", edit_walk.get("applyDelta") == 9,
+              "J: ack delta is not exactly the 9 Applies", failures, edit_walk)
+        check("matrix:J-no-console-warnings",
+              not (edit_walk.get("consoleInvalidBindingHits") or []),
+              "J: console mentions invalid control bindings", failures, edit_walk)
+        gripper_wants = {
+            "mx_a_open_B": "open", "mx_a_close_A": "close",
+            "mx_b_open_B": "open", "mx_b_close_A": "close",
+            "mx_d_open_up": "open", "mx_d_close_down": "close",
+        }
+        for phase in driver.get("phases") or []:
+            name = phase.get("name")
+            if name not in gripper_wants:
+                continue
+            series = gripper_series_raw(phase.get("seqStart"), phase.get("seqEnd"))
+            if len(series) < 2:
+                failures.append({"check": f"phase:{name}:dir",
+                                 "message": "too few actions for direction check",
+                                 "context": {}})
+                continue
+            if gripper_wants[name] == "close":
+                excursion = series[0] - min(series)
+                check(f"phase:{name}:dir", excursion > 5,
+                      f"close excursion missing (excursion={excursion:.2f})",
+                      failures, {})
+            else:
+                excursion = max(series) - series[0]
+                check(f"phase:{name}:dir", excursion > 5,
+                      f"open excursion missing (excursion={excursion:.2f})",
+                      failures, {})
+        # Stick-left (x=-1) synthesizes joystickX -1 which the backend reads
+        # as a positive wrist_roll excursion; stick-right mirrors it
+        # (backend sign convention, same as the Standard roll_hold check).
+        roll_wants = {
+            "mx_a_roll_left": "positive", "mx_a_roll_right": "negative",
+            "mx_e_roll_left": "positive", "mx_e_roll_right": "negative",
+        }
+        for phase in driver.get("phases") or []:
+            name = phase.get("name")
+            if name not in roll_wants:
+                continue
+            series = roll_series_raw(phase.get("seqStart"), phase.get("seqEnd"))
+            if len(series) < 2:
+                failures.append({"check": f"phase:{name}:rolldir",
+                                 "message": "too few actions for roll direction check",
+                                 "context": {}})
+                continue
+            if roll_wants[name] == "positive":
+                excursion = max(series) - series[0]
+                check(f"phase:{name}:rolldir", excursion > 1e-4,
+                      f"positive roll excursion missing (excursion={excursion:.5f})",
+                      failures, {})
+            else:
+                excursion = series[0] - min(series)
+                check(f"phase:{name}:rolldir", excursion > 1e-4,
+                      f"negative roll excursion missing (excursion={excursion:.5f})",
+                      failures, {})
+    if scenario == "browser_clutch_stress":
+        st = ((driver.get("snapshots") or {}).get("stress") or {})
+        maps = ((driver.get("snapshots") or {}).get("mx_maps") or [])
+        check("stress:map", len(maps) >= 1
+              and all((m.get("effective") or {}).get("scheme") == "Custom"
+                      and not m.get("fallback") for m in maps),
+              "stress Custom clutch map not Custom-effective without fallback",
+              failures, {"maps": maps})
+        for part in ("alt", "custom"):
+            p = st.get(part) or {}
+            att = p.get("attempted", 0)
+            check(f"stress:{part}:engage", att > 0 and p.get("engaged") == att,
+                  f"{p.get('engaged')}/{att} engages succeeded", failures, p)
+            check(f"stress:{part}:release", att > 0 and p.get("released") == att,
+                  f"{p.get('released')}/{att} releases succeeded", failures, p)
+        sup = st.get("suppressed") or {}
+        check("stress:suppressed",
+              sup.get("attempted", 0) >= 4
+              and sup.get("suppressed") == sup.get("attempted"),
+              f"{sup.get('suppressed')}/{sup.get('attempted')} suppression windows held",
+              failures, sup)
+        pd = st.get("postdrain") or {}
+        check("stress:postdrain",
+              pd.get("attempted", 0) >= 4 and pd.get("ok") == pd.get("attempted"),
+              f"{pd.get('ok')}/{pd.get('attempted')} post-drain re-engages worked",
+              failures, pd)
+        exempt = [p for p in driver.get("phases") or []
+                  if p.get("name", "").startswith("st_alt_exempt_")]
+        check("stress:exempt-windows", len(exempt) == 4,
+              "expected 4 Alternative exempt windows under genuine UI holds",
+              failures, {"windows": [p.get("name") for p in exempt]})
+        suppressed_windows = [p for p in driver.get("phases") or []
+                              if p.get("name", "").startswith("st_custom_suppressed_")]
+        check("stress:suppressed-windows", len(suppressed_windows) >= 4,
+              "expected >=4 genuine suppression windows",
+              failures, {"windows": [p.get("name") for p in suppressed_windows]})
+        fmt = lambda d: f"{d.get('engaged', d.get('ok', d.get('suppressed')))}/{d.get('attempted')}"
+        stats["stress"] = (
+            f"alt={fmt(st.get('alt', {}))} custom={fmt(st.get('custom', {}))} "
+            f"suppressed={fmt(st.get('suppressed', {}))} "
+            f"postdrain={fmt(st.get('postdrain', {}))}")
 
     return stats
 
@@ -723,6 +2050,25 @@ SMOKE_SERVER_EVIDENCE = {
     11: ("phase:smoke_switch_hold:",),
     16: ("phase:smoke_ui_suppressed:",),
 }
+
+
+def count_invalid_binding_warnings(workdir):
+    # Smallest possible backend-log capture (count only): the production
+    # Python resolver logs exactly one warning per distinct invalid
+    # signature to stderr, which the suite merges into serve_stdout.txt.
+    # Each browser scenario runs a FRESH backend, so any occurrence is
+    # attributable to that scenario's UI flow (intermediate drafts must
+    # never be sent, so the count must stay zero everywhere).
+    total = 0
+    for name in ("serve_stdout.txt", "serve_stdout_retry.txt"):
+        path = Path(workdir) / name
+        try:
+            if path.exists():
+                total += path.read_text(encoding="utf-8", errors="replace").count(
+                    "invalid control bindings")
+        except Exception:
+            pass
+    return total
 
 
 def run_one(args, scenario, artifacts_root):
@@ -798,6 +2144,34 @@ def run_one(args, scenario, artifacts_root):
                              "context": None})
         if entries and driver:
             stats = analyze(scenario, driver, entries, failures)
+        # Backend warning-spam proof (all scenarios): intermediate drafts
+        # are never sent, so the backend must never log an invalid-bindings
+        # fallback warning during any browser UI flow.
+        warn_total = count_invalid_binding_warnings(workdir)
+        stats = stats or {}
+        stats["invalid_binding_warnings"] = warn_total
+        check("server:no-invalid-binding-warnings", warn_total == 0,
+              "backend logged invalid-control-bindings warnings", failures,
+              {"count": warn_total})
+        if scenario == "b7_visual":
+            # Persist RECAPTURE_REQUIRED into the retained manifest BEFORE
+            # the visual directory is copied to the artifact store, so the
+            # stored visual_manifest.json carries top-level
+            # recaptureRequired plus per-entry recapture flags.
+            try:
+                manifest_file = run.visual_dir / "visual_manifest.json"
+                if manifest_file.exists():
+                    framing_failed = any(
+                        (f.get("check") or "").startswith("visual:framing")
+                        for f in failures)
+                    propagate_recapture_required(
+                        manifest_file,
+                        ((driver or {}).get("visual") or {}).get("entries") or [],
+                        framing_failed or None)
+            except Exception as exc:
+                failures.append({"check": "artifact:recapture-propagate",
+                                 "message": f"failed to persist recapture flags: {exc!r}",
+                                 "context": None})
         if scenario == "full_stack_smoke":
             ready_entries = [e for e in entries if e.get("kind") == "ready"]
             orch_steps.append({"n": 2, "name": SMOKE_ORCHESTRATOR_STEPS[2],
@@ -864,6 +2238,8 @@ def run_one(args, scenario, artifacts_root):
                              "message": f"{len(bad)} smoke step(s) failed",
                              "context": {"failed": [s.get("n") for s in bad]}})
     artifact_path = None
+    visual_artifact = None
+    cleanup_workdir = True
     if not ok:
         ownership = {}
         try:
@@ -895,13 +2271,50 @@ def run_one(args, scenario, artifacts_root):
                     shutil.copy(src, Path(artifact_path) / name)
             except Exception:
                 pass
-        shutil.rmtree(workdir, ignore_errors=True)
-    else:
+        if run.visual_dir.exists():
+            try:
+                visual_artifact = Path(artifact_path) / "visual"
+                shutil.copytree(run.visual_dir, visual_artifact, dirs_exist_ok=False)
+            except Exception as exc:
+                failures.append({"check": "artifact:visual-copy",
+                                 "message": f"failed to preserve visual evidence: {exc!r}",
+                                 "context": {"source": str(run.visual_dir),
+                                             "artifact": str(visual_artifact)}})
+                visual_artifact = run.visual_dir
+                cleanup_workdir = False
+    elif scenario == "b7_visual" and run.visual_dir.exists():
+        # Successful visual runs are retained as first-class test artifacts;
+        # ordinary functional scenarios continue to use the compact temp
+        # workdir lifecycle below.
+        try:
+            root = Path(artifacts_root)
+            root.mkdir(parents=True, exist_ok=True)
+            for _ in range(8):
+                candidate = root / (
+                    f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-b7_visual-"
+                    f"{args.seed}-{secrets.token_hex(4)}")
+                if not candidate.exists():
+                    candidate.mkdir(parents=False, exist_ok=False)
+                    visual_artifact = candidate / "visual"
+                    shutil.copytree(run.visual_dir, visual_artifact, dirs_exist_ok=False)
+                    break
+            else:
+                raise FileExistsError("could not allocate a unique visual artifact directory")
+        except Exception as exc:
+            failures.append({"check": "artifact:visual-copy",
+                             "message": f"failed to preserve successful visual evidence: {exc!r}",
+                             "context": {"source": str(run.visual_dir),
+                                         "artifact": str(visual_artifact) if visual_artifact else None}})
+            visual_artifact = run.visual_dir
+            cleanup_workdir = False
+            ok = False
+    if cleanup_workdir:
         shutil.rmtree(workdir, ignore_errors=True)
     return {"scenario": scenario, "ok": bool(ok), "failures": failures,
             "stats": stats, "elapsed_s": elapsed,
             "swiftshader": run.swiftshader_used,
             "artifact": str(artifact_path) if artifact_path else None,
+            "visual_artifact": str(visual_artifact) if visual_artifact else None,
             "steps": merged_steps}
 
 
@@ -946,12 +2359,19 @@ def _main_guarded(args):
         results.append(res)
         stats = res["stats"] or {}
         status = "PASS" if res["ok"] else "FAIL"
+        extra = ""
+        if isinstance(stats.get("stress"), str):
+            extra += f" stress=[{stats['stress']}]"
+        if isinstance(stats.get("mx_maps"), int):
+            extra += f" mx_maps={stats['mx_maps']}"
         print(f"{status} {name} frames={stats.get('frames', '?')} "
               f"actions={stats.get('robot_actions', '?')} "
               f"applies={stats.get('applies', '?')}/{stats.get('acks_ok', '?')} "
               f"elapsed_s={res['elapsed_s']:.1f} "
-              f"swiftshader={res['swiftshader']}"
-              + (f" artifact={res['artifact']}" if res["artifact"] else ""),
+              f"swiftshader={res['swiftshader']}{extra}"
+              + (f" artifact={res['artifact']}" if res["artifact"] else "")
+              + (f" visual_artifact={res['visual_artifact']}"
+                 if res.get("visual_artifact") else ""),
               flush=True)
         for failure in res["failures"]:
             print(f"  - [{failure['check']}] {failure['message']}", flush=True)

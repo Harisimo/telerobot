@@ -35,10 +35,10 @@ Deliberate, documented comparison boundaries (NOT divergences):
   arbitrary value to text is language-idiom territory -- JS ``String()``
   gives ``null`` / ``true`` / ``""`` / ``[object Object]`` where Python
   ``str()`` gives ``None`` / ``True`` / ``[]`` / ``{}`` -- while the rule
-  outcome (invalid + offending input) agrees exactly. Every other message
-  class (missing/unknown input, incompatibility, engage count, stick
-  reserve, plain-object) is compared literally, and string-valued payloads
-  (the whole realistic input space) are compared literally too.
+   outcome (invalid + offending input) agrees exactly. Every other message
+   class (missing/unknown input, incompatibility, engage count,
+   plain-object) is compared literally, and string-valued payloads
+   (the whole realistic input space) are compared literally too.
 * "Duplicate engage bindings" means two or more *inputs* mapping to the
   ``engage`` action (duplicate object keys cannot exist in either language).
 """
@@ -143,7 +143,8 @@ _MISSING = object()
 
 _UNKNOWN_INPUTS = [
     "jetpack", "extra", "", "grip ", "GRIP", "Trigger",
-    "thumbstick_X", "thumbstick_y", "custom1", "engage", "null",
+    "thumbstick_X", "thumbstick_left", "thumbstick_right", "thumbstick_up",
+    "thumbstick_down", "custom1", "engage", "null",
 ]
 
 _UNKNOWN_ACTIONS = [
@@ -170,10 +171,11 @@ _SCHEME_POOL = [
     ["Custom"], {"scheme": "Custom"},
 ]
 
-_STICK_DIRECTIONS = (
-    "thumbstick_left", "thumbstick_right", "thumbstick_up", "thumbstick_down",
-)
-_STICK_ALL = ("thumbstick_x",) + _STICK_DIRECTIONS
+# Inputs that can carry engage under the current compatibility table
+# (grip/trigger/faces only: the thumbstick axes never can).
+_ENGAGE_CAPABLE = ("grip", "trigger", "face_primary", "face_secondary")
+# The thumbstick is exactly two analog axes (no engage, no digitals).
+_STICK_AXES = ("thumbstick_y", "thumbstick_x")
 
 _BOOL_POOL = [True, False, True, False, 1, 0, "true", "false", None, [], "yes"]
 _TRIGGER_POOL = [
@@ -200,21 +202,17 @@ def _trigger_engage():
         "trigger": "engage",
         "face_primary": "none",
         "face_secondary": "none",
+        "thumbstick_y": "none",
         "thumbstick_x": "none",
-        "thumbstick_left": "none",
-        "thumbstick_right": "none",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
     }
 
 
 def _repaired_valid(rng):
     """Build a random but guaranteed-valid map (compatible actions, exactly
-    one engage, stick-reserve satisfied)."""
+    one engage on an engage-capable input). Duplicate analog holders are
+    legal (arbitrated at runtime), so no analog repair is applied."""
     compat = canonical.CONTROL_BINDING_COMPATIBILITY
-    holder = rng.choice(
-        [i for i in canonical.CONTROL_INPUT_IDS if i != "thumbstick_x"]
-    )
+    holder = rng.choice(list(_ENGAGE_CAPABLE))
     bindings = {}
     for inp in canonical.CONTROL_INPUT_IDS:
         if inp == holder:
@@ -222,10 +220,6 @@ def _repaired_valid(rng):
         else:
             choices = [a for a in compat[inp] if a != "engage"]
             bindings[inp] = rng.choice(choices)
-    if holder in _STICK_DIRECTIONS:
-        for other in _STICK_ALL:
-            if other != holder:
-                bindings[other] = "none"
     return bindings
 
 
@@ -293,10 +287,7 @@ def _sc_zero_engage(rng):
 
 def _sc_multi_engage(rng):
     bindings = _clear_engage(_repaired_valid(rng))
-    holders = rng.sample(
-        [i for i in canonical.CONTROL_INPUT_IDS if i != "thumbstick_x"],
-        rng.randint(2, 3),
-    )
+    holders = rng.sample(list(_ENGAGE_CAPABLE), rng.randint(2, 3))
     for inp in holders:
         bindings[inp] = "engage"
     return _pick_scheme(rng), bindings
@@ -311,21 +302,28 @@ def _sc_compat_violation(rng):
     return _pick_scheme(rng), bindings
 
 
-def _sc_stick_reserve(rng):
-    direction = rng.choice(list(_STICK_DIRECTIONS))
+def _sc_analog_violation(rng):
+    # Axis engage is unreachable via the compatibility table (incompatibility
+    # error on the axis). Duplicate analog holders are LEGAL (arbitrated at
+    # runtime), so this scenario now yields a mix: axis-engage stays invalid,
+    # while duplicate-holder maps are valid and exercise parity on them.
+    # Grip joins the gripper_analog pool, so grip conflicts are covered too.
     bindings = _clear_engage(_repaired_valid(rng))
-    bindings[direction] = "engage"
-    for other in _STICK_ALL:
-        if other != direction:
-            bindings[other] = "none"
-    if rng.random() < 0.5:
-        # Violating variant: exactly one engage but the stick is shared.
-        victim = rng.choice([o for o in _STICK_ALL if o != direction])
-        if victim == "thumbstick_x":
-            bindings[victim] = "wrist_roll_analog"
-        else:
-            bindings[victim] = rng.choice(["gripper_open", "wrist_roll_left"])
-    # Else: lone directional engage, whole stick otherwise none (valid).
+    roll = rng.random()
+    if roll < 0.3:
+        bindings[rng.choice(list(_STICK_AXES))] = "engage"
+    elif roll < 0.55:
+        bindings["thumbstick_y"] = "wrist_roll_analog"
+        bindings["thumbstick_x"] = "wrist_roll_analog"
+    elif roll < 0.8:
+        bindings["trigger"] = "gripper_analog"
+        bindings[rng.choice(list(_STICK_AXES))] = "gripper_analog"
+    elif roll < 0.9:
+        bindings["grip"] = "gripper_analog"
+        bindings["trigger"] = "gripper_analog"
+    else:
+        bindings["grip"] = "gripper_analog"
+        bindings[rng.choice(list(_STICK_AXES))] = "gripper_analog"
     return _pick_scheme(rng), bindings
 
 
@@ -369,7 +367,7 @@ SCENARIOS = (
     _sc_zero_engage,
     _sc_multi_engage,
     _sc_compat_violation,
-    _sc_stick_reserve,
+    _sc_analog_violation,
     _sc_non_mapping,
     _sc_scheme_variety,
     _sc_random_free,
@@ -388,12 +386,19 @@ def _gen_maps(seed, count):
 def _gen_physical(rng):
     sample = {
         "grip": rng.choice(_BOOL_POOL),
+        # gripAnalog mirrors the trigger pool exactly (same sanitizer band /
+        # neutral semantics in both resolvers): present ~90% of the time so
+        # the grip-analog holder path is fuzzed aggressively, absent (or
+        # malformed) otherwise so the neutral path is covered too.
+        "gripAnalog": rng.choice(_TRIGGER_POOL),
         "trigger": rng.choice(_TRIGGER_POOL),
         "buttonA": rng.choice(_BOOL_POOL),
         "buttonB": rng.choice(_BOOL_POOL),
         "joystickX": rng.choice(_AXIS_POOL),
         "joystickY": rng.choice(_AXIS_POOL),
     }
+    if rng.random() < 0.10:
+        del sample["gripAnalog"]
     roll = rng.random()
     if roll < 0.10:
         del sample[rng.choice(list(sample.keys()))]

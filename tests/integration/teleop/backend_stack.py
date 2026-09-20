@@ -17,8 +17,11 @@ writer.  SHORTCUTS (documented): shared-file sync
 (``runtime_settings.yaml`` read/write) and the result-file writer are
 skipped; clamp updates are not exercised (clamps stay ``Off``); dataset /
 capture / camera / telemetry / haptic paths are skipped; loop-rate
-duplicate dispatch of an unchanged frame is elided; the reset callback
-(``soft_reset`` trajectory) is NOT executed.
+duplicate dispatch of an unchanged frame is elided.  The reset pulse runs
+the REAL ``controller.soft_reset`` trajectory back to the connect-time
+start pose (mirroring production's VR-loop reset closure) with accelerated
+timing (``duration_s=0.06, steps=3``) so the suite stays fast; the
+trajectory shape and fail-closed semantics are unchanged.
 """
 
 from __future__ import annotations
@@ -145,6 +148,9 @@ class TeleopStack:
             end_effector_movement_clamp="Off",
         )
         self.controller = SingleController(self.robot, cfg)
+        # Mirror production connect ordering (cli captures the start pose
+        # right after connect): the reset target is the connect-time pose.
+        self.controller.capture_initial_observations()
         self.resolver = BrowserResolverMirror(
             "Standard", standard_control_bindings(),
             gripper_trigger_mode=gripper_trigger_mode,
@@ -306,7 +312,11 @@ class TeleopStack:
             self.robot.record_reset(sequence=vr_obs.get("sequence"), owner=owner_name)
             self.server.begin_reset_suppression()
             try:
-                pass
+                # Faithful to production (cli VR-loop reset closure): the
+                # reset pulse runs the bounded soft_reset trajectory back
+                # to the connect-time start pose. Accelerated timing keeps
+                # the suite fast; fail-closed semantics are unchanged.
+                self.controller.soft_reset(duration_s=0.06, steps=3)
             finally:
                 self.server.end_reset_suppression()
             self.controller.release_teleop_input()

@@ -18,8 +18,8 @@
  *  - forced `setConfig` changes while engaged always produce exactly one
  *    falling (forcedRelease === true) and re-arm the fresh latch;
  *  - the gripper continuity gate never steps the output while the physical
- *    signature is unchanged (with the documented clutch-pin exception:
- *    transitions into a trigger-pinning map snap to exactly 0.5);
+ *    signature is unchanged (transitions into a trigger-engage map arm no
+ *    hold, matching production setConfig, so live synthesis applies);
  *  - emulated UI suppression (forceRelease + sample while the engage input
  *    is the trigger) never produces NaN or an engaged state.
  * Malformed scope note: malformed controller data fails NEUTRAL — every
@@ -34,7 +34,7 @@
  * Part 2 — validate/resolve fuzz: 10,000 random maps (random key sets,
  * unknown ids, wrong types, case variants, non-objects) must always return
  * a deterministic result where invalid implies the ENTIRE Standard preset
- * (deep-equal to `standardBindings()`, exact 9-key map), never a partial map.
+ * (deep-equal to `standardBindings()`, exact 6-key map), never a partial map.
  *
  * Determinism: mulberry32 with printed seeds; every failure reports the
  * seed, call index, config, input, and output. No timers, no network.
@@ -62,12 +62,14 @@ function mulberry32(seed) {
   };
 }
 
-// Mirror of the resolver engage-value computation (bindings.js
-// THUMBSTICK_Y_UP_SIGN = -1), used as the independent oracle for the
-// hysteresis/fresh-latch assertions. Strict fail-neutral semantics mirror
-// the source exactly (booleans via === true, analogs via typeof number +
-// finite + range with the 1e-6 epsilon band; malformed neutralizes to 0)
-// so the fuzz tests the hysteresis machine under the same policy.
+// Mirror of the resolver engage-value computation, used as the independent
+// oracle for the hysteresis/fresh-latch assertions. Only grip, trigger, and
+// the face buttons can carry engage (compatibility table); the thumbstick
+// axes never can, so there are no axis arms here. Strict fail-neutral
+// semantics mirror the source exactly (booleans via === true, analogs via
+// typeof number + finite + range with the 1e-6 epsilon band; malformed
+// neutralizes to 0) so the fuzz tests the hysteresis machine under the same
+// policy.
 function engageValueOf(physical, engageInput) {
   const p = physical || {};
   const sanitizeTrigger = (v) => {
@@ -77,18 +79,6 @@ function engageValueOf(physical, engageInput) {
     if (v > 1 && v < 1 + 1e-6) return 1;
     return null;
   };
-  const sanitizeAxis = (v) => {
-    if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-    if (v >= -1 && v <= 1) return v;
-    if (v > -1 - 1e-6 && v < -1) return -1;
-    if (v > 1 && v < 1 + 1e-6) return 1;
-    return null;
-  };
-  const sx = sanitizeAxis(p.joystickX);
-  const sy = sanitizeAxis(p.joystickY);
-  const x = sx === null ? 0 : sx;
-  const y = sy === null ? 0 : sy;
-  const up = y * -1;
   switch (engageInput) {
     case 'grip': return p.grip === true ? 1 : 0;
     case 'trigger': {
@@ -97,10 +87,6 @@ function engageValueOf(physical, engageInput) {
     }
     case 'face_primary': return p.buttonA === true ? 1 : 0;
     case 'face_secondary': return p.buttonB === true ? 1 : 0;
-    case 'thumbstick_left': return Math.max(0, -x);
-    case 'thumbstick_right': return Math.max(0, x);
-    case 'thumbstick_up': return Math.max(0, up);
-    case 'thumbstick_down': return Math.max(0, -up);
     default: return 0;
   }
 }
@@ -110,6 +96,9 @@ function engageValueOf(physical, engageInput) {
 // neutral 0), compared with the 0.001 hold epsilons. Tracks bindings.js
 // _gripperSignature/_sameGripperSignature exactly, including the R1 fix that
 // stick motion releases the hold for stick-mapped gripper maps.
+// gripAnalog mirrors the trigger exactly (same sanitizer band,
+// malformed => 0.5): tracks bindings.js _gripperSignature, where squeeze
+// motion releases the hold just like trigger motion does.
 function gripperSigOf(physical) {
   const p = physical || {};
   const sanitizeTrigger = (v) => {
@@ -127,10 +116,12 @@ function gripperSigOf(physical) {
     return null;
   };
   const st = sanitizeTrigger(p.trigger);
+  const sg = sanitizeTrigger(p.gripAnalog);
   const sx = sanitizeAxis(p.joystickX);
   const sy = sanitizeAxis(p.joystickY);
   return {
     trigger: st === null ? 0.5 : st,
+    gripAnalog: sg === null ? 0.5 : sg,
     buttonA: p.buttonA === true,
     buttonB: p.buttonB === true,
     grip: p.grip === true,
@@ -141,6 +132,7 @@ function gripperSigOf(physical) {
 
 function sameSig(a, b) {
   return Math.abs(a.trigger - b.trigger) <= 0.001
+    && Math.abs(a.gripAnalog - b.gripAnalog) <= 0.001
     && a.buttonA === b.buttonA
     && a.buttonB === b.buttonB
     && a.grip === b.grip
@@ -174,6 +166,9 @@ function randomPhysical(rng) {
   const num = (lo, hi) => lo + rng() * (hi - lo);
   return {
     grip: rng() < 0.06 ? MALFORMED[Math.floor(rng() * MALFORMED.length)] : rng() < 0.4,
+    // gripAnalog mirrors the trigger distribution exactly (Quest squeeze is
+    // analog 0.0-1.0 with the same sanitizer band/malformed handling).
+    gripAnalog: maybeMalformed(num(-0.2, 1.2)),
     trigger: maybeMalformed(num(-0.2, 1.2)),
     buttonA: rng() < 0.06 ? MALFORMED[Math.floor(rng() * MALFORMED.length)] : rng() < 0.3,
     buttonB: rng() < 0.06 ? MALFORMED[Math.floor(rng() * MALFORMED.length)] : rng() < 0.3,
@@ -184,25 +179,20 @@ function randomPhysical(rng) {
 
 function randomValidBindings(rng) {
   const compat = Bindings.COMPATIBILITY;
+  // Engage holders are derived from the compatibility table itself (grip /
+  // trigger / faces only): axis engage can never be valid, so it is never
+  // generated here.
+  const engageCapable = Bindings.INPUT_IDS.filter(
+    (input) => compat[input].indexOf('engage') !== -1,
+  );
   const nonEngage = (input) => {
     const opts = compat[input].filter((a) => a !== 'engage');
     return opts[Math.floor(rng() * opts.length)];
   };
   const out = {};
   for (const input of Bindings.INPUT_IDS) out[input] = nonEngage(input);
-  // Exactly one engage, honoring the stick-reserve rule.
-  const stickDirs = ['thumbstick_left', 'thumbstick_right', 'thumbstick_up', 'thumbstick_down'];
-  const choice = Bindings.INPUT_IDS[Math.floor(rng() * Bindings.INPUT_IDS.length)];
-  if (choice === 'thumbstick_x') {
-    out.thumbstick_x = 'wrist_roll_analog';
-  } else if (stickDirs.includes(choice)) {
-    out.thumbstick_x = 'none';
-    for (const d of stickDirs) out[d] = 'none';
-    out[choice] = 'engage';
-  } else {
-    out[choice] = 'engage';
-  }
-  // gripper_analog compatibility is table-driven; nonEngage already respects it.
+  out[engageCapable[Math.floor(rng() * engageCapable.length)]] = 'engage';
+  // Duplicate analog holders are LEGAL (arbitrated at runtime): no repair.
   return out;
 }
 
@@ -214,7 +204,7 @@ function randomConfig(rng) {
   const bindings = randomValidBindings(rng);
   // Corrupt into an invalid map ~40% of the time.
   if (rng() < 0.4) {
-    const how = Math.floor(rng() * 5);
+    const how = Math.floor(rng() * 7);
     if (how === 0) {
       // Second engage.
       const other = Bindings.INPUT_IDS[Math.floor(rng() * Bindings.INPUT_IDS.length)];
@@ -228,11 +218,23 @@ function randomConfig(rng) {
       bindings[Bindings.INPUT_IDS[Math.floor(rng() * Bindings.INPUT_IDS.length)]] = 'fly';
     } else if (how === 3) {
       delete bindings[Bindings.INPUT_IDS[Math.floor(rng() * Bindings.INPUT_IDS.length)]];
+    } else if (how === 4) {
+      // Duplicate analog holders are LEGAL (arbitrated): keep as a valid
+      // stress shape instead of an invalid corruption.
+      bindings.trigger = 'gripper_analog';
+      bindings.thumbstick_y = 'gripper_analog';
+      if (engageInputOf(bindings) === null) bindings.face_primary = 'engage';
+    } else if (how === 5) {
+      // Grip + trigger duplicate: legal arbitration shape.
+      bindings.grip = 'gripper_analog';
+      bindings.trigger = 'gripper_analog';
+      // Keep exactly-one-engage: re-pin engage on a face when overwritten.
+      if (engageInputOf(bindings) === null) bindings.face_primary = 'engage';
     } else {
-      // Stick-reserve violation.
-      bindings.grip = 'none';
-      bindings.thumbstick_left = 'engage';
-      bindings.thumbstick_x = 'wrist_roll_analog';
+      // Grip + axis duplicate: legal arbitration shape.
+      bindings.grip = 'gripper_analog';
+      bindings.thumbstick_x = 'gripper_analog';
+      if (engageInputOf(bindings) === null) bindings.face_primary = 'engage';
     }
   }
   return { scheme: 'Custom', bindings, gripper_trigger_mode: mode };
@@ -275,13 +277,16 @@ function fuzzSamples() {
     let hold = null; // {value, sig} | {pin: true} | null
     let uiActive = false;
     // Continuous random walk state for coherent press/release cycles.
-    let walk = { grip: false, trigger: 0, buttonA: false, buttonB: false, joystickX: 0, joystickY: 0 };
+    let walk = { grip: false, gripAnalog: 0, trigger: 0, buttonA: false, buttonB: false, joystickX: 0, joystickY: 0 };
 
     for (let i = 0; i < callsPer; i += 1) {
       const where = `sample fuzz r=${r} i=${i} seed=${SEED_SAMPLE}`;
-      // Evolve the walk (mostly coherent, sometimes jumping).
+      // Evolve the walk (mostly coherent, sometimes jumping). The squeeze
+      // walks its own analog lane, independent of the boolean grip clutch.
       if (rng() < 0.08) walk.trigger = rng() * 1.2 - 0.1;
       else walk.trigger += (rng() - 0.5) * 0.1;
+      if (rng() < 0.08) walk.gripAnalog = rng() * 1.2 - 0.1;
+      else walk.gripAnalog += (rng() - 0.5) * 0.1;
       if (rng() < 0.08) walk.joystickX = rng() * 2.6 - 1.3;
       else walk.joystickX += (rng() - 0.5) * 0.15;
       if (rng() < 0.08) walk.joystickY = rng() * 2.6 - 1.3;
@@ -290,14 +295,14 @@ function fuzzSamples() {
       if (rng() < 0.05) walk.buttonA = !walk.buttonA;
       if (rng() < 0.05) walk.buttonB = !walk.buttonB;
       let physical = {
-        grip: walk.grip, trigger: walk.trigger, buttonA: walk.buttonA,
-        buttonB: walk.buttonB, joystickX: walk.joystickX, joystickY: walk.joystickY,
+        grip: walk.grip, gripAnalog: walk.gripAnalog, trigger: walk.trigger,
+        buttonA: walk.buttonA, buttonB: walk.buttonB,
+        joystickX: walk.joystickX, joystickY: walk.joystickY,
       };
       // Low-rate malformed injection (replaces, not walks).
-      let injected = null;
       if (rng() < 0.05) {
-        const field = ['trigger', 'joystickX', 'joystickY', 'grip', 'buttonA', 'buttonB'][
-          Math.floor(rng() * 6)];
+        const field = ['trigger', 'gripAnalog', 'joystickX', 'joystickY', 'grip', 'buttonA', 'buttonB'][
+          Math.floor(rng() * 7)];
         const value = MALFORMED[Math.floor(rng() * MALFORMED.length)];
         physical[field] = value;
         injected = { field, value };
@@ -313,9 +318,11 @@ function fuzzSamples() {
         eff = resolver.getEffectiveConfig();
         if (result.changed) {
           // Continuity snapshot from the last sample (the hold arms with the
-          // pre-change output + signature inside setConfig).
+          // pre-change output + signature inside setConfig). Production arms
+          // NO hold on transitions into a trigger-engage map, so the fuzz
+          // tracks none either and live synthesis applies immediately.
           if (lastOut !== null && lastSig !== null) {
-            if (eff.bindings.trigger === 'engage') hold = { pin: true, sig: { ...lastSig } };
+            if (eff.bindings.trigger === 'engage') hold = null;
             else hold = { value: lastOut.trigger, sig: { ...lastSig } };
           } else {
             hold = null;
@@ -354,7 +361,25 @@ function fuzzSamples() {
         uiSuppressions += 1;
         checkValid(out, `${where} (ui-suppressed)`);
         assert.equal(out.enabled, false, `${where}: UI-suppressed clutch must not be engaged`);
-        assert.equal(out.trigger, 0.5, `${where}: UI-suppressed clutch must transmit 0.5`);
+        // Suppression gates engage only: the gripper output follows live
+        // synthesis from non-clutch inputs (no trigger-engage pin; the
+        // trigger itself contributes nothing while it holds engage). When
+        // no analog source holds gripper_analog the output stays
+        // digital-exact; when an axis or the grip squeeze does, its
+        // continuous unit legitimately applies (same principle as face
+        // digitals under a trigger clutch).
+        {
+          const axisAnalog = eff.bindings.thumbstick_x === 'gripper_analog'
+            || eff.bindings.thumbstick_y === 'gripper_analog'
+            || eff.bindings.grip === 'gripper_analog';
+          if (axisAnalog) {
+            assert.ok(out.trigger >= 0 && out.trigger <= 1,
+              `${where}: UI-suppressed analog trigger in [0,1], got ${out.trigger}`);
+          } else {
+            assert.ok(out.trigger === 0 || out.trigger === 0.5 || out.trigger === 1,
+              `${where}: UI-suppressed clutch trigger must be digital-exact, got ${out.trigger}`);
+          }
+        }
         assert.equal(out.engageRising, false, `${where}: UI-suppressed clutch must not rise`);
       } else {
         out = resolver.sample(physical);
@@ -385,21 +410,17 @@ function fuzzSamples() {
         falls += 1;
         lastEdge = 'falling';
       }
-      // Continuity gate: no step while the signature is unchanged. The
-      // clutch-pin exception snaps to exactly 0.5 and clears on any
-      // signature change, like the normal hold.
+      // Continuity gate: no step while the signature is unchanged.
+      // Transitions into a trigger-engage map arm no hold (production
+      // setConfig skips it), so live synthesis applies immediately.
       const sig = gripperSigOf(physical);
-      if (hold !== null && !hold.pin) {
+      if (hold !== null) {
         if (sameSig(sig, hold.sig)) {
           assert.equal(out.trigger, hold.value,
             `${where}: continuity hold stepped ${hold.value} -> ${out.trigger} with unchanged signature`);
         } else {
           hold = null;
         }
-      } else if (hold !== null && hold.pin) {
-        assert.equal(out.trigger, 0.5,
-          `${where}: clutch-pin transition must transmit exactly 0.5, got ${out.trigger}`);
-        if (!sameSig(sig, hold.sig)) hold = null;
       }
 
       // Malformed no-engage: under the strict fail-neutral policy every
@@ -407,11 +428,15 @@ function fuzzSamples() {
       // otherwise neutral input and a disengaged start must not engage.
       // (Boolean fields use the source's strict === true check, mirrored
       // in the oracle above.)
-      if (injected && (injected.field === 'trigger' || injected.field === 'joystickX'
-        || injected.field === 'joystickY')) {
+      if (injected && (injected.field === 'trigger' || injected.field === 'gripAnalog'
+        || injected.field === 'joystickX' || injected.field === 'joystickY')) {
+        // The squeeze can never engage (engage reads only the grip
+        // boolean), so a malformed gripAnalog with an otherwise neutral
+        // input must not engage either.
         const restNeutral = physical.grip === false && physical.buttonA === false
           && physical.buttonB === false
           && (injected.field === 'trigger' || physical.trigger === 0)
+          && (injected.field === 'gripAnalog' || physical.gripAnalog === 0)
           && (injected.field === 'joystickX' || physical.joystickX === 0)
           && (injected.field === 'joystickY' || physical.joystickY === 0);
         if (restNeutral && !prevEnabled && !(uiActive && engageInput === 'trigger')
@@ -470,7 +495,7 @@ function fuzzMaps() {
   const rng = mulberry32(SEED_MAPS);
   const standard = Bindings.standardBindings();
   assert.deepEqual(Object.keys(standard).sort(), [...Bindings.INPUT_IDS].sort(),
-    'standard preset covers exactly the 9 canonical inputs');
+    'standard preset covers exactly the 6 canonical inputs');
   let invalid = 0;
   let valid = 0;
   for (let i = 0; i < MAP_CALLS; i += 1) {
@@ -510,7 +535,7 @@ function fuzzMaps() {
       assert.deepEqual(r1.bindings, standard,
         `${where}: invalid yields the ENTIRE Standard preset, never a partial map`);
       assert.deepEqual(Object.keys(r1.bindings).sort(), [...Bindings.INPUT_IDS].sort(),
-        `${where}: fallback covers exactly the 9 canonical inputs`);
+        `${where}: fallback covers exactly the 6 canonical inputs`);
     }
   }
   console.log(`fuzz maps: calls=${MAP_CALLS} valid=${valid} invalid=${invalid} seed=${SEED_MAPS}`);

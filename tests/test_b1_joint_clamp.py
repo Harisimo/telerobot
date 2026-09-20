@@ -462,19 +462,42 @@ class DashboardClampWiringTests(unittest.TestCase):
         app = self._read("app.js")
         # The current dashboard uses one delegated listener so the same
         # edit-guard/save path covers the legacy controls and B4 clamp fields.
+        # Mapping draft controls are routed away from that path (local draft,
+        # explicit Apply only); clamp fields stay on the auto-save branch.
         self.assertIn('document.addEventListener("change", (event) =>', app)
-        self.assertIn("TELEOP_IDS.includes(target.id)", app)
+        self.assertIn("TELEOP_MAPPING_IDS.includes(target.id)", app)
+        self.assertIn("TELEOP_AUTO_IDS.includes(target.id)", app)
         self.assertIn("teleopChanged(event)", app)
+        auto_literal = app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0]
         self.assertIn('"teleop-joint-movement-clamp"', app)
-        self.assertIn('"teleop-end-effector-movement-clamp"', app)
-        self.assertIn('"teleop-joint-custom-deg"', app)
-        self.assertIn('"teleop-end-effector-custom-cm"', app)
+        self.assertIn('"teleop-joint-movement-clamp"', auto_literal)
+        # The custom clamp inputs join the same auto-save transaction through
+        # the shared safety-ids push.
+        self.assertIn("TELEOP_AUTO_IDS.push(...SAFETY_CUSTOM_IDS)", app)
+        for control_id in (
+            '"teleop-joint-custom-deg"',
+            '"teleop-end-effector-movement-clamp"',
+            '"teleop-end-effector-custom-cm"',
+        ):
+            self.assertIn(control_id, app)
+            self.assertIn(
+                control_id, app.split("const SAFETY_CUSTOM_IDS", 1)[1].split("];", 1)[0]
+            )
+        for mapping_id in ('"teleop-control-scheme"', '"teleop-binding-grip"'):
+            self.assertNotIn(
+                mapping_id, app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0]
+            )
 
     def test_clamp_value_reaches_teleop_settings_post_payload(self):
         app = self._read("app.js")
         save_teleop = app.split("async function saveTeleop()")[1].split("async function ")[0]
         self.assertIn('joint_movement_clamp: values["teleop-joint-movement-clamp"]', save_teleop)
-        self.assertIn("elements: TELEOP_IDS", save_teleop)
+        # Auto-saves submit the non-mapping controls; the validated mapping
+        # draft joins the same endpoint only through the staged Apply payload.
+        self.assertIn("elements: saveElements", save_teleop)
+        self.assertIn("const saveElements = mappingOverride", save_teleop)
+        self.assertIn("[...TELEOP_AUTO_IDS]", save_teleop)
+        self.assertIn("[...TELEOP_AUTO_IDS, ...TELEOP_MAPPING_IDS]", save_teleop)
 
     def test_clamp_select_supports_live_apply_capability(self):
         import re
@@ -508,7 +531,7 @@ class DashboardClampWiringTests(unittest.TestCase):
         self.assertIn('eeRow.hidden = !ee || ee.value !== "Custom"', app)
         self.assertIn('target.id === "teleop-joint-movement-clamp"', app)
         self.assertIn('target.id === "teleop-end-effector-movement-clamp"', app)
-        self.assertIn('elements: TELEOP_IDS', app)
+        self.assertIn('elements: saveElements', app)
 
 
 DASHBOARD_JS_FILES = ("dashboard_core.js", "dashboard_view.js", "edit_guard.js", "app.js")
@@ -520,6 +543,8 @@ CLAMP_EVENT_HARNESS = r'''
 // stay offline (fetch rejects GETs); only command POSTs succeed.
 const posts = [];
 const registry = new Map();
+const documentListeners = new Map();
+const teleopPanel = { contains: (target) => typeof target?.id === "string" && target.id.startsWith("teleop-") };
 class FakeElement {
   constructor(id) {
     this.id = id; this.listeners = {}; this.dataset = {};
@@ -528,14 +553,21 @@ class FakeElement {
     this.classList = { toggle() {}, add() {}, remove() {} };
   }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
-  dispatchEvent(event) { for (const fn of this.listeners[event.type] ?? []) fn.call(this, event); return true; }
+  dispatchEvent(event) {
+    for (const fn of documentListeners.get(event.type) ?? []) fn.call(document, event);
+    for (const fn of this.listeners[event.type] ?? []) fn.call(this, event);
+    return true;
+  }
+  matches(selector) { return selector.split(",").map((item) => item.trim()).includes(this.tagName.toLowerCase()) || selector.includes(this.tagName.toLowerCase()); }
   setAttribute() {} closest() { return null; } replaceChildren() {} append() {} remove() {} click() {}
 }
 function byIdStub(id) { if (!registry.has(id)) registry.set(id, new FakeElement(id)); return registry.get(id); }
 globalThis.document = {
-  getElementById: byIdStub, addEventListener() {},
+  getElementById: byIdStub,
+  addEventListener(type, fn) { (documentListeners.get(type) ?? documentListeners.set(type, []).get(type)).push(fn); },
   createElement: () => new FakeElement(""), createTextNode: (t) => ({ textContent: t }),
-  querySelector: () => null, querySelectorAll: () => [],
+  querySelector: (selector) => selector === "#control-panel > details.panel" ? teleopPanel : null,
+  querySelectorAll: () => [],
   body: new FakeElement("body"), title: "",
 };
 globalThis.window = {

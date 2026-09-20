@@ -8,7 +8,7 @@
  * reproducible from the printed seed).
  *
  * Mixed with realistic transitions: engage via grip / trigger-clutch / face
- * button / thumbstick-direction maps (scheme switched mid-run), arm motion,
+ * button maps (A/X and B/Y clutches; scheme switched mid-run), arm motion,
  * rotation, trigger sweeps, digital open/close holds, wrist roll analog and
  * digital, diagonals, UI vr-button + panel-grab interactions, calibration
  * enter/exit, object3D loss/restore, missing-gamepad frames, controller
@@ -364,40 +364,60 @@ function setPose(inst, p, q) {
 const PIVOT_BASE = { wrist_pivot_compensation: 'Off', natural_wrist_arc: 'Off' };
 const CLUTCH_MAP = {
   grip: 'none', trigger: 'engage', face_primary: 'none', face_secondary: 'none',
-  thumbstick_x: 'none', thumbstick_left: 'none', thumbstick_right: 'none',
-  thumbstick_up: 'none', thumbstick_down: 'none',
+  thumbstick_y: 'none', thumbstick_x: 'none',
 };
 const FACE_ENGAGE_MAP = {
   grip: 'none', trigger: 'gripper_analog', face_primary: 'engage', face_secondary: 'none',
-  thumbstick_x: 'wrist_roll_analog', thumbstick_left: 'none', thumbstick_right: 'none',
-  thumbstick_up: 'none', thumbstick_down: 'none',
+  thumbstick_y: 'none', thumbstick_x: 'none',
 };
-const STICK_ENGAGE_MAP = {
-  grip: 'none', trigger: 'none', face_primary: 'none', face_secondary: 'none',
-  thumbstick_x: 'none', thumbstick_left: 'none', thumbstick_right: 'engage',
-  thumbstick_up: 'none', thumbstick_down: 'none',
+// Round-3 model: the thumbstick is exactly two analog axes (no engage, no
+// digitals); engage lives only on grip/trigger/faces. The former
+// direction-engage slots are covered by the remaining valid clutch sources:
+// B/Y face engage, a Grip clutch with digital face roll, and axis-analog
+// gripper/roll maps.
+const FACE_SECONDARY_ENGAGE_MAP = {
+  grip: 'none', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'engage',
+  thumbstick_y: 'none', thumbstick_x: 'none',
 };
-const STICK_UP_ENGAGE_MAP = {
-  grip: 'none', trigger: 'none', face_primary: 'none', face_secondary: 'none',
-  thumbstick_x: 'none', thumbstick_left: 'none', thumbstick_right: 'none',
-  thumbstick_up: 'engage', thumbstick_down: 'none',
+const GRIP_DIGITAL_ROLL_MAP = {
+  grip: 'engage', trigger: 'none', face_primary: 'wrist_roll_left', face_secondary: 'wrist_roll_right',
+  thumbstick_y: 'none', thumbstick_x: 'none',
 };
 const ANALOG_CUSTOM_MAP = {
   grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
-  thumbstick_x: 'wrist_roll_analog', thumbstick_left: 'none', thumbstick_right: 'none',
-  thumbstick_up: 'none', thumbstick_down: 'none',
+  thumbstick_y: 'none', thumbstick_x: 'none',
+};
+const AXIS_GRIPPER_MAP = {
+  grip: 'engage', trigger: 'none', face_primary: 'none', face_secondary: 'none',
+  thumbstick_y: 'gripper_analog', thumbstick_x: 'wrist_roll_analog',
 };
 const DIGITAL_CUSTOM_MAP = {
   grip: 'engage', trigger: 'none', face_primary: 'gripper_close', face_secondary: 'gripper_open',
-  thumbstick_x: 'none', thumbstick_left: 'wrist_roll_left', thumbstick_right: 'wrist_roll_right',
-  thumbstick_up: 'none', thumbstick_down: 'none',
+  thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
+};
+// Grip-analog holder (Quest squeeze confirmed analog 0.0-1.0): the clutch
+// lives on face_primary so exactly one engage holder remains.
+const GRIP_ANALOG_MAP = {
+  grip: 'gripper_analog', trigger: 'none', face_primary: 'engage', face_secondary: 'none',
+  thumbstick_y: 'none', thumbstick_x: 'none',
+};
+const VALID_GRIP_DUPE = {
+  grip: 'gripper_analog', trigger: 'gripper_analog', face_primary: 'engage', face_secondary: 'none',
+  thumbstick_y: 'none', thumbstick_x: 'none',
 };
 const INVALID_TWO_ENGAGE = { ...ANALOG_CUSTOM_MAP, trigger: 'engage' };
 const INVALID_NO_ENGAGE = { ...ANALOG_CUSTOM_MAP, grip: 'none' };
 const INVALID_UNKNOWN_ACTION = { ...ANALOG_CUSTOM_MAP, grip: 'fly' };
 const INVALID_MISSING_KEY = (() => { const m = { ...ANALOG_CUSTOM_MAP }; delete m.grip; return m; })();
-const INVALID_STICK_RESERVE = {
-  ...ANALOG_CUSTOM_MAP, grip: 'none', thumbstick_left: 'engage', thumbstick_x: 'wrist_roll_analog',
+// Duplicate analog holders are LEGAL (arbitrated at runtime): these former
+// INVALID_*_CONFLICT maps are now valid Custom stress shapes exercising
+// arbitration under the replay harness.
+const VALID_TRIGGER_AXIS_DUPE = {
+  ...ANALOG_CUSTOM_MAP, thumbstick_y: 'gripper_analog',
+};
+const VALID_GRIP_AXIS_DUPE = {
+  ...GRIP_ANALOG_MAP, thumbstick_x: 'gripper_analog',
+  face_primary: 'engage',
 };
 const CONFIGS = [
   { control_scheme: 'Standard' },
@@ -405,22 +425,27 @@ const CONFIGS = [
   { control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Close' },
   { control_scheme: 'Custom', control_bindings: CLUTCH_MAP },
   { control_scheme: 'Custom', control_bindings: FACE_ENGAGE_MAP },
-  { control_scheme: 'Custom', control_bindings: STICK_ENGAGE_MAP },
-  { control_scheme: 'Custom', control_bindings: STICK_UP_ENGAGE_MAP },
+  { control_scheme: 'Custom', control_bindings: FACE_SECONDARY_ENGAGE_MAP },
+  { control_scheme: 'Custom', control_bindings: GRIP_DIGITAL_ROLL_MAP },
   { control_scheme: 'Custom', control_bindings: ANALOG_CUSTOM_MAP },
+  { control_scheme: 'Custom', control_bindings: AXIS_GRIPPER_MAP },
   { control_scheme: 'Custom', control_bindings: DIGITAL_CUSTOM_MAP },
+  { control_scheme: 'Custom', control_bindings: GRIP_ANALOG_MAP },
   { control_scheme: 'Custom', control_bindings: INVALID_TWO_ENGAGE },
   { control_scheme: 'Custom', control_bindings: INVALID_NO_ENGAGE },
   { control_scheme: 'Custom', control_bindings: INVALID_UNKNOWN_ACTION },
   { control_scheme: 'Custom', control_bindings: INVALID_MISSING_KEY },
-  { control_scheme: 'Custom', control_bindings: INVALID_STICK_RESERVE },
+  { control_scheme: 'Custom', control_bindings: VALID_TRIGGER_AXIS_DUPE },
+  { control_scheme: 'Custom', control_bindings: VALID_GRIP_DUPE },
+  { control_scheme: 'Custom', control_bindings: VALID_GRIP_AXIS_DUPE },
   { control_scheme: 'BogusScheme' },
 ];
 
-// Mirror of the resolver engage-value computation (bindings.js
-// THUMBSTICK_Y_UP_SIGN = -1), evaluated over the COMPONENT fields (what the
-// resolver actually samples each tick, including gamepad-poll overrides).
-// Used to track the fresh-engage latch.
+// Mirror of the resolver engage-value computation, evaluated over the
+// COMPONENT fields (what the resolver actually samples each tick, including
+// gamepad-poll overrides). Only grip, trigger, and the face buttons can
+// carry engage; the thumbstick axes never can. Used to track the
+// fresh-engage latch.
 function engageValueFor(f, engageInput) {
   // Strict fail-neutral mirror of bindings.js: only well-typed, finite,
   // in-range values (1e-6 epsilon band clamped in) count; malformed
@@ -432,18 +457,6 @@ function engageValueFor(f, engageInput) {
     if (v > 1 && v < 1 + 1e-6) return 1;
     return null;
   };
-  const sanitizeAxis = (v) => {
-    if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-    if (v >= -1 && v <= 1) return v;
-    if (v > -1 - 1e-6 && v < -1) return -1;
-    if (v > 1 && v < 1 + 1e-6) return 1;
-    return null;
-  };
-  const sx = sanitizeAxis(f.stickX);
-  const sy = sanitizeAxis(f.stickY);
-  const x = sx === null ? 0 : sx;
-  const y = sy === null ? 0 : sy;
-  const up = y * -1;
   switch (engageInput) {
     case 'grip': return f.grip === true ? 1 : 0;
     case 'trigger': {
@@ -452,10 +465,6 @@ function engageValueFor(f, engageInput) {
     }
     case 'face_primary': return f.buttonA === true ? 1 : 0;
     case 'face_secondary': return f.buttonB === true ? 1 : 0;
-    case 'thumbstick_left': return Math.max(0, -x);
-    case 'thumbstick_right': return Math.max(0, x);
-    case 'thumbstick_up': return Math.max(0, up);
-    case 'thumbstick_down': return Math.max(0, -up);
     default: return 0;
   }
 }
@@ -492,10 +501,15 @@ function gripperSigOf(f) {
     return null;
   };
   const st = sanitizeTrigger(f.trigger);
+  // gripAnalog mirrors the trigger exactly (Quest squeeze analog 0.0-1.0):
+  // sanitized with the same band, malformed => 0.5, compared with the same
+  // 0.001 hold epsilon. Tracks bindings.js _gripperSignature.
+  const sg = sanitizeTrigger(f.gripAnalog);
   const sx = sanitizeAxis(f.stickX);
   const sy = sanitizeAxis(f.stickY);
   return {
     trigger: st === null ? 0.5 : st,
+    gripAnalog: sg === null ? 0.5 : sg,
     buttonA: f.buttonA === true,
     buttonB: f.buttonB === true,
     grip: f.grip === true,
@@ -506,6 +520,7 @@ function gripperSigOf(f) {
 
 function sameSig(a, b) {
   return Math.abs(a.trigger - b.trigger) <= 0.001
+    && Math.abs(a.gripAnalog - b.gripAnalog) <= 0.001
     && a.buttonA === b.buttonA
     && a.buttonB === b.buttonB
     && a.grip === b.grip
@@ -713,6 +728,10 @@ async function runReplay({ name, seed, scripted }) {
   };
   const fieldsOf = (inst) => ({
     grip: inst.gripPressed, trigger: inst.triggerValue,
+    // Component gripAnalogValue mirrors the polled buttons[1].value (Quest
+    // squeeze analog); absent in older harnesses => neutral 0, exactly like
+    // the component's own default in _sampleControlBindings.
+    gripAnalog: (typeof inst.gripAnalogValue === 'number') ? inst.gripAnalogValue : 0,
     buttonA: inst.buttonA, buttonB: inst.buttonB,
     stickX: inst.joystickX, stickY: inst.joystickY,
   });
@@ -729,10 +748,6 @@ async function runReplay({ name, seed, scripted }) {
       case 'trigger': p.trigger = active ? 0.85 + rng() * 0.15 : 0.05 + rng() * 0.1; break;
       case 'face_primary': p.buttonA = active; break;
       case 'face_secondary': p.buttonB = active; break;
-      case 'thumbstick_left': p.stickX = active ? -(0.7 + rng() * 0.3) : (rng() - 0.5) * 0.2; p.stickY = 0; break;
-      case 'thumbstick_right': p.stickX = active ? 0.7 + rng() * 0.3 : (rng() - 0.5) * 0.2; p.stickY = 0; break;
-      case 'thumbstick_up': p.stickY = active ? -(0.7 + rng() * 0.3) : (rng() - 0.5) * 0.2; p.stickX = 0; break;
-      case 'thumbstick_down': p.stickY = active ? 0.7 + rng() * 0.3 : (rng() - 0.5) * 0.2; p.stickX = 0; break;
       default: p.grip = active; break;
     }
   }

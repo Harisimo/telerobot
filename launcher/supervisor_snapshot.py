@@ -10,11 +10,14 @@ from .browser_recording_target import RecordingTargetDescription
 from .control_bindings import (
     CONTROL_ACTION_IDS,
     CONTROL_ACTION_LABELS,
+    CONTROL_ANALOG_ACTIONS,
     CONTROL_BINDING_COMPATIBILITY,
+    CONTROL_ENGAGE_CAPABLE_INPUTS,
     CONTROL_INPUT_IDS,
     CONTROL_INPUT_LABELS,
     CONTROL_SCHEME_LABELS,
     CONTROL_SCHEME_OPTIONS,
+    CONTROL_SCHEME_PRESETS,
     effective_control_config,
 )
 from .launcher_options import (
@@ -147,6 +150,12 @@ def project_supervisor_observation(
             "control_binding_compatibility": {
                 input_id: list(actions)
                 for input_id, actions in CONTROL_BINDING_COMPATIBILITY.items()
+            },
+            "control_engage_inputs": list(CONTROL_ENGAGE_CAPABLE_INPUTS),
+            "control_analog_actions": list(CONTROL_ANALOG_ACTIONS),
+            "control_scheme_presets": {
+                scheme: dict(bindings)
+                for scheme, bindings in CONTROL_SCHEME_PRESETS.items()
             },
         },
         "recording_config": {

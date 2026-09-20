@@ -130,7 +130,7 @@ def yaml_control_bindings(bindings):
     if normalized is None:
         normalized = standard_control_bindings()
     # A partial draft keeps exactly its known entries (never a partial
-    # rewrite into a full preset); a full map writes all 9 keys.
+    # rewrite into a full preset); a full map writes all 6 keys.
     entries = ", ".join(
         f"{input_id}: {json.dumps(normalized[input_id], ensure_ascii=False)}"
         for input_id in CONTROL_INPUT_IDS

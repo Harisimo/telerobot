@@ -57,11 +57,8 @@ def _valid_custom():
         "trigger": "none",
         "face_primary": "gripper_close",
         "face_secondary": "gripper_open",
-        "thumbstick_x": "none",
-        "thumbstick_left": "wrist_roll_left",
-        "thumbstick_right": "wrist_roll_right",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
+        "thumbstick_y": "none",
+        "thumbstick_x": "wrist_roll_analog",
     }
 
 
@@ -71,11 +68,31 @@ def _trigger_engage():
         "trigger": "engage",
         "face_primary": "none",
         "face_secondary": "none",
+        "thumbstick_y": "none",
         "thumbstick_x": "none",
-        "thumbstick_left": "none",
-        "thumbstick_right": "none",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
+    }
+
+
+def _axis_gripper_custom():
+    return {
+        "grip": "engage",
+        "trigger": "none",
+        "face_primary": "none",
+        "face_secondary": "none",
+        "thumbstick_y": "gripper_analog",
+        "thumbstick_x": "wrist_roll_analog",
+    }
+
+
+def _grip_analog_custom():
+    """Valid Custom map with the Grip squeeze driving the analog gripper."""
+    return {
+        "grip": "gripper_analog",
+        "trigger": "engage",
+        "face_primary": "none",
+        "face_secondary": "none",
+        "thumbstick_y": "none",
+        "thumbstick_x": "none",
     }
 
 
@@ -85,11 +102,8 @@ def _standard():
         "trigger": "gripper_analog",
         "face_primary": "none",
         "face_secondary": "none",
+        "thumbstick_y": "none",
         "thumbstick_x": "wrist_roll_analog",
-        "thumbstick_left": "none",
-        "thumbstick_right": "none",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
     }
 
 
@@ -99,11 +113,8 @@ def _alternative():
         "trigger": "none",
         "face_primary": "gripper_close",
         "face_secondary": "gripper_open",
+        "thumbstick_y": "none",
         "thumbstick_x": "wrist_roll_analog",
-        "thumbstick_left": "none",
-        "thumbstick_right": "none",
-        "thumbstick_up": "none",
-        "thumbstick_down": "none",
     }
 
 
@@ -121,52 +132,63 @@ def _matrix():
         {"scheme": "Custom", "bindings": dict(valid, grip="fly")},
         {"scheme": "Custom", "bindings": dict(valid, trigger="gripper_open")},
         {"scheme": "Custom", "bindings": dict(valid, face_primary="gripper_analog")},
+        {"scheme": "Custom", "bindings": _grip_analog_custom()},
+        {"scheme": "Custom", "bindings": dict(valid, grip="gripper_open")},
+        {"scheme": "Custom", "bindings": dict(valid, grip="gripper_close")},
+        {
+            "scheme": "Custom",
+            "bindings": dict(
+                _grip_analog_custom(), trigger="gripper_analog",
+                face_primary="engage",
+            ),
+        },
         {"scheme": "Custom", "bindings": dict(valid, thumbstick_x="engage")},
+        {"scheme": "Custom", "bindings": dict(valid, thumbstick_y="gripper_open")},
         {
             "scheme": "Custom",
             "bindings": {k: v for k, v in valid.items() if k != "grip"},
         },
+        {
+            "scheme": "Custom",
+            "bindings": {k: v for k, v in valid.items() if k != "thumbstick_y"},
+        },
         {"scheme": "Custom", "bindings": dict(valid, extra="none")},
+        {"scheme": "Custom", "bindings": dict(valid, thumbstick_left="none")},
         {"scheme": "Custom", "bindings": dict(valid, grip="none")},
         {"scheme": "Custom", "bindings": dict(valid, trigger="engage")},
+        {"scheme": "Custom", "bindings": _axis_gripper_custom()},
+        # Axis engage is never valid (compatibility table), so those maps
+        # fall back identically. Duplicate analog holders are LEGAL
+        # (arbitrated at runtime), so those maps resolve as valid Custom.
         {
             "scheme": "Custom",
             "bindings": dict(
-                valid, grip="none", thumbstick_left="engage",
-                thumbstick_x="wrist_roll_analog",
-            ),
-        },
-        # Stick-reserve rule: previously-valid maps now rejected (parity
-        # across languages), plus lone directional engages that stay valid.
-        {
-            "scheme": "Custom",
-            "bindings": dict(
-                valid, grip="none", thumbstick_left="engage",
-                thumbstick_x="none", thumbstick_right="wrist_roll_right",
+                valid, grip="none", thumbstick_y="engage",
             ),
         },
         {
             "scheme": "Custom",
             "bindings": dict(
-                valid, grip="none", thumbstick_up="engage",
-                thumbstick_x="none", thumbstick_left="none",
-                thumbstick_right="none", thumbstick_down="gripper_open",
+                valid, grip="none", thumbstick_x="engage",
             ),
         },
         {
             "scheme": "Custom",
             "bindings": dict(
-                valid, grip="none", thumbstick_up="engage",
-                thumbstick_x="none", thumbstick_left="none",
-                thumbstick_right="none", thumbstick_down="none",
+                valid, thumbstick_y="wrist_roll_analog",
             ),
         },
         {
             "scheme": "Custom",
             "bindings": dict(
-                valid, grip="none", thumbstick_down="engage",
-                thumbstick_x="none", thumbstick_left="none",
-                thumbstick_right="none", thumbstick_up="none",
+                _trigger_engage(), thumbstick_y="gripper_analog",
+                thumbstick_x="gripper_analog",
+            ),
+        },
+        {
+            "scheme": "Custom",
+            "bindings": dict(
+                _axis_gripper_custom(), trigger="gripper_analog",
             ),
         },
         {"scheme": "Custom", "bindings": None},

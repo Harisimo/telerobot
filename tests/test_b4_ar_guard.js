@@ -159,7 +159,8 @@ const panelSource = fs.readFileSync('src/telerobot/web_ui/js/components/websocke
 assert.equal(panelSource.includes('passthroughButton'), false);
 assert.equal(panelSource.includes('onPassthroughButtonAction'), false);
 assert.equal(panelSource.includes('togglePassthrough'), false);
-assert.equal(panelSource.includes("text('Teleoperation'"), true);
+assert.equal(panelSource.includes("text('Teleoperation'"), false,
+  'Teleoperation top title removed: no title entity is created');
 assert.equal(panelSource.includes("_makeButton('Control'"), true);
 assert.equal(panelSource.includes("_makeButton('General'"), true);
 assert.equal(panelSource.includes("this.controlGroup?.setAttribute('visible'"), true);

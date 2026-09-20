@@ -6,9 +6,11 @@
  * and loadable in Node vm harnesses the same way.
  *
  * Shape note: one action per input is inherent to the bindings object (each of
- * the 9 input IDs maps to exactly one action ID), so "trigger cannot be both
+ * the 6 input IDs maps to exactly one action ID), so "trigger cannot be both
  * clutch and analog" and "open/close cannot share one input" need no extra
  * rule beyond the compatibility table + the exactly-one-engage check below.
+ * There is no global clutch selector: engage (Clutch) is an ordinary action
+ * on eligible inputs only (grip, trigger, face_primary, face_secondary).
  */
 
 // Engage hysteresis thresholds (fraction of the engage input range).
@@ -28,17 +30,16 @@ var ENGAGE_OFF_THRESHOLD = 0.4;
 // up/down inverted, flip this one constant.
 var THUMBSTICK_Y_UP_SIGN = -1;
 
-// Canonical input IDs (9 total).
+// Canonical input IDs (6 total, in UI order). The thumbstick is two analog
+// axes: thumbstick_y (Up / Down) and thumbstick_x (Left / Right, id kept
+// stable across the round-3 reshape).
 var INPUT_IDS = [
   'grip',
   'trigger',
   'face_primary',
   'face_secondary',
+  'thumbstick_y',
   'thumbstick_x',
-  'thumbstick_left',
-  'thumbstick_right',
-  'thumbstick_up',
-  'thumbstick_down',
 ];
 
 // Canonical action IDs.
@@ -56,18 +57,29 @@ var ACTION_IDS = [
 // Canonical scheme names.
 var SCHEMES = ['Standard', 'Alternative', 'Custom'];
 
-// Compatibility: input -> allowed actions.
+// Compatibility: input -> allowed actions. Engage (Clutch) is an ordinary
+// action on eligible inputs only (grip, trigger, faces); the thumbstick
+// rows are exactly two analog axes with no engage and no digital
+// pseudo-buttons. Grip offers gripper_analog: Meta Quest Grip/squeeze
+// confirmed analog 0.0-1.0 (no longer evidence-pending).
+//
+// Compatibility-table seam: a future base_rotation_analog action can be
+// added to either axis here with one tuple entry + label + synthesis,
+// without redesigning Custom mappings.
 var COMPATIBILITY = {
-  grip: ['none', 'engage', 'gripper_open', 'gripper_close'],
+  grip: ['none', 'engage', 'gripper_analog'],
   trigger: ['none', 'engage', 'gripper_analog'],
   face_primary: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
   face_secondary: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
-  thumbstick_x: ['none', 'wrist_roll_analog'],
-  thumbstick_left: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
-  thumbstick_right: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
-  thumbstick_up: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
-  thumbstick_down: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
+  thumbstick_y: ['none', 'gripper_analog', 'wrist_roll_analog'],
+  thumbstick_x: ['none', 'gripper_analog', 'wrist_roll_analog'],
 };
+
+// Analog actions: duplicate holders are LEGAL (resolved at runtime by
+// deterministic per-action analog arbitration in createResolver). Kept as
+// the action list for arbitration/UI metadata; only exactly-one-engage is
+// a uniqueness rule.
+var ANALOG_ACTIONS = ['gripper_analog', 'wrist_roll_analog'];
 
 var GRIPPER_TRIGGER_MODE_OPEN = 'Press Trigger to Open';
 var GRIPPER_TRIGGER_MODE_CLOSE = 'Press Trigger to Close';
@@ -78,11 +90,8 @@ function standardBindings() {
     trigger: 'gripper_analog',
     face_primary: 'none',
     face_secondary: 'none',
+    thumbstick_y: 'none',
     thumbstick_x: 'wrist_roll_analog',
-    thumbstick_left: 'none',
-    thumbstick_right: 'none',
-    thumbstick_up: 'none',
-    thumbstick_down: 'none',
   };
 }
 
@@ -92,11 +101,8 @@ function alternativeBindings() {
     trigger: 'none',
     face_primary: 'gripper_close',
     face_secondary: 'gripper_open',
+    thumbstick_y: 'none',
     thumbstick_x: 'wrist_roll_analog',
-    thumbstick_left: 'none',
-    thumbstick_right: 'none',
-    thumbstick_up: 'none',
-    thumbstick_down: 'none',
   };
 }
 
@@ -155,28 +161,9 @@ function validateBindings(bindings) {
       message: 'exactly one input must map to engage, found ' + engageCount,
     });
   }
-  // Safety (stick reserve): all four direction predicates read the same
-  // stick axes, so a diagonal deflection could fire an engage direction and
-  // another direction's action in the same frame. When ANY thumbstick
-  // direction holds engage, the whole stick is reserved for the clutch:
-  // thumbstick_x and the other three directions must all be none.
-  var stickDirections = ['thumbstick_left', 'thumbstick_right', 'thumbstick_up', 'thumbstick_down'];
-  var stickEngageInput = null;
-  for (var s = 0; s < stickDirections.length; s += 1) {
-    if (bindings[stickDirections[s]] === 'engage') stickEngageInput = stickDirections[s];
-  }
-  if (stickEngageInput !== null) {
-    var stickReserved = ['thumbstick_x'].concat(stickDirections);
-    for (var t = 0; t < stickReserved.length; t += 1) {
-      if (stickReserved[t] !== stickEngageInput && bindings[stickReserved[t]] !== 'none') {
-        errors.push({
-          input: 'thumbstick_x',
-          message: 'thumbstick_x and other thumbstick directions must be none when a thumbstick direction is the engage input',
-        });
-        break;
-      }
-    }
-  }
+  // Duplicate non-Clutch (analog) holders are legal: deterministic
+  // per-action arbitration in the resolver picks the owner at runtime.
+  // Exactly-one-engage is the ONLY hard uniqueness rule.
   return { valid: errors.length === 0, errors: errors };
 }
 
@@ -257,7 +244,7 @@ function resolveEffectiveConfig(scheme, bindings) {
 // (NaN, Infinity, undefined, null, strings, arrays, objects, out-of-range)
 // is malformed and neutralizes: trigger contributes 0 to engage evaluation,
 // the analog gripper output is exactly 0.5, joystick axes are exactly 0,
-// and digital direction predicates see no deflection.
+// and digital grip/face predicates see no press.
 var ANALOG_EPSILON = 1e-6;
 
 function _strictPressed(value) {
@@ -295,52 +282,105 @@ function _sameBindings(a, b) {
 }
 
 // Engage input value in [0, 1]-ish range for the single input mapped to engage.
-// Malformed inputs neutralize to 0 (never engage).
+// Malformed inputs neutralize to 0 (never engage). Only grip, trigger, and
+// the face buttons can carry engage (compatibility table); the thumbstick
+// axes never can, so there are no axis arms here.
 function _engageInputValue(boundInput, physical) {
   var grip = _strictPressed(physical.grip);
   var sanitizedTrigger = _sanitizeTrigger(physical.trigger);
   var rawTrigger = sanitizedTrigger === null ? 0 : sanitizedTrigger;
   var buttonA = _strictPressed(physical.buttonA);
   var buttonB = _strictPressed(physical.buttonB);
-  var sanitizedX = _sanitizeAxis(physical.joystickX);
-  var sanitizedY = _sanitizeAxis(physical.joystickY);
-  var x = sanitizedX === null ? 0 : sanitizedX;
-  var y = sanitizedY === null ? 0 : sanitizedY;
-  var upNormalized = y * THUMBSTICK_Y_UP_SIGN;
   switch (boundInput) {
     case 'grip': return grip ? 1 : 0;
     case 'trigger': return rawTrigger;
     case 'face_primary': return buttonA ? 1 : 0;
     case 'face_secondary': return buttonB ? 1 : 0;
-    case 'thumbstick_left': return Math.max(0, -x);
-    case 'thumbstick_right': return Math.max(0, x);
-    case 'thumbstick_up': return Math.max(0, upNormalized);
-    case 'thumbstick_down': return Math.max(0, -upNormalized);
     default: return 0;
   }
 }
 
-// Whether a digital-action input is currently active. Face buttons and grip
-// use their pressed boolean; directional thumbstick inputs use magnitude.
+// Whether a digital-action input is currently active. Grip and the face
+// buttons use their pressed boolean. The thumbstick axes carry analog
+// actions only, so there are no axis arms here.
 function _digitalActive(input, physical) {
   var grip = _strictPressed(physical.grip);
   var buttonA = _strictPressed(physical.buttonA);
   var buttonB = _strictPressed(physical.buttonB);
-  var sanitizedX = _sanitizeAxis(physical.joystickX);
-  var sanitizedY = _sanitizeAxis(physical.joystickY);
-  var x = sanitizedX === null ? 0 : sanitizedX;
-  var y = sanitizedY === null ? 0 : sanitizedY;
-  var upNormalized = y * THUMBSTICK_Y_UP_SIGN;
   switch (input) {
     case 'grip': return grip;
     case 'face_primary': return buttonA;
     case 'face_secondary': return buttonB;
-    case 'thumbstick_left': return Math.max(0, -x) >= 0.5;
-    case 'thumbstick_right': return Math.max(0, x) >= 0.5;
-    case 'thumbstick_up': return Math.max(0, upNormalized) >= 0.5;
-    case 'thumbstick_down': return Math.max(0, -upNormalized) >= 0.5;
     default: return false;
   }
+}
+
+// Clamp a unit-range value into [0, 1]; used for axis-derived gripper units.
+function _clampUnit(value) {
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+// Per-source meaningful-change threshold for duplicate-analog arbitration
+// (output units: gripper wire [0,1] / roll wire [-1,1]).
+// Chosen value: 0.01 (1% of range). It sits 10x above the 0.001
+// gripper-continuity hold epsilons (sub-epsilon stick/trigger wiggle must
+// never steal ownership) and 10000x above the 1e-6 float-sanitizer band
+// (which only absorbs float-rounding at the range edges), while staying far
+// below any intentional motion. Sub-epsilon noise never steals; any
+// intentional move (>1% range) always claims/steals. Deliberately NOT the
+// hold epsilons or the sanitizer band.
+var ANALOG_SOURCE_EPSILON = 0.01;
+
+// Holder (first in INPUT_IDS order) of an analog action in a bindings map,
+// or null. Kept for single-holder fast paths and metadata; multi-holder
+// maps use deterministic arbitration below.
+function _analogHolder(bindings, action) {
+  for (var i = 0; i < INPUT_IDS.length; i += 1) {
+    if (bindings[INPUT_IDS[i]] === action) return INPUT_IDS[i];
+  }
+  return null;
+}
+
+// Synthesized gripper contribution of one holder input (number or null when
+// the source is malformed/absent). Output-domain units: the exact value
+// that source would emit if it owned the action.
+function _gripperSourceValue(holder, input) {
+  if (holder === 'grip') {
+    var sanitizedGrip = _sanitizeTrigger(input.gripAnalog);
+    return sanitizedGrip === null ? null : sanitizedGrip;
+  }
+  if (holder === 'trigger') {
+    var sanitizedAnalog = _sanitizeTrigger(input.trigger);
+    return sanitizedAnalog === null ? null : sanitizedAnalog;
+  }
+  if (holder === 'thumbstick_x') {
+    var sanitizedGX = _sanitizeAxis(input.joystickX);
+    return sanitizedGX === null ? null : _clampUnit((sanitizedGX + 1) / 2);
+  }
+  if (holder === 'thumbstick_y') {
+    var sanitizedGY = _sanitizeAxis(input.joystickY);
+    return sanitizedGY === null
+      ? null
+      : _clampUnit((sanitizedGY * THUMBSTICK_Y_UP_SIGN + 1) / 2);
+  }
+  return null;
+}
+
+// Synthesized roll contribution of one holder input (number or null when
+// the source is malformed/absent). Output-domain units: the exact value
+// that source would emit if it owned the action.
+function _rollSourceValue(holder, input) {
+  if (holder === 'thumbstick_x') {
+    var sanitizedRollX = _sanitizeAxis(input.joystickX);
+    return sanitizedRollX === null ? null : sanitizedRollX;
+  }
+  if (holder === 'thumbstick_y') {
+    var sanitizedRollY = _sanitizeAxis(input.joystickY);
+    return sanitizedRollY === null ? null : sanitizedRollY * THUMBSTICK_Y_UP_SIGN;
+  }
+  return null;
 }
 
 /**
@@ -366,15 +406,97 @@ function createResolver() {
   // continuity hold above. Digital gripper inputs use exact comparison.
   var GRIPPER_HOLD_TRIGGER_EPSILON = 0.001;
   // Thumbstick axis movement needed to count as "input changed" for the
-  // continuity hold. The stick axes feed the digital open/close and
-  // stick-engage actions, so any real stick motion must release the hold;
-  // sub-epsilon wiggle cannot change digital synthesis (0.5 threshold), so
-  // holding through it is correct.
+  // continuity hold. The stick axes feed the analog gripper/roll actions,
+  // so any real stick motion must release the hold; sub-epsilon wiggle
+  // cannot change analog synthesis, so holding through it is correct.
   var GRIPPER_HOLD_STICK_EPSILON = 0.001;
+
+  // Deterministic per-action analog arbitration (duplicate holders legal).
+  // Per action: {owner: input id or null, last: {input: last sanitized
+  // output-domain value, null = not yet observed}, digitalActive: whether a
+  // digital gripper command is currently held (gripper only; roll has no
+  // digital-interrupt flag)}. First sample after reset/config change
+  // establishes baselines WITHOUT claiming ownership (no-owner output is
+  // neutral). A source meaningfully changes when |now-last| >
+  // ANALOG_SOURCE_EPSILON; the last mover in INPUT_IDS order becomes owner.
+  // Owner keeps controlling until another source moves. Owner malformed =>
+  // output neutral + ownership cleared (no claim on that tick even if
+  // others moved; baselines still advance). A held digital gripper command
+  // clears the owner on its rising edge, wins the output while held, and
+  // keeps the per-source baselines current without claiming; the release
+  // tick emits exactly neutral and the next analog owner must move
+  // deliberately to reacquire (see the sample() gripper synthesis).
+  var gripperArb = { owner: null, last: {}, digitalActive: false };
+  var rollArb = { owner: null, last: {} };
+
+  function _clearAnalogArbitration() {
+    gripperArb = { owner: null, last: {}, digitalActive: false };
+    rollArb = { owner: null, last: {} };
+  }
+
+  function _isArbBaseline(state, holders) {
+    for (var i = 0; i < holders.length; i += 1) {
+      if (Object.prototype.hasOwnProperty.call(state.last, holders[i])) return false;
+    }
+    return true;
+  }
+
+  // Returns the wire value for a multi-holder action, or null-neutral
+  // sentinel handling by the caller. Mutates state (baselines/owner).
+  // neutralValue: 0.5 for gripper, 0 for roll.
+  function _arbitrateAnalog(state, holders, curValues, neutralValue) {
+    // Baseline tick: record first observations, claim nothing, emit neutral.
+    if (_isArbBaseline(state, holders)) {
+      for (var b = 0; b < holders.length; b += 1) {
+        var hb = holders[b];
+        state.last[hb] = (curValues[hb] === undefined ? null : curValues[hb]);
+      }
+      state.owner = null;
+      return neutralValue;
+    }
+    // Owner malformed/absent: exactly neutral + clear ownership. Baselines
+    // still advance for valid sources; no claim on this tick.
+    if (state.owner !== null && (curValues[state.owner] === null || curValues[state.owner] === undefined)) {
+      for (var u = 0; u < holders.length; u += 1) {
+        var hu = holders[u];
+        if (curValues[hu] !== null && curValues[hu] !== undefined) state.last[hu] = curValues[hu];
+      }
+      state.owner = null;
+      return neutralValue;
+    }
+    // Collect meaningfully-changed sources in INPUT_IDS order.
+    var movers = [];
+    for (var m = 0; m < holders.length; m += 1) {
+      var hm = holders[m];
+      var prev = state.last[hm];
+      var now = curValues[hm];
+      if (prev === null || prev === undefined) {
+        // First valid observation after a malformed gap: baseline, not a move.
+        continue;
+      }
+      if (now === null || now === undefined) continue;
+      if (Math.abs(now - prev) > ANALOG_SOURCE_EPSILON) movers.push(hm);
+    }
+    if (movers.length > 0) state.owner = movers[movers.length - 1];
+    // Advance baselines for every valid source.
+    for (var v = 0; v < holders.length; v += 1) {
+      var hv = holders[v];
+      if (curValues[hv] !== null && curValues[hv] !== undefined) state.last[hv] = curValues[hv];
+      else if (state.last[hv] === undefined) state.last[hv] = null;
+    }
+    if (state.owner === null) return neutralValue;
+    var owned = curValues[state.owner];
+    if (owned === null || owned === undefined) {
+      state.owner = null;
+      return neutralValue;
+    }
+    return owned;
+  }
 
   function _gripperSignature(physical) {
     var input = physical || {};
     var sigTrigger = _sanitizeTrigger(input.trigger);
+    var sigGripAnalog = _sanitizeTrigger(input.gripAnalog);
     var sigX = _sanitizeAxis(input.joystickX);
     var sigY = _sanitizeAxis(input.joystickY);
     return {
@@ -382,13 +504,17 @@ function createResolver() {
       // gripper output; the engage evaluation uses 0 for the same input.
       // The signature tracks the sanitized trigger (malformed => 0.5, the
       // emitted gripper value) so unchanged malformed input holds steady.
+      // gripAnalog mirrors the trigger exactly: sanitized with the same
+      // band (malformed => 0.5) so grip-analog motion releases the hold
+      // just like trigger motion does.
       trigger: sigTrigger === null ? 0.5 : sigTrigger,
+      gripAnalog: sigGripAnalog === null ? 0.5 : sigGripAnalog,
       buttonA: _strictPressed(input.buttonA),
       buttonB: _strictPressed(input.buttonB),
       grip: _strictPressed(input.grip),
-      // Sanitized thumbstick axes (malformed => neutral 0): the digital
-      // open/close actions can be mapped to thumbstick directions, so stick
-      // motion must release the hold and apply the new mapping's synthesis.
+      // Sanitized thumbstick axes (malformed => neutral 0): the analog
+      // gripper/roll actions can be mapped to either axis, so stick motion
+      // must release the hold and apply the new mapping's synthesis.
       joystickX: sigX === null ? 0 : sigX,
       joystickY: sigY === null ? 0 : sigY,
     };
@@ -397,6 +523,7 @@ function createResolver() {
   function _sameGripperSignature(a, b) {
     if (!a || !b) return false;
     return Math.abs(a.trigger - b.trigger) <= GRIPPER_HOLD_TRIGGER_EPSILON
+      && Math.abs(a.gripAnalog - b.gripAnalog) <= GRIPPER_HOLD_TRIGGER_EPSILON
       && a.buttonA === b.buttonA
       && a.buttonB === b.buttonB
       && a.grip === b.grip
@@ -431,8 +558,8 @@ function createResolver() {
       var forcedRelease = false;
       if (mappingChanged) {
         // Gripper continuity rule: snapshot the current gripper output and
-        // the gripper-relevant physical signature (trigger, buttonA,
-        // buttonB, grip, joystickX, joystickY). While that signature is
+        // the gripper-relevant physical signature (trigger, gripAnalog,
+        // buttonA, buttonB, grip, joystickX, joystickY). While that signature is
         // unchanged, sample() emits
         // the snapshot instead of the new mapping's synthesized gripper
         // value, so switching e.g. Alternative (rest 0.5) -> Standard (raw
@@ -443,17 +570,18 @@ function createResolver() {
         // No prior sample yet (lastGripperSig null): nothing to hold, so the
         // gate stays disarmed.
         // Clutch-pin precedence: when the NEW mapping pins the trigger as
-        // the engage input, its only valid output is the 0.5 hold-neutral.
-        // Arming a stale pre-change analog value here would transmit a
-        // meaningless gripper command the user cannot be commanding (the
-        // trigger is the clutch), so the hold stays disarmed and sample()
-        // synthesizes the 0.5 pin immediately. 0.5 is the hold-position
-        // neutral, so snapping to it commands no motion.
+        // the engage input, arming a stale pre-change analog value here
+        // would transmit a meaningless gripper command the user cannot be
+        // commanding (the trigger is the clutch), so the hold stays
+        // disarmed and sample() synthesizes live immediately (0.5 when no
+        // digital gripper input is active; the trigger itself contributes
+        // nothing either way by the single-action-per-input rule).
         if (lastGripperSig !== null && next.bindings.trigger !== 'engage') {
           gripperHold = {
             value: lastTriggerOut,
             sig: {
               trigger: lastGripperSig.trigger,
+              gripAnalog: lastGripperSig.gripAnalog,
               buttonA: lastGripperSig.buttonA,
               buttonB: lastGripperSig.buttonB,
               grip: lastGripperSig.grip,
@@ -478,6 +606,9 @@ function createResolver() {
       }
       effective = next;
       gripperTriggerMode = nextMode;
+      // Mapping change clears per-action arbitration (owner/last) for both
+      // analog actions; the next sample re-establishes baselines neutrally.
+      if (mappingChanged) _clearAnalogArbitration();
       return { changed: mappingChanged, forcedRelease: forcedRelease };
     },
 
@@ -492,21 +623,36 @@ function createResolver() {
       // result. Engage transitions are applied LAST below with identical
       // 0.6/0.4 hysteresis and fresh-latch semantics.
       var triggerOut;
-      if (effective.bindings.trigger === 'engage') {
-        // Rule: the trigger cannot also drive the gripper while it is the
-        // engage input; hold-neutral so it never moves the gripper.
-        triggerOut = 0.5;
-      } else if (inputsForAction('gripper_analog').length > 0) {
-        // Only `trigger` may carry gripper_analog (compatibility table), so
-        // this is the exact Standard/analog pass-through path. Malformed
-        // trigger neutralizes to exactly 0.5 (no motion), never 0.
-        var sanitizedAnalog = _sanitizeTrigger(input.trigger);
-        triggerOut = sanitizedAnalog === null ? 0.5 : sanitizedAnalog;
-      } else {
-        var openInputs = inputsForAction('gripper_open');
-        var closeInputs = inputsForAction('gripper_close');
-        var openActive = openInputs.some(function (entry) { return _digitalActive(entry, input); });
-        var closeActive = closeInputs.some(function (entry) { return _digitalActive(entry, input); });
+      // No trigger-as-engage special case here: one input carries exactly
+      // one action, so an engage-bound trigger can never appear in the
+      // gripper_analog set (only grip, trigger, and the stick axes may carry
+      // it) nor in the digital gripper sets below. The trigger itself
+      // therefore contributes nothing to the synthesis either way, while
+      // digital open/close actions bound to OTHER inputs (faces) keep
+      // working under a trigger clutch.
+      // (A blanket 0.5 pin here silently disabled those committed-effective
+      // digitals; see browser_custom_matrix phase b.)
+      //
+      // Digital gripper inputs win over analog holders (same order as the
+      // wrist-roll synthesis below: digitals first, analog only when no
+      // digital is active). When NO analog holder is mapped (digital-only),
+      // the digital branch is stateless and touches no arbitration state.
+      // When analog holder(s) ARE mapped, a digital press INTERRUPTS analog
+      // ownership: the rising edge of any digital gripper command clears
+      // gripperArb.owner; while held the digital output wins and the
+      // per-source baselines (last) keep tracking the live analog values
+      // without ever claiming ownership; the first sample after the final
+      // release emits exactly 0.5 with no owner, and the previous analog
+      // command never resumes — the next owner must move deliberately
+      // beyond ANALOG_SOURCE_EPSILON (multi-holder: normal arbitration from
+      // the release baselines; single-holder: the re-acquire gate below).
+      var openInputs = inputsForAction('gripper_open');
+      var closeInputs = inputsForAction('gripper_close');
+      var openActive = openInputs.some(function (entry) { return _digitalActive(entry, input); });
+      var closeActive = closeInputs.some(function (entry) { return _digitalActive(entry, input); });
+      var gripperHolders = inputsForAction('gripper_analog');
+      var digitalGripperNow = openActive || closeActive;
+      if (gripperHolders.length === 0) {
         if (openActive && closeActive) {
           triggerOut = 0.5;
         } else if (openActive) {
@@ -519,6 +665,79 @@ function createResolver() {
         } else {
           triggerOut = 0.5;
         }
+      } else if (digitalGripperNow) {
+        if (!gripperArb.digitalActive) gripperArb.owner = null;
+        for (var di = 0; di < gripperHolders.length; di += 1) {
+          gripperArb.last[gripperHolders[di]] = _gripperSourceValue(gripperHolders[di], input);
+        }
+        gripperArb.digitalActive = true;
+        if (openActive && closeActive) {
+          triggerOut = 0.5;
+        } else if (openActive) {
+          triggerOut = gripperTriggerMode === GRIPPER_TRIGGER_MODE_OPEN ? 1.0 : 0.0;
+        } else {
+          triggerOut = gripperTriggerMode === GRIPPER_TRIGGER_MODE_OPEN ? 0.0 : 1.0;
+        }
+      } else if (gripperArb.digitalActive) {
+        // Release tick: exactly neutral, no owner. Baselines track the
+        // release-point values so post-release movement is measured from
+        // here; movement during the hold never claims.
+        for (var ri = 0; ri < gripperHolders.length; ri += 1) {
+          gripperArb.last[gripperHolders[ri]] = _gripperSourceValue(gripperHolders[ri], input);
+        }
+        gripperArb.digitalActive = false;
+        gripperArb.owner = null;
+        triggerOut = 0.5;
+      } else if (gripperHolders.length === 1) {
+        // Single holder: direct control, byte-identical to the pre-arbitration
+        // path (no neutral gating) — EXCEPT after a digital interrupt: the
+        // release tick above leaves a baseline in gripperArb.last, which arms
+        // this re-acquire gate. (Analog-only maps, and analog+digital maps
+        // whose digitals were never pressed, never populate last, so they
+        // stay on the stateless direct path exactly as before.) While armed,
+        // the output holds neutral 0.5 until the source moves deliberately
+        // beyond ANALOG_SOURCE_EPSILON from the release baseline; that move
+        // disarms the gate back to direct control. Malformed input emits
+        // 0.5 and re-baselines without claiming.
+        // Multi-holder: deterministic arbitration
+        // (last mover wins; no owner => neutral 0.5). The holder source maps
+        // to the wire trigger unit: grip passes its sanitized gripAnalog
+        // through (same sanitizer band/neutral as trigger), trigger passes
+        // through, thumbstick_x maps left->0/right->1, thumbstick_y maps
+        // down->0/up->1 via the Y-up sign. Malformed single source (or
+        // malformed owner, or ownerless arbitration) neutralizes to exactly
+        // 0.5 (no motion), never 0. A clutch-bound grip contributes nothing
+        // here (single action per input): gripAnalog is read only when grip
+        // is an analog holder. Direction/inversion semantics (Trigger
+        // Direction setting, velocity path, deadzones) stay backend-side;
+        // only the natural axis sign is applied here. No averaging/summing.
+        // Parity is exact for real gamepad inputs (numbers); the Python mirror additionally coerces numeric strings via float() while this resolver treats non-numbers as malformed → neutral (pre-existing, unreachable from hardware; pinned by tests on both sides).
+        if (Object.prototype.hasOwnProperty.call(gripperArb.last, gripperHolders[0])) {
+          var gateNow = _gripperSourceValue(gripperHolders[0], input);
+          var gatePrev = gripperArb.last[gripperHolders[0]];
+          if (gateNow === null || gatePrev === null || gatePrev === undefined) {
+            gripperArb.last[gripperHolders[0]] = gateNow;
+            triggerOut = 0.5;
+          } else if (Math.abs(gateNow - gatePrev) > ANALOG_SOURCE_EPSILON) {
+            delete gripperArb.last[gripperHolders[0]];
+            triggerOut = gateNow;
+          } else {
+            gripperArb.last[gripperHolders[0]] = gateNow;
+            triggerOut = 0.5;
+          }
+        } else {
+          var singleGripper = _gripperSourceValue(gripperHolders[0], input);
+          triggerOut = singleGripper === null ? 0.5 : singleGripper;
+        }
+      } else {
+        // Multi-holder: deterministic arbitration (last mover wins; no
+        // owner => neutral 0.5). Post-digital baselines are current, so a
+        // steady hold stays neutral and only deliberate movement acquires.
+        var gripperCur = {};
+        for (var gi = 0; gi < gripperHolders.length; gi += 1) {
+          gripperCur[gripperHolders[gi]] = _gripperSourceValue(gripperHolders[gi], input);
+        }
+        triggerOut = _arbitrateAnalog(gripperArb, gripperHolders, gripperCur, 0.5);
       }
 
       // Gripper continuity hold (armed by setConfig on effective mapping
@@ -549,10 +768,27 @@ function createResolver() {
         rollOut = -1.0;
       } else if (rightActive) {
         rollOut = 1.0;
-      } else if (effective.bindings.thumbstick_x === 'wrist_roll_analog') {
-        // Malformed joystickX neutralizes to exactly 0 (no roll command).
-        var sanitizedRoll = _sanitizeAxis(input.joystickX);
-        rollOut = sanitizedRoll === null ? 0 : sanitizedRoll;
+      } else if (_analogHolder(effective.bindings, 'wrist_roll_analog') !== null) {
+        // Digital precedence unchanged: this branch runs only when no
+        // digital is active. Single holder: direct control, byte-identical
+        // to the pre-arbitration path. Multi-holder: deterministic
+        // arbitration (last mover wins; no owner => neutral 0). The holder
+        // source maps to the wire joystickX: thumbstick_x passes through,
+        // thumbstick_y maps up->positive via the Y-up sign. Malformed single
+        // source (or malformed owner, or ownerless arbitration) neutralizes
+        // to exactly 0 (no roll command). No averaging/summing.
+        // Parity is exact for real gamepad inputs (numbers); the Python mirror additionally coerces numeric strings via float() while this resolver treats non-numbers as malformed → neutral (pre-existing, unreachable from hardware; pinned by tests on both sides).
+        var rollHolders = inputsForAction('wrist_roll_analog');
+        if (rollHolders.length === 1) {
+          var singleRoll = _rollSourceValue(rollHolders[0], input);
+          rollOut = singleRoll === null ? 0 : singleRoll;
+        } else {
+          var rollCur = {};
+          for (var ri = 0; ri < rollHolders.length; ri += 1) {
+            rollCur[rollHolders[ri]] = _rollSourceValue(rollHolders[ri], input);
+          }
+          rollOut = _arbitrateAnalog(rollArb, rollHolders, rollCur, 0);
+        }
       } else {
         rollOut = 0;
       }
@@ -603,6 +839,10 @@ function createResolver() {
       return getEngageInputId(effective.bindings);
     },
 
+    isFreshEngageRequired: function () {
+      return requireFreshEngage === true;
+    },
+
     isTriggerEngage: function () {
       return getEngageInputId(effective.bindings) === 'trigger';
     },
@@ -630,9 +870,11 @@ var TelerobotBindings = {
   ACTION_IDS: ACTION_IDS.slice(),
   SCHEMES: SCHEMES.slice(),
   COMPATIBILITY: COMPATIBILITY,
+  ANALOG_ACTIONS: ANALOG_ACTIONS.slice(),
   ENGAGE_ON_THRESHOLD: ENGAGE_ON_THRESHOLD,
   ENGAGE_OFF_THRESHOLD: ENGAGE_OFF_THRESHOLD,
   THUMBSTICK_Y_UP_SIGN: THUMBSTICK_Y_UP_SIGN,
+  ANALOG_SOURCE_EPSILON: ANALOG_SOURCE_EPSILON,
   GRIPPER_TRIGGER_MODE_OPEN: GRIPPER_TRIGGER_MODE_OPEN,
   GRIPPER_TRIGGER_MODE_CLOSE: GRIPPER_TRIGGER_MODE_CLOSE,
   standardBindings: standardBindings,

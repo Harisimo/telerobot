@@ -51,6 +51,15 @@ class WebSocketManager {
     this._wristPivotCaptureTimer = null;
     this._wristPivotPrimaryButtonState = new Map();
     this.wristPivotCalibrationActive = false;
+    // Custom Controller Mapping sub-page suspension (see
+    // setMappingEditorActive): while the editor is open, robot teleoperation
+    // is suspended for every scheme (updateControllerData neutralizes, the
+    // controller-axes sample gate force-releases). Owned here, set by the
+    // panel entry/exit hooks, read by controller-axes — the same pattern as
+    // wristPivotCalibrationActive. Keyed on the editor being open, NOT on
+    // the draft, so a connection change with the editor open keeps the
+    // suspension.
+    this.mappingEditorActive = false;
     this.wristPivotCalibrations = {};
     // Authoritative applied runtime settings as pushed by the server
     // (on_observation_received on connect + publish_runtime_settings_state on
@@ -410,6 +419,26 @@ class WebSocketManager {
     return this._uiButtonInteractions.size > 0 || this._uiGrabInteractions.size > 0;
   }
 
+  /**
+   * Poll-based lease for stranded UI interactions: clears both the vr-button
+   * and the panel-grab sets, but ONLY when the physical trigger is released.
+   * The release path is event-only (triggerchanged / intersected-cleared),
+   * so a dropped event can strand an entry and suppress a non-Standard
+   * clutch indefinitely; the controller-axes poll loop calls this every tick
+   * with the live trigger state so stranded entries self-heal. Never cuts a
+   * real held drag: a held trigger always returns false with the sets intact.
+   * Trigger pinning in updateControllerData is unchanged (vr-button set only).
+   * @param {*} triggerDown - truthy while any controller trigger is held
+   * @returns {boolean} True when stranded entries were cleared
+   */
+  reconcileUiInteractions(triggerDown) {
+    if (triggerDown) return false;
+    if (this._uiButtonInteractions.size === 0 && this._uiGrabInteractions.size === 0) return false;
+    this._uiButtonInteractions.clear();
+    this._uiGrabInteractions.clear();
+    return true;
+  }
+
   neutralizeControllerData() {
     const neutral = () => ({
       pos: [0, 0, 0],
@@ -465,7 +494,12 @@ class WebSocketManager {
    * @param {boolean} enabled - Whether the controller is enabled/grabbing
    */
   updateControllerData(hand, pos, rot, joystickX = 0, enabled = false, extra = {}) {
-    if (this.controllerInputSuppressed || this.wristPivotCalibrationActive) {
+    // Mapping-editor suspension neutralizes exactly like the calibration /
+    // disconnect path (enabled=false, gripper hold-neutral, zero roll), but
+    // frames still flow so the robot holds the neutral pose while the
+    // operator edits. UI raycast/buttons are unaffected (separate path).
+    if (this.controllerInputSuppressed || this.wristPivotCalibrationActive
+      || this.mappingEditorActive) {
       this.controllerData[hand] = {
         pos: [0, 0, 0],
         rot: [0, 0, 0, 1],
@@ -1106,6 +1140,28 @@ class WebSocketManager {
     }
     return true;
   }
+  setMappingEditorActive(active) {
+    // Suspend/resume robot teleoperation for the Custom Controller Mapping
+    // sub-page. Mirrors the wristPivotCalibrationActive ownership pattern
+    // (manager-owned boolean, panel-owned transitions) but sends no wire
+    // messages: the suspension is page-local (neutralize + the
+    // controller-axes force-release gate), so no backend protocol change.
+    // Enabling clears a queued action pulse and neutralizes stored state so
+    // a pre-open hold cannot leak a moving frame; the existing
+    // requireFreshEngage latch (armed by the force-release) keeps the page
+    // released/rearmed after exit until a fresh Clutch press. Returns
+    // whether the flag changed.
+    const enabled = active === true;
+    if (enabled === this.mappingEditorActive) return false;
+    this.mappingEditorActive = enabled;
+    if (enabled) {
+      this.clearPendingAction();
+      this.neutralizeControllerData();
+    } else {
+      this.clearPendingAction();
+    }
+    return true;
+  }
   _startWristPivotHomePulse(capture) {
     if (capture.homePulseTimer !== null) return;
     capture.homePulseTimer = setInterval(() => {
@@ -1430,6 +1486,14 @@ class WebSocketManager {
       if (this.wristPivotCalibrationActive) {
         console.warn('⏳ Calibration active, ignoring action:', action);
         reject(new Error('Calibration active'));
+        return;
+      }
+      // Mapping-editor suspension owns controller output for the duration
+      // of the sub-page; action pulses (e.g. a thumbstick-click reset held
+      // into the editor) must not cross into or out of it.
+      if (this.mappingEditorActive) {
+        console.warn('⏳ Mapping editor active, ignoring action:', action);
+        reject(new Error('Mapping editor active'));
         return;
       }
       if (this.actionLocked) {

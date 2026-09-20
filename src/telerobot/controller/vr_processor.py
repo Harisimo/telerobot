@@ -646,7 +646,8 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         # - "Press Trigger to Open":  trigger pressed should open the gripper.
         #
         # This remains bidirectional analog:
-        # released = one direction, half press = neutral-ish, pressed = opposite direction.
+        # released raw 0.0 = full-scale one direction, half-press 0.5 =
+        # neutral (zero velocity), pressed 1.0 = full-scale opposite direction.
         if self.gripper_trigger_mode == "Press Trigger to Open":
             gripper_vel = (trigger * 2.0) - 1.0
         else:

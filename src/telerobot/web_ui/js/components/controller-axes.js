@@ -4,6 +4,33 @@
  * When grab button is held, shows delta values from the grab start position
  */
 
+// GRIP ANALOG PROBE (diagnostic only, removable in one line): production
+// default is SILENT (false, no logs). An explicit runtime opt-in
+// (window.__telerobotGripProbeEnabled === true, evaluated at init and on
+// every poll alongside this constant) enables the probe for hardware
+// testers and sweep checks. When disabled, the probe tracks and emits
+// nothing; the production gripAnalogValue feed still reads
+// gamepad.buttons[1].value on every live poll (exactly like the trigger
+// path), and the production boolean grip path (gripPressed -> resolver
+// engage) is untouched either way. To remove
+// the probe, delete this constant and the isGripProbeEnabled-guarded blocks
+// below.
+const GRIP_PROBE_ENABLED = false;
+
+// Probe gate: the top-of-file constant OR the explicit runtime opt-in.
+// Evaluated at init and on every poll so harnesses can enable the probe
+// without rebuilding.
+function isGripProbeEnabled() {
+  try {
+    if (typeof GRIP_PROBE_ENABLED !== 'undefined' && GRIP_PROBE_ENABLED === true) return true;
+  } catch (_) { /* fall through to the runtime opt-in below */ }
+  try {
+    if (typeof window !== 'undefined' && window
+      && window.__telerobotGripProbeEnabled === true) return true;
+  } catch (_) { /* opt-in read must never break polling */ }
+  return false;
+}
+
 /**
  * Canonical wrist-pivot mode tokens: "Off", "On".
  * Mirrors normalize_wrist_pivot_mode on the backend: True/"On"/"Full" map
@@ -162,6 +189,31 @@ AFRAME.registerComponent('controller-axes', {
     // (this.isGrabbing) is derived from these physical inputs by the B7
     // binding resolver, never set directly by the event handlers.
     this.gripPressed = false;
+    // Grip-analog feed state: gripAnalogValue mirrors the raw
+    // buttons[1].value on every live poll (production resolver source,
+    // always live, exactly like the trigger path). The min/max/emit
+    // diagnostics (isGripProbeEnabled(): the GRIP_PROBE_ENABLED constant or
+    // the window.__telerobotGripProbeEnabled runtime opt-in) stay silent by
+    // default; _gripProbe tracks {min,
+    // cur, max, changes, lastEmitValue, lastEmitMs} for the snapshot helper
+    // below only when the probe is enabled. The production boolean path
+    // (gripPressed) is never derived from these.
+    this.gripAnalogValue = 0;
+    this._gripProbe = { min: 1, cur: 0, max: 0, changes: 0, lastEmitValue: null, lastEmitMs: 0 };
+    // Probe snapshot exposure for hardware testers (diagnostic only):
+    // window.__telerobotGripProbe.<hand>() returns the read-only snapshot
+    // without scraping the console. Best-effort; never breaks init.
+    if (isGripProbeEnabled()) {
+      try {
+        if (typeof window !== 'undefined' && window) {
+          window.__telerobotGripProbe = window.__telerobotGripProbe || {};
+          const self = this;
+          window.__telerobotGripProbe[this.hand] = function () {
+            return self.getGripProbeSnapshot();
+          };
+        }
+      } catch (_) { /* probe exposure must never break init */ }
+    }
     // Debounced grip-release reconciliation streak (see pollGamepadInputs):
     // consecutive live polls reporting button 1 released while gripPressed
     // is true. Reset whenever the poll agrees or a grip event re-asserts.
@@ -176,6 +228,10 @@ AFRAME.registerComponent('controller-axes', {
     this.controlResolver = null;
     this._resolvedTrigger = 0;
     this._resolvedJoystickX = 0;
+    // Change-key for the throttled UI-clutch diagnostic (one console.debug
+    // line per state change, never per frame). Null until the first
+    // gate-block or grip-engage-while-active evaluation.
+    this._uiGateDiagKey = null;
     this._lastCalibrationActive = undefined;
     this._onRuntimeSettingsEvent = null;
     this._onRuntimeSettingsAckEvent = null;
@@ -314,19 +370,47 @@ AFRAME.registerComponent('controller-axes', {
         this._onEngageFalling();
       } catch (_) { /* release must never break settings apply */ }
     }
+    // A stranded UI interaction must not survive an effective mapping
+    // change: the change already force-released and re-armed the
+    // requireFreshEngage latch (bindings.js setConfig), so draining here is
+    // safe — no engage input can fire without a fresh release + press, and
+    // grip-engage never shared the trigger the UI press used. The drain is
+    // lease-gated (same aggregate/sibling-aware trigger-down check as
+    // _reconcileStrandedUiInteractions): a genuinely held UI press keeps the
+    // sets and the manager-side gripper pin (trigger=0.5), which would
+    // otherwise be dropped while the raw trigger is still held. The poll
+    // lease drains the preserved sets after release.
+    if (result && result.changed) {
+      try {
+        const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+        if (manager) {
+          const triggerDown = this._uiLeaseAnyTriggerDown();
+          if (!triggerDown && typeof manager.reconcileUiInteractions === 'function') {
+            manager.reconcileUiInteractions(false);
+          } else if (!triggerDown && typeof manager.clearUiButtonInteractions === 'function') {
+            manager.clearUiButtonInteractions();
+          }
+        }
+      } catch (_) { /* clearing must never break settings apply */ }
+    }
     return result;
   },
 
   _resetPhysicalInputsToNeutral: function() {
-    // Stale-input safety: reset EVERY physical input to neutral. gripPressed
+    // Stale-input safety: reset EVERY physical input to raw zero (finger-off).
+    // Raw 0 is NOT the 0.5 hold-neutral wire value: for a single analog
+    // holder the sanitized raw value passes straight to the wire, so raw 0
+    // is a full-scale direction command (half-press 0.5 is hold-neutral).
+    // gripPressed
     // is event-driven (with a debounced button-1 live-poll reconciliation in
     // pollGamepadInputs below), the stick axes are event-only, while trigger
-    // / face buttons / stick-click are polled; any of them can otherwise stay
-    // frozen at a held value after a controller loss and keep the resolver
-    // engaged indefinitely. The next sample then observes the falling edge
-    // normally.
+    // / grip-analog / face buttons / stick-click are polled; any of them can
+    // otherwise stay frozen at a held value after a controller loss and keep
+    // the resolver engaged indefinitely. The next sample then observes the
+    // falling edge normally.
     this.gripPressed = false;
     this._gripReleaseMismatchCount = 0;
+    this.gripAnalogValue = 0;
     this.triggerValue = 0;
     this.buttonA = false;
     this.buttonB = false;
@@ -362,22 +446,32 @@ AFRAME.registerComponent('controller-axes', {
       this._resolvedJoystickX = this.joystickX;
       return { enabled: this.isGrabbing, engageRising: false, engageFalling: false };
     }
-    // UI-interaction engage gate (non-Standard schemes): a Quest UI button
-    // is clicked by pressing the trigger, and panels are dragged with
-    // triggerdown, either of which would otherwise cross the engage
-    // threshold of a remapped engage input (trigger/face/stick) while the
-    // operator works the UI. While an interaction is active (the union of
-    // the vr-button and panel-grab sets) AND the effective scheme is not
-    // Standard, the resolver is force-released and no rising edge is applied
-    // for this evaluation, so the hand transmits enabled=false. Ending the
-    // interaction resumes normal sampling under the existing
-    // requireFreshEngage latch (a fresh release + press is required).
-    // Standard is deliberately exempt: its exact B6.3 behavior (grip engage
+    // UI-interaction engage gate (non-Standard, non-grip engage inputs): a
+    // Quest UI button is clicked by pressing the trigger, and panels are
+    // dragged with triggerdown, either of which would otherwise cross the
+    // engage threshold of a remapped engage input (trigger/face/stick) while
+    // the operator works the UI. While an interaction is active (the union
+    // of the vr-button and panel-grab sets) AND the effective scheme is not
+    // Standard AND the effective engage input is not grip, the resolver is
+    // force-released and no rising edge is applied for this evaluation, so
+    // the hand transmits enabled=false. Ending the interaction resumes
+    // normal sampling under the existing requireFreshEngage latch (a fresh
+    // release + press is required).
+    // Grip-engage is NEVER suppressed in any scheme: the grip input is
+    // physically disjoint from the trigger the UI press uses, so a stranded
+    // interaction entry (dropped triggerchanged / intersected-cleared event)
+    // must not kill the Alternative/Custom grip clutch. Standard is
+    // deliberately exempt as before: its exact B6.3 behavior (grip engage
     // unaffected by UI interactions; trigger neutralization handled
     // manager-side) is frozen by the parity golden and the s10d scenario. A
     // universal gate was attempted and rejected: it force-released a
     // grip-engaged Standard hand during UI interactions (s10d failure).
+    // Stranded entries additionally self-heal via the poll-based lease
+    // (_reconcileStrandedUiInteractions, called from pollGamepadInputs every
+    // tick): the sets drain as soon as the physical trigger is released.
     let uiButtonActive = false;
+    let uiButtonCount = 0;
+    let uiGrabCount = 0;
     try {
       const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
       if (manager && typeof manager.hasActiveUiButtonInteraction === 'function') {
@@ -387,8 +481,33 @@ AFRAME.registerComponent('controller-axes', {
         const grabs = manager._uiGrabInteractions;
         uiButtonActive = (buttons && buttons.size > 0) || (grabs && grabs.size > 0);
       }
+      try {
+        if (manager && manager._uiButtonInteractions
+          && typeof manager._uiButtonInteractions.size === 'number') {
+          uiButtonCount = manager._uiButtonInteractions.size;
+        }
+        if (manager && manager._uiGrabInteractions
+          && typeof manager._uiGrabInteractions.size === 'number') {
+          uiGrabCount = manager._uiGrabInteractions.size;
+        }
+      } catch (_) { /* counts are diagnostic-only */ }
     } catch (_) {
       uiButtonActive = false;
+    }
+    // Mapping-editor suspension: while the Custom Controller Mapping
+    // sub-page is open, robot teleoperation is suspended for EVERY scheme
+    // (including Standard) and EVERY engage input (including grip) — unlike
+    // the UI-interaction gate above, there are no exemptions: the operator
+    // is editing the mapping, not driving. Keyed on the manager-owned
+    // mappingEditorActive flag (set by the panel entry/exit hooks), i.e. on
+    // the editor being open rather than on the draft, so a connection
+    // change with the editor open keeps the suspension.
+    let editorBlocked = false;
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      editorBlocked = !!(manager && manager.mappingEditorActive === true);
+    } catch (_) {
+      editorBlocked = false;
     }
     let effectiveScheme = null;
     try {
@@ -399,11 +518,37 @@ AFRAME.registerComponent('controller-axes', {
     } catch (_) {
       effectiveScheme = null;
     }
-    const uiClutchBlocked = uiButtonActive && effectiveScheme !== 'Standard';
+    // Effective engage input without branching on scheme names (bindings.js
+    // getEngageInputId documents exactly this use). Missing API (older
+    // harnesses) reads null and keeps the pre-fix suppression behavior.
+    let engageInputId = null;
+    try {
+      if (typeof resolver.getEngageInputId === 'function') {
+        engageInputId = resolver.getEngageInputId();
+      }
+    } catch (_) {
+      engageInputId = null;
+    }
+    const uiClutchBlocked = uiButtonActive && effectiveScheme !== 'Standard' && engageInputId !== 'grip';
+    // The editor suspension shares the force-release/enabled=false/
+    // falling-edge path below (existing release/rearm/suppression
+    // machinery, no parallel state machine) but drops the Standard/grip
+    // exemptions: every clutch is suspended while the editor is open.
+    const editorSuspended = editorBlocked === true;
     let out = null;
     try {
+      // grip stays a strict boolean (Clutch/engage + Standard semantics
+      // untouched); gripAnalog carries the squeeze value (Meta Quest
+      // Grip/squeeze confirmed analog 0.0-1.0) for the gripper_analog
+      // holder. Exactly like the trigger path, the raw numeric value is
+      // passed through uncoerced (the resolver applies the same sanitizer
+      // band/malformed handling as trigger) and defaults to neutral 0 when
+      // absent (no gamepad ever polled); it is never boolean-coerced.
+      var gripAnalogValue = (typeof this.gripAnalogValue === 'number')
+        ? this.gripAnalogValue : 0;
       out = resolver.sample({
         grip: !!this.gripPressed,
+        gripAnalog: gripAnalogValue,
         trigger: this.triggerValue,
         buttonA: !!this.buttonA,
         buttonB: !!this.buttonB,
@@ -418,12 +563,12 @@ AFRAME.registerComponent('controller-axes', {
       this._resolvedJoystickX = 0;
       return { enabled: this.isGrabbing, engageRising: false, engageFalling: false };
     }
-    if (uiClutchBlocked) {
+    if (uiClutchBlocked || editorSuspended) {
       // Force-release first: this clears a held engage and (re)arms the
-      // requireFreshEngage latch, so ending the interaction resumes normal
-      // behavior only after a fresh release + press.
+      // requireFreshEngage latch, so ending the interaction (or closing the
+      // editor) resumes normal behavior only after a fresh release + press.
       try {
-        resolver.forceRelease('ui-button-interaction');
+        resolver.forceRelease(editorSuspended ? 'mapping-editor-open' : 'ui-button-interaction');
       } catch (_) { /* release must never break sampling */ }
       const hadFalling = out.engageFalling === true;
       out.engageRising = false;
@@ -438,8 +583,30 @@ AFRAME.registerComponent('controller-axes', {
         } catch (_) { /* release must never break sampling */ }
         out.engageFalling = true;
       }
-      this._resolvedTrigger = out.trigger;
-      this._resolvedJoystickX = out.joystickX;
+      if (editorSuspended) {
+        // Editor suspension pins the gripper/roll output neutral (hold
+        // 0.5 / zero roll) regardless of the resolver synthesis: Grip,
+        // Trigger, A/X, B/Y and thumbstick motion must produce zero robot
+        // control output while the editor is open. (The UI-interaction path
+        // keeps the resolver values in the update args with manager-side
+        // neutralization; the editor path pins at the source so both the
+        // update args and the stored/wire state read neutral.)
+        this._resolvedTrigger = 0.5;
+        this._resolvedJoystickX = 0;
+      } else {
+        this._resolvedTrigger = out.trigger;
+        this._resolvedJoystickX = out.joystickX;
+      }
+      this._logUiClutchDiag({
+        blocked: true,
+        uiButtonActive, uiButtonCount, uiGrabCount,
+        effectiveScheme, engageInputId,
+        grip: !!this.gripPressed, trigger: this.triggerValue,
+        buttonA: !!this.buttonA, buttonB: !!this.buttonB,
+        joystickX: this.joystickX, joystickY: this.joystickY,
+        enabled: out.enabled === true, engageRising: false,
+        resolver,
+      });
       return out;
     }
     // Resolver edges are the ONLY callers of the logical engage handlers.
@@ -455,7 +622,98 @@ AFRAME.registerComponent('controller-axes', {
     }
     this._resolvedTrigger = out.trigger;
     this._resolvedJoystickX = out.joystickX;
+    // Grip-engage success while a UI interaction is (possibly stranded but
+    // still reporting) active: proves the grip scoping above. Logged on
+    // state change only, so the next hardware run shows the previously fatal
+    // signature (engageInput=grip, grip=true, uiButtonActive=true,
+    // scheme=Alternative) resolving to enabled=true instead of enabled=false.
+    if (uiButtonActive && engageInputId === 'grip' && out.enabled === true) {
+      this._logUiClutchDiag({
+        blocked: false,
+        uiButtonActive, uiButtonCount, uiGrabCount,
+        effectiveScheme, engageInputId,
+        grip: !!this.gripPressed, trigger: this.triggerValue,
+        buttonA: !!this.buttonA, buttonB: !!this.buttonB,
+        joystickX: this.joystickX, joystickY: this.joystickY,
+        enabled: true, engageRising: out.engageRising === true,
+        resolver,
+      });
+    }
     return out;
+  },
+
+  _logUiClutchDiag: function(info) {
+    // Throttled one-line diagnostic for the UI-clutch gate: emits at most
+    // one console.debug line per distinct state (blocked evaluations and
+    // grip-engage-while-active evaluations only; never per frame).
+    try {
+      const round2 = (v) => (typeof v === 'number' && Number.isFinite(v)
+        ? Math.round(v * 100) / 100 : v);
+      let freshEngage = 'n/a';
+      try {
+        const resolver = info && info.resolver;
+        if (resolver && typeof resolver.isFreshEngageRequired === 'function') {
+          freshEngage = resolver.isFreshEngageRequired() === true;
+        }
+      } catch (_) { /* latch read is diagnostic-only */ }
+      const key = [
+        info.blocked ? 1 : 0, info.uiButtonActive ? 1 : 0,
+        info.uiButtonCount, info.uiGrabCount,
+        info.effectiveScheme, info.engageInputId,
+        info.grip ? 1 : 0, round2(info.trigger),
+        info.buttonA ? 1 : 0, info.buttonB ? 1 : 0,
+        round2(info.joystickX), round2(info.joystickY),
+        info.enabled ? 1 : 0, info.engageRising ? 1 : 0, freshEngage,
+      ].join('|');
+      if (key === this._uiGateDiagKey) return;
+      this._uiGateDiagKey = key;
+      if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+        console.debug('[telerobot][ui-clutch] blocked=' + info.blocked
+          + ' uiActive=' + info.uiButtonActive
+          + ' uiButtons=' + info.uiButtonCount + ' uiGrabs=' + info.uiGrabCount
+          + ' scheme=' + info.effectiveScheme + ' engageInput=' + info.engageInputId
+          + ' grip=' + !!info.grip + ' trigger=' + round2(info.trigger)
+          + ' faceA=' + !!info.buttonA + ' faceB=' + !!info.buttonB
+          + ' stickX=' + round2(info.joystickX) + ' stickY=' + round2(info.joystickY)
+          + ' enabled=' + !!info.enabled + ' rising=' + !!info.engageRising
+          + ' freshEngage=' + freshEngage);
+      }
+    } catch (_) { /* diagnostics must never break sampling */ }
+  },
+
+  // Poll-based interaction lease: reports whether ANY controller trigger is
+  // currently held (above the 0.1 UI release threshold shared with
+  // vr-button.js UI_TRIGGER_RELEASE_THRESHOLD). The sibling hand is read
+  // best-effort through the scene so one hand's tick cannot drain a genuine
+  // drag the other hand still holds; when the sibling is unreachable (older
+  // harnesses) the own trigger alone decides.
+  _uiLeaseAnyTriggerDown: function() {
+    if (this.triggerValue > 0.1) return true;
+    try {
+      const scene = this.el && this.el.sceneEl;
+      const otherId = this.hand === 'right' ? 'left-hand' : 'right-hand';
+      const otherEl = (scene && typeof scene.querySelector === 'function')
+        ? scene.querySelector('#' + otherId) : null;
+      const other = (otherEl && otherEl.components)
+        ? otherEl.components['controller-axes'] : null;
+      if (other && other !== this && typeof other.triggerValue === 'number'
+        && other.triggerValue > 0.1) return true;
+    } catch (_) { /* sibling read is best-effort */ }
+    return false;
+  },
+
+  _reconcileStrandedUiInteractions: function() {
+    // Drains stranded UI-interaction entries once the physical trigger is
+    // released. Called from the poll loop every tick; the manager only
+    // clears when triggerDown is falsy, so a genuinely held UI press or
+    // panel drag is never cut.
+    try {
+      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
+      if (!manager || typeof manager.reconcileUiInteractions !== 'function') return false;
+      return manager.reconcileUiInteractions(this._uiLeaseAnyTriggerDown()) === true;
+    } catch (_) {
+      return false;
+    }
   },
 
   onThumbstickMoved: function(evt) {
@@ -739,7 +997,8 @@ AFRAME.registerComponent('controller-axes', {
 
     if (!gamepad || !gamepad.buttons) {
       // No gamepad available: reset the polled fields AND the event-driven
-      // axis fields to neutral instead of early-returning with stale values,
+      // axis fields to raw zero (finger-off) instead of early-returning with
+      // stale values,
       // so a held value cannot keep the resolver engaged after controller
       // loss. (Grip clears immediately here and on disconnect; the debounced
       // button-1 reconciliation below only runs against a live gamepad.)
@@ -751,6 +1010,20 @@ AFRAME.registerComponent('controller-axes', {
       this.thumbstickButtonPressed = false;
       this.gripPressed = false;
       this._gripReleaseMismatchCount = 0;
+      // The resolver's gripAnalog source always resets to raw 0 (finger-off,
+      // not the 0.5 hold-neutral wire value) here;
+      // only the probe diagnostics stay gated below.
+      this.gripAnalogValue = 0;
+      if (isGripProbeEnabled()) {
+        this._updateGripProbe(0);
+      }
+      // No live trigger anywhere on this hand: a stranded UI entry cannot be
+      // a genuine held press, so let the lease drain it (the disconnect
+      // handler clears explicitly too; this covers event loss with the
+      // socket and tracking alive).
+      try {
+        this._reconcileStrandedUiInteractions();
+      } catch (_) { /* lease must never break polling */ }
       return;
     }
 
@@ -780,6 +1053,26 @@ AFRAME.registerComponent('controller-axes', {
     // Common WebXR / Oculus Touch mapping:
     // 0 = trigger, 1 = grip, 3 = thumbstick, 4 = A/X, 5 = B/Y
     this.triggerValue = getButtonValue(0);
+
+    // Grip-analog feed (production, always live): gripAnalogValue doubles
+    // as the resolver's gripAnalog source (passed uncoerced in
+    // _sampleControlBindings; the resolver reads it only when grip holds
+    // gripper_analog). It is read unconditionally on every live poll,
+    // exactly like the trigger path above, so the source never starves
+    // while the probe stays silent. Only the min/max/emit diagnostics stay
+    // gated by isGripProbeEnabled(); the production engage path keeps using
+    // only the boolean gripPressed.
+    let gripAnalog = 0;
+    try {
+      gripAnalog = getButtonValue(1);
+    } catch (_) {
+      gripAnalog = 0;
+    }
+    if (typeof gripAnalog !== 'number' || !Number.isFinite(gripAnalog)) gripAnalog = 0;
+    this.gripAnalogValue = gripAnalog;
+    if (isGripProbeEnabled()) {
+      this._updateGripProbe(gripAnalog);
+    }
 
     // Right controller usually maps 4/5 to A/B.
     // Left controller usually maps 4/5 to X/Y, but we still expose them as
@@ -831,12 +1124,83 @@ AFRAME.registerComponent('controller-axes', {
     } else {
       this._gripReleaseMismatchCount = 0;
     }
+    // Poll-based interaction lease (every live tick): when the physical
+    // trigger is released the manager drains event-stranded UI entries so a
+    // later grip engage cannot be suppressed by a ghost interaction. While
+    // the trigger is held the manager call is a no-op and genuine UI
+    // presses / panel drags keep their suppression.
+    try {
+      this._reconcileStrandedUiInteractions();
+    } catch (_) { /* lease must never break polling */ }
+  },
+
+  _updateGripProbe: function(value) {
+    // Change-keyed diagnostic emission for the grip-analog probe: at most
+    // one console.debug line per meaningful change (epsilon ~0.02) or a
+    // 1 Hz heartbeat while held static — never per frame. All probe work
+    // is wrapped so it can never break polling.
+    try {
+      let probe = this._gripProbe;
+      if (!probe) {
+        probe = { min: value, cur: value, max: value, changes: 0, lastEmitValue: null, lastEmitMs: 0 };
+        this._gripProbe = probe;
+      }
+      probe.cur = value;
+      if (value < probe.min) probe.min = value;
+      if (value > probe.max) probe.max = value;
+      const EPS = 0.02;
+      let now = 0;
+      try {
+        now = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+          ? performance.now() : Date.now();
+      } catch (_) {
+        now = 0;
+      }
+      const last = probe.lastEmitValue;
+      const changed = (last === null) || (Math.abs(value - last) >= EPS);
+      const lastMs = (typeof probe.lastEmitMs === 'number') ? probe.lastEmitMs : 0;
+      const heartbeat = (now - lastMs) >= 1000;
+      if (changed || heartbeat) {
+        probe.lastEmitValue = value;
+        probe.lastEmitMs = now;
+        probe.changes += 1;
+        if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+          const round3 = (v) => (typeof v === 'number' && Number.isFinite(v)
+            ? Math.round(v * 1000) / 1000 : v);
+          console.debug('[telerobot][grip-probe] hand=' + this.hand
+            + ' value=' + round3(value)
+            + ' min=' + round3(probe.min) + ' max=' + round3(probe.max)
+            + ' pressed=' + (!!this.gripPressed)
+            + ' changes=' + probe.changes);
+        }
+      }
+    } catch (_) { /* probe must never break polling */ }
+  },
+
+  getGripProbeSnapshot: function() {
+    // Read-only probe snapshot for hardware testers (no console scraping).
+    try {
+      const probe = this._gripProbe || {};
+      return {
+        hand: this.hand,
+        cur: (typeof probe.cur === 'number') ? probe.cur : null,
+        min: (typeof probe.min === 'number') ? probe.min : null,
+        max: (typeof probe.max === 'number') ? probe.max : null,
+        pressed: !!this.gripPressed,
+        changes: probe.changes || 0,
+      };
+    } catch (_) {
+      return { hand: this.hand, cur: null, min: null, max: null, pressed: !!this.gripPressed, changes: 0 };
+    }
   },
 
   handleThumbstickReset: function() {
     // Calibration owns controller buttons for the duration of the wizard;
     // never even attempt a reset action from a simultaneous stick hold.
-    if (window.webSocketManager?.wristPivotCalibrationActive) {
+    // The mapping editor suspends teleoperation the same way: a
+    // thumbstick-click reset held into the editor must not fire.
+    if (window.webSocketManager?.wristPivotCalibrationActive
+      || window.webSocketManager?.mappingEditorActive) {
       this.thumbstickResetHoldStart = null;
       return;
     }
@@ -1563,6 +1927,14 @@ AFRAME.registerComponent('controller-axes', {
     this._onRuntimeSettingsEvent = null;
     this._onRuntimeSettingsAckEvent = null;
     this._onControlConnectionStatus = null;
+    // Probe teardown (diagnostic only): drop this hand's snapshot entry so a
+    // removed controller never serves a stale reading. Best-effort; probe
+    // behavior is otherwise unchanged.
+    try {
+      if (typeof window !== 'undefined' && window && window.__telerobotGripProbe) {
+        delete window.__telerobotGripProbe[this.hand];
+      }
+    } catch (_) { /* probe teardown must never break remove() */ }
     if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
       window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
     }

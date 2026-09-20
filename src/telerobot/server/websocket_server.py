@@ -131,7 +131,9 @@ def is_strict_wrist_pivot_mode(value) -> bool:
 POLICY_SESSION_TIMEOUT_SECONDS = 35.0
 CONTROLLER_INPUT_NEUTRAL_DEADZONE = 0.15
 # Quest/WebXR gamepad trigger values are normalized to [0, 1].  The frontend
-# uses half-press (0.5) as the gripper hold/released-neutral value.
+# uses half-press (0.5) as the gripper hold-neutral value (zero velocity);
+# the released finger-off raw value 0.0 is a full-scale direction command,
+# not neutral.
 CONTROLLER_TRIGGER_NEUTRAL = 0.5
 CONTROLLER_TRIGGER_NEUTRAL_TOLERANCE = 0.05
 MAX_PREPARED_STATE_CHANGE = 1.0

@@ -6,11 +6,13 @@ import {
 import { guard, applyServerControl } from "./edit_guard.js";
 
 // B7 display order for the Custom bindings editor: Grip, Trigger, A / X,
-// B / Y, Thumbstick Left/Right/Up/Down, then Thumbstick X (analog).
+// B / Y, then the two thumbstick axes (Up / Down, Left / Right). All six
+// inputs have an editor row; Clutch (engage) is an ordinary action on the
+// eligible rows (see the snapshot compatibility table), so there is no
+// separate selector.
 const CONTROL_BINDING_INPUT_ORDER = [
   "grip", "trigger", "face_primary", "face_secondary",
-  "thumbstick_left", "thumbstick_right", "thumbstick_up", "thumbstick_down",
-  "thumbstick_x",
+  "thumbstick_y", "thumbstick_x",
 ];
 
 function renderSnapshot(snapshot) {
@@ -45,9 +47,8 @@ function renderSnapshot(snapshot) {
       "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
       "teleop-control-scheme",
       "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary",
-      "teleop-binding-face_secondary", "teleop-binding-thumbstick_left",
-      "teleop-binding-thumbstick_right", "teleop-binding-thumbstick_up",
-      "teleop-binding-thumbstick_down", "teleop-binding-thumbstick_x",
+      "teleop-binding-face_secondary", "teleop-binding-thumbstick_y",
+      "teleop-binding-thumbstick_x",
     ].map((id) => byId(id)).filter(Boolean);
     if (teleopControls.some((control) => guard.groupFor(control))) {
       guard.noteSubmitFailed(teleopControls);
@@ -67,7 +68,7 @@ function renderSnapshot(snapshot) {
   // so a completed run can never present its final sample as current status.
   if (["running", "stopping"].includes(previousServerStatus) && serverIsStopped(state.serverStatus)) state.logTelemetry = "";
   state.serverLastErrorCode = server.last_error_code || null; operation("server", { status: server.status, rows: [["Ready", server.ready], ["Started", formatTime(server.started_at)], ["Stopped", formatTime(server.stopped_at)], ["Last exit", server.last_exit_code], ["Last error", server.last_error_code], ["Restart pending", server.restart_pending]] }); renderServerAction(server); renderStartupProgress(snapshot.startup || {}, server);
-  const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot);
+  const robot = snapshot.robot || {}; operation("robot", { status: robot.status, rows: [["Operation", robot.active_operation], ["Backend session", robot.backend_session_id]] }); renderResetAction(server, robot, snapshot.policy || {});
   const recording = snapshot.recording || {}; operation("recording", { status: recording.status, rows: [["Dataset", recording.dataset_id], ["Episode", recording.episode_index]] });
   const dataset = snapshot.dataset || {}; operation("dataset", { status: dataset.status, rows: [["Identity", dataset.identity || dataset.name], ["Exists", dataset.exists], ["Fresh target", dataset.fresh_target_required]] });
   const validation = snapshot.validation || {};
@@ -371,71 +372,152 @@ function renderCameraAssignmentDialog(assignment, stopped, scanning, revision = 
   // only once the scan needs a role decision or recovery action.
   if (!dialog.open && typeof dialog.showModal === "function" && workflow !== "scanning" && !scanning) dialog.showModal();
 }
-// B7 configurable controller mapping. Scheme options, per-input compatible
-// actions, and labels all come from the snapshot's teleop_options; validity
-// and the effective mapping are backend-computed (draft_control_bindings_valid,
-// draft_control_bindings_errors for the editor warning; control_bindings_valid,
-// control_bindings_errors and effective_control_bindings describe the applied
-// mapping the robot actually runs) and never re-derived here. No
-// compatibility table is hard-coded in the dashboard.
+// B7 configurable controller mapping, dashboard-local draft edition.
+// Scheme options, per-input compatible actions, presets, and labels all come
+// from the snapshot's teleop_options; the APPLIED validity and the effective
+// mapping are backend-computed (control_bindings_valid,
+// control_bindings_errors, effective_control_bindings) and never re-derived
+// here. No compatibility table is hard-coded in the dashboard. Clutch
+// (engage) is an ordinary action on the eligible rows, so there is no
+// separate selector: the row holding engage reads "<base> — Clutch". While
+// the mapping sub-page is open (state.mappingDraftActive) the draft selects
+// keep their local DOM values: snapshot renders refresh only options/labels
+// and never overwrite the draft, and the inline status line is owned by the
+// draft validator in app.js.
 function renderControlMapping(settings, options, revision = state.revision) {
+  state.teleopOptions = options || {};
+  state.lastTeleopSettings = settings || {};
+  // The applied mapping is the snapshot truth used by non-mapping auto-saves
+  // (leak prevention) and by Back-to-Controls discard. It never follows the
+  // hidden draft DOM.
+  state.appliedMapping = {
+    scheme: settings.control_scheme || "Standard",
+    bindings: { ...(settings.control_bindings || {}) },
+  };
+  const draftActive = Boolean(state.mappingDraftActive);
   const schemeSelect = byId("teleop-control-scheme");
   const schemeLabels = options.control_scheme_labels || {};
+  // Preserve the local draft value across the option rebuild: replacing the
+  // option list must not drop an in-progress draft selection.
+  const preservedScheme = draftActive && schemeSelect ? schemeSelect.value : null;
   setOptions(schemeSelect, (options.control_scheme || []).map((value) => ({ value: String(value), text: String(schemeLabels[value] || value) })));
-  applyServerControl(schemeSelect, settings.control_scheme || "", revision);
+  if (draftActive && preservedScheme) {
+    try { schemeSelect.value = preservedScheme; } catch (error) { /* keep DOM */ }
+  } else {
+    applyServerControl(schemeSelect, settings.control_scheme || "", revision);
+  }
   const mappingDisabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
-  schemeSelect.disabled = mappingDisabled;
-  const storedBindings = settings.control_bindings || {};
+  schemeSelect.disabled = mappingDisabled || !draftActive;
+  const storedBindings = draftActive
+    ? Object.fromEntries(CONTROL_BINDING_INPUT_ORDER.map((inputId) => {
+      const select = byId(`teleop-binding-${inputId}`);
+      return [inputId, select ? select.value : ""];
+    }))
+    : (settings.control_bindings || {});
+  // The engage holder in display order (or null when the draft holds no
+  // engage, e.g. after the holder row was cycled to another action: the
+  // draft is then invalid and the local validator reports it).
+  const holderInput = CONTROL_BINDING_INPUT_ORDER.find(
+    (inputId) => (storedBindings[inputId] || "") === "engage"
+  ) || null;
   const compatibility = options.control_binding_compatibility || {};
   const actionLabels = options.control_action_labels || {};
+  const inputLabels = options.control_binding_input_labels || {};
   for (const inputId of CONTROL_BINDING_INPUT_ORDER) {
     const select = byId(`teleop-binding-${inputId}`);
     if (!select) continue;
+    const preserved = draftActive ? select.value : null;
+    // Every row offers its FULL snapshot compatibility list: engage is an
+    // ordinary action on the eligible rows. Generic over the metadata; no
+    // input list is hard-coded here.
     const compatible = compatibility[inputId] || options.control_binding_actions || [];
     setOptions(select, compatible.map((action) => ({ value: String(action), text: String(actionLabels[action] || action) })));
-    applyServerControl(select, storedBindings[inputId] || "", revision);
-    select.disabled = mappingDisabled;
+    if (draftActive && preserved !== null && preserved !== "") {
+      try { select.value = preserved; } catch (error) { /* keep DOM */ }
+    } else if (!draftActive) {
+      applyServerControl(select, storedBindings[inputId] || "", revision);
+    }
+    // Human-readable row labels come from the snapshot input labels; the row
+    // holding engage carries the "<base> — Clutch" suffix instead.
+    const labelNode = byId(`teleop-binding-${inputId}-label`);
+    if (labelNode) {
+      const base = String(inputLabels[inputId] || labelNode.textContent || inputId);
+      const withoutSuffix = base.replace(/\s+—\s+Clutch$/, "");
+      labelNode.textContent = inputId === holderInput ? `${withoutSuffix} — Clutch` : withoutSuffix;
+    }
+    select.disabled = mappingDisabled || !draftActive;
   }
-  // The editor follows the SELECTED scheme (the guard-owned DOM value, so it
-  // opens immediately on a fresh Custom pick), not the stored snapshot value.
+  // Sub-page visibility: the normal Controls page stays uncluttered behind
+  // the nav button; the dedicated mapping page hosts the editor.
+  const main = byId("teleop-controls-main");
+  const subpage = byId("teleop-mapping-subpage");
+  const openButton = byId("teleop-mapping-open");
+  const backButton = byId("teleop-mapping-back");
+  const applyButton = byId("teleop-mapping-apply");
+  if (main) main.hidden = draftActive;
+  if (subpage) subpage.hidden = !draftActive;
+  if (openButton) openButton.disabled = false;
+  if (backButton) backButton.disabled = state.teleopPending;
+  // The editor follows the DRAFT scheme while editing, the applied scheme
+  // otherwise. Gripper contextual rows below always follow the backend
+  // EFFECTIVE mapping, never the draft.
   const editor = byId("teleop-control-bindings");
-  if (editor) editor.hidden = schemeSelect.value !== "Custom";
+  if (editor) editor.hidden = (draftActive ? (schemeSelect.value || "Standard") : (settings.control_scheme || "Standard")) !== "Custom";
+  const summary = byId("teleop-mapping-summary");
+  if (summary && !draftActive) {
+    const appliedScheme = settings.control_scheme || "Standard";
+    summary.textContent = `Applied: ${String((options.control_scheme_labels || {})[appliedScheme] || appliedScheme)}. Custom controller mapping is edited on a dedicated page.`;
+  }
+  // While the draft is active the Apply control is owned by the local draft
+  // validator (app.js refreshMappingDraftUI): a snapshot render must never
+  // re-enable Apply under an invalid draft. Only force-disable while a save
+  // is in flight; otherwise leave the validator's state untouched.
+  if (applyButton) {
+    if (!draftActive) applyButton.disabled = state.teleopPending;
+    else if (state.teleopPending) applyButton.disabled = true;
+  }
   // Contextual gripper rows follow the backend-computed EFFECTIVE mapping:
-  // the Standard fallback always carries gripper_analog; Alternative and
-  // non-analog Custom drafts hide the trigger direction, and a mapping with
-  // no gripper motion at all hides the speed row too. Hidden rows keep their
-  // DOM element, value, and normal disabled gating, and are still submitted.
+  // the Standard fallback always carries gripper_analog. Preference reversal:
+  // the trigger-direction row ALWAYS stays visible; without an effective
+  // analog gripper its select is disabled (non-interactive) instead of the
+  // row hiding. The value persists untouched and is still submitted normally.
+  // A mapping with no gripper motion at all keeps hiding the speed row (that
+  // row's historical hide behavior is unchanged). Source is always the
+  // EFFECTIVE applied mapping, never the draft.
   const effectiveActions = Object.values(settings.effective_control_bindings || {});
   const hasAnalogGripper = effectiveActions.includes("gripper_analog");
   const hasAnyGripperMotion = effectiveActions.some((action) => action === "gripper_analog" || action === "gripper_open" || action === "gripper_close");
   const triggerRow = byId("teleop-gripper-trigger-row");
-  if (triggerRow) triggerRow.hidden = !hasAnalogGripper;
+  if (triggerRow) triggerRow.hidden = false;
+  const triggerSelect = byId("teleop-gripper-trigger");
+  if (triggerSelect && !hasAnalogGripper) triggerSelect.disabled = true;
   const speedRow = byId("teleop-gripper-speed-row");
   if (speedRow) speedRow.hidden = !hasAnyGripperMotion;
-  // Server-derived validity display: never re-implements the validation
-  // rules, only formats the backend's verdict. Shown regardless of dirty
-  // state because the effective mapping is unchanged until a save applies.
-  // The warning follows the DESIRED draft validity (draft_* fields): the
-  // editor must flag an invalid draft even while the robot truthfully runs
-  // the applied fallback. The contextual rows above follow the APPLIED
-  // effective mapping instead. Older snapshots without draft_* fall back to
-  // the shared validity fields.
+  // Server-derived validity display when NOT editing: formats the backend's
+  // verdict only. While the draft is active the inline status line is owned
+  // by the local draft validator (app.js) so polling can never overwrite an
+  // in-progress reason.
+  if (draftActive) return;
   const mappingStatus = byId("teleop-control-mapping-status");
   if (mappingStatus) {
+    // Brief post-Apply confirmation (Quest parity): the authoritative echo
+    // confirmed the exact draft payload. Reopening the editor clears it.
+    if (state.mappingAppliedFlash) {
+      mappingStatus.textContent = "Mapping applied";
+      return;
+    }
     const selectedScheme = schemeSelect.value || settings.control_scheme || "Standard";
     const draftValid = settings.draft_control_bindings_valid !== undefined
       ? settings.draft_control_bindings_valid
       : settings.control_bindings_valid;
-    const draftErrors = Array.isArray(settings.draft_control_bindings_errors)
-      ? settings.draft_control_bindings_errors
-      : (Array.isArray(settings.control_bindings_errors) ? settings.control_bindings_errors : []);
     if (selectedScheme !== "Custom") {
       mappingStatus.textContent = "";
     } else if (draftValid === false) {
-      const detail = draftErrors.map((entry) => (entry && entry.input ? `${entry.input}: ${entry.message}` : String((entry && entry.message) || entry))).join("; ");
-      mappingStatus.textContent = detail
-        ? `Mapping invalid — Standard fallback is currently effective: ${detail}`
-        : "Mapping invalid — Standard fallback is currently effective.";
+      // Closed-page fallback stays id-free (Quest parity): backend error
+      // entries carry raw input/action ids in both fields, so no per-error
+      // detail suffix is rendered here. The full reasons remain visible in
+      // the open editor's draft validator.
+      mappingStatus.textContent = "Mapping invalid — Standard fallback is currently effective.";
     } else {
       mappingStatus.textContent = "Custom mapping valid.";
     }
@@ -466,12 +548,14 @@ function renderTeleop(settings, options, revision = state.revision) {
           : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
     );
   }
-  // Canonical exclusion: while Natural Arc is On, pivot is effectively Off.
-  // The pivot select stays disabled with helper text, composed with the
-  // existing pending/feature disable logic. The rejected-state guard above
-  // keeps user values; this only owns the disabled state and the hint, so a
-  // re-render after saveTeleop persists them correctly.
+  // Canonical exclusion, presentation only (preference reversal): while
+  // Natural Arc is On the Wrist Pivot row STAYS VISIBLE but its select is
+  // disabled (non-interactive) with the helper hint shown; when Arc is Off
+  // the row returns with existing semantics. The value persists untouched
+  // and the payload exclusion itself is unchanged in app.js saveTeleop.
   const arcExcluding = settings.natural_wrist_arc === "On";
+  const pivotRow = byId("teleop-wrist-pivot-row");
+  if (pivotRow) pivotRow.hidden = false;
   const pivotSelect = byId("teleop-wrist-pivot-compensation");
   if (pivotSelect && arcExcluding) {
     pivotSelect.disabled = true;
@@ -1067,10 +1151,32 @@ function renderStartupProgress(startup, server) {
     node.dataset.status = "ready";
   }
 }
-function renderResetAction(server, robot) {
+function renderResetAction(server, robot, policy = {}) {
   const button = byId("server-reset-pose");
-  button.disabled = !server.ready || Boolean(robot.active_operation) || state.policyPending;
-  button.textContent = robot.active_operation === "reset" ? "Returning to Start Pose…" : "Return to Start Pose";
+  // Admission is not success: completion arrives through the polled
+  // policy.reset_status (the robot section carries no active_operation, so
+  // the reset slot is derived here). Reflect each transition once; idle
+  // leaves the app.js-owned admission/rejection text untouched.
+  const resetStatus = policy.reset_status || "idle";
+  const resetting = robot.active_operation === "reset" || resetStatus === "preparing";
+  button.disabled = !server.ready || Boolean(robot.active_operation) || resetting || state.policyPending;
+  button.textContent = resetting ? "Returning to Start Pose…" : "Return to Start Pose";
+  if (resetStatus !== state.lastResetStatus) {
+    state.lastResetStatus = resetStatus;
+    const node = byId("server-reset-status");
+    if (node) {
+      if (resetting) {
+        node.textContent = "Reset in progress…";
+        node.dataset.status = "working";
+      } else if (resetStatus === "verified") {
+        node.textContent = "Reset complete. The robot is at the server-start pose.";
+        node.dataset.status = "ready";
+      } else if (resetStatus === "failed") {
+        node.textContent = `Reset failed. ${friendlyError("reset_not_verified")}`;
+        node.dataset.status = "failed";
+      }
+    }
+  }
 }
 
 export {

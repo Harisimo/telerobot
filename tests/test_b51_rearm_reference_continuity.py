@@ -506,5 +506,79 @@ class T6SecondMovementNormalTests(unittest.TestCase):
         self.assertLess(travel, 5.0, f"a 16 mm nudge must stay small (got {travel:.3f} deg)")
 
 
+@needs_full_runtime
+class T7RobotMovedWhileControlAbsentTests(unittest.TestCase):
+    """CASE E: the robot moved while control was absent.
+
+    The old-baseline ``target_jump`` (first requested minus last sent before
+    resume) is legitimately LARGE here — the live pose drifted during the
+    outage.  The new cli.py RECOVER fields must show ``first_sent_vs_meas``
+    near-zero (resume holds the CURRENT measured joints) with no stale
+    catch-up back toward the pre-loss pose.
+    """
+
+    def test_first_post_recovery_holds_current_measured_pose(self):
+        h = _build_harness(self)
+        _drive(h, _packet(True, [0.0, 0.0, 0.0]))
+        pre_loss = None
+        for i in range(1, 6):
+            pre_loss = _drive(h, _packet(True, [0.01 * i, 0.0, 0.0]))
+        last_sent_before_resume = dict(h.sent[-1])
+        # Robot drifted while control was absent (the perfect-tracking
+        # double would hide this, so offset the measured state directly).
+        drift_deg = 8.0
+        h.robot_obs = {
+            key: float(pre_loss[key]) + drift_deg for key in JOINT_KEYS
+        }
+        measured_at_resume = dict(h.robot_obs)
+
+        _release(h)
+        first = _drive(h, _packet(True, [0.5, 0.0, 0.0]))
+
+        # Same float-coercion pattern as the cli.py first-post-recovery block.
+        target_jump = {}
+        for key in first:
+            if key in last_sent_before_resume:
+                try:
+                    target_jump[key] = float(first[key]) - float(
+                        last_sent_before_resume[key]
+                    )
+                except (TypeError, ValueError):
+                    continue
+        first_sent_vs_meas = {}
+        for key in first:
+            if key in measured_at_resume:
+                try:
+                    first_sent_vs_meas[key] = float(first[key]) - float(
+                        measured_at_resume[key]
+                    )
+                except (TypeError, ValueError):
+                    continue
+        self.assertTrue(target_jump, "resume must produce a full joint command")
+        self.assertTrue(first_sent_vs_meas, "measured comparison must cover joints")
+        max_jump = max(abs(value) for value in target_jump.values())
+        max_vs_meas = max(abs(value) for value in first_sent_vs_meas.values())
+        self.assertGreater(
+            max_jump, 2.0,
+            f"old-baseline target_jump must reflect the {drift_deg} deg drift "
+            f"(got {max_jump:.3f} deg): {target_jump}",
+        )
+        self.assertLess(
+            max_vs_meas, ZERO_DELTA_DEG,
+            f"CASE E: first sent must hold CURRENT measured joints "
+            f"(got {max_vs_meas:.3f} deg): {first_sent_vs_meas}",
+        )
+        # No stale catch-up: the resume stays with the drifted live pose,
+        # it does not snap back toward the pre-loss command.
+        self.assertLess(
+            _max_joint_delta(first, measured_at_resume), ZERO_DELTA_DEG,
+            "resume must hold the drifted live pose (no stale catch-up)",
+        )
+        self.assertGreater(
+            _max_joint_delta(first, pre_loss), 2.0,
+            "resume must not revive the pre-loss pose after the robot moved",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

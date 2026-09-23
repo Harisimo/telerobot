@@ -265,3 +265,14 @@ def test_calibration_change_relatches_only_active_affected_hand():
     probe._runtime_wrist_pivot_mode = "On"
     probe.configure_wrist_pivot_calibrations({"right": {"offset_m": [0.4, 0.0, 0.0]}, "left": {"offset_m": [0.5, 0.0, 0.0]}})
     assert right._pos_reference is None  # affected active hand relatches.
+
+
+def test_scale_change_relatches_without_jump():
+    mapper = MapVRActionToRobotAction(motion_smoothing="Off")
+    mapper.action(_action((0.0, 0.0, 0.0)))
+    moved = mapper.action(_action((0.0, 0.2, 0.0)))
+    assert moved["target_z"] == 0.2
+    assert mapper.update_runtime_settings(position_scale=0.5) is True
+    assert mapper._pos_reference is None
+    relatched = mapper.action(_action((0.0, 0.2, 0.0)))
+    assert relatched["target_z"] == 0.0

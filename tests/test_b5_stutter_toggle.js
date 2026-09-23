@@ -487,6 +487,35 @@ async function main() {
   await connectFresh(); // ...and the normal handshake still rearms action-free
   assert.equal(framePayloads(lastSocket().sent).at(-1).action, 'none');
 
+  /* t12: a server controller_rearm_required notice arriving mid-cycle is
+   * handled by the PRODUCTION neutral-handshake path (no tool branch): the
+   * live pulse is cleared, an action-free neutral frame is sent with the
+   * sequence namespace preserved, and the socket stays connected. Starts a
+   * fresh stutter countdown first so the notice lands inside an active tool
+   * cycle. (B7 has no controller-axes funnel event; the B8-only
+   * telerobot-controller-rearm-required dispatch assertion is omitted.) */
+  toggleStutter();
+  assert.equal(manager.isStutterTestActive(), true, 'stutter active when the rearm notice lands');
+  const rearmPulse = manager.triggerAction('reset', 30000);
+  assert.equal(manager.currentAction, 'reset', 'rearm-cycle pulse is live before the notice');
+  const sentBeforeRearm = allSent().length;
+  const seqBeforeRearm = manager.controllerSequence;
+  lastSocket().onmessage({ data: JSON.stringify({ type: 'controller_rearm_required' }) });
+  assert.equal(manager.currentAction, 'none', 'rearm notice clears the live pulse');
+  assert.equal((await rearmPulse).cleared, true, 'rearm-cleared pulse settles with the marker');
+  const rearmFrames = framePayloads(allSent().slice(sentBeforeRearm));
+  assert.ok(rearmFrames.length >= 1, 'rearm notice sends a neutral handshake frame');
+  for (const frame of rearmFrames) {
+    assert.equal(frame.action, 'none', 'rearm handshake frame carries action none');
+  }
+  assert.equal(manager.isConnected, true, 'rearm notice keeps the socket connected');
+  assert.ok(manager.controllerSequence >= seqBeforeRearm, 'rearm notice preserves the sequence namespace');
+  fireId(newestId()); // countdown tick proceeds normally after the notice
+  toggleStutter(); // stop the loop opened for t12
+  drainAll();
+  assert.equal(manager.isStutterTestActive(), false, 't12 cleanup stop returns to idle');
+  assert.equal(manager.isConnected, true, 't12 cleanup leaves the client connected');
+
   /* Manager + panel teardown paths are unaffected by the hidden tool. */
   const statusListenersBefore = (windowListeners.get('telerobot-stutter-test-status') || []).length;
   assert.ok(statusListenersBefore > 0, 'harness status listener is registered');

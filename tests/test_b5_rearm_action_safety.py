@@ -436,6 +436,92 @@ class B5RearmActionSafetyTests(unittest.TestCase):
         self.assertFalse(server._save_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
         self.assertFalse(server._clear_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
 
+    def test_runtime_settings_requires_current_owner(self):
+        server = self.make_server()
+        owner = object()
+        intruder = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        packet = {
+            "workspace_scale": "1:1 (Normal)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Balanced",
+            "gripper_speed_mode": "Normal",
+        }
+        self.assertFalse(server._accept_runtime_settings(dict(packet), intruder))
+        self.assertIs(server._observation_owner, owner)
+        self.assertTrue(server._accept_runtime_settings(dict(packet), owner))
+
+    def test_input_timeout_is_quiet_but_still_rearms(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        # The one explicit neutral release frame is safe and reclaims the
+        # owner under the ordinary B5 re-arm gate.
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, sequence=1), owner
+        ))
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertTrue(server.consume_input_loss_transition())
+        self.assertTrue(server._teleop_rearm_required)
+        self.assertTrue(server._stale_action_suppressed)
+
+    def test_unexpected_release_is_still_a_loss(self):
+        server = self.make_server()
+        owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        self.assertTrue(server._release_controller_input(owner, intentional=False))
+        self.assertTrue(server.consume_input_loss_transition())
+        self.assertTrue(server._teleop_rearm_required)
+
+    def test_stale_non_owner_frame_after_timeout_is_a_loss(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        owner = object()
+        intruder = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), owner
+        ))
+        # A stale/non-owner frame cannot take over the live owner.
+        self.assertFalse(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), intruder
+        ))
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        self.assertIsNone(server.get_fresh_observation())
+        self.assertTrue(server.consume_input_loss_transition())
+
+    def test_old_owner_cannot_authorize_after_new_rearm_owner(self):
+        clock = FakeClock()
+        server = self.make_server(clock)
+        old_owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=True, sequence=0), old_owner
+        ))
+        # The old owner times out; a fresh client re-arms with a neutral
+        # frame and becomes the live owner.
+        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
+        new_owner = object()
+        self.assertTrue(server._store_controller_observation(
+            controller_frame(enabled=False, sequence=0), new_owner
+        ))
+        self.assertIs(server._observation_owner, new_owner)
+        # The previous owner can no longer alter live runtime settings.
+        packet = {
+            "workspace_scale": "2:1 (Delicate)",
+            "gripper_trigger_mode": "Press Trigger to Open",
+            "motion_smoothing": "Balanced",
+            "gripper_speed_mode": "Normal",
+        }
+        self.assertFalse(server._accept_runtime_settings(dict(packet), old_owner))
+        self.assertTrue(server._accept_runtime_settings(dict(packet), new_owner))
+
     def test_d6_repeated_connect_disconnect_cycles_rearm_each_time(self):
         # D6: suppression re-arms on every connect/disconnect cycle and the
         # rearm generation is monotonic; a stale pulse on every rearm is

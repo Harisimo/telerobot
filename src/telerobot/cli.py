@@ -2423,10 +2423,83 @@ def main():
                                             ):
                                                 diag_ee_clamped = info.get("ee_clamped")
                                                 break
+                                    # First-requested vs CURRENT measured joints and
+                                    # first-sent vs measured: near-zero means the
+                                    # resume held the live pose (no stale catch-up).
+                                    # Measured joints come from the obs already
+                                    # returned above, numeric-filtered the same way
+                                    # as the capture path.
+                                    try:
+                                        diag_measured = robot_state_observation(obs)
+                                    except Exception:
+                                        diag_measured = None
+                                    if not isinstance(diag_measured, dict):
+                                        diag_measured = None
+                                    first_req_vs_meas = None
+                                    if isinstance(action, dict) and isinstance(
+                                        diag_measured, dict
+                                    ):
+                                        first_req_vs_meas = {}
+                                        for key in action:
+                                            if key in diag_measured:
+                                                try:
+                                                    first_req_vs_meas[key] = float(
+                                                        action[key]
+                                                    ) - float(diag_measured[key])
+                                                except (TypeError, ValueError):
+                                                    continue
+                                        if not first_req_vs_meas:
+                                            first_req_vs_meas = None
+                                    first_sent_vs_meas = None
+                                    if isinstance(diag_sent, dict) and isinstance(
+                                        diag_measured, dict
+                                    ):
+                                        first_sent_vs_meas = {}
+                                        for key in diag_sent:
+                                            if key in diag_measured:
+                                                try:
+                                                    first_sent_vs_meas[key] = float(
+                                                        diag_sent[key]
+                                                    ) - float(diag_measured[key])
+                                                except (TypeError, ValueError):
+                                                    continue
+                                        if not first_sent_vs_meas:
+                                            first_sent_vs_meas = None
+                                    # Neutral vs engaged resume frame: this block only
+                                    # knows what the stored packets claim. Report
+                                    # it truthfully as frame_enabled/enabled_sides.
+                                    # Note: first_sent_vs_meas is an estimate
+                                    # against that cycle's observation, not a
+                                    # synchronized servo displacement measurement.
+                                    diag_frame = "neutral"
+                                    diag_enabled_sides = []
+                                    try:
+                                        if isinstance(vr_obs, dict):
+                                            for diag_side in ("left", "right"):
+                                                diag_packet = vr_obs.get(diag_side)
+                                                if isinstance(
+                                                    diag_packet, dict
+                                                ) and bool(diag_packet.get("enabled")):
+                                                    diag_enabled_sides.append(diag_side)
+                                            if diag_enabled_sides:
+                                                diag_frame = "enabled"
+                                    except Exception:
+                                        diag_frame = "neutral"
+                                        diag_enabled_sides = []
+                                    if "left" in diag_enabled_sides and "right" in diag_enabled_sides:
+                                        diag_enabled_sides_str = "both"
+                                    elif len(diag_enabled_sides) == 1:
+                                        diag_enabled_sides_str = diag_enabled_sides[0]
+                                    else:
+                                        diag_enabled_sides_str = "none"
+                                    diag_frame_enabled = 1 if diag_enabled_sides else 0
                                     logger.debug(
                                         "control.first_command_after_rearm "
                                         f"per_joint_delta={per_joint_delta} clamped={diag_clamped} "
-                                        f"clamped_joints={diag_clamped_joints} ee_clamped={diag_ee_clamped}"
+                                        f"clamped_joints={diag_clamped_joints} ee_clamped={diag_ee_clamped} "
+                                        f"first_req_vs_meas={first_req_vs_meas} first_sent_vs_meas={first_sent_vs_meas} "
+                                        f"frame={diag_frame} frame_enabled={diag_frame_enabled} "
+                                        f"enabled_sides={diag_enabled_sides_str}"
                                     )
                                 except Exception:
                                     pass

@@ -82,6 +82,72 @@ dataset:
         self.assertEqual(loaded.task, "Pick up the cube")
         self.assertTrue(loaded.push_to_hub)
 
+    def test_legacy_pivot_key_in_config_is_ignored(self):
+        from launcher.launcher_settings_repository import (
+            launcher_settings_from_document,
+        )
+
+        # Old config.yaml files may still carry the abandoned pivot key
+        # (any spelling): it loads to defaults and never becomes an
+        # attribute, while the Natural Arc default stays Off.
+        for stale in ("Off", "On", "Full", "Roll Only"):
+            loaded = launcher_settings_from_document(
+                {"teleop": {"wrist_pivot_compensation": stale}}
+            )
+            self.assertFalse(hasattr(loaded, "wrist_pivot_compensation"))
+            self.assertEqual(loaded.natural_wrist_arc, "Off")
+            self.assertEqual(loaded, LauncherSettings())
+
+    def test_natural_wrist_arc_round_trips_through_repository(self):
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "config.yaml"
+            repository = LauncherSettingsRepository(path)
+            repository.save(
+                LauncherSettings().updated(natural_wrist_arc="On"),
+                detected_port="dummy",
+            )
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('natural_wrist_arc: "On"', text)
+            self.assertNotIn("wrist_pivot", text)
+            self.assertEqual(repository.load().natural_wrist_arc, "On")
+
+    def test_no_writer_emits_wrist_pivot_compensation(self):
+        import yaml
+
+        from launcher.config_writer import (
+            config_snapshot_from_settings,
+            save_launcher_config,
+        )
+        from launcher.linux_config_writer import build_linux_config_document
+
+        settings = LauncherSettings().updated(natural_wrist_arc="On")
+        with tempfile.TemporaryDirectory() as parent:
+            direct_path = Path(parent) / "direct_config.yaml"
+            save_launcher_config(
+                config_snapshot_from_settings(settings, "dummy", ()),
+                direct_path,
+            )
+            direct_text = direct_path.read_text(encoding="utf-8")
+            self.assertIn('natural_wrist_arc: "On"', direct_text)
+            self.assertNotIn("wrist_pivot", direct_text)
+
+            repository_path = Path(parent) / "config.yaml"
+            LauncherSettingsRepository(repository_path).save(
+                settings, detected_port="dummy"
+            )
+            repository_text = repository_path.read_text(encoding="utf-8")
+            self.assertNotIn("wrist_pivot", repository_text)
+
+        linux_settings = LauncherSettings().updated(
+            natural_wrist_arc="On", no_cameras_mode=True
+        )
+        linux_document = build_linux_config_document(
+            linux_settings,
+            config_path="/tmp/telerobot/config.yaml",
+            detected_port="/dev/ttyACM0",
+        )
+        self.assertNotIn("wrist_pivot_compensation", yaml.safe_dump(linux_document))
+
 
 if __name__ == "__main__":
     unittest.main()

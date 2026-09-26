@@ -1,6 +1,6 @@
 {
   "header": {
-    "baseline_commit": "dd0a99459aa042998334772bc6097f4ba2381a9d",
+    "baseline_commit": "a929be1ee059bfa7c61498d7726c67c2e690cd4f",
     "captured_from": "B6.3 pre-B7",
     "scenarios": [
       "baseline_idle",
@@ -11,7 +11,7 @@
       "thumbstick_roll_disengaged",
       "thumbstick_reset_hold",
       "ui_interaction_neutral",
-      "calibration_suspension",
+      "mapping_editor_suspension",
       "continuity_rearm",
       "left_grip_translate_rotate",
       "left_trigger_sweep",
@@ -1475,24 +1475,6 @@
         }
       ],
       "sends": [
-        {
-          "type": "wrist_pivot_ab",
-          "hand": "right",
-          "mode": "Off",
-          "frames": 5,
-          "off_net_mm": 23.151674,
-          "on_net_mm": 0,
-          "off_rms_mm": 15.614096,
-          "on_rms_mm": 0,
-          "off_max_mm": 23.151674,
-          "on_max_mm": 0,
-          "off_path_mm": 89.998273,
-          "on_path_mm": 0,
-          "off_step_max_mm": 38.548671,
-          "on_step_max_mm": 0,
-          "reduction_pct": 0,
-          "on_available": false
-        },
         {
           "action": "none",
           "sequence": 17,
@@ -3717,24 +3699,6 @@
       ],
       "sends": [
         {
-          "type": "wrist_pivot_ab",
-          "hand": "right",
-          "mode": "Off",
-          "frames": 7,
-          "off_net_mm": 0,
-          "on_net_mm": 0,
-          "off_rms_mm": 0,
-          "on_rms_mm": 0,
-          "off_max_mm": 0,
-          "on_max_mm": 0,
-          "off_path_mm": 0,
-          "on_path_mm": 0,
-          "off_step_max_mm": 0,
-          "on_step_max_mm": 0,
-          "reduction_pct": 0,
-          "on_available": false
-        },
-        {
           "action": "none",
           "sequence": 43,
           "left": {
@@ -5102,24 +5066,6 @@
         }
       ],
       "sends": [
-        {
-          "type": "wrist_pivot_ab",
-          "hand": "right",
-          "mode": "Off",
-          "frames": 7,
-          "off_net_mm": 0,
-          "on_net_mm": 0,
-          "off_rms_mm": 0,
-          "on_rms_mm": 0,
-          "off_max_mm": 0,
-          "on_max_mm": 0,
-          "off_path_mm": 0,
-          "on_path_mm": 0,
-          "off_step_max_mm": 0,
-          "on_step_max_mm": 0,
-          "reduction_pct": 0,
-          "on_available": false
-        },
         {
           "action": "none",
           "sequence": 59,
@@ -16953,10 +16899,10 @@
       "triggerCalls": []
     },
     {
-      "scenario": "calibration_suspension",
+      "scenario": "mapping_editor_suspension",
       "step": 0,
-      "note": "calibration active: suspension message + neutral frame",
-      "sequence": 236,
+      "note": "editor open: stored state neutralized, no notice packet",
+      "sequence": 235,
       "controllerData": {
         "left": {
           "pos": [
@@ -16996,58 +16942,14 @@
         }
       },
       "updates": [],
-      "sends": [
-        {
-          "type": "wrist_pivot_calibration_active"
-        },
-        {
-          "action": "none",
-          "sequence": 235,
-          "left": {
-            "pos": [
-              0,
-              0,
-              0
-            ],
-            "rot": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "joystickX": 0,
-            "enabled": false,
-            "trigger": 0.5,
-            "buttonA": false,
-            "buttonB": false
-          },
-          "right": {
-            "pos": [
-              0,
-              0,
-              0
-            ],
-            "rot": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "joystickX": 0,
-            "enabled": false,
-            "trigger": 0.5,
-            "buttonA": false,
-            "buttonB": false
-          }
-        }
-      ],
+      "sends": [],
       "triggerCalls": []
     },
     {
-      "scenario": "calibration_suspension",
+      "scenario": "mapping_editor_suspension",
       "step": 1,
-      "note": "ticks while suspended: suppressed neutral, no frames",
-      "sequence": 236,
+      "note": "ticks while suspended: neutral frames still flow",
+      "sequence": 239,
       "controllerData": {
         "left": {
           "pos": [
@@ -17101,9 +17003,9 @@
             0.996195
           ],
           "joystickX": 0,
-          "enabled": true,
+          "enabled": false,
           "extra": {
-            "trigger": 0.9,
+            "trigger": 0.5,
             "buttonA": false,
             "buttonB": false
           }
@@ -17124,7 +17026,7 @@
           "joystickX": 0,
           "enabled": false,
           "extra": {
-            "trigger": 0,
+            "trigger": 0.5,
             "buttonA": false,
             "buttonB": false
           }
@@ -17143,9 +17045,9 @@
             0.996195
           ],
           "joystickX": 0,
-          "enabled": true,
+          "enabled": false,
           "extra": {
-            "trigger": 0.9,
+            "trigger": 0.5,
             "buttonA": false,
             "buttonB": false
           }
@@ -17166,66 +17068,136 @@
           "joystickX": 0,
           "enabled": false,
           "extra": {
-            "trigger": 0,
+            "trigger": 0.5,
             "buttonA": false,
             "buttonB": false
           }
         }
       ],
-      "sends": [],
-      "triggerCalls": []
-    },
-    {
-      "scenario": "calibration_suspension",
-      "step": 2,
-      "note": "calibration inactive: notice + neutral rearm handshake",
-      "sequence": 237,
-      "controllerData": {
-        "left": {
-          "pos": [
-            0,
-            0,
-            0
-          ],
-          "rot": [
-            0,
-            0,
-            0,
-            1
-          ],
-          "joystickX": 0,
-          "enabled": false,
-          "trigger": 0.5,
-          "buttonA": false,
-          "buttonB": false
-        },
-        "right": {
-          "pos": [
-            0,
-            0,
-            0
-          ],
-          "rot": [
-            0,
-            0,
-            0,
-            1
-          ],
-          "joystickX": 0,
-          "enabled": false,
-          "trigger": 0.5,
-          "buttonA": false,
-          "buttonB": false
-        }
-      },
-      "updates": [],
       "sends": [
         {
-          "type": "wrist_pivot_calibration_inactive"
+          "action": "none",
+          "sequence": 235,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0.5,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0.5,
+            "buttonA": false,
+            "buttonB": false
+          }
         },
         {
           "action": "none",
           "sequence": 236,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0.5,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0.5,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "action": "none",
+          "sequence": 237,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0.5,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0.5,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "action": "none",
+          "sequence": 238,
           "left": {
             "pos": [
               0,
@@ -17267,10 +17239,57 @@
       "triggerCalls": []
     },
     {
-      "scenario": "calibration_suspension",
+      "scenario": "mapping_editor_suspension",
+      "step": 2,
+      "note": "editor closed: no notice packet, still neutral",
+      "sequence": 239,
+      "controllerData": {
+        "left": {
+          "pos": [
+            0,
+            0,
+            0
+          ],
+          "rot": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "joystickX": 0,
+          "enabled": false,
+          "trigger": 0.5,
+          "buttonA": false,
+          "buttonB": false
+        },
+        "right": {
+          "pos": [
+            0,
+            0,
+            0
+          ],
+          "rot": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "joystickX": 0,
+          "enabled": false,
+          "trigger": 0.5,
+          "buttonA": false,
+          "buttonB": false
+        }
+      },
+      "updates": [],
+      "sends": [],
+      "triggerCalls": []
+    },
+    {
+      "scenario": "mapping_editor_suspension",
       "step": 3,
-      "note": "live packets resume after suspension",
-      "sequence": 241,
+      "note": "fresh engage after exit resumes live packets",
+      "sequence": 245,
       "controllerData": {
         "left": {
           "pos": [
@@ -17292,18 +17311,18 @@
         },
         "right": {
           "pos": [
+            -0.014772,
             0,
-            0,
-            0
+            -0.002605
           ],
           "rot": [
             0,
-            0.087156,
+            0.043619,
             0,
-            0.996195
+            0.999048
           ],
           "joystickX": 0,
-          "enabled": false,
+          "enabled": true,
           "trigger": 0.9,
           "buttonA": false,
           "buttonB": false
@@ -17355,18 +17374,60 @@
         {
           "hand": "right",
           "pos": [
+            -0.014772,
+            0,
+            -0.002605
+          ],
+          "rot": [
+            0,
+            0.043619,
+            0,
+            0.999048
+          ],
+          "joystickX": 0,
+          "enabled": true,
+          "extra": {
+            "trigger": 0.9,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "hand": "left",
+          "pos": [
             0,
             0,
             0
           ],
           "rot": [
             0,
-            0.087156,
             0,
-            0.996195
+            0,
+            1
           ],
           "joystickX": 0,
           "enabled": false,
+          "extra": {
+            "trigger": 0,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "hand": "right",
+          "pos": [
+            -0.014772,
+            0,
+            -0.002605
+          ],
+          "rot": [
+            0,
+            0.043619,
+            0,
+            0.999048
+          ],
+          "joystickX": 0,
+          "enabled": true,
           "extra": {
             "trigger": 0.9,
             "buttonA": false,
@@ -17398,86 +17459,6 @@
       "sends": [
         {
           "action": "none",
-          "sequence": 237,
-          "left": {
-            "pos": [
-              0,
-              0,
-              0
-            ],
-            "rot": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "joystickX": 0,
-            "enabled": false,
-            "trigger": 0.5,
-            "buttonA": false,
-            "buttonB": false
-          },
-          "right": {
-            "pos": [
-              0,
-              0,
-              0
-            ],
-            "rot": [
-              0,
-              0.087156,
-              0,
-              0.996195
-            ],
-            "joystickX": 0,
-            "enabled": false,
-            "trigger": 0.9,
-            "buttonA": false,
-            "buttonB": false
-          }
-        },
-        {
-          "action": "none",
-          "sequence": 238,
-          "left": {
-            "pos": [
-              0,
-              0,
-              0
-            ],
-            "rot": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "joystickX": 0,
-            "enabled": false,
-            "trigger": 0,
-            "buttonA": false,
-            "buttonB": false
-          },
-          "right": {
-            "pos": [
-              0,
-              0,
-              0
-            ],
-            "rot": [
-              0,
-              0.087156,
-              0,
-              0.996195
-            ],
-            "joystickX": 0,
-            "enabled": false,
-            "trigger": 0.9,
-            "buttonA": false,
-            "buttonB": false
-          }
-        },
-        {
-          "action": "none",
           "sequence": 239,
           "left": {
             "pos": [
@@ -17493,7 +17474,7 @@
             ],
             "joystickX": 0,
             "enabled": false,
-            "trigger": 0,
+            "trigger": 0.5,
             "buttonA": false,
             "buttonB": false
           },
@@ -17555,6 +17536,166 @@
             "buttonA": false,
             "buttonB": false
           }
+        },
+        {
+          "action": "none",
+          "sequence": 241,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              -0.014772,
+              0,
+              -0.002605
+            ],
+            "rot": [
+              0,
+              0.043619,
+              0,
+              0.999048
+            ],
+            "joystickX": 0,
+            "enabled": true,
+            "trigger": 0.9,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "action": "none",
+          "sequence": 242,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              -0.014772,
+              0,
+              -0.002605
+            ],
+            "rot": [
+              0,
+              0.043619,
+              0,
+              0.999048
+            ],
+            "joystickX": 0,
+            "enabled": true,
+            "trigger": 0.9,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "action": "none",
+          "sequence": 243,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              -0.014772,
+              0,
+              -0.002605
+            ],
+            "rot": [
+              0,
+              0.043619,
+              0,
+              0.999048
+            ],
+            "joystickX": 0,
+            "enabled": true,
+            "trigger": 0.9,
+            "buttonA": false,
+            "buttonB": false
+          }
+        },
+        {
+          "action": "none",
+          "sequence": 244,
+          "left": {
+            "pos": [
+              0,
+              0,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              0,
+              1
+            ],
+            "joystickX": 0,
+            "enabled": false,
+            "trigger": 0,
+            "buttonA": false,
+            "buttonB": false
+          },
+          "right": {
+            "pos": [
+              -0.014772,
+              0,
+              -0.002605
+            ],
+            "rot": [
+              0,
+              0.043619,
+              0,
+              0.999048
+            ],
+            "joystickX": 0,
+            "enabled": true,
+            "trigger": 0.9,
+            "buttonA": false,
+            "buttonB": false
+          }
         }
       ],
       "triggerCalls": []
@@ -17563,7 +17704,7 @@
       "scenario": "continuity_rearm",
       "step": 0,
       "note": "live reset pulse before continuity loss",
-      "sequence": 243,
+      "sequence": 247,
       "controllerData": {
         "left": {
           "pos": [
@@ -17649,7 +17790,7 @@
       "sends": [
         {
           "action": "reset",
-          "sequence": 241,
+          "sequence": 245,
           "left": {
             "pos": [
               0,
@@ -17689,7 +17830,7 @@
         },
         {
           "action": "reset",
-          "sequence": 242,
+          "sequence": 246,
           "left": {
             "pos": [
               0,
@@ -17739,7 +17880,7 @@
       "scenario": "continuity_rearm",
       "step": 1,
       "note": "owner:false clears pulse, keeps socket open",
-      "sequence": 243,
+      "sequence": 247,
       "controllerData": {
         "left": {
           "pos": [
@@ -17786,7 +17927,7 @@
       "scenario": "continuity_rearm",
       "step": 2,
       "note": "frames resume action-free after regain",
-      "sequence": 245,
+      "sequence": 249,
       "controllerData": {
         "left": {
           "pos": [
@@ -17872,7 +18013,7 @@
       "sends": [
         {
           "action": "none",
-          "sequence": 243,
+          "sequence": 247,
           "left": {
             "pos": [
               0,
@@ -17912,7 +18053,7 @@
         },
         {
           "action": "none",
-          "sequence": 244,
+          "sequence": 248,
           "left": {
             "pos": [
               0,
@@ -17957,7 +18098,7 @@
       "scenario": "continuity_rearm",
       "step": 3,
       "note": "rearm notice: neutral handshake, sequence preserved",
-      "sequence": 246,
+      "sequence": 250,
       "controllerData": {
         "left": {
           "pos": [
@@ -18000,7 +18141,7 @@
       "sends": [
         {
           "action": "none",
-          "sequence": 245,
+          "sequence": 249,
           "left": {
             "pos": [
               0,
@@ -18045,7 +18186,7 @@
       "scenario": "continuity_rearm",
       "step": 4,
       "note": "unexpected close (code 1006)",
-      "sequence": 246,
+      "sequence": 250,
       "controllerData": {
         "left": {
           "pos": [
@@ -20491,24 +20632,6 @@
       ],
       "sends": [
         {
-          "type": "wrist_pivot_ab",
-          "hand": "left",
-          "mode": "Off",
-          "frames": 7,
-          "off_net_mm": 0,
-          "on_net_mm": 0,
-          "off_rms_mm": 0,
-          "on_rms_mm": 0,
-          "off_max_mm": 0,
-          "on_max_mm": 0,
-          "off_path_mm": 0,
-          "on_path_mm": 0,
-          "off_step_max_mm": 0,
-          "on_step_max_mm": 0,
-          "reduction_pct": 0,
-          "on_available": false
-        },
-        {
           "action": "none",
           "sequence": 27,
           "left": {
@@ -21876,24 +21999,6 @@
         }
       ],
       "sends": [
-        {
-          "type": "wrist_pivot_ab",
-          "hand": "left",
-          "mode": "Off",
-          "frames": 7,
-          "off_net_mm": 0,
-          "on_net_mm": 0,
-          "off_rms_mm": 0,
-          "on_rms_mm": 0,
-          "off_max_mm": 0,
-          "on_max_mm": 0,
-          "off_path_mm": 0,
-          "on_path_mm": 0,
-          "off_step_max_mm": 0,
-          "on_step_max_mm": 0,
-          "reduction_pct": 0,
-          "on_available": false
-        },
         {
           "action": "none",
           "sequence": 43,

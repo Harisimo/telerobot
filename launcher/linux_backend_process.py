@@ -190,6 +190,7 @@ class LinuxBackendProcess:
         environment.update({
             "PYTHONUNBUFFERED": "1",
             "TELEROBOT_DEBUG": "1" if settings.debug_logs else "0",
+            "TELEROBOT_D1B_DIAGNOSTICS": "1" if settings.debug_logs else "0",
             "TELEROBOT_MOCK_CAMERAS": "1" if settings.no_cameras_mode else "0",
             "TELEROBOT_INFERENCE_ONLY": "1" if inference_only else "0",
             "TELEROBOT_PORT": detected_port,

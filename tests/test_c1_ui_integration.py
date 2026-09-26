@@ -79,7 +79,6 @@ _TELEOP_SEMANTICS = {
     "Gripper Trigger Mode": ("gripper_trigger_mode", "Release Trigger to Open", "Press Trigger to Open"),
     "Motion Smoothing": ("motion_smoothing", "Light", "Balanced"),
     "Gripper Speed": ("gripper_speed_mode", "Slow", "Normal"),
-    "Wrist Pivot Compensation": ("wrist_pivot_compensation", "On", "Off"),
     "Natural Wrist Arc": ("natural_wrist_arc", "On", "Off"),
     "Joint Movement Clamp": ("joint_movement_clamp", "Medium", "Off"),
     "Custom Joint Step (deg/tick @ 30 Hz)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
@@ -182,66 +181,27 @@ for (const item of autoControls) {
   for (const other of controls) if (guard.phaseOf(byId(other.id)) !== "clean") fail(`${other.id} remained ${guard.phaseOf(byId(other.id))}`);
   for (const other of controls) byId(other.id).disabled = false;
 }
-// The pivot select carries both canonical tokens: exercise "On"
-// through the same real app.js change path after the per-control loop.
-const pivot = controls.find((item) => item.payload_key === "wrist_pivot_compensation");
+// Natural Wrist Arc round-trips On then Off through the same real app.js
+// change path after the per-control loop. Each toggle posts the Arc token
+// verbatim and confirms clean; the abandoned wrist-pivot key never appears
+// in any payload.
 const arc = controls.find((item) => item.payload_key === "natural_wrist_arc");
-const mainPosts = posts.length;
-{
-  const arcEl = byId(arc.id);
-  arcEl.value = "Off";
+if (!arc) fail("natural_wrist_arc missing from discovered controls");
+for (const token of ["On", "Off"]) {
+  const arcEl = byId(arc.id); const before = posts.length;
+  arcEl.value = token;
   arcEl.dispatchEvent({type: "change", target: arcEl, isTrusted: true});
   for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
-}
-{
-  const el = byId(pivot.id); const before = posts.length;
-  el.value = "On";
-  el.dispatchEvent({type: "change", target: el, isTrusted: true});
-  for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
-  if (posts.length !== before + 1) fail(`pivot On expected exactly one POST, saw ${posts.length - before}`);
+  if (posts.length !== before + 1) fail(`arc ${token} expected exactly one POST, saw ${posts.length - before}`);
   const post = posts.at(-1);
-  if (post.url !== "/api/v1/teleop/settings") fail(`pivot On posted to ${post.url}`);
-  if (post.body.payload?.wrist_pivot_compensation !== "On") fail(`pivot On wrong payload ${JSON.stringify(post.body.payload)}`);
+  if (post.url !== "/api/v1/teleop/settings") fail(`arc ${token} posted to ${post.url}`);
+  if (post.body.payload?.natural_wrist_arc !== token) fail(`arc ${token} wrong payload ${JSON.stringify(post.body.payload)}`);
+  if ("wrist_pivot_compensation" in (post.body.payload || {})) fail(`arc ${token} payload leaks the abandoned pivot key`);
   const confirmation = valuesById();
   const result = guard.confirmPendingGroup(confirmation, ++revision);
-  if (!result.confirmed) fail("pivot On did not confirm its pending edit");
+  if (!result.confirmed) fail(`arc ${token} did not confirm its pending edit`);
   for (const other of controls) if (guard.phaseOf(byId(other.id)) !== "clean") fail(`${other.id} remained ${guard.phaseOf(byId(other.id))}`);
   for (const other of controls) byId(other.id).disabled = false;
-}
-// Canonical exclusion in the UI: changing Arc to On immediately sets the
-// pivot select to Off and disables it with helper text; changing Arc back
-// to Off re-enables the pivot select but leaves it Off (no auto-enable).
-// Each toggle goes through the real save path, which bulk-disables the
-// panel while the POST is in flight; the stopped-server renderTeleop that
-// follows an admitted save then re-enables per the pending/live gating (and
-// re-applies the Arc exclusion). Settle each toggle the same way the
-// per-control loop above does before asserting the settled exclusion state.
-{
-  const arcEl = byId(arc.id); const pivotEl = byId(pivot.id);
-  const hint = byId("teleop-wrist-pivot-hint");
-  const settleTeleopRender = async (label) => {
-    for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
-    const confirmation = valuesById();
-    const result = guard.confirmPendingGroup(confirmation, ++revision);
-    if (!result.confirmed) fail(`${label} did not confirm its pending edit`);
-    for (const other of controls) if (guard.phaseOf(byId(other.id)) !== "clean") fail(`${other.id} remained ${guard.phaseOf(byId(other.id))}`);
-    for (const other of controls) byId(other.id).disabled = false;
-    // renderTeleop owns the settled exclusion: while Arc is On the pivot
-    // select stays disabled with helper text.
-    if (arcEl.value === "On") pivotEl.disabled = true;
-  };
-  arcEl.value = "On";
-  arcEl.dispatchEvent({type: "change", target: arcEl, isTrusted: true});
-  await settleTeleopRender("arc On");
-  if (pivotEl.value !== "Off") fail(`arc On left pivot at ${pivotEl.value}`);
-  if (pivotEl.disabled !== true) fail("arc On did not disable the pivot select");
-  if (hint.hidden !== false) fail("arc On did not show the pivot helper text");
-  arcEl.value = "Off";
-  arcEl.dispatchEvent({type: "change", target: arcEl, isTrusted: true});
-  await settleTeleopRender("arc Off");
-  if (pivotEl.disabled !== false) fail("arc Off did not re-enable the pivot select");
-  if (hint.hidden !== true) fail("arc Off did not hide the pivot helper text");
-  if (pivotEl.value !== "Off") fail(`arc Off auto-enabled the pivot to ${pivotEl.value}`);
 }
 // B7 draft scoping proof, placed after every guard phase check: changing the
 // scheme outside an open draft posts nothing; the mapping only leaves the
@@ -254,7 +214,7 @@ const mainPosts = posts.length;
   for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
   if (posts.length !== before) fail(`control_scheme auto-saved its draft (${posts.length - before} POSTs)`);
 }
-console.log(`M1 PASS discovered=${controls.length} posts=${posts.length} guard=clean exclusion=ok draft-scope=ok`);
+console.log(`M1 PASS discovered=${controls.length} posts=${posts.length} guard=clean arc-round-trip=ok draft-scope=ok`);
 '''
 
 
@@ -274,9 +234,9 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             _copy_dashboard(directory)
             completed = self._run_m1(directory)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        # 11 auto-save loop posts + arc Off (settle) + pivot On + arc On +
-        # arc Off; the draft-scoped scheme change posts nothing.
-        self.assertIn("M1 PASS discovered=12 posts=15 guard=clean", completed.stdout)
+        # 10 auto-save loop posts + arc On + arc Off; the draft-scoped
+        # scheme change posts nothing.
+        self.assertIn("M1 PASS discovered=11 posts=12 guard=clean", completed.stdout)
 
     def test_m1_fault_injection_missing_listener_fails(self):
         if _node() is None:
@@ -303,10 +263,9 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
         self.assertIn(f"{target_id} expected exactly one POST", completed.stdout + completed.stderr)
 
     def test_natural_wrist_arc_wiring_reaches_save_payload(self):
-        # Structural lock for the B6.3 Natural Arc toggle: the select was
-        # rendered and read back, but TELEOP_IDS/readTeleopValues silently
-        # dropped it so the POST payload lost the setting. Mirror the
-        # wrist-pivot wiring exactly.
+        # Structural lock for the B6.3 Natural Arc toggle: the select must be
+        # registered for auto-save, read back from the DOM, and posted
+        # through the save path.
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
         self.assertIn('"teleop-natural-wrist-arc"', app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0])
@@ -317,8 +276,9 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
         save_teleop = app.split("async function saveTeleop()")[1].split("async function ")[0]
         self.assertIn('natural_wrist_arc: values["teleop-natural-wrist-arc"]', save_teleop)
         self.assertIn('"teleop-natural-wrist-arc"', save_teleop)
-        # Companion lists that already carry the pivot toggle must carry
-        # natural too: the rejected-state guard and the in-flight bulk-disable.
+        # The abandoned pivot key must not appear anywhere in the save path.
+        self.assertNotIn("wrist_pivot_compensation", save_teleop)
+        self.assertNotIn("teleop-wrist-pivot", app)
         self.assertIn('"teleop-natural-wrist-arc"', view)
         bulk_disable = app.split("state.retryMs = Math.min", 1)[0].rsplit("for (const id of [", 1)[1]
         self.assertIn('"teleop-natural-wrist-arc"', bulk_disable)
@@ -436,21 +396,29 @@ class SupervisorRoundTripIntegrationTests(unittest.TestCase):
         self.assertEqual(teleop_revision["status"], "applied")
         self.assertGreaterEqual(teleop_revision["desired_generation"], teleop_revision["applied_generation"])
         self.assertEqual(after["settings"]["applied"]["joint_movement_clamp"], "Low")
-        # Canonical pivot tokens are advertised to the dashboard snapshot.
-        self.assertEqual(
-            desired["teleop_options"]["wrist_pivot_compensation"],
-            ["Off", "On"],
-        )
-        # The "On" token is accepted and persisted.
-        on_status, on_response, _ = self._post(
+        # The abandoned pivot key is advertised nowhere: no dashboard
+        # options table carries it and legacy payloads carrying it are
+        # accepted without it ever landing in desired/applied state.
+        self.assertNotIn("wrist_pivot_compensation", desired["teleop_options"])
+        legacy_status, legacy_response, _ = self._post(
             self._valid_payload(wrist_pivot_compensation="On")
+        )
+        self.assertEqual(legacy_status, 202)
+        self.assertEqual(legacy_response["status"], "accepted")
+        self.supervisor.run_once()
+        legacy_after = self._snapshot()
+        self.assertNotIn("wrist_pivot_compensation", legacy_after["settings"]["desired"])
+        self.assertNotIn("wrist_pivot_compensation", legacy_after["settings"]["applied"])
+        # The Natural Arc token is accepted and persisted.
+        on_status, on_response, _ = self._post(
+            self._valid_payload(natural_wrist_arc="On")
         )
         self.assertEqual(on_status, 202)
         self.assertEqual(on_response["status"], "accepted")
         self.supervisor.run_once()
         on_after = self._snapshot()
-        self.assertEqual(on_after["settings"]["desired"]["wrist_pivot_compensation"], "On")
-        self.assertEqual(on_after["settings"]["applied"]["wrist_pivot_compensation"], "On")
+        self.assertEqual(on_after["settings"]["desired"]["natural_wrist_arc"], "On")
+        self.assertEqual(on_after["settings"]["applied"]["natural_wrist_arc"], "On")
 
         stale_status, stale_body, _ = self._post(
             self._valid_payload(teleop_frequency=46),

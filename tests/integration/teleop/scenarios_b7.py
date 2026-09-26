@@ -3,7 +3,7 @@
 Covers: Standard frozen behavior; Alternative digital gripper; Custom
 trigger-engage clutch + digital gripper/roll + invalid fallback;
 scheme/mapping transitions; reconnect/continuity; two-client ownership;
-calibration suppression; runtime settings apply/reject; gripper-state
+no-suspension release/rearm; runtime settings apply/reject; gripper-state
 simulation; real-socket loopback; seeded randomized long run.
 
 Placeholders documented for the later browser/supervisor tasks:
@@ -63,7 +63,7 @@ ARM_MOVED_DEG = 0.5
 #   input takes effect.
 # - EEReferenceAndDelta.reset (same file), reached via
 #   Controller.release_teleop_input on every continuity loss / reset /
-#   effective-mapping change / calibration / socket handoff, clears the
+#   effective-mapping change / socket handoff, clears the
 #   latched disabled command, so post-release disabled frames freeze exactly.
 # The soak therefore tracks the production latch object itself: disabled
 # frames before a fresh engage must re-emit the identical latch (any change
@@ -503,37 +503,47 @@ def b7_two_client(ctx):
     return {"ok": True}
 
 
-@scenario("b7_calibration", fast=True, description="calibration suspends, releases, rearms cleanly")
-def b7_calibration(ctx):
+@scenario("b7_no_suspension", fast=True,
+           description="no suspension gate: engage flows, loss releases + rearms cleanly")
+def b7_no_suspension(ctx):
+    """Arc-era successor of the retired calibration-suspension scenario.
+
+    The server suspension plumbing is removed from production (the mapping
+    editor suspends page-locally instead, with no backend protocol), so the
+    backend must never suppress engaged frames: engage dispatches and moves,
+    a socket loss releases, a neutral rearm dispatches and holds, and a
+    fresh engage moves again.
+    """
     stack = ctx.stack
     base = [0.0, 0.0, 0.0]
+    ctx.check(not hasattr(stack.server, "_set_calibration_suspension"),
+              "server must not expose a calibration-suspension entry point")
+    ctx.check(not hasattr(stack.server, "_calibration_suspension_sockets"),
+              "server must not track calibration-suspension sockets")
     ctx.engage(pos=base)
-    ctx.pump(ctx.press(), pos=[0.02, 0.0, 0.0])
+    out = ctx.pump(ctx.press(), pos=[0.02, 0.0, 0.0])
+    ctx.check(out["outcome"] == "dispatched", "engaged frame must dispatch (never suspended)")
+    ctx.check(out["outcome"] != "suspended", "pump must not report a suspension outcome")
+    ctx.assert_moved(stack.robot.log[-2], stack.robot.log[-1], "engaged frame must move")
     pre = dict(stack.robot.log[-1])
-    owner = stack.owner("A")
-    response = stack.server._set_calibration_suspension(owner, True)
-    ctx.check(response.get("accepted"), "calibration enter must be accepted")
-    stack.controller.release_teleop_input()
-    ctx.check(not stack.server.consume_input_loss_transition(), "no loss transition for calibration")
-    ctx.check(stack.server.get_fresh_observation() is None, "calibration must clear input")
-    mark = len(stack.robot.log)
-    for _ in range(5):
-        out = ctx.pump(ctx.press(), pos=[0.06, 0.0, 0.0])
-        ctx.check(out["outcome"] == "rejected", "engaged frames during calibration must reject")
-    violations = INV.check_all("calibration_suppresses_teleop_actions",
-                               suspended=True, log_grew=len(stack.robot.log) != mark)
-    ctx.check(not violations, "calibration suppression violated")
-    response = stack.server._set_calibration_suspension(owner, False)
-    ctx.check(response.get("accepted"), "calibration exit must be accepted")
+    ctx.check(ctx.socket_loss("A"), "socket close must report release")
     out = ctx.pump(None, owner="A",
                    direct_packet={"enabled": True, "pos": [0.06, 0.0, 0.0],
                                   "rot": [0.0, 0.0, 0.0, 1.0], "joystickX": 0.0, "trigger": 0.5})
-    ctx.check(out["outcome"] == "rejected", "exit keeps the rearm requirement")
+    ctx.check(out["outcome"] == "rejected", "held enable after loss must not move until rearm")
     out = ctx.pump(None, owner="A",
                    direct_packet={"enabled": False, "pos": [0.06, 0.0, 0.0],
                                   "rot": [0.0, 0.0, 0.0, 1.0], "joystickX": 0.0, "trigger": 0.5})
-    ctx.check(out["outcome"] == "dispatched", "neutral rearm must dispatch")
+    ctx.check(out["outcome"] in ("loss", "dispatched"), "neutral rearm must be accepted")
+    if out["outcome"] == "loss":
+        out = ctx.pump(ctx.neutral(), owner="A", pos=[0.06, 0.0, 0.0])
+        ctx.check(out["outcome"] == "dispatched", "neutral rearm must dispatch")
     ctx.assert_hold(pre, stack.robot.log[-1], "rearm must hold pose")
+    ctx.pump(ctx.neutral(), owner="A", pos=[0.06, 0.0, 0.0])
+    ctx.pump(ctx.press(), owner="A", pos=[0.06, 0.0, 0.0])
+    pre = dict(stack.robot.log[-1])
+    ctx.pump(ctx.press(), owner="A", pos=[0.08, 0.0, 0.0])
+    ctx.assert_moved(pre, stack.robot.log[-1], "fresh engage after rearm must move")
     return {"ok": True}
 
 
@@ -786,9 +796,9 @@ def b7_long_run(ctx):
     physical = dict(ctx.neutral())
     owner_name = "A"
     stats = {"dispatched": 0, "rejected": 0, "loss": 0, "releases": 0,
-             "engages": 0, "scheme_changes": 0, "calibrations": 0,
+             "engages": 0, "scheme_changes": 0,
              "handoffs": 0, "resets": 0, "invalid_drafts": 0,
-             "suspended_noop": 0, "rise": 0, "fall": 0}
+             "rise": 0, "fall": 0}
     # Per-owner frame sequences: the server tracks sequence per connection,
     # so each owner's counter restarts independently (an ownership handoff
     # must not be checked as one global stream).
@@ -805,7 +815,7 @@ def b7_long_run(ctx):
         released = stack.release_count != release_count_at_dispatch
         if released:
             # Production ran release_teleop_input (continuity loss / reset /
-            # effective-mapping change / calibration / socket handoff), which
+            # effective-mapping change / socket handoff), which
             # resets the EE stage latch (EEReferenceAndDelta.reset clears
             # _command_when_disabled), so any convergence allowance ends here.
             settle.sync_release()
@@ -936,65 +946,58 @@ def b7_long_run(ctx):
             if rng.random() < 0.50:
                 hand[0] = round(hand[0] + rng.uniform(-0.01, 0.01), 4)
                 hand[1] = round(hand[1] + rng.uniform(-0.005, 0.005), 4)
-            if stack.owner(owner_name) in stack.server._calibration_suspension_sockets:
-                stack.logical_frames += 1
-                stats["suspended_noop"] += 1
-            else:
-                pump_action = "reset" if rng.random() < 0.004 else "none"
-                out = do_motion(pump_action)
-                if out["outcome"] == "reset_seen":
-                    obs = stack.robot.get_observation()
-                    if stack.max_arm_delta(obs, stack.controller.initial_obs) > 2.0:
-                        raise Violation(f"frame {frame}: reset did not converge to start pose",
-                                        context={"frame": frame})
+            pump_action = "reset" if rng.random() < 0.004 else "none"
+            out = do_motion(pump_action)
+            if out["outcome"] == "reset_seen":
+                obs = stack.robot.get_observation()
+                if stack.max_arm_delta(obs, stack.controller.initial_obs) > 2.0:
+                    raise Violation(f"frame {frame}: reset did not converge to start pose",
+                                    context={"frame": frame})
         elif roll < 0.65:
-            if stack.owner(owner_name) in stack.server._calibration_suspension_sockets:
+            _pumps_before = stack.logical_frames
+            ensure_claim()
+            _apply_mark = len(stack.robot.log)
+            choice = rng.random()
+            if choice < 0.3:
+                item = {"control_scheme": "Standard", "control_bindings": standard_control_bindings()}
+            elif choice < 0.5:
+                item = {"control_scheme": "Alternative", "control_bindings": alternative_control_bindings()}
+            elif choice < 0.7:
+                item = {"control_scheme": "Custom", "control_bindings": valid_trigger_clutch_bindings()}
+            else:
+                item = {"control_scheme": "Custom", "control_bindings": invalid_custom_bindings()}
+                stats["invalid_drafts"] += 1
+            accepted, changed, acked, outcome = stack.apply_runtime(owner_name, **item)
+            if not (accepted and acked):
+                raise Violation(f"frame {frame}: settings apply rejected",
+                                context={"frame": frame})
+            stats["scheme_changes"] += 1
+            if len(stack.robot.log) != _apply_mark:
+                raise Violation(f"frame {frame}: scheme apply emitted motion",
+                                context={"frame": frame})
+            if outcome["changed"]:
+                stats["releases"] += 1
+                need_rise = True
+                note_event_drop()
+            if stack.logical_frames == _pumps_before:
                 stack.logical_frames += 1
-                stats["suspended_noop"] += 1
-            else:
-                _pumps_before = stack.logical_frames
-                ensure_claim()
-                _apply_mark = len(stack.robot.log)
-                choice = rng.random()
-                if choice < 0.3:
-                    item = {"control_scheme": "Standard", "control_bindings": standard_control_bindings()}
-                elif choice < 0.5:
-                    item = {"control_scheme": "Alternative", "control_bindings": alternative_control_bindings()}
-                elif choice < 0.7:
-                    item = {"control_scheme": "Custom", "control_bindings": valid_trigger_clutch_bindings()}
-                else:
-                    item = {"control_scheme": "Custom", "control_bindings": invalid_custom_bindings()}
-                    stats["invalid_drafts"] += 1
-                accepted, changed, acked, outcome = stack.apply_runtime(owner_name, **item)
-                if not (accepted and acked):
-                    raise Violation(f"frame {frame}: settings apply rejected",
-                                    context={"frame": frame})
-                stats["scheme_changes"] += 1
-                if len(stack.robot.log) != _apply_mark:
-                    raise Violation(f"frame {frame}: scheme apply emitted motion",
-                                    context={"frame": frame})
-                if outcome["changed"]:
-                    stats["releases"] += 1
-                    need_rise = True
-                    note_event_drop()
-                if stack.logical_frames == _pumps_before:
-                    stack.logical_frames += 1
         elif roll < 0.72:
-            owner = stack.owner(owner_name)
-            if owner not in stack.server._calibration_suspension_sockets:
-                response = stack.server._set_calibration_suspension(owner, True)
-                if response.get("accepted"):
-                    stack.controller.release_teleop_input()
-                    stats["calibrations"] += 1
-                    stats["releases"] += 1
-                    need_rise = True
-                    note_event_drop()
-            else:
-                stack.server._set_calibration_suspension(owner, False)
-                if not stack.server._teleop_rearm_required:
-                    raise Violation(f"frame {frame}: calibration exit must keep rearm",
-                                    context={"frame": frame})
-            stack.logical_frames += 1
+            # Retired calibration slot: the server suspension plumbing is
+            # removed from production, so this event now exercises the same
+            # release + neutral-rearm machinery through a continuity loss
+            # (socket close, neutral rearm, fresh-engage requirement), which
+            # is the supported backend path for suspend/resume.
+            ctx.socket_loss(owner_name)
+            stats["loss"] += 1
+            stats["releases"] += 1
+            need_rise = True
+            note_event_drop()
+            physical.update(stack.neutral_claim_physical())
+            out = do_motion()
+            if out["outcome"] not in ("loss", "dispatched", "rejected",
+                                      "no_fresh", "controller_rejected"):
+                raise Violation(f"frame {frame}: unexpected rearm outcome {out['outcome']!r}",
+                                context={"frame": frame})
         elif roll < 0.80:
             ctx.socket_loss(owner_name)
             stats["loss"] += 1

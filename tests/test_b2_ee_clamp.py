@@ -7,6 +7,7 @@ import json
 import math
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +165,28 @@ class B2SettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("lerobot"), "LeRobot is required for production config construction")
 class B2ProductionTests(unittest.TestCase):
+    def test_d1b_processor_stage_hooks_are_opt_in_and_retrievable(self):
+        from telerobot.controller.vr_processor import build_vr_to_arm_processor
+
+        args = dict(
+            motor_names=["shoulder_pan"],
+            kinematics_solver=object(),
+            end_effector_step_sizes={"x": 0.5, "y": 0.5, "z": 0.5},
+            end_effector_bounds={"min": [-1.0] * 3, "max": [1.0] * 3},
+            max_ee_step_m=0.2,
+            gripper_speed_factor=20.0,
+        )
+        with patch.dict("os.environ", {"TELEROBOT_D1B_DIAGNOSTICS": "1"}):
+            enabled = build_vr_to_arm_processor(**args)
+        self.assertEqual(len(enabled.before_step_hooks), 1)
+        enabled.before_step_hooks[0](0, {})
+        enabled.after_step_hooks[0](0, {})
+        self.assertIn("mapping_smoothing", enabled._d1b_stage_state["timings_ns"])
+        with patch.dict("os.environ", {"TELEROBOT_D1B_DIAGNOSTICS": "0"}):
+            disabled = build_vr_to_arm_processor(**args)
+        self.assertEqual(disabled.before_step_hooks, [])
+        self.assertEqual(disabled._d1b_stage_state["timings_ns"], {})
+
     def _config(self, mode: str, custom: float = 10.0, fps: int = 30) -> Path:
         directory = Path(tempfile.mkdtemp())
         path = directory / "config.yaml"

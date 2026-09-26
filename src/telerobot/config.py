@@ -106,42 +106,14 @@ class TeleopConfig:
     gripper_speed_mode: str = "Normal"
     # Durable B6.2/B6.3 preferences; the live runtime file may override them
     # for the current session while these config values remain restart fallbacks.
-    wrist_pivot_compensation: str = "Off"
+    # (The abandoned wrist_pivot_compensation key is ignored when present in
+    # old files; it can never become active.)
     natural_wrist_arc: str = "Off"
     # B7 durable control mapping.  The live runtime file may carry an invalid
     # Custom DRAFT in storage; the runtime EFFECTIVE config falls back to
     # Standard at apply time.  Unknown schemes stay conservative (Standard).
     control_scheme: str = "Standard"
     control_bindings: dict = field(default_factory=standard_control_bindings)
-
-
-WRIST_PIVOT_COMPENSATION_OPTIONS = ("Off", "On")
-
-
-def normalize_wrist_pivot_mode(value) -> str:
-    """Normalize a wrist-pivot mode to the canonical Off/On token.
-
-    Canonical tokens: "Off", "On" (default "Off").
-    Aliases True/"true"/"True"/"On"/"on"/"Full"/"full" map to "On";
-    False/"false"/"False"/"Off"/"off"/None/missing/"Roll Only"/"roll only"
-    (stale development values) map to "Off"; anything else falls back to
-    "Off".
-    """
-    if isinstance(value, bool):
-        return "On" if value else "Off"
-    if value is None:
-        return "Off"
-    if not isinstance(value, str):
-        return "Off"
-    text = value.strip()
-    if text in ("Off", "On"):
-        return text
-    lowered = text.lower()
-    if lowered in ("true", "on", "full"):
-        return "On"
-    if lowered in ("false", "off", "roll only"):
-        return "Off"
-    return "Off"
 
 
 def normalize_natural_wrist_arc(value) -> str:
@@ -151,22 +123,6 @@ def normalize_natural_wrist_arc(value) -> str:
     if not isinstance(value, str):
         return "Off"
     return "On" if value.strip().lower() == "on" else "Off"
-
-
-def canonicalize_wrist_modes(pivot, arc) -> tuple[str, str]:
-    """Return the canonical (pivot, arc) pair with mutual exclusion applied.
-
-    Natural Arc On implies Wrist Pivot effective Off: whenever the
-    normalized arc is "On" the pivot is forced to "Off", no matter what
-    the stored/requested pivot says.  Mirrors
-    ``launcher.launcher_options.canonicalize_wrist_modes`` (kept local so
-    this module stays importable without the launcher package).
-    """
-    arc = normalize_natural_wrist_arc(arc)
-    pivot = normalize_wrist_pivot_mode(pivot)
-    if arc == "On":
-        pivot = "Off"
-    return pivot, arc
 
 
 @dataclass
@@ -244,7 +200,11 @@ def resolve_max_relative_target(mode: str, custom_deg: float, fps: float) -> dic
     else:
         raise ValueError(f"Unsupported joint_movement_clamp: {mode!r}")
     arm_limit = resolve_reference_per_tick(reference_deg, fps)
-    return {motor: (100.0 if motor == "gripper" else arm_limit) for motor in _SO_FOLLOWER_MOTORS}
+    gripper_limit = resolve_reference_per_tick(100.0, fps)
+    return {
+        motor: (gripper_limit if motor == "gripper" else arm_limit)
+        for motor in _SO_FOLLOWER_MOTORS
+    }
 
 
 def load_config(path: str | Path) -> RobotConfig:
@@ -271,6 +231,7 @@ def load_config(path: str | Path) -> RobotConfig:
         raw: dict[str, Any] = yaml.safe_load(f)
 
     robot_section = raw.get("robot", {}) or {}
+    fps = robot_section.get("fps", 30)
     end_effector_movement_clamp = robot_section.get(
         "end_effector_movement_clamp", END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
     )
@@ -293,7 +254,7 @@ def load_config(path: str | Path) -> RobotConfig:
         if end_effector_movement_clamp == "Custom":
             end_effector_movement_clamp = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
     resolved_max_ee_step_m = resolve_max_ee_step_m(
-        end_effector_movement_clamp, custom_cm, float(robot_section.get("fps", 30))
+        end_effector_movement_clamp, custom_cm, fps
     )
 
     # Parse cameras
@@ -330,7 +291,12 @@ def load_config(path: str | Path) -> RobotConfig:
             # represented as infinity only at this processor construction
             # boundary; capture metadata converts it back to null.
             max_ee_step_m=resolved_max_ee_step_m,
-            gripper_speed_factor=arm.get("gripper_speed_factor", 20.0),
+            gripper_speed_factor=(
+                arm.get("gripper_speed_factor", 20.0)
+                if float(fps) == 30.0
+                else float(arm.get("gripper_speed_factor", 20.0))
+                * resolve_reference_per_tick(1.0, float(fps))
+            ),
             cameras=arm_cameras,
         )
 
@@ -358,13 +324,11 @@ def load_config(path: str | Path) -> RobotConfig:
     workspace_scale = teleop_section.get("workspace_scale", teleop_section.get("precision_mode", "1:1 (Normal)"))
     default_position_scale, default_rotation_scale = precision_mode_to_scales(workspace_scale)
 
-    # Legacy reduced_wrist_orientation keys are ignored (shelved to
-    # experimental/reduced_wrist_orientation/); they can never enable anything.
-    # Stale "Roll Only"/"Full" spellings normalize to Off/On, and Natural
-    # Arc On canonically forces the pivot Off.
-    canonical_pivot, canonical_arc = canonicalize_wrist_modes(
-        teleop_section.get("wrist_pivot_compensation", "Off"),
-        teleop_section.get("natural_wrist_arc", "Off"),
+    # Legacy reduced_wrist_orientation and wrist_pivot_compensation keys are
+    # ignored (the wrist-pivot calibration feature was abandoned); they can
+    # never enable anything.
+    canonical_arc = normalize_natural_wrist_arc(
+        teleop_section.get("natural_wrist_arc", "Off")
     )
     # B7: missing keys behave exactly as before (Standard); unknown schemes
     # stay conservative (-> Standard); unusable bindings become the Standard
@@ -380,7 +344,6 @@ def load_config(path: str | Path) -> RobotConfig:
         gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Open"),
         motion_smoothing=teleop_section.get("motion_smoothing", "Balanced"),
         gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
-        wrist_pivot_compensation=canonical_pivot,
         natural_wrist_arc=canonical_arc,
         control_scheme=normalize_control_scheme(teleop_section.get("control_scheme")),
         control_bindings=(
@@ -410,7 +373,7 @@ def load_config(path: str | Path) -> RobotConfig:
             joint_movement_clamp = _JOINT_MOVEMENT_CLAMP_DEFAULT
     return RobotConfig(
         id=robot_section.get("id", "duo_robot"),
-        fps=robot_section.get("fps", 30),
+        fps=fps,
         joint_movement_clamp=joint_movement_clamp,
         joint_movement_clamp_custom_deg=float(custom_deg),
         end_effector_movement_clamp=end_effector_movement_clamp,
@@ -484,7 +447,7 @@ def load_robot(path: str | Path) -> tuple[Robot, RobotConfig]:
             id=f"{cfg.id}_{arm_name}",
             max_relative_target=max_relative_target,
         )
-        return SOFollower(single_config), cfg
+        robot = SOFollower(single_config)
     else:
         # Dual-arm configuration
         duo_robot_config = BiSOFollowerConfig(
@@ -492,4 +455,14 @@ def load_robot(path: str | Path) -> tuple[Robot, RobotConfig]:
             right_arm_config=arm_configs["right"],
             id=cfg.id,
         )
-        return BiSOFollower(duo_robot_config), cfg
+        robot = BiSOFollower(duo_robot_config)
+    # D4C: tracked runtime extension for same-tick Present_Position reuse.
+    # Fail-closed: a health-check failure leaves the plain vendor path in
+    # place (no clamp bypass); the robot itself still constructs normally.
+    try:
+        from telerobot.lerobot_present_pos_reuse import install_present_pos_reuse
+
+        install_present_pos_reuse(robot)
+    except Exception as exc:
+        print(f"D4C Present_Position reuse not installed ({exc}); using vendor send_action.")
+    return robot, cfg

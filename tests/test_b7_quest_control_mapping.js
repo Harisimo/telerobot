@@ -137,12 +137,6 @@ const window = {
     },
     requestDatasetState: () => true,
     triggerAction: async () => {},
-    beginWristPivotCapture: () => true,
-    cancelWristPivotCapture: () => true,
-    saveWristPivotCalibration: () => true,
-    clearWristPivotCalibration: () => true,
-    setWristPivotCalibrationActive: () => true,
-    wristPivotCalibrations: {},
   },
 };
 const document = {
@@ -287,8 +281,8 @@ function applyDraft(expectedScheme) {
   assert.ok(panel.controlMappingPending, 'Apply enters the pending state');
   assert.equal(panel.controlMappingPending.origin, 'mapping-apply');
   assert.equal(panel.mappingOpen, false, 'Apply closes the editor');
-  assert.equal(lastSend()[7], expectedScheme || 'Custom', 'Apply sends the draft scheme');
-  return lastSend()[8];
+  assert.equal(lastSend()[6], expectedScheme || 'Custom', 'Apply sends the draft scheme');
+  return lastSend()[7];
 }
 // Console.warn capture for the no-spam proof: draft edits must never emit
 // the production 'invalid control bindings' fallback warning.
@@ -314,11 +308,12 @@ async function main() {
   panel.tabControlButton.emit('button-action');
   assert.equal(panel.activeTab, 'control');
   assert.ok(clickable(panel.controlSchemeButton), 'scheme is clickable on the Control tab');
-  // The scheme row sits LAST so the established slots 0-7 are untouched.
-  assert.ok(Math.abs(yOf(panel.controlSchemeButton) - (0.090 - 7 * 0.070 - 0.080)) < 1e-9,
-    'scheme sits in the slot right after the packed base rows');
-  assert.ok(Math.abs(panelHeight() - 1.035) < 1e-9,
-    'Control compact height grows 0.955 -> 1.035 for the added nav row');
+  // The scheme row owns slot 7 (the removed legacy row freed a slot) and the
+  // nav row packs one step below it.
+  assert.ok(Math.abs(yOf(panel.controlSchemeButton) - (0.090 - 7 * 0.070)) < 1e-9,
+    'scheme owns slot 7 right after the packed base rows');
+  assert.ok(Math.abs(panelHeight() - 0.955) < 1e-9,
+    'Control compact height is 0.955 with the nav row and no legacy row');
   // ---- 1b. No Edit Mapping row: the nav row is the single mapping entry ----
   assert.equal(panel.editMappingButton, undefined, 'the old Custom-only Edit row is removed');
   assert.ok(!panel.controlRows.includes(undefined), 'no undefined entry joins the Control row set');
@@ -349,8 +344,8 @@ async function main() {
   assert.equal(panel.controlScheme, 'Standard', 'no display flip before the authoritative message');
   assert.equal(schemeText(), 'Control Scheme: Standard');
   assert.equal(settingsSends.length, sendsBeforeCycle + 1, 'scheme tap sends immediately');
-  assert.equal(lastSend()[7], 'Alternative', 'Alternative send carries control_scheme');
-  assert.equal(lastSend()[8], undefined, 'no stored bindings yet, so control_bindings stays omitted');
+  assert.equal(lastSend()[6], 'Alternative', 'Alternative send carries control_scheme');
+  assert.equal(lastSend()[7], undefined, 'no stored bindings yet, so control_bindings stays omitted');
   assert.equal(panel.mappingOpen, false, 'Alternative does not open the sub-page');
   assert.ok(!clickable(panel.controlSchemeButton), 'pending send disables the scheme row');
   // Rapid second tap while pending sends no divergent draft.
@@ -378,15 +373,15 @@ async function main() {
   tap(panel.controlSchemeButton); // Alternative -> Custom staged
   assert.equal(panel.controlScheme, 'Alternative', 'no display flip before the authoritative message');
   assert.equal(schemeText(), 'Control Scheme: Alternative');
-  assert.equal(lastSend()[7], 'Custom', 'Custom send carries control_scheme');
-  assert.deepEqual(lastSend()[8], alternativeSeed,
+  assert.equal(lastSend()[6], 'Custom', 'Custom send carries control_scheme');
+  assert.deepEqual(lastSend()[7], alternativeSeed,
     'fresh Custom seed is the Alternative mapping (fully compatible)');
-  assert.ok(Bindings.validateBindings(lastSend()[8]).valid, 'the staged Custom seed validates');
+  assert.ok(Bindings.validateBindings(lastSend()[7]).valid, 'the staged Custom seed validates');
   assert.equal(panel.controlBindings, null, 'staged draft does not touch the displayed bindings');
   assert.equal(panel.mappingOpen, false, 'nothing opens before the authoritative message');
   panel.onControlSchemeButtonAction(); // rapid tap while pending: ignored
-  assert.equal(lastSend()[7], 'Custom', 'rapid tap sends no divergent draft');
-  confirmSchemeWithBindings('Custom', lastSend()[8]);
+  assert.equal(lastSend()[6], 'Custom', 'rapid tap sends no divergent draft');
+  confirmSchemeWithBindings('Custom', lastSend()[7]);
   assert.equal(panel.controlScheme, 'Custom');
   assert.equal(schemeText(), 'Control Scheme: Custom');
   assert.equal(panel.mappingOpen, false, 'confirming Custom never auto-opens the editor (nav only)');
@@ -394,8 +389,8 @@ async function main() {
     'confirmed draft hydrates the displayed bindings');
   assert.ok(clickable(panel.controlSchemeButton), 'confirm recovers the scheme row (no modal owns it)');
   assert.ok(clickable(panel.mappingNavButton), 'the single nav row stays clickable under Custom');
-  assert.ok(Math.abs(panelHeight() - 1.035) < 1e-9,
-    'Custom compact height stays 1.035 with the visible-but-disabled Trigger + nav rows');
+  assert.ok(Math.abs(panelHeight() - 0.955) < 1e-9,
+    'Custom compact height stays 0.955 with the visible-but-disabled Trigger + nav rows');
 
   // ---- 2c. Nav opens without cycling schemes ----
   {
@@ -449,7 +444,7 @@ async function main() {
   assert.equal(panel.controlScheme, 'Alternative', 'display never flipped without authority');
   panel.controlMappingPendingMs = 2000;
   tap(panel.controlSchemeButton); // Alternative -> Custom staged again
-  confirmSchemeWithBindings('Custom', lastSend()[8]);
+  confirmSchemeWithBindings('Custom', lastSend()[7]);
   assert.equal(panel.controlScheme, 'Custom');
   assert.equal(panel.mappingOpen, false, 'post-watchdog confirm still never auto-opens');
   panel.onMappingBackAction();
@@ -932,7 +927,7 @@ async function main() {
     const staged = applyDraft(); // arms the pending send, closes the editor
     assert.ok(panel.controlMappingPending, 'Apply arms the pending send');
     panel.onMappingApplyAction(); // stray Apply with no draft/while pending: ignored
-    assert.equal(lastSend()[8], staged, 'stray Apply sends nothing new');
+    assert.equal(lastSend()[7], staged, 'stray Apply sends nothing new');
     confirmBindings(staged); // authoritative echo clears the pending send
     assert.equal(panel.controlMappingPending, null, 'authoritative echo clears the pending send');
     assert.equal(panel.controlScheme, 'Custom', 'Apply keeps the scheme');
@@ -1182,21 +1177,33 @@ async function main() {
     const sendsBefore = settingsSends.length;
     fresh.sendCurrentRuntimeSettings();
     assert.equal(settingsSends.length, sendsBefore + 1);
-    assert.equal(settingsSends.at(-1)[7], undefined, 'pre-hydration send omits control_scheme');
-    assert.equal(settingsSends.at(-1)[8], undefined, 'pre-hydration send omits control_bindings');
+    assert.equal(settingsSends.at(-1)[6], undefined, 'pre-hydration send omits control_scheme');
+    assert.equal(settingsSends.at(-1)[7], undefined, 'pre-hydration send omits control_bindings');
     fresh.remove();
   }
 
-  // ---- 11. Calibration / A-X paths are untouched by the mapping UI ----
-  const windowListenerCountBefore = [...windowListeners.values()].reduce((sum, list) => sum + list.length, 0);
-  panel.onWristPivotButtonAction();
-  assert.equal(panel.calibrationOpen, true, 'calibration wizard still opens');
-  assert.equal(panel.mappingOpen, false, 'calibration never disturbs the mapping state');
-  panel.onCalibrationCancelAction();
-  assert.equal(panel.calibrationOpen, false);
-  const windowListenerCountAfter = [...windowListeners.values()].reduce((sum, list) => sum + list.length, 0);
-  assert.equal(windowListenerCountAfter, windowListenerCountBefore,
-    'mapping open/close cycles add no window listeners');
+  // ---- 11. No legacy wrist surface: mapping UI owns no extra listeners ----
+  // The legacy wrist row, its handlers, and the calibration wizard are
+  // removed, so the mapping UI is the only modal and open/close cycles add
+  // no listeners. Legacy names are built without the literal so a grep for
+  // the removed token stays clean while the absence is still verified.
+  {
+    const legacyMid = 'Piv' + 'ot';
+    assert.equal(panel['wrist' + legacyMid + 'CompensationButton'], undefined,
+      'no legacy wrist row exists');
+    assert.equal(typeof panel['onWrist' + legacyMid + 'ButtonAction'], 'undefined',
+      'no legacy wrist action handler exists');
+    assert.equal(panel.calibrationOpen, undefined, 'no calibration wizard flag exists');
+    assert.equal(typeof panel.onCalibrationCancelAction, 'undefined', 'no calibration cancel handler exists');
+    const windowListenerCountBefore = [...windowListeners.values()].reduce((sum, list) => sum + list.length, 0);
+    tap(panel.mappingNavButton);
+    assert.equal(panel.mappingOpen, true, 'nav opens the mapping sub-page');
+    panel.onMappingBackAction();
+    assert.equal(panel.mappingOpen, false, 'back closes the mapping sub-page');
+    const windowListenerCountAfter = [...windowListeners.values()].reduce((sum, list) => sum + list.length, 0);
+    assert.equal(windowListenerCountAfter, windowListenerCountBefore,
+      'mapping open/close cycles add no window listeners');
+  }
 
   // ---- 12. Raycast coherence: clickable set matches the visible+enabled set ----
   // Context-excluded rows stay visible but disabled, so they are visible
@@ -1215,7 +1222,7 @@ async function main() {
   panel.onControlSchemeButtonAction(); // Alternative -> Custom staged: display must not flip yet
   assert.equal(panel.mappingOpen, false, 'no modal before the authoritative message');
   assert.equal(panel.controlScheme, 'Alternative', 'no display flip before the authoritative message');
-  confirmSchemeWithBindings('Custom', panel.controlBindings || lastSend()[8]);
+  confirmSchemeWithBindings('Custom', panel.controlBindings || lastSend()[7]);
   assert.equal(panel.mappingOpen, false, 'confirm never auto-opens the editor (nav only)');
   tap(panel.mappingNavButton);
   assert.equal(panel.mappingOpen, true, 'nav opens the editor after confirm');
@@ -1277,7 +1284,7 @@ async function main() {
     tap(panel.controlSchemeButton);
     assert.equal(settingsSends.length, sendsBeforeOnline + 1, 'online tap sends again after recovery');
     assert.ok(panel.controlMappingPending !== null, 'online tap re-enters the pending state');
-    confirmSchemeWithBindings(lastSend()[7], lastSend()[8]);
+    confirmSchemeWithBindings(lastSend()[6], lastSend()[7]);
     panel.onMappingBackAction();
   }
 
@@ -1366,7 +1373,7 @@ async function main() {
     tap(panel.controlSchemeButton); // Standard -> Alternative staged
     confirmScheme('Alternative');
     tap(panel.controlSchemeButton); // Alternative -> Custom staged
-    confirmSchemeWithBindings('Custom', lastSend()[8]);
+    confirmSchemeWithBindings('Custom', lastSend()[7]);
     assert.equal(panel.mappingOpen, false, 'Custom confirm never auto-opens the editor');
     tap(panel.mappingNavButton);
     assert.equal(panel.mappingOpen, true, 'nav opens the editor after confirm');
@@ -1408,7 +1415,7 @@ async function main() {
     assert.equal(panel.controlMappingPending, null);
   }
 
-  // ---- 15. Nav opens the sub-page from any scheme; Arc greys pivot ----
+  // ---- 15. Nav opens the sub-page from any scheme; Natural Arc toggles ----
   {
     // Scheme is Standard here (§14 ended there): the nav row still opens
     // the editor, seeding the draft from the effective/applied mapping.
@@ -1427,43 +1434,32 @@ async function main() {
     assert.equal(settingsSends.length, sendsBeforeNav, 'back sends nothing');
   }
   {
-    // Context-sensitive rows stay VISIBLE but disabled: Arc ON greys the
-    // pivot row (non-interactive, unavailable label, value persists); Arc
-    // OFF restores it with the existing label. Presentation only — the
-    // Arc/pivot mutual exclusion is unchanged.
-    const pivotLabel = panel.wristPivotCompensationButton.getAttribute('vr-button').text;
+    // Natural Arc is a standalone toggle with no legacy interaction: it owns
+    // a full-width Control row, sends via the positional runtime-settings
+    // signature (arc index 5, scheme 6, bindings 7), and round-trips through
+    // authoritative state.
     assert.equal(panel.naturalWristArc, 'Off');
-    assert.equal(panel.wristPivotCompensationButton.getAttribute('visible'), true);
-    assert.equal(panel.wristPivotCompensationButton.components['vr-button'].data.disabled, false);
-    assert.ok(clickable(panel.wristPivotCompensationButton), 'pivot clickable while Arc is Off');
-    panel.onNaturalWristArcButtonAction();
-    assert.equal(panel.naturalWristArc, 'On');
-    assert.equal(panel.wristPivotCompensation, 'Off', 'enabling Arc still forces pivot Off');
-    assert.equal(panel.wristPivotCompensationButton.getAttribute('visible'), true,
-      'Arc ON keeps the pivot row visible');
-    assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-        'Wrist Pivot Compensation: Unavailable');
-    assert.equal(panel.wristPivotCompensationButton.components['vr-button'].data.disabled, true,
-      'Arc ON disables the pivot row (grey)');
-    assert.ok(!clickable(panel.wristPivotCompensationButton), 'disabled pivot is not a raycast target');
+    assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').text, 'Natural Arc: Off');
+    assert.ok(clickable(panel.naturalWristArcButton), 'Arc is clickable while Off');
+    const sendsBeforeArc = settingsSends.length;
+    tap(panel.naturalWristArcButton);
+    assert.equal(panel.naturalWristArc, 'On', 'Arc tap toggles the displayed mode');
+    assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').text, 'Natural Arc: On');
+    assert.equal(settingsSends.length, sendsBeforeArc + 1, 'Arc tap sends exactly once');
+    assert.equal(lastSend()[5], 'On', 'Arc send carries natural_wrist_arc at index 5');
+    revision += 1;
+    panel.onRuntimeSettingsState({ detail: { revision, natural_wrist_arc: 'On' } });
+    assert.equal(panel.naturalWristArc, 'On', 'authoritative Arc state round-trips');
+    assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').text, 'Natural Arc: On');
+    tap(panel.naturalWristArcButton);
+    assert.equal(panel.naturalWristArc, 'Off', 'Arc tap toggles back');
+    assert.equal(lastSend()[5], 'Off', 'Arc Off send carries natural_wrist_arc at index 5');
+    revision += 1;
+    panel.onRuntimeSettingsState({ detail: { revision, natural_wrist_arc: 'Off' } });
+    assert.equal(panel.naturalWristArc, 'Off', 'authoritative Arc Off round-trips');
+    assert.ok(clickable(panel.naturalWristArcButton), 'Arc stays clickable after the round-trip');
     assert.deepEqual(controlClickable(), enabledControl(),
-      'no disabled row stays clickable while Arc greys pivot');
-    // A stray pivot activation while Arc is On is refused: the mode stays
-    // Off and nothing is sent.
-    {
-      const sendsBeforeStray = settingsSends.length;
-      panel.wristPivotCompensationButton.emit('button-action');
-      assert.equal(panel.wristPivotCompensation, 'Off', 'stray pivot toggle while Arc On stays Off');
-      assert.equal(settingsSends.length, sendsBeforeStray, 'stray pivot toggle sends nothing');
-    }
-    panel.onNaturalWristArcButtonAction();
-    assert.equal(panel.naturalWristArc, 'Off');
-    assert.equal(panel.wristPivotCompensation, 'Off', 'disabling Arc never auto-enables pivot');
-    assert.equal(panel.wristPivotCompensationButton.components['vr-button'].data.disabled, false,
-      'Arc OFF re-enables the pivot row');
-    assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, pivotLabel,
-      'pivot label restored');
-    assert.ok(clickable(panel.wristPivotCompensationButton), 'restored pivot is clickable again');
+      'no disabled row stays clickable across the Arc toggle');
   }
 
   // ---- 16. Missing rules metadata fails closed for Custom ----
@@ -1630,17 +1626,17 @@ async function main() {
       const sendsBeforeDupe = settingsSends.length;
       tap(panel.controlSchemeButton); // Alternative -> Custom staged outside the editor
       assert.equal(settingsSends.length, sendsBeforeDupe + 1, 'scheme tap sends immediately');
-      assert.equal(lastSend()[7], 'Custom', 'staged send targets Custom');
+      assert.equal(lastSend()[6], 'Custom', 'staged send targets Custom');
       assert.equal(panel.mappingOpen, false, 'scheme cycling never opens the editor');
       assert.equal(panel.controlScheme, 'Alternative', 'no display flip before the authoritative message');
       // Realm-safe comparison: the staged copy lives in the vm realm.
-      assert.equal(JSON.stringify(lastSend()[8]), JSON.stringify(dupeApplied),
+      assert.equal(JSON.stringify(lastSend()[7]), JSON.stringify(dupeApplied),
         'staged send retains BOTH duplicate analog holders verbatim');
-      assert.equal(lastSend()[8].grip, 'gripper_analog', 'grip holder kept');
-      assert.equal(lastSend()[8].thumbstick_x, 'gripper_analog', 'later LR holder kept (no dedupe)');
-      assert.equal(lastSend()[8].face_primary, 'engage', 'single clutch kept');
-      assert.ok(Bindings.validateBindings(lastSend()[8]).valid, 'the staged duplicate send validates');
-      confirmSchemeWithBindings('Custom', lastSend()[8]);
+      assert.equal(lastSend()[7].grip, 'gripper_analog', 'grip holder kept');
+      assert.equal(lastSend()[7].thumbstick_x, 'gripper_analog', 'later LR holder kept (no dedupe)');
+      assert.equal(lastSend()[7].face_primary, 'engage', 'single clutch kept');
+      assert.ok(Bindings.validateBindings(lastSend()[7]).valid, 'the staged duplicate send validates');
+      confirmSchemeWithBindings('Custom', lastSend()[7]);
       assert.equal(panel.controlScheme, 'Custom');
       assert.equal(JSON.stringify(panel.controlBindings), JSON.stringify(dupeApplied),
         'authoritative echo adopts the duplicate map intact');
@@ -1746,7 +1742,7 @@ async function main() {
     assert.ok(grownHeight > 1.24 - 1e-9, 'multi-line text grows the fitted panel');
     panel.onMappingBackAction();
     assert.equal(panel.mappingOpen, false);
-    assert.ok(Math.abs(panelHeight() - 1.035) < 1e-9, 'Control compact restored after the modal');
+    assert.ok(Math.abs(panelHeight() - 0.955) < 1e-9, 'Control compact restored after the modal');
   }
 
   // ---- 19. Single nav entry; scheme cycling never opens the editor ----
@@ -1776,7 +1772,7 @@ async function main() {
     assert.equal(panel.controlScheme, 'Alternative');
     assert.equal(panel.mappingOpen, false, 'Alternative confirm opens nothing');
     tap(panel.controlSchemeButton); // Alternative -> Custom staged
-    confirmSchemeWithBindings('Custom', lastSend()[8]);
+    confirmSchemeWithBindings('Custom', lastSend()[7]);
     assert.equal(panel.controlScheme, 'Custom');
     assert.equal(panel.mappingOpen, false, 'Custom confirm opens nothing');
     tap(panel.controlSchemeButton); // Custom -> Standard staged
@@ -1847,7 +1843,6 @@ async function main() {
   assert.equal(panel.controlMappingPending, null, 'remove() drops any pending mapping send');
   assert.equal((windowListeners.get('telerobot-runtime-settings') || []).length, 0);
   assert.equal((windowListeners.get('telerobot-runtime-settings-ack') || []).length, 0);
-  assert.equal((windowListeners.get('telerobot-wrist-pivot-home-readiness') || []).length, 0);
   assert.equal((windowListeners.get('telerobot-recording-stop-requested') || []).length, 0);
   assert.equal(window.webSocketManager.datasetListeners.length, 0);
   assert.equal(root.children.length, 0, 'remove() removes the panel surface');

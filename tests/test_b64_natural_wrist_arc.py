@@ -727,9 +727,7 @@ def test_toggle_issues_no_reset_and_controller_releases_exactly_once():
     probe._runtime_gripper_trigger_mode = "Press Trigger to Open"
     probe._runtime_motion_smoothing = "Off"
     probe._runtime_gripper_speed_scale = 1.0
-    probe._runtime_wrist_pivot_mode = "Off"
     probe._runtime_natural_wrist_arc = False
-    probe._wrist_pivot_calibrations = {}
     probe._ee_clamp_observations = {}
     probe._ee_clamp_event_count = 0
     mapper_resets = []
@@ -794,8 +792,8 @@ def test_identical_actions_give_identical_arc_targets():
     )
 
 
-# Item 17: Pivot Compensation (B6.2) independence (arc geometry unchanged).
-def test_pivot_compensation_does_not_change_arc_geometry():
+# Item 17: removed pivot-compensation keys are ignored (arc geometry unchanged).
+def test_legacy_pivot_kwargs_are_ignored_and_arc_geometry_unchanged():
     from telerobot.controller.vr_processor import MapVRActionToRobotAction
 
     def _vr_action(pos, rot):
@@ -809,17 +807,21 @@ def test_pivot_compensation_does_not_change_arc_geometry():
 
     identity = (0.0, 0.0, 0.0, 1.0)
     plain = MapVRActionToRobotAction(motion_smoothing="Off")
-    compensated = MapVRActionToRobotAction(
-        motion_smoothing="Off",
-        wrist_pivot_mode="Full",
+    also_plain = MapVRActionToRobotAction(motion_smoothing="Off")
+    # Legacy pivot keys are accepted by the runtime-settings edges but never
+    # become live mapper state.
+    assert also_plain.update_runtime_settings(
+        wrist_pivot_mode="On",
         wrist_pivot_offset=(0.05, -0.02, 0.01),
         wrist_pivot_hand="right",
-    )
+        wrist_pivot_compensation="On",
+    ) is False
+    assert not hasattr(also_plain, "wrist_pivot_offset")
     plain.action(_vr_action((0.1, 0.2, 0.3), identity))
-    compensated.action(_vr_action((0.1, 0.2, 0.3), identity))
+    also_plain.action(_vr_action((0.1, 0.2, 0.3), identity))
     plain_out = plain.action(_vr_action((0.4, 0.1, 0.5), identity))
-    compensated_out = compensated.action(_vr_action((0.4, 0.1, 0.5), identity))
-    assert plain_out == compensated_out
+    also_plain_out = also_plain.action(_vr_action((0.4, 0.1, 0.5), identity))
+    assert plain_out == also_plain_out
     first = _make_ee_step(_CrossedKinematics, natural_wrist_arc=True)
     second = _make_ee_step(_CrossedKinematics, natural_wrist_arc=True)
     action = _ee_action(wx=-0.1, wy=0.2, wz=0.1)
@@ -830,10 +832,9 @@ def test_pivot_compensation_does_not_change_arc_geometry():
     )
 
 
-# Item 18: all 4 combinations of {pivot x natural} are valid.
-def test_all_four_mode_combinations_are_structurally_valid():
-    import itertools as _itertools
-
+# Item 18: both Natural Arc modes are structurally valid (the removed
+# wrist-pivot compensation no longer takes part in the settings contract).
+def test_arc_modes_are_structurally_valid():
     from launcher.teleop_settings_contract import is_valid_teleop_settings_payload
     from telerobot.controller.vr_processor import build_vr_to_arm_processor
 
@@ -843,17 +844,16 @@ def test_all_four_mode_combinations_are_structurally_valid():
             transform[:3, 3] = (0.14, 0.0, 0.0)
             return transform
 
-    for pivot, natural in _itertools.product(("Off", "On"), ("Off", "On")):
+    for natural in ("Off", "On"):
         payload = {
             "workspace_scale": "1:1 (Normal)",
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
-            "wrist_pivot_compensation": pivot,
             "natural_wrist_arc": natural,
             "teleop_frequency": 30,
         }
-        assert is_valid_teleop_settings_payload(payload), (pivot, natural)
+        assert is_valid_teleop_settings_payload(payload), natural
         pipeline = build_vr_to_arm_processor(
             motor_names=["shoulder_pan"],
             kinematics_solver=_PipelineKinematics(),
@@ -862,7 +862,6 @@ def test_all_four_mode_combinations_are_structurally_valid():
             max_ee_step_m=0.05,
             gripper_speed_factor=1.0,
             motion_smoothing="Off",
-            wrist_pivot_mode=pivot,
             natural_wrist_arc=(natural == "On"),
         )
         assert len(pipeline.steps) == 5
@@ -1333,9 +1332,7 @@ def _rollback_probe(natural=False):
     probe._runtime_gripper_trigger_mode = "Press Trigger to Open"
     probe._runtime_motion_smoothing = "Off"
     probe._runtime_gripper_speed_scale = 1.0
-    probe._runtime_wrist_pivot_mode = "Off"
     probe._runtime_natural_wrist_arc = natural
-    probe._wrist_pivot_calibrations = {}
     probe._ee_clamp_observations = {}
     probe._ee_clamp_event_count = 0
     return probe, mapper, ee_step
@@ -1388,17 +1385,14 @@ def test_rejected_apply_restores_ee_stage_natural_state():
     assert ee_step._natural_wrist_pivot_world is not stored
 
 
-def test_rejected_combined_apply_restores_natural_pivot_clamps_and_ack():
-    """Part 19: a failed apply rolls back natural + pivot + clamps
+def test_rejected_combined_apply_restores_natural_clamps_and_ack():
+    """Part 19: a failed apply rolls back natural + clamps
     plus the effective/displayed server snapshot together — no half-applied
     remainder anywhere (controller scalars, mapper, EE stage, cfg, robot,
     safety step, or transport ack state)."""
     from telerobot.server.websocket_server import WebSocketServer
 
     probe, mapper, ee_step = _rollback_probe(natural=False)
-    mapper.set_wrist_pivot_state("Full", (0.05, 0.0, 0.0), hand="right")
-    probe._runtime_wrist_pivot_mode = "Full"
-    probe._wrist_pivot_calibrations = {"right": {"offset_m": [0.05, 0.0, 0.0]}}
     probe.cfg = SimpleNamespace(
         fps=30,
         joint_movement_clamp="Off",
@@ -1426,7 +1420,6 @@ def test_rejected_combined_apply_restores_natural_pivot_clamps_and_ack():
         "gripper_trigger_mode": "Press Trigger to Open",
         "motion_smoothing": "Balanced",
         "gripper_speed_mode": "Normal",
-        "wrist_pivot_compensation": "Full",
         "natural_wrist_arc": "Off",
         "joint_movement_clamp": "Off",
         "joint_movement_clamp_custom_deg": 10.0,
@@ -1442,7 +1435,6 @@ def test_rejected_combined_apply_restores_natural_pivot_clamps_and_ack():
     assert server._accept_runtime_settings(
         _natural_runtime_packet(
             natural_wrist_arc="On",
-            wrist_pivot_compensation="Full",
             joint_movement_clamp="Medium",
             joint_movement_clamp_custom_deg=7.5,
             end_effector_movement_clamp="Low",
@@ -1479,7 +1471,6 @@ def test_rejected_combined_apply_restores_natural_pivot_clamps_and_ack():
     probe.restore_runtime_settings(controller_snapshot)
     probe.restore_runtime_clamps(clamp_snapshot)
     assert probe._runtime_natural_wrist_arc is False
-    assert mapper.wrist_pivot_offset == (0.05, 0.0, 0.0)
     assert ee_step.natural_wrist_arc is False
     assert ee_step._natural_wrist_pivot_world is None
     assert ee_step._natural_pivot_to_tcp_local is None
@@ -1554,9 +1545,7 @@ def test_rejected_apply_restores_reference_history_with_moving_tcp():
     probe._runtime_gripper_trigger_mode = "Press Trigger to Open"
     probe._runtime_motion_smoothing = "Off"
     probe._runtime_gripper_speed_scale = 1.0
-    probe._runtime_wrist_pivot_mode = "Off"
     probe._runtime_natural_wrist_arc = True
-    probe._wrist_pivot_calibrations = {}
     probe._ee_clamp_observations = {}
     probe._ee_clamp_event_count = 0
 
@@ -1994,9 +1983,7 @@ def test_soft_reset_rebuild_preserves_natural_arc_and_stays_coherent(monkeypatch
     probe._runtime_gripper_trigger_mode = "Press Trigger to Open"
     probe._runtime_motion_smoothing = "Off"
     probe._runtime_gripper_speed_scale = 1.0
-    probe._runtime_wrist_pivot_mode = "Off"
     probe._runtime_natural_wrist_arc = False
-    probe._wrist_pivot_calibrations = {}
     probe._ee_clamp_observations = {}
     probe._ee_clamp_event_count = 0
     probe.initial_obs = {"shoulder_pan.pos": 0.0}
@@ -2013,54 +2000,13 @@ def test_soft_reset_rebuild_preserves_natural_arc_and_stays_coherent(monkeypatch
     np.testing.assert_allclose(rebuilt._natural_wrist_pivot_world, (0.05, 0.0, 0.0), atol=1e-12)
 
 
-# Part 11I: calibration update while Arc On triggers the release/rearm
-# boundary (no stale robot pivot, no command from the change); the next
-# engagement re-latches cleanly.
-def test_calibration_update_while_arc_on_releases_and_relatches_cleanly():
-    probe, mapper, ee_step = _rollback_probe(natural=True)
-    probe._runtime_wrist_pivot_mode = "Full"
-    probe._wrist_pivot_calibrations = {"right": {"offset_m": [0.05, 0.0, 0.0]}}
-    mapper.set_wrist_pivot_state("Full", (0.05, 0.0, 0.0), hand="right")
-    mapper.action(_vr_pose())
-    ee_step(_ee_transition(_ee_action()))
-    assert mapper._pos_reference is not None
-    assert ee_step._natural_wrist_pivot_world is not None
-
-    releases = []
-    original_release = probe.release_teleop_input
-
-    def counted_release():
-        releases.append(True)
-        original_release()
-
-    probe.release_teleop_input = counted_release
-    calls = []
-    original_action = ee_step.action
-
-    def guarded_action(action):
-        calls.append(True)
-        return original_action(action)
-
-    ee_step.action = guarded_action
-    try:
-        assert probe.configure_wrist_pivot_calibrations(
-            {"right": {"offset_m": [0.06, 0.0, 0.0]}}
-        ) is True
-    finally:
-        del ee_step.action
-    assert calls == [], "calibration change must not emit a command"
-    assert releases == [True]
-    assert mapper._pos_reference is None
-    assert ee_step._natural_wrist_pivot_world is None
-    assert ee_step._natural_pivot_to_tcp_local is None
-    still = mapper.action(_vr_pose())
-    for key in ("target_x", "target_y", "target_z", "target_wx", "target_wy", "target_wz"):
-        assert still[key] == 0.0
-    out = ee_step(_ee_transition(_ee_action()))["action"]
-    np.testing.assert_allclose(
-        [out["ee.x"], out["ee.y"], out["ee.z"]], [0.14, 0.0, 0.0], atol=1e-12
-    )
-    np.testing.assert_allclose(ee_step._natural_wrist_pivot_world, (0.05, 0.0, 0.0), atol=1e-12)
+# Part 11I covered the calibration-update release boundary for the removed
+# wrist-pivot calibration feature; that production API
+# (``configure_wrist_pivot_calibrations``/``set_wrist_pivot_state``) no
+# longer exists, so the test is deleted.  The release/rearm transaction
+# itself remains covered by the Arc toggle tests above
+# (``test_toggle_relatches_mid_engagement_without_stale_pivot`` and
+# ``test_toggle_issues_no_reset_and_controller_releases_exactly_once``).
 
 
 class _NonFiniteOnceKinematics(_CrossedKinematics):

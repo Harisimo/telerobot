@@ -132,6 +132,7 @@ class WindowsBackendProcessTests(unittest.TestCase):
             script = command[4]
             self.assertIn("cd /mnt/c/project", script)
             self.assertIn("export TELEROBOT_DEBUG=1", script)
+            self.assertIn("export TELEROBOT_D1B_DIAGNOSTICS=1", script)
             self.assertIn("export TELEROBOT_WINDOWS_NATIVE=1", script)
             self.assertIn("export TELEROBOT_RUNTIME_SETTINGS_FRESH=1", script)
             self.assertIn("export TELEROBOT_ACTIVE_WSL_ROOT=/mnt/c/project", script)
@@ -166,6 +167,25 @@ class WindowsBackendProcessTests(unittest.TestCase):
             self.assertEqual(lifecycle.snapshot()["session_id"], "a" * 32)
             self.assertTrue(CapturedThread.instances[0].started)
             self.assertTrue(CapturedThread.instances[0].kwargs["daemon"])
+
+    def test_debug_mode_off_emits_explicit_zero_diagnostics_exports(self):
+        popen_calls = []
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, lifecycle = self._runtime(
+                temporary,
+                process_factory=lambda command, **kwargs: (
+                    popen_calls.append((command, kwargs)) or FakeProcess()
+                ),
+            )
+            lifecycle.begin()
+            runtime.start(
+                settings=LauncherSettings(debug_logs=False),
+                detected_port="/dev/ttyACM0",
+            )
+        script = popen_calls[0][0][4]
+        self.assertIn("export TELEROBOT_DEBUG=0", script)
+        self.assertIn("export TELEROBOT_D1B_DIAGNOSTICS=0", script)
+        self.assertNotIn("TELEROBOT_D1B_DIAGNOSTICS=1", script)
 
     def test_backend_command_quotes_paths_without_using_the_windows_shell(self):
         captured = []

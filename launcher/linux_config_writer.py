@@ -19,7 +19,7 @@ from .control_bindings import (
     normalize_control_scheme,
     standard_control_bindings,
 )
-from .launcher_options import SETTINGS_SCHEMA_VERSION, canonicalize_wrist_modes
+from .launcher_options import SETTINGS_SCHEMA_VERSION, normalize_natural_wrist_arc
 from .launcher_settings import LauncherSettings
 
 
@@ -102,11 +102,9 @@ def build_linux_config_document(
     else:
         arm_port = detected_port
 
-    # Canonical output only (Off/On, Arc On forces pivot Off); the settings
-    # value itself is already canonical via __post_init__.
-    pivot, arc = canonicalize_wrist_modes(
-        settings.wrist_pivot_compensation, settings.natural_wrist_arc
-    )
+    # Canonical output only (Off/On); the settings value itself is already
+    # canonical via __post_init__.
+    arc = normalize_natural_wrist_arc(settings.natural_wrist_arc)
     # B7 durable control mapping.  The settings value is already
     # conservatively normalized via __post_init__; an invalid Custom DRAFT
     # persists verbatim (the EFFECTIVE config falls back to Standard at
@@ -164,7 +162,6 @@ def build_linux_config_document(
             "gripper_speed_mode": settings.gripper_speed_mode,
             # Defensive: LauncherSettings.__post_init__ already canonicalizes,
             # but stale input must never reach the persisted document.
-            "wrist_pivot_compensation": pivot,
             "natural_wrist_arc": arc,
             "control_scheme": scheme,
             "control_bindings": dict(stored_bindings),

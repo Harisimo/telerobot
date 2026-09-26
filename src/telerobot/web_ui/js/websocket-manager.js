@@ -7,16 +7,6 @@ class WebSocketManager {
   static STATUS_DISCONNECTED = 'disconnected';
   static STATUS_CONNECTING = 'connecting';
   static STATUS_CONNECTED = 'connected';
-  // HOME readiness is evaluated in scene/world metres.  The captured HOME
-  // pose, the world-locked guide, and the current press-time XR pose all use
-  // this same basis; this is deliberately independent of the B6.0 solver
-  // coordinate convention.
-  static WRIST_PIVOT_HOME_POSITION_TOLERANCE_M = 0.05;
-  // A HOME check must use a current tracked pose, not the last Object3D value
-  // retained by A-Frame after a controller loses tracking.  The controller
-  // component normally refreshes this every frame (~16 ms); this bound only
-  // closes the silent/stalled-frame case before READY can be accepted.
-  static WRIST_PIVOT_HOME_POSE_MAX_AGE_MS = 250;
 
   constructor() {
     this.socket = null;
@@ -47,25 +37,18 @@ class WebSocketManager {
     this._datasetStateObservers = [];
     this.datasetState = { configured: false, recording: false, finalized: false, auto_return: true };
     this._datasetStateTimer = null;
-    this._wristPivotCapture = null;
-    this._wristPivotCaptureTimer = null;
-    this._wristPivotPrimaryButtonState = new Map();
-    this.wristPivotCalibrationActive = false;
     // Custom Controller Mapping sub-page suspension (see
     // setMappingEditorActive): while the editor is open, robot teleoperation
     // is suspended for every scheme (updateControllerData neutralizes, the
     // controller-axes sample gate force-releases). Owned here, set by the
-    // panel entry/exit hooks, read by controller-axes — the same pattern as
-    // wristPivotCalibrationActive. Keyed on the editor being open, NOT on
-    // the draft, so a connection change with the editor open keeps the
-    // suspension.
+    // panel entry/exit hooks, read by controller-axes. Keyed on the editor
+    // being open, NOT on the draft, so a connection change with the editor
+    // open keeps the suspension.
     this.mappingEditorActive = false;
-    this.wristPivotCalibrations = {};
     // Authoritative applied runtime settings as pushed by the server
     // (on_observation_received on connect + publish_runtime_settings_state on
-    // change; payload shape: {type, revision, workspace_scale, ...,
-    // wrist_pivot_compensation}). Stored here so the live teleop path can
-    // read the applied pivot mode without duplicating calibration storage.
+    // change). Stored here so the live teleop path can read the applied
+    // settings without duplicating storage.
     this.runtimeSettings = {};
     
     // Store controller data
@@ -76,6 +59,27 @@ class WebSocketManager {
     // Monotonic per-WebSocket FramePacket sequence.  The backend rejects
     // duplicate/out-of-order packets before they can affect ownership/input.
     this.controllerSequence = 0;
+    // D3C manager-level frame coalescing: one pending two-hand frame at a
+    // time.  Object { frameTime, hands:Set, socket, microtaskQueued:boolean }
+    // or null.  Payloads are always built at send time from controllerData
+    // (latest-wins); this only decides WHEN sendControllerData runs.
+    this._pendingFrameSend = null;
+    this._d1bSampleTimes = { left: null, right: null };
+    this._d1bLastSentRot = { left: null, right: null };
+    this._d1bSendAt = null;
+    this._d1bRecords = [];
+    this._d1bEnabled = false;
+    // D3 input-cadence diagnostics (diagnostic-only; gated on the D1 flag and
+    // active only while a D1 capture is recording). Bounded rings; no
+    // per-frame console/DOM/socket writes outside the scheduled probes.
+    this._d3Admitted = { left: [], right: [] };
+    this._d3Probes = [];
+    this._d3PendingProbes = {};
+    this._d3ProbeCount = 0;
+    this._d3ProbeTimers = [];
+    this._d3SendCount = 0;
+    this._d3SameFrameSends = 0;
+    this._installD1bDiagnostics();
     // Set while an intentional Disconnect is being sent. This stops motion
     // while the explicit lifecycle message reaches the backend.
     this.controllerInputSuppressed = false;
@@ -192,10 +196,9 @@ class WebSocketManager {
       }
 
       console.log(`🔌 Connecting to WebSocket server at ${this.serverUrl}...`);
+      this._cancelPendingCoalescedSend();
       this.clearUiButtonInteractions();
       this.clearPendingAction();
-      this.abortWristPivotCapture(null, 'WebSocket replaced');
-      this.setWristPivotCalibrationActive(false);
       this.controllerInputSuppressed = false;
       this.controllerSequence = 0;
       this._setConnectionStatus(WebSocketManager.STATUS_CONNECTING);
@@ -227,8 +230,7 @@ class WebSocketManager {
         socket.onclose = (event) => {
           if (this.socket !== socket) return;
           console.log(`🔌 WebSocket disconnected (code: ${event.code})`);
-          this.abortWristPivotCapture(null, 'WebSocket closed');
-          this.setWristPivotCalibrationActive(false);
+          this._cancelPendingCoalescedSend();
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
           // B5 audit hardening: drop a live pulse on unexpected close.
           this.clearPendingAction();
@@ -239,8 +241,7 @@ class WebSocketManager {
         socket.onerror = (error) => {
           if (this.socket !== socket) return;
           console.error('❌ WebSocket error:', error);
-          this.abortWristPivotCapture(null, 'WebSocket error');
-          this.setWristPivotCalibrationActive(false);
+          this._cancelPendingCoalescedSend();
           this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
           // B5 audit hardening: drop a live pulse on socket error.
           this.clearPendingAction();
@@ -260,8 +261,7 @@ class WebSocketManager {
               if (message.owner === true) {
                 this._setConnectionStatus(WebSocketManager.STATUS_CONNECTED);
               } else if (message.owner === false) {
-                this.abortWristPivotCapture(null, 'WebSocket observation ownership lost');
-                this.setWristPivotCalibrationActive(false);
+                this._cancelPendingCoalescedSend();
                 this._setConnectionStatus(WebSocketManager.STATUS_DISCONNECTED);
                 // B5 audit hardening: drop a live pulse when ownership is lost on the open socket.
                 this.clearPendingAction();
@@ -270,6 +270,12 @@ class WebSocketManager {
             }
             if (message && message.type === 'dataset_state') {
               this._notifyDatasetState(message);
+              return;
+            }
+            if (message && message.type === 'd3_pong') {
+              // NTP-style clock probe reply: diagnostic-only, handled while
+              // a D1 capture is recording; never touches control state.
+              try { this._d3HandlePong(message); } catch (_) { /* never break dispatch */ }
               return;
             }
             if (message && message.type === 'haptic_event') {
@@ -289,26 +295,10 @@ class WebSocketManager {
               window.dispatchEvent(new CustomEvent('telerobot-runtime-settings-ack', { detail: message }));
               return;
             }
-            if (message && message.type === 'wrist_pivot_calibration_result') { window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-result', { detail: message })); return; }
-            if (message && message.type === 'wrist_pivot_calibration_suspension' && message.accepted === false) {
-              const aborted = this.abortWristPivotCapture(null, message.reason || 'calibration suspension rejected');
-              if (!aborted) {
-                window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-failed', {
-                  detail: { hand: null, reason: message.reason || 'calibration suspension rejected' }
-                }));
-              }
-              this.setWristPivotCalibrationActive(false);
-              return;
-            }
-            if (message && message.type === 'wrist_pivot_calibration_state') { this.wristPivotCalibrations = message.calibrations || {}; window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-state', { detail: message })); return; }
-            if (message && message.type === 'wrist_pivot_calibration_saved') { if (message.valid) this.wristPivotCalibrations[message.hand] = message.calibration; window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-saved', { detail: message })); return; }
-            if (message && message.type === 'wrist_pivot_calibration_cleared') { if (message.valid) delete this.wristPivotCalibrations[message.hand]; window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-cleared', { detail: message })); return; }
             if (message && message.type === 'controller_rearm_required') {
               // Policy takeover/release can force a re-arm while this socket
               // remains open. Preserve the current sequence namespace; only a
               // brand-new connection starts at zero.
-              this.abortWristPivotCapture(null, 'WebSocket controller rearm required');
-              this.setWristPivotCalibrationActive(false);
               this.clearPendingAction();
               this.sendNeutralControllerHandshake({ resetSequence: false });
               return;
@@ -331,8 +321,7 @@ class WebSocketManager {
    */
   disconnect() {
     const socket = this.socket;
-    this.abortWristPivotCapture(null, 'WebSocket disconnected');
-    this.setWristPivotCalibrationActive(false);
+    this._cancelPendingCoalescedSend();
     if (socket) {
       console.log('🔌 Disconnecting WebSocket...');
       this.prepareIntentionalDisconnect();
@@ -358,6 +347,7 @@ class WebSocketManager {
    * The button's trigger is neutral, so it does not move the gripper.
    */
   prepareIntentionalDisconnect() {
+    this._cancelPendingCoalescedSend();
     this.controllerInputSuppressed = true;
     this.clearPendingAction();
     this.neutralizeControllerData();
@@ -368,6 +358,7 @@ class WebSocketManager {
   }
 
   handleArSessionLoss() {
+    this._cancelPendingCoalescedSend();
     this.clearPendingAction();
     this.prepareIntentionalDisconnect();
     if (!this.isConnected) return;
@@ -439,6 +430,11 @@ class WebSocketManager {
     return true;
   }
 
+  /** D3C: drop a pending coalesced frame without sending. Idempotent. */
+  _cancelPendingCoalescedSend() {
+    try { this._pendingFrameSend = null; } catch (_) { /* never affect input */ }
+  }
+
   neutralizeControllerData() {
     const neutral = () => ({
       pos: [0, 0, 0],
@@ -493,13 +489,19 @@ class WebSocketManager {
    * @param {number} joystickX - X-axis joystick value
    * @param {boolean} enabled - Whether the controller is enabled/grabbing
    */
-  updateControllerData(hand, pos, rot, joystickX = 0, enabled = false, extra = {}) {
-    // Mapping-editor suspension neutralizes exactly like the calibration /
-    // disconnect path (enabled=false, gripper hold-neutral, zero roll), but
+  updateControllerData(hand, pos, rot, joystickX = 0, enabled = false, extra = {}, frameTime = null) {
+    if (this._d1bEnabled) {
+      this._d1bSampleTimes[hand] = performance.now();
+      try { this._d3RecordAdmission(hand); } catch (_) { /* diagnostics cannot affect input */ }
+    }
+    // Mapping-editor suspension neutralizes exactly like the disconnect
+    // path (enabled=false, gripper hold-neutral, zero roll), but
     // frames still flow so the robot holds the neutral pose while the
     // operator edits. UI raycast/buttons are unaffected (separate path).
-    if (this.controllerInputSuppressed || this.wristPivotCalibrationActive
-      || this.mappingEditorActive) {
+    // NOTE (D3C): this branch falls through to the coalescing logic below so
+    // neutral packets flow at the coalesced rate; arg-less/non-finite callers
+    // still return here exactly as before (caller sends synchronously).
+    if (this.controllerInputSuppressed || this.mappingEditorActive) {
       this.controllerData[hand] = {
         pos: [0, 0, 0],
         rot: [0, 0, 0, 1],
@@ -510,34 +512,434 @@ class WebSocketManager {
         buttonA: false,
         buttonB: false
       };
+    } else {
+      const controllerData = {
+        pos: pos,
+        rot: rot,
+        joystickX: joystickX,
+        enabled: enabled,
+        ...extra
+      };
+      // A normal button click should not become a small gripper movement.
+      // Neutral trigger (0.5) means "hold current position".
+      if (this._uiButtonInteractions.size > 0) {
+        controllerData.trigger = 0.5;
+      }
+      this.controllerData[hand] = controllerData;
+    }
+    // Legacy path: arg-less and non-finite frameTime callers keep byte-for-
+    // byte today's behavior (store above, then the caller sends synchronously).
+    if (!Number.isFinite(frameTime)) {
       return;
     }
-    const controllerData = {
-      pos: pos,
-      rot: rot,
-      joystickX: joystickX,
-      enabled: enabled,
-      ...extra
-    };
-    // A normal button click should not become a small gripper movement.
-    // Neutral trigger (0.5) means "hold current position".
-    if (this._uiButtonInteractions.size > 0) {
-      controllerData.trigger = 0.5;
+    // D3C coalescing: at most one combined FramePacket per frameTime token.
+    // Payloads are built at send time (latest-wins per hand); this only
+    // decides when sendControllerData runs. Diagnostics must never affect
+    // input, so everything here is guarded.
+    try {
+      const pending = this._pendingFrameSend;
+      if (!pending || pending.frameTime !== frameTime) {
+        // New frame: flush a leftover single-hand pending frame first so the
+        // surviving hand's sample still flows (send clears the old pending,
+        // even when a gate suppresses the packet).
+        if (pending) {
+          try { this.sendControllerData(); } catch (_) { /* never break input */ }
+        }
+        const next = {
+          frameTime,
+          hands: new Set([hand]),
+          socket: this.socket,
+          microtaskQueued: false
+        };
+        this._pendingFrameSend = next;
+        // Single-hand frames flush on the microtask fallback below; two-hand
+        // frames send synchronously once both hands arrive.
+        try {
+          if (typeof queueMicrotask === 'function') {
+            next.microtaskQueued = true;
+            const seen = next;
+            queueMicrotask(() => {
+              try {
+                if (this._pendingFrameSend !== seen) return;
+                if (!this.isConnected) { this._pendingFrameSend = null; return; }
+                if (this.socket !== seen.socket) { this._pendingFrameSend = null; return; }
+                if (!seen.socket || seen.socket.readyState !== WebSocket.OPEN) {
+                  this._pendingFrameSend = null;
+                  return;
+                }
+                this.sendControllerData();
+              } catch (_) { /* diagnostics/transport must never break input */ }
+            });
+          }
+        } catch (_) { /* scheduling must never break input */ }
+      } else if (!pending.hands.has(hand)) {
+        pending.hands.add(hand);
+        if (pending.hands.size >= 2) {
+          this.sendControllerData();
+        }
+      }
+      // Same hand twice on one frame: keep the latest cache (stored above),
+      // send once via the scheduled fallback.
+    } catch (_) { /* coalescing must never break input */ }
+  }
+
+  _installD1bDiagnostics() {
+    const manager = this;
+    // Truthful capability gating: the capture API exists only when the
+    // backend-injected, read-only diagnostics flag is on. Debug OFF leaves
+    // window.__telerobotD1B undefined so no rings populate and no capture
+    // requests can run.
+    if (!this._d3DiagnosticsEnabled()) {
+      try { delete window.__telerobotD1B; } catch (_) { /* leave absent */ }
+      return;
     }
-    this.controllerData[hand] = controllerData;
+    window.__telerobotD1B = {
+      start() { manager._d1bRecords.length = 0; manager._d1bLastSentRot = { left: null, right: null }; manager._d1bSendAt = null; manager._d3ResetCapture(); manager._d1bEnabled = true; try { manager._d3BeginCapture(); } catch (_) { /* diagnostics cannot affect capture */ } return { enabled: true, capacity: 16384 }; },
+      stop() { try { manager._d3EndCapture(); } catch (_) { /* diagnostics cannot affect capture */ } manager._d1bEnabled = false; return manager._d1bRecords.length; },
+      count() { return manager._d1bRecords.length; },
+      snapshot() { return manager._d1bRecords.map((record) => ({ ...record })); },
+      async saveToPc() {
+        const records = manager._d1bRecords.slice();
+        let d3Section = null;
+        try { d3Section = manager._d3BuildSection(); } catch (_) { d3Section = null; }
+        const bodyParts = ['{"schema":"teleop_d1b_browser","version":1,"records":['];
+        for (let index = 0; index < records.length; index += 1) {
+          if (index > 0) bodyParts.push(',');
+          bodyParts.push(JSON.stringify(records[index]));
+          if ((index + 1) % 128 === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        bodyParts.push('],"d3":');
+        try {
+          bodyParts.push(JSON.stringify(d3Section || manager._d3BuildSection()));
+        } catch (_) {
+          bodyParts.push('{"raw":{"count":0,"intervals_ms":[]},"admitted":{"left":{"count":0,"intervals_ms":[]},"right":{"count":0,"intervals_ms":[]}},"same_frame":{"send_count":0,"same_frame_sends":0},"frame_rate":[],"probes":[],"probe_summary":{"n":0,"rtt_min_ms":0,"rtt_median_ms":0,"rtt_p95_ms":0,"offset_median_ms":0,"offset_min_ms":0,"offset_max_ms":0}}');
+        }
+        bodyParts.push('}');
+        const body = new Blob(bodyParts, { type: 'application/json' });
+        const response = await fetch('/api/d1b/capture', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+          cache: 'no-store'
+        });
+        let result = {};
+        try { result = await response.json(); } catch (_) { /* status fallback below */ }
+        if (!response.ok || !result.ok) {
+          throw new Error(result.error || `PC save failed (${response.status})`);
+        }
+        return result;
+      },
+      download() {
+        const blob = new Blob([JSON.stringify({ schema: 'teleop_d1b_browser', version: 1, records: manager._d1bRecords }, null, 2)], { type: 'application/json' });
+        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+        const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = `teleop_trace_browser_${stamp}.json`; link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        return manager._d1bRecords.length;
+      }
+    };
+  }
+
+  /** Whether D3 input-cadence diagnostics may run (existing D1 flag). */
+  _d3DiagnosticsEnabled() {
+    try { return !!(window.telerobotConfig && window.telerobotConfig.d1bDiagnosticsEnabled === true); } catch (_) { return false; }
+  }
+
+  /** Clear D3 capture state (rings, probes, counters, timers). */
+  _d3ResetCapture() {
+    try {
+      this._d3Admitted = { left: [], right: [] };
+      this._d3Probes = [];
+      this._d3PendingProbes = {};
+      this._d3ProbeCount = 0;
+      this._d3SendCount = 0;
+      this._d3SameFrameSends = 0;
+      this._d3StopProbes();
+    } catch (_) { /* diagnostic-only */ }
+  }
+
+  /** Enable the raw tick probe and start NTP probes for a new capture. */
+  _d3BeginCapture() {
+    try {
+      if (!this._d3DiagnosticsEnabled()) return;
+      try { if (window.__telerobotD3 && typeof window.__telerobotD3.reset === 'function') window.__telerobotD3.reset(); } catch (_) {}
+      try { if (window.__telerobotD3 && typeof window.__telerobotD3.enable === 'function') window.__telerobotD3.enable(); } catch (_) {}
+      this._d3StartProbes();
+    } catch (_) { /* diagnostic-only */ }
+  }
+
+  /** Stop NTP probes and freeze the raw tick probe (data kept for save). */
+  _d3EndCapture() {
+    try { this._d3StopProbes(); } catch (_) {}
+    try { if (window.__telerobotD3 && typeof window.__telerobotD3.disable === 'function') window.__telerobotD3.disable(); } catch (_) {}
+  }
+
+  /**
+   * Record one admitted controller-axes sample per hand: every
+   * `updateControllerData` call is one admitted sample (the 16 ms throttle
+   * was removed in D3C).
+   */
+  _d3RecordAdmission(hand) {
+    try {
+      if (!this._d3DiagnosticsEnabled()) return;
+      if (hand !== 'left' && hand !== 'right') return;
+      let frameId = null;
+      try {
+        const current = window.__telerobotD3 && typeof window.__telerobotD3.currentFrameId === 'function'
+          ? window.__telerobotD3.currentFrameId() : null;
+        frameId = Number.isInteger(current) ? current : null;
+      } catch (_) { frameId = null; }
+      const ring = this._d3Admitted[hand];
+      ring.push({ t_ms: performance.now(), frame_id: frameId });
+      if (ring.length > 4096) ring.splice(0, ring.length - 4096);
+    } catch (_) { /* diagnostic-only */ }
+  }
+
+  /** Schedule the probe burst (8 x ~250 ms) plus the ~3 s upkeep tick. */
+  _d3StartProbes() {
+    try {
+      this._d3StopProbes();
+      if (!this._d1bEnabled || !this._d3DiagnosticsEnabled()) return;
+      if (typeof setTimeout !== 'function') return;
+      for (let index = 0; index < 8; index += 1) {
+        this._d3ProbeTimers.push(setTimeout(() => { try { this._d3SendProbe(); } catch (_) {} }, index * 250));
+      }
+      if (typeof setInterval === 'function') {
+        this._d3ProbeTimers.push(setInterval(() => { try { this._d3SendProbe(); } catch (_) {} }, 3000));
+      }
+    } catch (_) { /* diagnostic-only */ }
+  }
+
+  /** Cancel all pending probe timers. */
+  _d3StopProbes() {
+    try {
+      const timers = this._d3ProbeTimers || [];
+      for (let index = 0; index < timers.length; index += 1) {
+        try { clearTimeout(timers[index]); } catch (_) {}
+        try { clearInterval(timers[index]); } catch (_) {}
+      }
+      this._d3ProbeTimers = [];
+    } catch (_) { try { this._d3ProbeTimers = []; } catch (_) {} }
+  }
+
+  /**
+   * Send one NTP-style clock probe over the existing socket. Bypasses
+   * sendControllerData entirely: no sequence, ownership, or rearm touch.
+   * @returns {boolean} True when a probe was sent
+   */
+  _d3SendProbe() {
+    try {
+      if (!this._d1bEnabled || !this._d3DiagnosticsEnabled()) return false;
+      if (this._d3ProbeCount >= 256) return false;
+      if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+      const rawId = 'd3-' + Date.now().toString(36) + '-' + this._d3ProbeCount + '-' + Math.floor(Math.random() * 2176782336).toString(36);
+      const probeId = String(rawId).slice(0, 64);
+      const t1 = performance.now();
+      if (!Number.isFinite(t1) || probeId.length < 1) return false;
+      this.socket.send(JSON.stringify({ type: 'd3_probe', probe_id: probeId, t1_perf_ms: t1 }));
+      try {
+        if (!this._d3PendingProbes) this._d3PendingProbes = {};
+        this._d3PendingProbes[probeId] = t1;
+        const pending = Object.keys(this._d3PendingProbes);
+        if (pending.length > 256) delete this._d3PendingProbes[pending[0]];
+      } catch (_) { /* pending bookkeeping must never block */ }
+      this._d3ProbeCount += 1;
+      return true;
+    } catch (_) { return false; }
+  }
+
+  /** Fold a d3_pong reply into raw samples plus rtt/offset estimates. */
+  _d3HandlePong(message) {
+    try {
+      if (!this._d1bEnabled) return;
+      const pending = this._d3PendingProbes || {};
+      const probeId = message ? message.probe_id : null;
+      if (typeof probeId !== 'string' || !(probeId in pending)) return;
+      const t1 = pending[probeId];
+      delete pending[probeId];
+      const t2 = message.t2_perf_ns;
+      const t3 = message.t3_perf_ns;
+      const t4 = performance.now();
+      if (!Number.isFinite(t1) || !Number.isFinite(t4)) return;
+      if (typeof t2 !== 'number' || typeof t3 !== 'number' || !Number.isFinite(t2) || !Number.isFinite(t3)) return;
+      const rttMs = (t4 - t1) - (t3 - t2) / 1e6;
+      const offsetMs = ((t2 / 1e6 - t1) + (t3 / 1e6 - t4)) / 2;
+      if (!Number.isFinite(rttMs) || !Number.isFinite(offsetMs)) return;
+      this._d3Probes.push({ probe_id: probeId, t1_ms: t1, t2_ns: t2, t3_ns: t3, t4_ms: t4, rtt_ms: rttMs, offset_ms: offsetMs });
+      if (this._d3Probes.length > 256) this._d3Probes.splice(0, this._d3Probes.length - 256);
+    } catch (_) { /* diagnostic-only */ }
+  }
+
+  /** Median-based probe summary that tolerates n=0 and outliers. */
+  _d3ProbeSummary() {
+    const empty = { n: 0, rtt_min_ms: 0, rtt_median_ms: 0, rtt_p95_ms: 0, offset_median_ms: 0, offset_min_ms: 0, offset_max_ms: 0 };
+    try {
+      const probes = this._d3Probes || [];
+      const rtts = [];
+      const offsets = [];
+      for (let index = 0; index < probes.length; index += 1) {
+        if (probes[index] && Number.isFinite(probes[index].rtt_ms)) rtts.push(probes[index].rtt_ms);
+        if (probes[index] && Number.isFinite(probes[index].offset_ms)) offsets.push(probes[index].offset_ms);
+      }
+      if (!rtts.length || !offsets.length) return empty;
+      rtts.sort((a, b) => a - b);
+      offsets.sort((a, b) => a - b);
+      const median = (sorted) => {
+        const mid = Math.floor(sorted.length / 2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      };
+      return {
+        n: probes.length,
+        rtt_min_ms: rtts[0],
+        rtt_median_ms: median(rtts),
+        rtt_p95_ms: rtts[Math.max(0, Math.ceil(0.95 * rtts.length) - 1)],
+        offset_median_ms: median(offsets),
+        offset_min_ms: offsets[0],
+        offset_max_ms: offsets[offsets.length - 1]
+      };
+    } catch (_) { return empty; }
+  }
+
+  /** Successive finite differences, bounded to `cap` entries. */
+  _d3IntervalsMs(times, cap) {
+    try {
+      const out = [];
+      for (let index = 1; index < times.length && out.length < cap; index += 1) {
+        const dt = times[index] - times[index - 1];
+        if (Number.isFinite(dt)) out.push(dt);
+      }
+      return out;
+    } catch (_) { return []; }
+  }
+
+  /** Assemble the optional top-level `d3` capture section. */
+  _d3BuildSection() {
+    try {
+      let rawTimes = [];
+      let frameRates = [];
+      try {
+        const rawSnapshot = window.__telerobotD3 && typeof window.__telerobotD3.snapshot === 'function'
+          ? window.__telerobotD3.snapshot() : null;
+        if (rawSnapshot && Array.isArray(rawSnapshot.rawTimes)) rawTimes = rawSnapshot.rawTimes.filter(Number.isFinite).slice(-8192);
+        if (rawSnapshot && Array.isArray(rawSnapshot.frameRates)) {
+          frameRates = rawSnapshot.frameRates
+            .filter((entry) => entry && Number.isFinite(entry.t_ms))
+            .slice(-512)
+            .map((entry) => ({
+              t_ms: entry.t_ms,
+              frame_rate: (typeof entry.frame_rate === 'number' && Number.isFinite(entry.frame_rate)) ? entry.frame_rate : null
+            }));
+        }
+      } catch (_) { rawTimes = []; frameRates = []; }
+      const admitted = {};
+      for (const hand of ['left', 'right']) {
+        try {
+          const ring = (this._d3Admitted && this._d3Admitted[hand]) || [];
+          const stamps = [];
+          for (let index = 0; index < ring.length; index += 1) {
+            if (ring[index] && Number.isFinite(ring[index].t_ms)) stamps.push(ring[index].t_ms);
+          }
+          admitted[hand] = { count: stamps.length, intervals_ms: this._d3IntervalsMs(stamps, 4096) };
+        } catch (_) { admitted[hand] = { count: 0, intervals_ms: [] }; }
+      }
+      let probes = [];
+      try {
+        probes = (this._d3Probes || []).slice(-256).map((entry) => ({ ...entry }));
+      } catch (_) { probes = []; }
+      return {
+        raw: { count: rawTimes.length, intervals_ms: this._d3IntervalsMs(rawTimes, 8192) },
+        admitted,
+        same_frame: { send_count: this._d3SendCount || 0, same_frame_sends: this._d3SameFrameSends || 0 },
+        frame_rate: frameRates,
+        probes,
+        probe_summary: this._d3ProbeSummary()
+      };
+    } catch (_) {
+      return {
+        raw: { count: 0, intervals_ms: [] },
+        admitted: { left: { count: 0, intervals_ms: [] }, right: { count: 0, intervals_ms: [] } },
+        same_frame: { send_count: 0, same_frame_sends: 0 },
+        frame_rate: [],
+        probes: [],
+        probe_summary: { n: 0, rtt_min_ms: 0, rtt_median_ms: 0, rtt_p95_ms: 0, offset_median_ms: 0, offset_min_ms: 0, offset_max_ms: 0 }
+      };
+    }
+  }
+
+  _recordD1bSend(sequence, sentAt) {
+    if (!this._d1bEnabled) return;
+    const magnitude = (value) => Array.isArray(value) ? Math.sqrt(value.reduce((sum, item) => sum + Number(item || 0) ** 2, 0)) : null;
+    const hands = {};
+    for (const hand of ['left', 'right']) {
+      const data = this.controllerData[hand];
+      if (!data) { hands[hand] = null; continue; }
+      const rot = Array.isArray(data.rot) ? data.rot.map(Number) : null;
+      let rotationDeltaRad = null;
+      const prior = this._d1bLastSentRot[hand];
+      if (rot && prior && rot.length === 4 && prior.length === 4) {
+        const dot = Math.min(1, Math.max(-1, Math.abs(rot.reduce((sum, value, index) => sum + value * prior[index], 0))));
+        rotationDeltaRad = 2 * Math.acos(dot);
+      }
+      if (rot) this._d1bLastSentRot[hand] = rot;
+      hands[hand] = {
+        sampled_at_performance_ms: this._d1bSampleTimes[hand],
+        sample_to_send_ms: Number.isFinite(this._d1bSampleTimes[hand]) ? Math.max(0, sentAt - this._d1bSampleTimes[hand]) : null,
+        translation_magnitude: magnitude(data.pos),
+        rotation_delta_rad: rotationDeltaRad,
+        enabled: !!data.enabled
+      };
+    }
+    const sampleTimes = Object.values(this._d1bSampleTimes).filter(Number.isFinite);
+    const latestSample = sampleTimes.length ? Math.max(...sampleTimes) : sentAt;
+    // D3 same-frame identification (additive, nullable; existing fields above stay unchanged).
+    let d3FrameId = null;
+    let d3SameFrame = null;
+    try {
+      if (this._d3DiagnosticsEnabled()) {
+        try {
+          const rawFrame = window.__telerobotD3 && typeof window.__telerobotD3.currentFrameId === 'function'
+            ? window.__telerobotD3.currentFrameId() : null;
+          d3FrameId = Number.isInteger(rawFrame) ? rawFrame : null;
+        } catch (_) { d3FrameId = null; }
+        try {
+          const leftRing = (this._d3Admitted && this._d3Admitted.left) || [];
+          const rightRing = (this._d3Admitted && this._d3Admitted.right) || [];
+          const latestLeft = leftRing.length ? leftRing[leftRing.length - 1] : null;
+          const latestRight = rightRing.length ? rightRing[rightRing.length - 1] : null;
+          if (latestLeft && latestRight && Number.isInteger(latestLeft.frame_id) && Number.isInteger(latestRight.frame_id)) {
+            d3SameFrame = latestLeft.frame_id === latestRight.frame_id;
+          }
+        } catch (_) { d3SameFrame = null; }
+        this._d3SendCount += 1;
+        if (d3SameFrame === true) this._d3SameFrameSends += 1;
+      }
+    } catch (_) { /* diagnostic-only */ }
+    this._d1bRecords.push({
+      sequence,
+      sample_performance_ms: latestSample,
+      send_performance_ms: sentAt,
+      sample_to_send_ms: Math.max(0, sentAt - latestSample),
+      send_interval_ms: this._d1bSendAt === null ? null : sentAt - this._d1bSendAt,
+      natural_wrist_arc: this.runtimeSettings?.natural_wrist_arc === 'On',
+      d3_frame_id: d3FrameId,
+      d3_same_frame: d3SameFrame,
+      hands
+    });
+    this._d1bSendAt = sentAt;
+    if (this._d1bRecords.length > 16384) this._d1bRecords.splice(0, this._d1bRecords.length - 16384);
   }
 
   /**
    * Send current controller data to the server (FramePacket + monotonic seq)
    */
-  sendControllerData({ allowCalibrationNeutral = false } = {}) {
+  sendControllerData() {
+    // D3C: any explicit send subsumes/cancels a pending coalesced frame,
+    // even when a gate below suppresses the packet.
+    this._pendingFrameSend = null;
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       return;
     }
-    // Calibration samples are UI-only. A single neutral release frame is
-    // allowed at the modal/capture boundary, but ordinary controller frames
-    // (including action pulses) must not be emitted while it is active.
-    if (this.wristPivotCalibrationActive && !allowCalibrationNeutral) return false;
 
     // FramePacket structure: { sequence, left: PosePacket, right: PosePacket }
     const payload = {
@@ -548,603 +950,20 @@ class WebSocketManager {
     };
 
     try {
+      const sequence = this.controllerSequence;
       this.socket.send(JSON.stringify(payload));
       this.controllerSequence += 1;
+      if (this._d1bEnabled) {
+        try { this._recordD1bSend(sequence, performance.now()); } catch (_) { /* diagnostics cannot affect packet progression */ }
+      }
     } catch (error) {
       console.error('❌ Failed to send controller data:', error);
     }
   }
 
-  beginWristPivotCapture(hand) {
-    if (!['left', 'right'].includes(hand) || !this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
-    this.cancelWristPivotCapture('replaced');
-    this.setWristPivotCalibrationActive(true);
-    const now = performance.now();
-    // B6.1 physical-UX timing.  The three capture windows share one sample
-    // set; only the state machine controls when collectWristPivotPose may
-    // append to it.
-    const c = this._wristPivotCapture = {
-      hand,
-      socket: this.socket,
-      positions: [],
-      rotations: [],
-      lastSampleAt: null,
-      phase: 1,
-      totalPhases: 3,
-      countdownStepMs: 1000,
-      captureDurationMs: 5000,
-      goDurationMs: 1000,
-      // HOME is captured before the first gesture.  The only user-controlled
-      // transitions after HOME are the selected controller's primary face
-      // button (A on right, X on left); panel ray-click is never required.
-      // HOME setup is an indefinite fresh-button wait. A/X deliberately
-      // starts the existing 3/2/1/HOLD sequence once the user is ready.
-      stage: 'set_home_wait',
-      countdownValue: null,
-      captureStartedAt: null,
-      deadline: null,
-      lastProgressAt: null,
-      homePose: null,
-      homeCaptured: false,
-      latestWorldPose: null,
-      latestWorldPoseAt: null,
-      homeReadiness: null,
-      homePulseTimer: null,
-      homeInstructionNeedsRelease: !!this._wristPivotPrimaryButtonState?.get(hand),
-    };
-    this._wristPivotDebug(`begin hand=${hand} stage=set_home_wait held=${c.homeInstructionNeedsRelease}`);
-    const emitProgress = (capture, t) => {
-      const remainingMs = Math.max(0, capture.deadline - t);
-      if (capture.lastProgressAt !== null && t - capture.lastProgressAt < 100 && remainingMs > 0) return;
-      capture.lastProgressAt = t;
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-progress', {
-        detail: {
-          hand: capture.hand,
-          phase: capture.phase,
-          totalPhases: capture.totalPhases,
-          stage: capture.stage,
-          countdownValue: capture.countdownValue,
-          remainingMs,
-        }
-      }));
-    };
-    const beginInstruction = (capture, phase) => this._beginWristPivotReadyWait(capture, phase);
-    let startCaptureTimer = null;
-    const beginHomeCountdown = (capture, t) => {
-      this._stopWristPivotHomePulse(capture);
-      capture.stage = 'home_countdown';
-      capture.countdownValue = 3;
-      capture.deadline = t + capture.countdownStepMs;
-      capture.lastProgressAt = null;
-      this._wristPivotDebug(`phase=0 stage=home_countdown hand=${capture.hand}`);
-      this._playWristPivotCue(3);
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-countdown', {
-        detail: { hand: capture.hand, phase: 0, totalPhases: capture.totalPhases, value: 3, remainingMs: capture.countdownStepMs, home: true }
-      }));
-    };
-    c.beginHomeCountdown = beginHomeCountdown;
-    const captureHome = (capture, t) => {
-      this._stopWristPivotHomePulse(capture);
-      if (!capture.homePose) {
-        this.abortWristPivotCapture(capture.hand, 'tracking unavailable at HOME');
-        return false;
-      }
-      capture.homeCaptured = true;
-      capture.stage = 'home_hold';
-      capture.countdownValue = 'HOLD';
-      capture.deadline = t + 250;
-      this._wristPivotDebug(`home_captured hand=${capture.hand} hold_ms=250`);
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-home-captured', {
-        detail: { hand: capture.hand, position: capture.homePose.position.slice(), rotation: capture.homePose.rotation.slice() }
-      }));
-      this._playWristPivotCue('HOLD');
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-countdown', {
-        detail: { hand: capture.hand, phase: 0, totalPhases: capture.totalPhases, value: 'HOLD', remainingMs: 250, home: true }
-      }));
-      return true;
-    };
-    const beginGo = (capture, t) => {
-      this._stopWristPivotHomePulse(capture);
-      // GO is still COUNTDOWN: no samples and no capture timer yet.
-      capture.stage = 'go';
-      capture.countdownValue = 'GO!';
-      capture.deadline = t + capture.goDurationMs;
-      capture.lastProgressAt = null;
-      this._playWristPivotCue('GO');
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-go', {
-        detail: { hand: capture.hand, phase: capture.phase, totalPhases: capture.totalPhases, remainingMs: capture.goDurationMs, stage: 'go' }
-      }));
-    };
-    const beginCapture = (capture, t) => {
-      // The full five-second sample window begins only after GO disappears.
-      capture.stage = 'capture';
-      capture.countdownValue = null;
-      capture.lastSampleAt = null;
-      capture.captureStartedAt = t;
-      capture.deadline = t + capture.captureDurationMs;
-      capture.lastProgressAt = null;
-      this._wristPivotDebug(`phase=${capture.phase} stage=capture hand=${capture.hand}`);
-      emitProgress(capture, t);
-    };
-    // HOME is a setup guide, not a capture containment region. Calibration
-    // solves the controller-to-wrist pivot offset; during
-    // correct wrist rotation the tracked controller origin sweeps through
-    // space even while the anatomical wrist pivot stays approximately fixed.
-    const countdownHomeValid = (capture, t) => {
-      const pose = capture.latestWorldPose;
-      const ageMs = capture.latestWorldPoseAt === null ? Infinity : Math.max(0, t - capture.latestWorldPoseAt);
-      if (!capture.homePose || !pose || ageMs > WebSocketManager.WRIST_PIVOT_HOME_POSE_MAX_AGE_MS) return false;
-      const a = capture.homePose.position;
-      const b = pose.position;
-      const distanceM = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-      return Number.isFinite(distanceM)
-        && distanceM <= WebSocketManager.WRIST_PIVOT_HOME_POSITION_TOLERANCE_M + Number.EPSILON;
-    };
-    const returnToReadyAfterHomeLoss = (capture) => {
-      this._wristPivotDebug(`countdown_aborted_home_lost hand=${capture.hand} phase=${capture.phase}`);
-      // This is a pre-capture abort, not a failed calibration. Discard the
-      // pending deadline and require a fresh A/X press from READY_WAIT.
-      beginInstruction(capture, capture.phase);
-      this._publishWristPivotHomeReadiness(capture);
-    };
-    const captureTimerTick = () => {
-      // A queued callback from a stopped/replaced capture must never operate
-      // on the replacement session now stored on the manager.
-      if (this._wristPivotCapture !== c) return;
-      const capture = this._wristPivotCapture;
-      if (!capture) return;
-      const t = performance.now();
-      if (capture.stage === 'capture' && (
-        (capture.lastSampleAt === null
-          ? t - capture.captureStartedAt > 350
-          : t - capture.lastSampleAt > 350)
-      )) {
-        this.abortWristPivotCapture(capture.hand, 'tracking lost during capture');
-        return;
-      }
-      // HOME is mandatory through 3/2/1/GO. The current XRFrame-derived pose
-      // is checked every timer turn; capture intentionally has no HOME check.
-      if (['countdown', 'go'].includes(capture.stage) && !countdownHomeValid(capture, t)) {
-        returnToReadyAfterHomeLoss(capture);
-        return;
-      }
-      if (capture.stage === 'home_countdown' && t >= capture.deadline) {
-        if (capture.countdownValue > 1) {
-          capture.countdownValue -= 1;
-          capture.deadline = t + capture.countdownStepMs;
-          capture.lastProgressAt = null;
-          this._playWristPivotCue(capture.countdownValue);
-          window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-countdown', {
-            detail: { hand: capture.hand, phase: 0, totalPhases: capture.totalPhases, value: capture.countdownValue, remainingMs: capture.countdownStepMs, home: true }
-          }));
-        } else {
-          captureHome(capture, t);
-        }
-      } else if (capture.stage === 'home_hold' && t >= capture.deadline) {
-        // HOLD completes HOME setup; Gesture 1 READY is the next screen.
-        beginInstruction(capture, 1);
-      } else if (capture.stage === 'countdown' && t >= capture.deadline) {
-        if (capture.countdownValue > 1) {
-          capture.countdownValue -= 1;
-          capture.deadline = t + capture.countdownStepMs;
-          capture.lastProgressAt = null;
-          this._playWristPivotCue(capture.countdownValue);
-          window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-countdown', {
-            detail: { hand: capture.hand, phase: capture.phase, totalPhases: capture.totalPhases, value: capture.countdownValue, remainingMs: capture.countdownStepMs }
-          }));
-        } else {
-          beginGo(capture, t);
-        }
-      } else if (capture.stage === 'go' && t >= capture.deadline) {
-        beginCapture(capture, t);
-      } else if (capture.stage === 'capture' && t >= capture.deadline) {
-        if (capture.phase < capture.totalPhases) {
-          beginInstruction(capture, capture.phase + 1);
-        } else {
-          this._stopWristPivotCaptureTimer();
-          window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-processing', {
-            detail: { hand: capture.hand, totalPhases: capture.totalPhases }
-          }));
-          this.finishWristPivotCapture();
-        }
-      } else if (capture.stage === 'capture') {
-        emitProgress(capture, t);
-      }
-    };
-    startCaptureTimer = () => {
-      if (this._wristPivotCapture !== c || this._wristPivotCaptureTimer !== null) return;
-      this._wristPivotCaptureTimer = setInterval(captureTimerTick, 50);
-    };
-    c.restartCaptureTimer = startCaptureTimer;
-    c.deadline = null;
-    window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-started', {
-      detail: { hand, phase: 0, totalPhases: 3, stage: 'set_home_wait', remainingMs: null, home: true }
-    }));
-    return true;
-  }
-
-  /** Enter an indefinite READY_WAIT until a fresh selected-hand A/X edge. */
-  _beginWristPivotReadyWait(capture, phase) {
-    capture.phase = phase;
-    capture.stage = 'instruction';
-    // Enter every READY_WAIT disarmed. The first observed release after the
-    // transition arms the next rising edge, even if the controller's button
-    // state was not sampled before this instruction event arrived.
-    capture.homeInstructionNeedsRelease = true;
-    capture.countdownValue = null;
-    capture.deadline = null;
-    capture.lastProgressAt = null;
-    // This is an intentional indefinite wait. The capture timer remains alive
-    // for countdown/capture deadlines, but has no deadline while READY_WAIT.
-    this._wristPivotDebug(`phase=${phase} stage=instruction waiting_for_fresh_press hand=${capture.hand}`);
-    window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-phase', {
-      detail: { hand: capture.hand, phase, totalPhases: capture.totalPhases, stage: 'instruction', remainingMs: null }
-    }));
-    this._publishWristPivotHomeReadiness(capture);
-  }
-
-  /**
-   * Normalize a controller pose supplied by the current XRFrame press path.
-   * The timestamp is part of the contract: cached A-Frame/Object3D values are
-   * never sufficient to enter a gesture countdown.
-   */
-  _normalizeWristPivotLivePose(pose) {
-    if (!pose || typeof pose !== 'object') return null;
-    const position = pose.position || pose.translation;
-    const rotation = pose.rotation || pose.quaternion;
-    const normalized = this._normalizeWristPivotPose(position, rotation);
-    if (!normalized) return null;
-    const capturedAt = Number(pose.capturedAt ?? pose.timestamp ?? pose.at);
-    if (!Number.isFinite(capturedAt)) return null;
-    const ageMs = performance.now() - capturedAt;
-    if (ageMs < -50 || ageMs > WebSocketManager.WRIST_PIVOT_HOME_POSE_MAX_AGE_MS) return null;
-    normalized.capturedAt = capturedAt;
-    return normalized;
-  }
-
-  _evaluateWristPivotHomeReadiness(capture, livePose) {
-    const toleranceM = WebSocketManager.WRIST_PIVOT_HOME_POSITION_TOLERANCE_M;
-    const pose = this._normalizeWristPivotLivePose(livePose);
-    let distanceM = null;
-    let ready = false;
-    let reason = 'MOVE BACK INTO THE BLUE BOX';
-    if (capture?.homePose && pose) {
-      const a = capture.homePose.position;
-      const b = pose.position;
-      distanceM = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-      ready = Number.isFinite(distanceM) && distanceM <= toleranceM + Number.EPSILON;
-    }
-    return { ready, distanceM, toleranceM, reason, pose };
-  }
-
-  _enterWristPivotCountdown(capture, livePose) {
-    if (!capture || capture.stage !== 'instruction' || ![1, 2, 3].includes(capture.phase)) return false;
-    const readiness = this._evaluateWristPivotHomeReadiness(capture, livePose);
-    if (!readiness.ready) {
-      // Publish the same press-time result so a missing/stale XR pose cannot
-      // be hidden by a still-fresh cached tick pose in the UI.
-      this._publishWristPivotHomeReadiness(capture, livePose);
-      this._wristPivotDebug(`ready_rejected hand=${capture.hand} phase=${capture.phase} distance_m=${readiness.distanceM ?? 'unavailable'} reason=${readiness.reason}`);
-      return false;
-    }
-    const now = performance.now();
-    this._stopWristPivotHomePulse(capture);
-    capture.stage = 'countdown';
-    capture.countdownValue = 3;
-    capture.deadline = now + capture.countdownStepMs;
-    capture.lastProgressAt = null;
-    this._playWristPivotCue(3);
-    window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-countdown', {
-      detail: { hand: capture.hand, phase: capture.phase, totalPhases: capture.totalPhases, value: 3, remainingMs: capture.countdownStepMs }
-    }));
-    this._wristPivotDebug(`ready_accepted hand=${capture.hand} phase=${capture.phase}`);
-    return true;
-  }
-
-  /**
-   * Legacy panel API intentionally cannot advance calibration. Countdown
-   * entry is owned exclusively by handleWristPivotPrimaryButton(), which is
-   * called by the selected controller's fresh A/X rising edge with its
-   * current XRFrame pose.
-   */
-  readyWristPivotCapture() {
-    this._wristPivotDebug('ready_ignored reason=controller_rising_edge_required');
-    return false;
-  }
-
-  /** Feed the latest raw tracked pose to the HOME-only visual guide. */
-  updateWristPivotHomePose(hand, position, rotation) {
-    const c = this._wristPivotCapture;
-    if (!c || c.hand !== hand || c.homeCaptured || !['set_home_wait', 'home_countdown'].includes(c.stage)) return false;
-    const pose = this._normalizeWristPivotPose(position, rotation);
-    if (!pose) {
-      c.homePose = null;
-      c.latestWorldPose = null;
-      c.latestWorldPoseAt = null;
-      return false;
-    }
-    c.homePose = pose;
-    c.latestWorldPose = pose;
-    c.latestWorldPoseAt = performance.now();
-    return true;
-  }
-
-  _normalizeWristPivotPose(position, rotation) {
-    const values = [...(position || []), ...(rotation || [])].map(Number);
-    if (values.length !== 7 || !values.every(Number.isFinite)) return null;
-    const norm = Math.hypot(values[3], values[4], values[5], values[6]);
-    if (!(norm > Number.EPSILON) || !Number.isFinite(norm)) return null;
-    return { position: values.slice(0, 3), rotation: values.slice(3).map(v => v / norm) };
-  }
-
-  /** Feed current selected-controller WORLD pose for HOME readiness only. */
-  updateWristPivotWorldPose(hand, position, rotation) {
-    const c = this._wristPivotCapture;
-    if (!c || c.hand !== hand) return false;
-    const pose = this._normalizeWristPivotPose(position, rotation);
-    if (!pose) {
-      if (!c.homeCaptured && ['set_home_wait', 'home_countdown'].includes(c.stage)) c.homePose = null;
-      c.latestWorldPose = null;
-      c.latestWorldPoseAt = null;
-      if (c.stage === 'instruction' && c.phase >= 1) this._publishWristPivotHomeReadiness(c);
-      this._wristPivotDebug(`pose_unavailable hand=${hand} stage=${c.stage}`);
-      return false;
-    }
-    c.latestWorldPose = pose;
-    c.latestWorldPoseAt = performance.now();
-    if (!c.homeCaptured && ['set_home_wait', 'home_countdown'].includes(c.stage)) c.homePose = pose;
-    if (c.stage === 'instruction' && c.phase >= 1) this._publishWristPivotHomeReadiness(c);
-    return true;
-  }
-
-  // Explicit alias for callers/tests that want to distinguish the live pose
-  // from the immutable captured HOME pose.
-  updateWristPivotCurrentWorldPose(hand, position, rotation) {
-    return this.updateWristPivotWorldPose(hand, position, rotation);
-  }
-
-  /** Mark the live WORLD pose unavailable without touching the captured HOME. */
-  clearWristPivotCurrentWorldPose(hand) {
-    const c = this._wristPivotCapture;
-    if (!c || c.hand !== hand) return false;
-    c.latestWorldPose = null;
-    c.latestWorldPoseAt = null;
-    if (!c.homeCaptured && ['set_home_wait', 'home_countdown'].includes(c.stage)) c.homePose = null;
-    if (c.stage === 'instruction' && c.phase >= 1) this._publishWristPivotHomeReadiness(c);
-    this._wristPivotDebug(`pose_cleared hand=${hand} stage=${c.stage}`);
-    return true;
-  }
-
-  _publishWristPivotHomeReadiness(capture, explicitLivePose = undefined) {
-    if (!capture || capture.phase < 1 || capture.stage !== 'instruction') {
-      return { ready: true, distanceM: null, toleranceM: WebSocketManager.WRIST_PIVOT_HOME_POSITION_TOLERANCE_M };
-    }
-    const toleranceM = WebSocketManager.WRIST_PIVOT_HOME_POSITION_TOLERANCE_M;
-    let ready = false;
-    let distanceM = null;
-    let reason = 'MOVE BACK INTO THE BLUE BOX';
-    const usingExplicitPose = explicitLivePose !== undefined;
-    const poseAgeMs = usingExplicitPose
-      ? null
-      : (capture.latestWorldPoseAt === null
-        ? Infinity
-        : Math.max(0, performance.now() - capture.latestWorldPoseAt));
-    const explicit = usingExplicitPose ? this._normalizeWristPivotLivePose(explicitLivePose) : null;
-    const currentPose = usingExplicitPose ? explicit : capture.latestWorldPose;
-    if (capture.homePose && currentPose
-      && (usingExplicitPose || poseAgeMs <= WebSocketManager.WRIST_PIVOT_HOME_POSE_MAX_AGE_MS)) {
-      const a = capture.homePose.position;
-      const b = currentPose.position;
-      distanceM = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-      // Include one machine epsilon so an exact 5 cm axis-aligned return is
-      // not rejected because Math.hypot rounded a boundary value upward.
-      ready = Number.isFinite(distanceM) && distanceM <= toleranceM + Number.EPSILON;
-    } else {
-      reason = 'MOVE BACK INTO THE BLUE BOX';
-    }
-    const state = { ready, distanceM, toleranceM, reason };
-    const previous = capture.homeReadiness;
-    // A subtle discrete pulse starts immediately on an outside transition
-    // (including the first unavailable/outside reading), then repeats while
-    // the user remains outside during this pre-gesture wait. The timer is
-    // stopped synchronously on re-entry and on every transition out of the
-    // instruction state, so it cannot cross into countdown or capture.
-    if (!state.ready) {
-      if (!previous || previous.ready) {
-        try {
-          const requested = window.telerobotHaptics?.pulseCalibrationHome?.(capture.hand) === true;
-          this._wristPivotDebug(`home_haptic_requested hand=${capture.hand} available=${requested}`);
-        } catch (_) {
-          this._wristPivotDebug(`home_haptic_requested hand=${capture.hand} available=false`);
-        }
-      }
-      this._startWristPivotHomePulse(capture);
-    } else {
-      this._stopWristPivotHomePulse(capture);
-    }
-    const changed = !previous || previous.ready !== state.ready
-      || (previous.distanceM === null) !== (state.distanceM === null);
-    capture.homeReadiness = state;
-    if (!previous || previous.ready !== state.ready
-      || (previous.distanceM === null) !== (state.distanceM === null)) {
-      this._wristPivotDebug(`home_readiness hand=${capture.hand} phase=${capture.phase} ready=${ready} distance_m=${distanceM ?? 'unavailable'} pose_age_ms=${poseAgeMs === null ? 'press' : (Number.isFinite(poseAgeMs) ? Math.round(poseAgeMs) : 'unavailable')}`);
-    }
-    if (changed) {
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-home-readiness', {
-        detail: { hand: capture.hand, phase: capture.phase, ready, distanceM, toleranceM, reason }
-      }));
-    }
-    return state;
-  }
-
-  /** Advance only on a fresh selected-hand A/X edge plus current XRFrame HOME. */
-  handleWristPivotPrimaryButton(hand, currentLivePose = null) {
-    const c = this._wristPivotCapture;
-    if (!c || c.hand !== hand || !['set_home_wait', 'instruction'].includes(c.stage)) {
-      this._wristPivotDebug(`primary_ignored hand=${hand} reason=no_instruction_state`);
-      return false;
-    }
-    if (c.homeInstructionNeedsRelease) {
-      this._wristPivotDebug(`primary_ignored hand=${hand} reason=release_required`);
-      return false;
-    }
-    if (c.stage === 'set_home_wait') {
-      // Prefer the press-time XRFrame pose, while retaining the latest pose
-      // from the selected controller tick as a fallback for the same edge.
-      const pose = this._normalizeWristPivotLivePose(currentLivePose);
-      if (pose) {
-        c.latestWorldPose = pose;
-        c.latestWorldPoseAt = performance.now();
-        c.homePose = pose;
-      }
-      if (!c.homePose) {
-        this._wristPivotDebug(`primary_ignored hand=${hand} reason=home_pose_unavailable`);
-        return false;
-      }
-      c.beginHomeCountdown?.(c, performance.now());
-      c.restartCaptureTimer?.();
-      return true;
-    }
-    if (!c.homeCaptured) return false;
-    return this._enterWristPivotCountdown(c, currentLivePose);
-  }
-
-  setWristPivotPrimaryButtonState(hand, pressed) {
-    if (!this._wristPivotPrimaryButtonState) this._wristPivotPrimaryButtonState = new Map();
-    this._wristPivotPrimaryButtonState.set(hand, !!pressed);
-    const c = this._wristPivotCapture;
-    if (c && c.hand === hand) {
-      if (!pressed) c.homeInstructionNeedsRelease = false;
-      // A sampled pressed state that appears after entering instruction is a
-      // held-button condition, not a fresh edge. The controller's rising-edge
-      // handler runs before this setter for the accepted press, so a genuine
-      // edge is still allowed to transition exactly once.
-      if (pressed && c.stage === 'instruction' && !c.homeInstructionNeedsRelease) {
-        c.homeInstructionNeedsRelease = true;
-      }
-    }
-    this._wristPivotDebug(`primary_state hand=${hand} pressed=${!!pressed}`);
-  }
-
-  collectWristPivotPose(hand, position, rotation) {
-    const c = this._wristPivotCapture; if (!c || c.hand !== hand || c.stage !== 'capture') return false;
-    if (performance.now() >= c.deadline) return false;
-    const values = [...(position || []), ...(rotation || [])].map(Number);
-    if (values.length !== 7 || !values.every(Number.isFinite)) {
-      this.abortWristPivotCapture(hand, 'invalid tracked pose');
-      return false;
-    }
-    const norm = Math.hypot(values[3], values[4], values[5], values[6]);
-    if (!(norm > Number.EPSILON) || !Number.isFinite(norm)) {
-      this.abortWristPivotCapture(hand, 'invalid tracked orientation');
-      return false;
-    }
-    c.positions.push(values.slice(0, 3)); c.rotations.push(values.slice(3).map(v => v / norm)); c.lastSampleAt = performance.now(); return true;
-  }
-
-  finishWristPivotCapture() {
-    const c = this._wristPivotCapture; if (!c) return false; this._stopWristPivotCaptureTimer(); this._stopWristPivotHomePulse(c); this._wristPivotCapture = null;
-    if (!c.positions.length || c.lastSampleAt === null || performance.now() - c.lastSampleAt > 350) {
-      this.setWristPivotCalibrationActive(false);
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-failed', { detail: { hand: c.hand, reason: 'tracking lost during capture' } }));
-      return false;
-    }
-    if (this.socket !== c.socket || !c.socket || c.socket.readyState !== WebSocket.OPEN) {
-      this.setWristPivotCalibrationActive(false);
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-failed', { detail: { hand: c.hand, reason: 'WebSocket changed during capture' } }));
-      return false;
-    }
-    try {
-      c.socket.send(JSON.stringify({ type: 'wrist_pivot_calibrate', hand: c.hand, positions: c.positions, rotations: c.rotations }));
-      this.setWristPivotCalibrationActive(false);
-      return true;
-    } catch (error) {
-      this.setWristPivotCalibrationActive(false);
-      window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-failed', { detail: { hand: c.hand, reason: 'could not send calibration payload' } }));
-      return false;
-    }
-  }
-  abortWristPivotCapture(hand = null, reason = 'capture aborted') {
-    const c = this._wristPivotCapture;
-    if (!c || (hand && c.hand !== hand)) return false;
-    this._stopWristPivotCaptureTimer();
-    this._stopWristPivotHomePulse(c);
-    this._wristPivotCapture = null;
-    this.setWristPivotCalibrationActive(false);
-    window.dispatchEvent(new CustomEvent('telerobot-wrist-pivot-capture-failed', { detail: { hand: c.hand, reason } }));
-    return true;
-  }
-  cancelWristPivotCapture() { const c = this._wristPivotCapture; this._stopWristPivotCaptureTimer(); this._stopWristPivotHomePulse(c); this._wristPivotCapture = null; }
-  _playWristPivotCue(cue) {
-    // Web Audio is deliberately best-effort.  Headset/browser autoplay policy
-    // may reject construction or resume; that must never abort visual timing.
-    try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return false;
-      if (!this._wristPivotAudioContext) this._wristPivotAudioContext = new AudioContext();
-      const audio = this._wristPivotAudioContext;
-      if (audio.state === 'suspended' && typeof audio.resume === 'function') {
-        const resumed = audio.resume();
-        if (resumed && typeof resumed.catch === 'function') resumed.catch(() => {});
-      }
-      const oscillator = audio.createOscillator();
-      const gain = audio.createGain();
-      const go = cue === 'GO';
-      const start = audio.currentTime;
-      oscillator.type = 'sine';
-      oscillator.frequency.setValueAtTime(go ? 880 : 440, start);
-      gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(go ? 0.22 : 0.12, start + 0.01);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + (go ? 0.26 : 0.10));
-      oscillator.connect(gain);
-      gain.connect(audio.destination);
-      oscillator.start(start);
-      oscillator.stop(start + (go ? 0.28 : 0.12));
-      return true;
-    } catch (error) {
-      return false;
-    }
-  }
-  _wristPivotDebug(message) {
-    try { console.debug(`[calibration] ${message}`); } catch (_) { /* optional */ }
-  }
-  setWristPivotCalibrationActive(active) {
-    const enabled = active === true;
-    if (enabled === this.wristPivotCalibrationActive) return false;
-    this.wristPivotCalibrationActive = enabled;
-    if (enabled) {
-      // Clear an already queued action before releasing the current pose so a
-      // stale pulse cannot cross into the calibration modal.
-      this.clearPendingAction();
-      try {
-        if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-          this.socket.send(JSON.stringify({ type: 'wrist_pivot_calibration_active' }));
-        }
-      } catch (error) {
-        // The ordinary connection/ownership handlers report transport loss.
-      }
-      this.neutralizeControllerData();
-      this.sendControllerData({ allowCalibrationNeutral: true });
-    } else {
-      // A direct controller gesture or an already-pending UI pulse must not
-      // survive the calibration boundary into the next live frame.
-      this.clearPendingAction();
-      try {
-        if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-          this.socket.send(JSON.stringify({ type: 'wrist_pivot_calibration_inactive' }));
-        }
-      } catch (error) {
-        // Best effort; disconnect/ownership handlers remain fail-closed.
-      }
-      this.sendNeutralControllerHandshake({ resetSequence: false });
-    }
-    return true;
-  }
   setMappingEditorActive(active) {
     // Suspend/resume robot teleoperation for the Custom Controller Mapping
-    // sub-page. Mirrors the wristPivotCalibrationActive ownership pattern
-    // (manager-owned boolean, panel-owned transitions) but sends no wire
-    // messages: the suspension is page-local (neutralize + the
+    // sub-page. The suspension is page-local (neutralize + the
     // controller-axes force-release gate), so no backend protocol change.
     // Enabling clears a queued action pulse and neutralizes stored state so
     // a pre-open hold cannot leak a moving frame; the existing
@@ -1155,6 +974,7 @@ class WebSocketManager {
     if (enabled === this.mappingEditorActive) return false;
     this.mappingEditorActive = enabled;
     if (enabled) {
+      this._cancelPendingCoalescedSend();
       this.clearPendingAction();
       this.neutralizeControllerData();
     } else {
@@ -1162,111 +982,24 @@ class WebSocketManager {
     }
     return true;
   }
-  _startWristPivotHomePulse(capture) {
-    if (capture.homePulseTimer !== null) return;
-    capture.homePulseTimer = setInterval(() => {
-      if (this._wristPivotCapture !== capture || capture.stage !== 'instruction'
-        || capture.phase < 1 || !capture.homeReadiness || capture.homeReadiness.ready) {
-        this._stopWristPivotHomePulse(capture);
-        return;
-      }
-      let requested = false;
-      try { requested = window.telerobotHaptics?.pulseCalibrationHome?.(capture.hand) === true; } catch (_) { /* optional */ }
-      this._wristPivotDebug(`home_haptic_requested hand=${capture.hand} available=${requested} repeat=true`);
-    }, 600);
-  }
-
-  _stopWristPivotHomePulse(capture) {
-    if (capture && capture.homePulseTimer !== null) {
-      clearInterval(capture.homePulseTimer);
-      capture.homePulseTimer = null;
-    }
-  }
-
-  _stopWristPivotCaptureTimer() { if (this._wristPivotCaptureTimer !== null) { clearInterval(this._wristPivotCaptureTimer); this._wristPivotCaptureTimer = null; } }
-  saveWristPivotCalibration(hand) { if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) return false; this.socket.send(JSON.stringify({ type: 'wrist_pivot_calibration_save', hand })); return true; }
-  clearWristPivotCalibration(hand) { if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) return false; this.socket.send(JSON.stringify({ type: 'wrist_pivot_calibration_clear', hand })); return true; }
-
-  /**
-   * Validate one per-hand pivot record without substituting another hand.
-   * Returns a fresh finite [x, y, z] metre array, or null for
-   * missing/malformed/wrong-shape/NaN/Inf/non-number input.
-   */
-  _validWristPivotOffset(record) {
-    const value = record && record.offset_m;
-    if (!Array.isArray(value) || value.length !== 3) return null;
-    const offset = value.map(Number);
-    if (offset.length !== 3 || !offset.every((item) => Number.isFinite(item))) return null;
-    return offset;
-  }
-
-  /**
-   * Normalize a wrist-pivot mode to the canonical Off/On token.
-   * Mirrors normalize_wrist_pivot_mode on the backend: True/"On"/"true"/
-   * "Full" map to "On"; False/"Off"/None/missing/"Roll Only"/anything
-   * invalid maps to "Off" (safe tolerant fallback).
-   * @param {*} value - raw mode value from any read edge
-   * @returns {string} one of "Off", "On"
-   */
-  static normalizeWristPivotMode(value) {
-    if (value === true) return 'On';
-    if (value === false || value === undefined || value === null) return 'Off';
-    if (typeof value !== 'string') return 'Off';
-    const text = value.trim();
-    if (text === 'On' || text === 'Full') return 'On';
-    if (text === 'Off') return 'Off';
-    const lower = text.toLowerCase();
-    if (lower === 'true' || lower === 'on' || lower === 'full') return 'On';
-    return 'Off';
-  }
-
-  /**
-   * Effective per-hand pivot config for the live teleop path.
-   * Canonical rule: Natural Arc On forces pivot effective Off. Otherwise
-   * effective = normalized mode != Off (applied server state) AND a valid
-   * calibration for THAT hand. Anything else yields offset null, which
-   * the caller must treat as the exact baseline path. The key carries the
-   * effective mode plus the arc exclusion state, so an Arc toggle mid-grip
-   * relatches to the current pose with an exact zero-delta frame like the
-   * offset-change path.
-   * @param {string} hand - 'left' or 'right'
-   * @returns {{mode: string, offset: number[]|null, key: string}}
-   */
-  getEffectiveWristPivotConfig(hand) {
-    const arcOn = !!(this.runtimeSettings
-      && this.runtimeSettings.natural_wrist_arc === 'On');
-    let mode = WebSocketManager.normalizeWristPivotMode(this.runtimeSettings
-      && this.runtimeSettings.wrist_pivot_compensation);
-    if (arcOn) mode = 'Off';
-    const offset = mode !== 'Off' ? this._validWristPivotOffset(
-      (this.wristPivotCalibrations || {})[hand]
-    ) : null;
-    const key = `${mode}|arc:${arcOn ? 'On' : 'Off'}|${hand}|${offset ? offset.join(',') : 'none'}`;
-    return { mode, offset, key };
-  }
-
   /**
    * Send live runtime control settings to the backend.
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, wristPivotCompensation = 'Off', naturalWristArc = 'Off', controlScheme = undefined, controlBindings = undefined) {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, naturalWristArc = 'Off', controlScheme = undefined, controlBindings = undefined) {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
     }
 
-    // Canonical exclusion: the payload never sends Arc On + Pivot On.
     const arc = naturalWristArc === 'On' ? 'On' : 'Off';
-    let pivot = WebSocketManager.normalizeWristPivotMode(wristPivotCompensation);
-    if (arc === 'On') pivot = 'Off';
     const payload = {
       type: 'runtime_settings',
       workspace_scale: workspaceScale,
       gripper_trigger_mode: gripperTriggerMode,
       motion_smoothing: motionSmoothing,
       gripper_speed_mode: gripperSpeedMode,
-      wrist_pivot_compensation: pivot,
       natural_wrist_arc: arc
     };
     if (clamps && typeof clamps.joint_movement_clamp === 'string') {
@@ -1483,11 +1216,6 @@ class WebSocketManager {
    */
   triggerAction(action, durationMs = 500) {
     return new Promise((resolve, reject) => {
-      if (this.wristPivotCalibrationActive) {
-        console.warn('⏳ Calibration active, ignoring action:', action);
-        reject(new Error('Calibration active'));
-        return;
-      }
       // Mapping-editor suspension owns controller output for the duration
       // of the sub-page; action pulses (e.g. a thumbstick-click reset held
       // into the editor) must not cross into or out of it.

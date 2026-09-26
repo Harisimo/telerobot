@@ -29,7 +29,7 @@ EXPECTED = (
     "mapping-two-clutch",
     "mapping-duplicate-analog",
     "mapping-mixed-wrist",
-    "arc-on-pivot-disabled",
+    "arc-on-legacy-absent",
 )
 
 

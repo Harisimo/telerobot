@@ -87,7 +87,6 @@ def _legacy_cfg():
             gripper_trigger_mode="Press Trigger to Open",
             motion_smoothing="Balanced",
             gripper_speed_mode="Normal",
-            wrist_pivot_compensation="Off",
             natural_wrist_arc="Off",
         ),
         joint_movement_clamp_custom_deg=10.0,
@@ -134,11 +133,9 @@ if _BACKEND_RUNTIME_AVAILABLE:
         probe._runtime_gripper_trigger_mode = "Press Trigger to Open"
         probe._runtime_motion_smoothing = "Balanced"
         probe._runtime_gripper_speed_scale = 1.0
-        probe._runtime_wrist_pivot_mode = "Off"
         probe._runtime_natural_wrist_arc = False
         probe._runtime_control_scheme = "Standard"
         probe._runtime_control_bindings = standard_control_bindings()
-        probe._wrist_pivot_calibrations = {}
         probe._ee_clamp_observations = {}
         probe._ee_clamp_event_count = 0
         releases = []
@@ -360,13 +357,29 @@ class ContractTests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
-            "wrist_pivot_compensation": "Off",
             "natural_wrist_arc": "Off",
             "teleop_frequency": 30,
         }
 
     def test_payload_without_new_keys_still_valid(self):
         self.assertTrue(is_valid_teleop_settings_payload(self._base_payload()))
+
+    def test_legacy_pivot_key_is_ignored_by_the_contract(self):
+        # Old clients may still send the abandoned pivot key with any
+        # spelling: it is dropped before validation and never stored.
+        for stale in ("Off", "On", "Full", "Roll Only", "Unsafe", 123):
+            with self.subTest(stale=stale):
+                payload = dict(self._base_payload(), wrist_pivot_compensation=stale)
+                self.assertTrue(is_valid_teleop_settings_payload(payload))
+
+    def test_arc_token_round_trips_through_the_contract(self):
+        for token in ("Off", "On"):
+            with self.subTest(token=token):
+                self.assertTrue(
+                    is_valid_teleop_settings_payload(
+                        dict(self._base_payload(), natural_wrist_arc=token)
+                    )
+                )
 
     def test_payload_with_scheme_and_bindings_valid(self):
         payload = dict(
@@ -560,9 +573,11 @@ class OneInFlightGuardB7ReachabilityTests(unittest.TestCase):
     ``_runtime_settings_previous`` armed, so later sends from that owner are
     rejected until disconnect) only on an expected-vs-stored content
     mismatch. The B7-relevant comparisons (``control_scheme``,
-    ``control_bindings``, ``wrist_pivot_compensation``) normalize BOTH sides,
+    ``control_bindings``) normalize BOTH sides,
     so every transport-accepted B7 packet acknowledges cleanly and the guard
-    clears. The latch stays reachable only through NON-B7 coercions (e.g.
+    clears. A legacy ``wrist_pivot_compensation`` key is ignored at accept
+    time (never stored) and skipped by the ack comparison, so it also acks
+    cleanly. The latch stays reachable only through NON-B7 coercions (e.g.
     the pre-existing ``gripper_speed_mode`` repair), which this class pins as
     pre-existing behavior without changing transport semantics.
     """
@@ -587,6 +602,8 @@ class OneInFlightGuardB7ReachabilityTests(unittest.TestCase):
             },
             {"control_scheme": "Custom", "control_bindings": {"grip": "engage"}},
             {
+                # Legacy pivot key: ignored at accept, skipped by the ack
+                # comparison, so an old client still acks cleanly.
                 "control_scheme": "Custom",
                 "control_bindings": _valid_custom(),
                 "wrist_pivot_compensation": "Full",
@@ -705,10 +722,10 @@ class ControllerReleaseTests(unittest.TestCase):
         self.assertEqual(releases, [])
         self.assertEqual(probe._runtime_control_scheme, "Standard")
 
-    def test_mapping_change_coalesces_with_pivot_change_into_one_release(self):
+    def test_mapping_change_coalesces_with_arc_change_into_one_release(self):
         probe, releases = _make_probe()
         changed = probe.update_runtime_settings(
-            wrist_pivot_mode="On",
+            natural_wrist_arc=True,
             control_scheme="Alternative",
             control_bindings=None,
         )
@@ -749,7 +766,6 @@ class ControllerReleaseTests(unittest.TestCase):
                 "gripper_trigger_mode": "Press Trigger to Open",
                 "motion_smoothing": "Balanced",
                 "gripper_speed_mode": "Normal",
-                "wrist_pivot_compensation": "Off",
                 "natural_wrist_arc": "Off",
                 "control_scheme": "Custom",
                 "control_bindings": _valid_custom(),
@@ -812,7 +828,6 @@ class SupervisorPlumbingTests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
-            "wrist_pivot_compensation": "Off",
             "natural_wrist_arc": "Off",
             "teleop_frequency": 30,
             "control_scheme": "Custom",
@@ -1017,7 +1032,7 @@ class SupervisorPlumbingTests(unittest.TestCase):
 
     def test_vr_applied_arc_on_persists_through_reset_and_restart(self):
         # Quest-applied Natural Arc must land in the durable repository like
-        # the other durable live controls (pivot/scheme/bindings/clamps), or
+        # the other durable live controls (arc/scheme/bindings/clamps), or
         # the next supervisor write/restart reverts it.
         with tempfile.TemporaryDirectory() as directory:
             repository = self._Repository()
@@ -1109,10 +1124,10 @@ class SupervisorPlumbingTests(unittest.TestCase):
                 restarted.settings.control_bindings, _valid_custom()
             )
 
-    def test_partial_vr_scheme_change_keeps_arc_pivot_and_clamps(self):
+    def test_partial_vr_scheme_change_keeps_arc_and_clamps(self):
         # A VR result that only changes the control mapping (omitted keys
         # carried forward the way the CLI merges partial packets) must not
-        # reset the Arc, pivot, or clamp choices to defaults.
+        # reset the Arc or clamp choices to defaults.
         with tempfile.TemporaryDirectory() as directory:
             repository = self._Repository()
             supervisor = HeadlessBrowserSupervisor(
@@ -1146,9 +1161,6 @@ class SupervisorPlumbingTests(unittest.TestCase):
                 supervisor.settings.control_bindings, _valid_custom()
             )
             self.assertEqual(supervisor.settings.natural_wrist_arc, "On")
-            self.assertEqual(
-                supervisor.settings.wrist_pivot_compensation, "Off"
-            )
             self.assertEqual(supervisor.settings.joint_movement_clamp, "Low")
             self.assertEqual(
                 supervisor.settings.joint_movement_clamp_custom_deg, 25.0
@@ -1211,7 +1223,6 @@ class SupervisorPlumbingTests(unittest.TestCase):
         # hand-spelled subset omission fails loudly.  teleop_frequency is
         # desktop-restart-only and must be left untouched by this channel.
         distinctive = {
-            "wrist_pivot_compensation": "On",
             "natural_wrist_arc": "On",
             "control_scheme": "Alternative",
             "control_bindings": _valid_custom(),
@@ -1235,10 +1246,6 @@ class SupervisorPlumbingTests(unittest.TestCase):
                         settings_repository=repository,
                     )
                     overrides = {field: distinctive[field]}
-                    if field == "wrist_pivot_compensation":
-                        # Arc stays Off here so the pivot is not
-                        # canonicalized away (covered separately below).
-                        overrides["natural_wrist_arc"] = "Off"
                     scheme = "Standard"
                     bindings = standard_control_bindings()
                     if field == "control_scheme":
@@ -1306,9 +1313,11 @@ class SupervisorPlumbingTests(unittest.TestCase):
                 supervisor._reset_session_teleop_settings()
                 self.assertEqual(supervisor.settings.teleop_frequency, 45)
 
-    def test_vr_applied_arc_on_forces_pivot_off_end_to_end(self):
-        # Mutual exclusion still holds through this path: a stale result
-        # reporting Arc On with Pivot On can never become applied state.
+    def test_vr_applied_arc_on_round_trips_and_drops_legacy_pivot_end_to_end(self):
+        # A stale result file may still carry the abandoned pivot key
+        # alongside Arc On: Arc persists end to end while the pivot key is
+        # dropped at consume time and never reaches the settings, the
+        # applied state, the durable repository, or a restarted supervisor.
         with tempfile.TemporaryDirectory() as directory:
             repository = self._Repository()
             supervisor = HeadlessBrowserSupervisor(
@@ -1326,27 +1335,22 @@ class SupervisorPlumbingTests(unittest.TestCase):
             )
             supervisor._consume_runtime_settings_result()
             self.assertEqual(supervisor.settings.natural_wrist_arc, "On")
-            self.assertEqual(
-                supervisor.settings.wrist_pivot_compensation, "Off"
+            self.assertFalse(
+                hasattr(supervisor.settings, "wrist_pivot_compensation")
             )
             self.assertEqual(
                 supervisor._applied_teleop_settings["natural_wrist_arc"], "On"
             )
-            self.assertEqual(
-                supervisor._applied_teleop_settings[
-                    "wrist_pivot_compensation"
-                ],
-                "Off",
+            self.assertNotIn(
+                "wrist_pivot_compensation",
+                supervisor._applied_teleop_settings,
             )
             self.assertEqual(repository.value.natural_wrist_arc, "On")
-            self.assertEqual(
-                repository.value.wrist_pivot_compensation, "Off"
+            self.assertFalse(
+                hasattr(repository.value, "wrist_pivot_compensation")
             )
             supervisor._reset_session_teleop_settings()
             self.assertEqual(supervisor.settings.natural_wrist_arc, "On")
-            self.assertEqual(
-                supervisor.settings.wrist_pivot_compensation, "Off"
-            )
             restarted = HeadlessBrowserSupervisor(
                 config_path=Path(directory) / "config.yaml",
                 launch_server=lambda *_args: True,
@@ -1354,8 +1358,8 @@ class SupervisorPlumbingTests(unittest.TestCase):
                 settings_repository=repository,
             )
             self.assertEqual(restarted.settings.natural_wrist_arc, "On")
-            self.assertEqual(
-                restarted.settings.wrist_pivot_compensation, "Off"
+            self.assertFalse(
+                hasattr(restarted.settings, "wrist_pivot_compensation")
             )
 
     def test_snapshot_options_carry_binding_tables(self):
@@ -1386,7 +1390,6 @@ class ResultWriterTests(unittest.TestCase):
                     "gripper_trigger_mode": "Press Trigger to Open",
                     "motion_smoothing": "Balanced",
                     "gripper_speed_mode": "Normal",
-                    "wrist_pivot_compensation": "Off",
                     "natural_wrist_arc": "Off",
                     "control_scheme": "Custom",
                     "control_bindings": _valid_custom(),

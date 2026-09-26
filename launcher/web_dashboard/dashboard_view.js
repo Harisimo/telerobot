@@ -41,7 +41,6 @@ function renderSnapshot(snapshot) {
   if (teleopApply.status === "rejected") {
     const teleopControls = [
       "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing",
-      "teleop-wrist-pivot-compensation",
       "teleop-natural-wrist-arc",
       "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-joint-custom-deg",
       "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
@@ -133,7 +132,6 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-trigger"] = desired.gripper_trigger_mode || "";
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
-  values["teleop-wrist-pivot-compensation"] = desired.wrist_pivot_compensation || "Off";
   values["teleop-natural-wrist-arc"] = desired.natural_wrist_arc || "Off";
   values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "High";
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
@@ -529,7 +527,6 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-gripper-trigger", "gripper_trigger_mode"],
     ["teleop-motion-smoothing", "motion_smoothing"],
     ["teleop-gripper-speed", "gripper_speed_mode"],
-    ["teleop-wrist-pivot-compensation", "wrist_pivot_compensation"],
     ["teleop-natural-wrist-arc", "natural_wrist_arc"],
     ["teleop-joint-movement-clamp", "joint_movement_clamp"],
     ["teleop-end-effector-movement-clamp", "end_effector_movement_clamp"]
@@ -548,20 +545,6 @@ function renderTeleop(settings, options, revision = state.revision) {
           : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
     );
   }
-  // Canonical exclusion, presentation only (preference reversal): while
-  // Natural Arc is On the Wrist Pivot row STAYS VISIBLE but its select is
-  // disabled (non-interactive) with the helper hint shown; when Arc is Off
-  // the row returns with existing semantics. The value persists untouched
-  // and the payload exclusion itself is unchanged in app.js saveTeleop.
-  const arcExcluding = settings.natural_wrist_arc === "On";
-  const pivotRow = byId("teleop-wrist-pivot-row");
-  if (pivotRow) pivotRow.hidden = false;
-  const pivotSelect = byId("teleop-wrist-pivot-compensation");
-  if (pivotSelect && arcExcluding) {
-    pivotSelect.disabled = true;
-  }
-  const pivotHint = byId("teleop-wrist-pivot-hint");
-  if (pivotHint) pivotHint.hidden = !arcExcluding;
   const custom = byId("teleop-end-effector-custom-cm");
   applyServerControl(custom, String((Number(settings.end_effector_movement_clamp_custom_cm) || 10) * 10), revision);
   custom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || settings.end_effector_movement_clamp !== "Custom";

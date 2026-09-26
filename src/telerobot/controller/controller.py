@@ -13,8 +13,7 @@ from lerobot.robots.robot import Robot  # Unified Robot interface in v0.5+
 from telerobot.config import (
     ArmConfig,
     RobotConfig,
-    canonicalize_wrist_modes,
-    normalize_wrist_pivot_mode,
+    normalize_natural_wrist_arc,
     resolve_max_ee_step_m,
     resolve_max_relative_target,
 )
@@ -30,6 +29,10 @@ from telerobot.controller.vr_processor import (
     build_vr_to_arm_processor,
 )
 from telerobot.controller.kinematics import build_kinematics
+from telerobot.lerobot_present_pos_reuse import (
+    PRESENT_POS_REUSE_MAX_AGE_MS,
+    extract_present_pos,
+)
 
 
 def _is_number(value) -> bool:
@@ -68,6 +71,80 @@ def get_arm_motor_names(robot: Robot, side: str) -> list[str]:
     return list(arm.bus.motors.keys())
 
 
+def _d4c_single_present_pos(obs, action):
+    """Derive bare-motor positions for one arm; return (present_pos, reason).
+
+    Reason is None on success, else "missing" (a required ``{motor}.pos``
+    key is absent) or "invalid" (action shape unusable or a value missing /
+    non-finite). No state is kept; everything comes from this call's args.
+    """
+    try:
+        required = {
+            key[: -len(".pos")]
+            for key in action
+            if isinstance(key, str) and key.endswith(".pos")
+        }
+    except Exception:
+        return None, "invalid"
+    if not required:
+        return None, "invalid"
+    present = extract_present_pos(obs, required=required)
+    if present is not None:
+        return present, None
+    if not isinstance(obs, dict):
+        return None, "missing"
+    for name in required:
+        key = f"{name}.pos"
+        if key not in obs:
+            return None, "missing"
+        value = obs[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None, "invalid"
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return None, "invalid"
+        if not finite:
+            return None, "invalid"
+    return None, "invalid"
+
+
+def _d4c_side_present_pos(full_obs, combined_action, side):
+    """Derive bare-motor positions for one Bi side; return (present_pos, reason)."""
+    prefix = f"{side}_"
+    try:
+        required = {
+            key[len(prefix): -len(".pos")]
+            for key in combined_action
+            if isinstance(key, str)
+            and key.startswith(prefix)
+            and key.endswith(".pos")
+        }
+    except Exception:
+        return None, "invalid"
+    if not required:
+        return None, "invalid"
+    present = extract_present_pos(full_obs, prefix=prefix, required=required)
+    if present is not None:
+        return present, None
+    if not isinstance(full_obs, dict):
+        return None, "missing"
+    for name in required:
+        key = f"{prefix}{name}.pos"
+        if key not in full_obs:
+            return None, "missing"
+        value = full_obs[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None, "invalid"
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return None, "invalid"
+        if not finite:
+            return None, "invalid"
+    return None, "invalid"
+
+
 class Controller(ABC):
     """Base class for VR teleop controllers that manage processors and arm dispatch."""
 
@@ -87,7 +164,6 @@ class Controller(ABC):
         )
         self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
         self._runtime_gripper_speed_scale = 1.0
-        self._runtime_wrist_pivot_mode = "Off"
         self._runtime_natural_wrist_arc = False
         # B7 stored control mapping (a normalized draft; semantic invalidity
         # is allowed here).  The EFFECTIVE config is derived at apply time
@@ -96,14 +172,19 @@ class Controller(ABC):
         # (no release) and pre-existing installs behave exactly as before.
         self._runtime_control_scheme = "Standard"
         self._runtime_control_bindings = standard_control_bindings()
-        self._wrist_pivot_calibrations: dict[str, dict] = {}
         # Passive timing from the existing read -> processor -> send path.
         # The tuple is replaced only after a successful teleop cycle.
         self._last_teleop_timing_ns = None
+        self._d1b_diagnostics_enabled = os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1"
+        self._last_d1b_processor_timings_ns = None
         # Exact action returned by the robot boundary on the last successful
         # teleop cycle.  Diagnostic capture reads this value without issuing
         # any additional robot I/O.
         self._last_sent_action = None
+        # D4C same-tick Present_Position reuse outcome of the last teleop
+        # cycle. Single-arm: {"reused", "age_ms", "fallback_reason"}; Bi:
+        # {"left": {...}, "right": {...}}. Replaced only after a send.
+        self._last_present_pos_reuse = None
         self._ee_clamp_observations: dict[str, dict] = {}
         self._ee_clamp_event_count = 0
         # Optional browser feedback only. The sink is outside the motion
@@ -117,9 +198,40 @@ class Controller(ABC):
         """Return (robot_read, processor, robot_send) durations in nanoseconds."""
         return self._last_teleop_timing_ns
 
+    def last_d1b_processor_timings_ns(self):
+        """Return opt-in timings around existing processor stages."""
+        return dict(self._last_d1b_processor_timings_ns or {})
+
     def last_sent_action(self):
         """Return the exact action returned by the last robot send."""
         return self._last_sent_action
+
+    def last_present_pos_reuse(self):
+        """Return the D4C reuse outcome recorded for the last teleop send."""
+        try:
+            value = self._last_present_pos_reuse
+        except AttributeError:
+            return None
+        if isinstance(value, dict):
+            return {
+                key: (dict(entry) if isinstance(entry, dict) else entry)
+                for key, entry in value.items()
+            }
+        return value
+
+    def _d4c_clamp_active(self) -> bool:
+        """True when the joint movement clamp can issue a redundant read."""
+        try:
+            return getattr(self.cfg, "max_relative_target", None) is not None
+        except Exception:
+            return False
+
+    def _d4c_reuse_supported(self) -> bool:
+        """True when the live robot instance carries the D4C extension."""
+        try:
+            return bool(getattr(self.robot, "_d4c_present_pos_supported", False))
+        except Exception:
+            return False
 
     def _clear_ee_clamp_diagnostics(self) -> None:
         self._ee_clamp_observations.clear()
@@ -308,9 +420,6 @@ class Controller(ABC):
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
             motion_smoothing=self._runtime_motion_smoothing,
             gripper_speed_scale=self._runtime_gripper_speed_scale,
-            wrist_pivot_mode=self._runtime_wrist_pivot_mode,
-            wrist_pivot_offset=self._pivot_offset_for_hand(arm_name),
-            wrist_pivot_hand=arm_name,
             natural_wrist_arc=self._runtime_natural_wrist_arc,
             ee_observer=lambda phase, action: self._observe_ee_target(
                 arm_name, phase, action, arm_cfg.end_effector_bounds
@@ -333,7 +442,6 @@ class Controller(ABC):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
-        wrist_pivot_mode: str | None = None,
         natural_wrist_arc: bool | None = None,
         control_scheme: str | None = None,
         control_bindings: dict | None = None,
@@ -345,8 +453,12 @@ class Controller(ABC):
         pipeline, so runtime settings survive reset.  The B7 control mapping
         is stored as the (normalized) requested draft while the EFFECTIVE
         config falls back to the Standard preset for invalid drafts; only an
-        EFFECTIVE change releases teleop input (coalesced with pivot/natural
+        EFFECTIVE change releases teleop input (coalesced with natural-arc
         releases into exactly one release per transaction).
+
+        Abandoned wrist-pivot keys (``wrist_pivot_mode`` /
+        ``wrist_pivot_compensation``) are ignored when present in legacy
+        callers; they can never become active.
         """
         if position_scale is not None:
             self._runtime_position_scale = float(position_scale)
@@ -365,42 +477,22 @@ class Controller(ABC):
         if gripper_speed_scale is not None:
             self._runtime_gripper_speed_scale = float(gripper_speed_scale)
 
-        # Stale spellings ("Full"/"Roll Only"/bool/"On") normalize to Off/On;
-        # a shelved reduced_wrist_orientation key is ignored, never applied.
-        # The requested pair is canonicalized first: Natural Arc On forces
-        # the pivot Off, so stored/applied state can never carry Arc On +
-        # Pivot On.  Turning Arc back Off leaves the pivot Off (it was
-        # already canonicalized); only an explicit new On re-enables it.
-        if wrist_pivot_mode is None and "wrist_pivot_compensation" in _legacy:
-            wrist_pivot_mode = _legacy["wrist_pivot_compensation"]
-        if wrist_pivot_mode is not None:
-            requested_pivot = normalize_wrist_pivot_mode(wrist_pivot_mode)
-        else:
-            requested_pivot = normalize_wrist_pivot_mode(
-                getattr(self, "_runtime_wrist_pivot_mode", "Off")
-            )
+        # A shelved reduced_wrist_orientation key and any abandoned
+        # wrist-pivot keys are ignored, never applied.
+        _legacy.pop("wrist_pivot_mode", None)
+        _legacy.pop("wrist_pivot_compensation", None)
         if natural_wrist_arc is not None:
-            requested_arc = "On" if bool(natural_wrist_arc) else "Off"
+            requested_arc = normalize_natural_wrist_arc(natural_wrist_arc)
         else:
             requested_arc = (
                 "On"
                 if getattr(self, "_runtime_natural_wrist_arc", False)
                 else "Off"
             )
-        requested_pivot, requested_arc = canonicalize_wrist_modes(
-            requested_pivot, requested_arc
-        )
-        pivot_mode_changed = (
-            normalize_wrist_pivot_mode(
-                getattr(self, "_runtime_wrist_pivot_mode", "Off")
-            )
-            != requested_pivot
-        )
         natural_mode_changed = (
             getattr(self, "_runtime_natural_wrist_arc", False)
             != (requested_arc == "On")
         )
-        self._runtime_wrist_pivot_mode = requested_pivot
         self._runtime_natural_wrist_arc = requested_arc == "On"
 
         # B7 effective mapping.  The requested draft is stored verbatim
@@ -458,22 +550,12 @@ class Controller(ABC):
                         gripper_trigger_mode=self._runtime_gripper_trigger_mode,
                         motion_smoothing=self._runtime_motion_smoothing,
                         gripper_speed_scale=self._runtime_gripper_speed_scale,
-                        wrist_pivot_mode=getattr(
-                            self, "_runtime_wrist_pivot_mode", "Off"
-                        ),
-                        wrist_pivot_offset=self._pivot_offset_for_hand(
-                            getattr(step, "wrist_pivot_hand", None)
-                        ),
-                        wrist_pivot_hand=getattr(step, "wrist_pivot_hand", None),
-                        # Pivot/natural mode changes are a single
+                        # Natural-arc mode changes are a single
                         # controller transaction.  Defer the mapper-local reset
                         # so the one release below resets mapper, smoother, and
                         # all downstream EE state coherently (one transaction,
                         # not an immediate reset plus a trailing release).
-                        defer_reset=(
-                            pivot_mode_changed
-                            or natural_mode_changed
-                        ),
+                        defer_reset=natural_mode_changed,
                     )
                     any_changed = any_changed or changed
 
@@ -483,91 +565,14 @@ class Controller(ABC):
                     )
                     any_changed = any_changed or changed
 
-        if pivot_mode_changed or natural_mode_changed or mapping_changed:
+        if natural_mode_changed or mapping_changed:
             # A positional source switch must invalidate downstream EE
             # references too; the next valid frame re-arms the complete path.
-            # Pivot, natural-arc, and mapping changes share one transaction:
+            # Natural-arc and mapping changes share one transaction:
             # exactly one release, never a reset plus a trailing release.
             self.release_teleop_input()
             any_changed = True
         return any_changed
-
-    @staticmethod
-    def _valid_pivot_offset(record) -> tuple[float, float, float] | None:
-        """Return only finite, correctly-shaped persisted calibration data."""
-        if not isinstance(record, Mapping):
-            return None
-        value = record.get("offset_m")
-        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 3:
-            return None
-        try:
-            values = tuple(float(item) for item in value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return values if all(math.isfinite(item) for item in values) else None
-
-    def _pivot_offset_for_hand(self, hand: str | None):
-        if hand not in ("left", "right"):
-            return None
-        return self._valid_pivot_offset(
-            getattr(self, "_wrist_pivot_calibrations", {}).get(hand)
-        )
-
-    def configure_wrist_pivot_calibrations(self, calibrations: Mapping | None) -> bool:
-        """Install the authoritative B6.1 per-hand records at runtime.
-
-        The active processor is relatched when the selected effective offset
-        changes; no frame is emitted from this method.
-        """
-        normalized = {
-            hand: dict(record)
-            for hand, record in (calibrations or {}).items()
-            if hand in ("left", "right") and isinstance(record, Mapping)
-        }
-        old_offsets = {
-            hand: self._pivot_offset_for_hand(hand) for hand in ("left", "right")
-        }
-        self._wrist_pivot_calibrations = normalized
-        changed = False
-        for hand, offset in ((h, self._pivot_offset_for_hand(h)) for h in ("left", "right")):
-            if old_offsets[hand] != offset:
-                changed = True
-        active_mode = normalize_wrist_pivot_mode(
-            getattr(self, "_runtime_wrist_pivot_mode", "Off")
-        )
-        active_compensation = active_mode != "Off"
-        active_offset_changed = False
-        if changed and active_compensation:
-            for processor in self._iter_vr_processors():
-                for step in getattr(processor, "steps", ()):
-                    if isinstance(step, MapVRActionToRobotAction):
-                        hand = getattr(step, "wrist_pivot_hand", None)
-                        old_offset = old_offsets.get(hand)
-                        new_offset = self._pivot_offset_for_hand(hand)
-                        if old_offset == new_offset:
-                            continue
-                        active_offset_changed = True
-                        step.set_wrist_pivot_state(
-                            active_mode,
-                            new_offset,
-                            hand=hand,
-                        )
-            # Offset replacement while active follows the same no-jump
-            # boundary as a mode change.
-            if active_offset_changed:
-                self.release_teleop_input()
-        return changed
-
-    def set_wrist_pivot_calibration(self, hand: str, record: Mapping | None) -> bool:
-        """Update one authoritative hand record after a live UI save/clear."""
-        updated = dict(self._wrist_pivot_calibrations)
-        if record is None:
-            updated.pop(hand, None)
-        elif hand in ("left", "right") and isinstance(record, Mapping):
-            updated[hand] = dict(record)
-        else:
-            return False
-        return self.configure_wrist_pivot_calibrations(updated)
 
     def runtime_settings_snapshot(self):
         """Capture live mapping state for an apply transaction rollback."""
@@ -575,14 +580,12 @@ class Controller(ABC):
             key: getattr(
                 self,
                 key,
-                "Off" if key == "_runtime_wrist_pivot_mode"
-                else (False if key == "_runtime_natural_wrist_arc" else None),
+                False if key == "_runtime_natural_wrist_arc" else None,
             )
             for key in (
                 "_runtime_position_scale", "_runtime_rotation_scale",
                 "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
                 "_runtime_gripper_speed_scale",
-                "_runtime_wrist_pivot_mode",
                 "_runtime_natural_wrist_arc",
                 "_runtime_control_scheme",
                 "_runtime_control_bindings",
@@ -1083,9 +1086,23 @@ class SingleController(Controller):
         processor_started = read_finished
         joint_action = self.processor((controller_obs, obs))
         processor_finished = time.perf_counter_ns()
+        if getattr(self, "_d1b_diagnostics_enabled", False):
+            stage_state = getattr(self.processor, "_d1b_stage_state", None)
+            self._last_d1b_processor_timings_ns = (
+                dict(stage_state.get("timings_ns", {})) if isinstance(stage_state, dict) else {}
+            )
+            self._last_d1b_processor_timings_ns["processor_total"] = max(
+                0, processor_finished - processor_started
+            )
+            try:
+                self._last_d1b_processor_timings_ns["arc_gain"] = dict(self.processor.steps[1]._d1b_gain_diagnostic)
+            except (AttributeError, TypeError, ValueError):
+                self._last_d1b_processor_timings_ns["arc_gain"] = {}
         joint_action = self._apply_base_button_control(joint_action, obs, controller_obs)
         send_started = time.perf_counter_ns()
-        self._last_sent_action = self.robot.send_action(joint_action)
+        self._last_sent_action, self._last_present_pos_reuse = self._d4c_single_send(
+            joint_action, obs, read_finished, send_started
+        )
         self._publish_joint_clamp_feedback(
             joint_action, self._last_sent_action, hand=self.arm_name
         )
@@ -1097,6 +1114,40 @@ class SingleController(Controller):
             send_finished - send_started,
         )
         return obs, joint_action
+
+    def _d4c_single_send(self, joint_action, obs, read_finished_ns, send_started_ns):
+        """D4C gated single-arm send.
+
+        Reuses the same-cycle observation for the vendor clamp read only
+        when the clamp is active, the live instance supports ``present_pos``,
+        and the observation is at most ``PRESENT_POS_REUSE_MAX_AGE_MS`` old.
+        Every other case (and any validation failure) takes the plain
+        ``send_action(joint_action)`` vendor path. No positions are stored.
+        """
+        reuse = {"reused": False, "age_ms": None, "fallback_reason": "unsupported"}
+        if not (self._d4c_clamp_active() and self._d4c_reuse_supported()):
+            return self.robot.send_action(joint_action), reuse
+        age_ms = (send_started_ns - read_finished_ns) / 1e6
+        reuse["age_ms"] = age_ms
+        if age_ms > PRESENT_POS_REUSE_MAX_AGE_MS:
+            reuse["fallback_reason"] = "too_old"
+            return self.robot.send_action(joint_action), reuse
+        present_pos, reason = _d4c_single_present_pos(obs, joint_action)
+        if reason is not None:
+            reuse["fallback_reason"] = reason
+            return self.robot.send_action(joint_action), reuse
+        try:
+            sent = self.robot.send_action(joint_action, present_pos=present_pos)
+        except TypeError:
+            reuse["fallback_reason"] = "unsupported"
+            return self.robot.send_action(joint_action), reuse
+        result = getattr(self.robot, "_d4c_last_reuse_result", None)
+        if result == "reused":
+            reuse["reused"] = True
+            reuse["fallback_reason"] = None
+        else:
+            reuse["fallback_reason"] = result if isinstance(result, str) else "fallback_invalid"
+        return sent, reuse
 
 
 class BiController(Controller):
@@ -1278,6 +1329,8 @@ class BiController(Controller):
         processor_started = read_finished
         if is_unified:
             combined_obs.update(full_obs)
+        if getattr(self, "_d1b_diagnostics_enabled", False):
+            self._last_d1b_processor_timings_ns = {}
 
         for side in ("right", "left"):
             controller_obs = controller_observations[side]
@@ -1297,7 +1350,16 @@ class BiController(Controller):
                 obs = arm.get_observation()
                 combined_obs.update(obs)
 
+            side_processor_started = time.perf_counter_ns()
             joint_action = self.processors[side]((controller_obs, obs))
+            if getattr(self, "_d1b_diagnostics_enabled", False):
+                state = getattr(self.processors[side], "_d1b_stage_state", None)
+                side_times = dict(state.get("timings_ns", {})) if isinstance(state, dict) else {}
+                side_times["processor_total"] = max(0, time.perf_counter_ns() - side_processor_started)
+                gain = getattr(self.processors[side].steps[1], "_d1b_gain_diagnostic", {})
+                side_times["arc_gain"] = dict(gain) if isinstance(gain, dict) else {}
+                self._last_d1b_processor_timings_ns = dict(self._last_d1b_processor_timings_ns or {})
+                self._last_d1b_processor_timings_ns[side] = side_times
             joint_action = self._apply_base_button_control(joint_action, obs, controller_obs)
 
             if not is_unified:
@@ -1316,7 +1378,9 @@ class BiController(Controller):
         processor_finished = time.perf_counter_ns()
         send_started = processor_finished
         if is_unified:
-            self._last_sent_action = self.robot.send_action(combined_action)
+            self._last_sent_action, self._last_present_pos_reuse = self._d4c_bi_send(
+                combined_action, full_obs, read_finished, send_started
+            )
             if isinstance(self._last_sent_action, Mapping):
                 for side in ("right", "left"):
                     prefix = f"{side}_"
@@ -1335,6 +1399,10 @@ class BiController(Controller):
                     )
         else:
             self._last_sent_action = sent_action
+            self._last_present_pos_reuse = {
+                side: {"reused": False, "age_ms": None, "fallback_reason": "unsupported"}
+                for side in ("left", "right")
+            }
         send_finished = time.perf_counter_ns()
 
         # Merge any full-system observations (e.g. cameras) missing from combined_obs
@@ -1355,6 +1423,22 @@ class BiController(Controller):
         )
         self._flush_haptic_cycle()
         return combined_obs, combined_action
+
+    def _d4c_bi_send(self, combined_action, full_obs, read_finished_ns, send_started_ns):
+        """D4C gated dual-arm send over the unified robot boundary.
+
+        Fail-closed: the unified Bi boundary always takes the plain vendor
+        ``send_action(combined_action)`` path (no ``present_pos`` fan-out
+        from the controller). Per-side telemetry reports
+        ``{"reused": False, "age_ms": None, "fallback_reason": "unsupported"}``.
+        No positions are stored.
+        """
+        sides = ("left", "right")
+        reuse = {
+            side: {"reused": False, "age_ms": None, "fallback_reason": "unsupported"}
+            for side in sides
+        }
+        return self.robot.send_action(combined_action), reuse
 
 
 def build_controller(robot: Robot, cfg: RobotConfig) -> Controller:

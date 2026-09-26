@@ -17,6 +17,16 @@
 // below.
 const GRIP_PROBE_ENABLED = false;
 
+// D3C wall-clock debounce window (diagnostic pacing only; the
+// production FramePacket stream is untouched). It preserves the previously
+// measured physical behavior: the debounced grip-release trip fired after
+// 5 polls at the physically measured admitted cadence of 35.97 Hz, i.e.
+// 5 x (1000/35.97) = 139.0 ms. The old "~5 polls at the 16 ms cadence
+// (~80 ms)" comment was stale: the 16 ms throttleTick wrapper never set
+// the admitted rate. The window is poll-count independent on purpose so
+// behavior is identical at any frame rate.
+const GRIP_RELEASE_MISMATCH_MS = 139;
+
 // Probe gate: the top-of-file constant OR the explicit runtime opt-in.
 // Evaluated at init and on every poll so harnesses can enable the probe
 // without rebuilding.
@@ -32,37 +42,13 @@ function isGripProbeEnabled() {
 }
 
 /**
- * Canonical wrist-pivot mode tokens: "Off", "On".
- * Mirrors normalize_wrist_pivot_mode on the backend: True/"On"/"Full" map
- * to "On"; False/"Off"/"Roll Only"/None/missing/anything invalid maps to
- * "Off" (safe fallback). Legacy "Full" is accepted as "On" wherever a mode
- * token is read.
- * @param {*} value - raw mode value from any read edge
- * @returns {string} one of "Off", "On"
- */
-function normalizeWristPivotOnOff(value) {
-  if (value === true) return 'On';
-  if (value === false || value === undefined || value === null) return 'Off';
-  if (typeof value !== 'string') return 'Off';
-  const text = value.trim();
-  if (text === 'On' || text === 'Full') return 'On';
-  if (text === 'Off') return 'Off';
-  const lower = text.toLowerCase();
-  if (lower === 'true' || lower === 'on' || lower === 'full') return 'On';
-  return 'Off';
-}
-
-/**
- * Pure grab-delta helper shared by the production teleop path and the
- * B6.2 fixed-pivot A/B diagnostic, so OFF/ON semantics cannot drift.
+ * Pure grab-delta helper for the production teleop path.
  *
- * Convention (On/Full): currentPivot = p + R*r, referencePivot = p0 + R0*r,
- * then the existing grab-yaw transform. pivotOffset null is the exact B6.1
- * baseline path with no pivot math at all.
+ * Baseline path: world-space delta from the grab reference pose, then the
+ * existing grab-yaw transform.
  *
  * @param {object} args - {position, quaternion, grabStartPosition,
- *   grabStartQuaternion, grabYawQuaternion, pivotOffset}
- * @param {Array<number>|null} args.pivotOffset - validated [x,y,z] metres or null
+ *   grabStartQuaternion, grabYawQuaternion}
  * @returns {Array<number>} [x, y, z] grab-relative delta in metres
  */
 /**
@@ -91,41 +77,13 @@ function _telerobotBindingsApi() {
 
 function computeGrabDelta(args) {
   const position = args.position;
-  const quaternion = args.quaternion;
   const grabStartPosition = args.grabStartPosition;
-  const grabStartQuaternion = args.grabStartQuaternion;
   const grabYawQuaternion = args.grabYawQuaternion;
-  let pivotOffset = args.pivotOffset;
-  let pivotNumbers = null;
-  if (pivotOffset) {
-    // Producer-side validation already nulls malformed records, but the
-    // helper is also called directly: coerce here so NaN/Inf/wrong-shape can
-    // never enter the pivot math and instead take the baseline path.
-    const check = [pivotOffset[0], pivotOffset[1], pivotOffset[2]].map(Number);
-    if (pivotOffset.length === 3 && check.every(Number.isFinite)) pivotNumbers = check;
-    else pivotOffset = null;
-  }
-  let deltaWorld;
-  if (pivotOffset) {
-    // Use the validated numeric triple so a malformed-but-truthy record can
-    // never reach the vector math.
-    const offsetVec = new THREE.Vector3(pivotNumbers[0], pivotNumbers[1], pivotNumbers[2]);
-    const currentPivot = new THREE.Vector3(position.x, position.y, position.z)
-      .add(offsetVec.clone().applyQuaternion(quaternion));
-    const referenceQuaternion = (grabStartQuaternion && typeof grabStartQuaternion.clone === 'function')
-      ? grabStartQuaternion
-      : quaternion;
-    const referencePivot = new THREE.Vector3(
-      grabStartPosition.x, grabStartPosition.y, grabStartPosition.z
-    ).add(offsetVec.clone().applyQuaternion(referenceQuaternion));
-    deltaWorld = currentPivot.sub(referencePivot);
-  } else {
-    deltaWorld = new THREE.Vector3(
-      position.x - grabStartPosition.x,
-      position.y - grabStartPosition.y,
-      position.z - grabStartPosition.z
-    );
-  }
+  const deltaWorld = new THREE.Vector3(
+    position.x - grabStartPosition.x,
+    position.y - grabStartPosition.y,
+    position.z - grabStartPosition.z
+  );
   // Rotate delta into grab-relative coordinate system
   // Use inverse of grab yaw to transform world delta into grab-local delta
   const inverseGrabYaw = grabYawQuaternion.clone().invert();
@@ -151,19 +109,8 @@ AFRAME.registerComponent('controller-axes', {
     this.grabStartPosition = new THREE.Vector3();
     this.grabStartRotation = new THREE.Euler();
     this.grabStartQuaternion = new THREE.Quaternion();
-    // B5.1-style rearm key for the browser-side pivot correction:
-    // effective `On|Off + arc exclusion + hand + offset`. Compared every
-    // grabbing tick; an effective-config change while grabbing re-latches
-    // the reference (delta is exactly zero that frame) via the backend
-    // release_teleop_input path semantics.
-    this.grabPivotConfigKey = null;
     this.grabYawAngle = 0; // Y-axis rotation at grab time
     this.grabYawQuaternion = new THREE.Quaternion(); // For rotating axes to match grab direction
-    // B6.2 fixed-pivot A/B diagnostic: per-grip accumulator comparing the
-    // OFF (baseline) and ON (corrected pivot) hypothetical paths from the
-    // same raw poses. Never touches runtime mode or robot commands.
-    this.pivotAbRun = null;
-    this.pivotAbRef = null;
     
     // Determine which hand this controller is
     this.hand = this.el.id === 'right-hand' ? 'right' : 'left';
@@ -218,6 +165,11 @@ AFRAME.registerComponent('controller-axes', {
     // consecutive live polls reporting button 1 released while gripPressed
     // is true. Reset whenever the poll agrees or a grip event re-asserts.
     this._gripReleaseMismatchCount = 0;
+    // Wall-clock start of the current mismatch streak (performance.now() at
+    // the first disagreeing poll; null when there is no live mismatch). The
+    // count above is kept as diagnostic metadata only; the trip decision is
+    // purely wall-clock (GRIP_RELEASE_MISMATCH_MS).
+    this._gripReleaseMismatchStartMs = null;
     this.primaryButtonWasPressed = false;
     this.buttonsRaw = [];
 
@@ -232,7 +184,6 @@ AFRAME.registerComponent('controller-axes', {
     // line per state change, never per frame). Null until the first
     // gate-block or grip-engage-while-active evaluation.
     this._uiGateDiagKey = null;
-    this._lastCalibrationActive = undefined;
     this._onRuntimeSettingsEvent = null;
     this._onRuntimeSettingsAckEvent = null;
     this._onControlConnectionStatus = null;
@@ -328,7 +279,6 @@ AFRAME.registerComponent('controller-axes', {
     } catch (_) { /* continuity release is best-effort */ }
 
     this.createAxes();
-    this.tick = AFRAME.utils.throttleTick(this.tick, 16, this); // ~60fps for smooth rotation
   },
 
   _ensureControlResolver: function() {
@@ -364,7 +314,7 @@ AFRAME.registerComponent('controller-axes', {
     // Effective mapping change (any scheme, including fallback changes):
     // the resolver performed the forced logical release itself. Run the
     // logical falling-edge handler now, before the next packet is built, so
-    // isGrabbing/pivot state cannot leak across the mapping boundary.
+    // isGrabbing state cannot leak across the mapping boundary.
     if (result && result.forcedRelease) {
       try {
         this._onEngageFalling();
@@ -410,6 +360,7 @@ AFRAME.registerComponent('controller-axes', {
     // falling edge normally.
     this.gripPressed = false;
     this._gripReleaseMismatchCount = 0;
+    this._gripReleaseMismatchStartMs = null;
     this.gripAnalogValue = 0;
     this.triggerValue = 0;
     this.buttonA = false;
@@ -420,8 +371,8 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   _forceControlRelease: function(reason) {
-    // Continuity helper for calibration deactivation / connection loss /
-    // AR-loss / controller disconnect. The release is universal across
+    // Continuity helper for connection loss / AR-loss / controller
+    // disconnect. The release is universal across
     // effective schemes (including Standard): a grip held through the
     // boundary must never resume engaged with a pre-loss reference. The
     // resolver re-arms its fresh-engage latch, so the next packet is
@@ -745,16 +696,7 @@ AFRAME.registerComponent('controller-axes', {
 
   onAButtonDown: function() {
     this.buttonA = true;
-    // A (right) / X (left) is the WebXR primary face button. During the
-    // calibration suspension it is consumed by the wizard only; the manager
-    // deliberately suppresses ordinary controller packets and robot actions.
-    if (typeof window.webSocketManager?.handleWristPivotPrimaryButton === 'function') {
-      window.webSocketManager.handleWristPivotPrimaryButton(this.hand, this.getCurrentLiveWorldPose());
-    }
     this.primaryButtonWasPressed = true;
-    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
-      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, true);
-    }
     try {
       this._sampleControlBindings();
     } catch (_) { /* sampling must never break input events */ }
@@ -763,9 +705,6 @@ AFRAME.registerComponent('controller-axes', {
   onAButtonUp: function() {
     this.buttonA = false;
     this.primaryButtonWasPressed = false;
-    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
-      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
-    }
     try {
       this._sampleControlBindings();
     } catch (_) { /* sampling must never break input events */ }
@@ -803,19 +742,13 @@ AFRAME.registerComponent('controller-axes', {
     } catch (_) { /* release must never break disconnect handling */ }
     // A lost controller mid-press must not leave UI-interaction suppression
     // latched while the socket stays alive: the press that opened the
-    // interaction is gone, so clear the set (same place tracking and
-    // calibration state are cleared above/below).
+    // interaction is gone, so clear the set (same place tracking state is
+    // cleared above/below).
     try {
       if (typeof window.webSocketManager?.clearUiButtonInteractions === 'function') {
         window.webSocketManager.clearUiButtonInteractions();
       }
     } catch (_) { /* clearing must never break disconnect handling */ }
-    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
-      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
-    }
-    if (typeof window.webSocketManager?.abortWristPivotCapture === 'function') {
-      window.webSocketManager.abortWristPivotCapture(this.hand, 'controller disconnected');
-    }
   },
 
   getActiveXRSession: function() {
@@ -1010,6 +943,7 @@ AFRAME.registerComponent('controller-axes', {
       this.thumbstickButtonPressed = false;
       this.gripPressed = false;
       this._gripReleaseMismatchCount = 0;
+      this._gripReleaseMismatchStartMs = null;
       // The resolver's gripAnalog source always resets to raw 0 (finger-off,
       // not the 0.5 hold-neutral wire value) here;
       // only the probe diagnostics stay gated below.
@@ -1080,14 +1014,6 @@ AFRAME.registerComponent('controller-axes', {
     const primaryPressed = getButtonPressed(4);
     this.buttonA = primaryPressed;
     this.buttonB = getButtonPressed(5);
-
-    if (primaryPressed && !this.primaryButtonWasPressed
-      && typeof window.webSocketManager?.handleWristPivotPrimaryButton === 'function') {
-      window.webSocketManager.handleWristPivotPrimaryButton(this.hand, this.getCurrentLiveWorldPose());
-    }
-    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
-      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, primaryPressed);
-    }
     this.primaryButtonWasPressed = primaryPressed;
 
     // Common WebXR mapping: index 3 = thumbstick click.
@@ -1098,11 +1024,18 @@ AFRAME.registerComponent('controller-axes', {
     // gripPressed=true (stuck engage) until disconnect. Button 1 is the
     // documented grip/squeeze button. While it reports pressed the event
     // state is trusted outright; while it reports released against a pressed
-    // event state, clear gripPressed after 5 consecutive disagreeing polls
-    // (~5 polls at the 16 ms cadence). Any agreeing poll resets the streak.
-    // Never clears while button 1 reports pressed. Cheap: one boolean read
-    // plus one numeric counter; numeric-safe via the finite-counter guard.
-    // The next _sampleControlBindings then emits the falling edge normally.
+    // event state, clear gripPressed once the mismatch has persisted at
+    // least GRIP_RELEASE_MISMATCH_MS (139 ms) since the first disagreeing
+    // poll. Derivation: the previous 5-poll trip at the physically measured
+    // admitted cadence of 35.97 Hz is 5 x (1000/35.97) = 139.0 ms; the old
+    // "~5 polls at the 16 ms cadence (~80 ms)" comment was stale because the
+    // throttleTick wrapper never set the admitted rate. The trip is purely
+    // wall-clock: no poll count can trip it early or delay it. Any agreeing
+    // poll resets both the diagnostic streak and the start timestamp. Never
+    // clears while button 1 reports pressed. Cheap: one boolean read plus
+    // one numeric counter and one timestamp; numeric-safe via the
+    // finite-counter guard. The next _sampleControlBindings then emits the
+    // falling edge normally.
     var gripPolledPressed = false;
     try {
       gripPolledPressed = getButtonPressed(1);
@@ -1111,18 +1044,39 @@ AFRAME.registerComponent('controller-axes', {
     }
     if (gripPolledPressed) {
       this._gripReleaseMismatchCount = 0;
+      this._gripReleaseMismatchStartMs = null;
     } else if (this.gripPressed) {
       var streak = this._gripReleaseMismatchCount;
       if (typeof streak !== 'number' || !Number.isFinite(streak)) streak = 0;
       streak += 1;
-      if (streak >= 5) {
+      var mismatchStartMs = this._gripReleaseMismatchStartMs;
+      if (typeof mismatchStartMs !== 'number' || !Number.isFinite(mismatchStartMs)) {
+        try {
+          mismatchStartMs = performance.now();
+        } catch (_) {
+          mismatchStartMs = null;
+        }
+        this._gripReleaseMismatchStartMs = mismatchStartMs;
+      }
+      var mismatchElapsedMs = null;
+      try {
+        if (typeof mismatchStartMs === 'number' && Number.isFinite(mismatchStartMs)) {
+          mismatchElapsedMs = performance.now() - mismatchStartMs;
+        }
+      } catch (_) {
+        mismatchElapsedMs = null;
+      }
+      if (typeof mismatchElapsedMs === 'number' && Number.isFinite(mismatchElapsedMs)
+        && mismatchElapsedMs >= GRIP_RELEASE_MISMATCH_MS) {
         this.gripPressed = false;
         this._gripReleaseMismatchCount = 0;
+        this._gripReleaseMismatchStartMs = null;
       } else {
         this._gripReleaseMismatchCount = streak;
       }
     } else {
       this._gripReleaseMismatchCount = 0;
+      this._gripReleaseMismatchStartMs = null;
     }
     // Poll-based interaction lease (every live tick): when the physical
     // trigger is released the manager drains event-stranded UI entries so a
@@ -1195,12 +1149,11 @@ AFRAME.registerComponent('controller-axes', {
   },
 
   handleThumbstickReset: function() {
-    // Calibration owns controller buttons for the duration of the wizard;
-    // never even attempt a reset action from a simultaneous stick hold.
+    // While the mapping editor is open teleoperation is suspended; never
+    // even attempt a reset action from a simultaneous stick hold.
     // The mapping editor suspends teleoperation the same way: a
     // thumbstick-click reset held into the editor must not fire.
-    if (window.webSocketManager?.wristPivotCalibrationActive
-      || window.webSocketManager?.mappingEditorActive) {
+    if (window.webSocketManager?.mappingEditorActive) {
       this.thumbstickResetHoldStart = null;
       return;
     }
@@ -1297,193 +1250,6 @@ AFRAME.registerComponent('controller-axes', {
     return { position, quaternion };
   },
 
-  getEffectivePivotConfig: function() {
-    // Prefer the manager's single validated helper; the manual fallback
-    // applies the same canonical exclusion (Natural Arc On forces pivot
-    // effective Off) so focused harnesses with a partial manager stub keep
-    // exact baseline semantics. The key carries the effective On/Off plus
-    // the arc exclusion state, so an Arc toggle mid-grip relatches to the
-    // current pose with an exact zero-delta frame like the offset path.
-    const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
-    if (manager && typeof manager.getEffectiveWristPivotConfig === 'function') {
-      try {
-        const config = manager.getEffectiveWristPivotConfig(this.hand);
-        const mode = normalizeWristPivotOnOff(config && (config.mode !== undefined ? config.mode : config.requested));
-        if (config && Array.isArray(config.offset)) return { mode, offset: config.offset.slice(), key: String(config.key) };
-        return { mode, offset: null, key: String((config && config.key) || 'fallback') };
-      } catch (_) { /* fall through to the manual read below */ }
-    }
-    const arcOn = !!(manager && manager.runtimeSettings
-      && manager.runtimeSettings.natural_wrist_arc === 'On');
-    let mode = normalizeWristPivotOnOff(manager && manager.runtimeSettings
-      && manager.runtimeSettings.wrist_pivot_compensation);
-    if (arcOn) mode = 'Off';
-    let offset = null;
-    if (mode !== 'Off') {
-      const value = manager && manager.wristPivotCalibrations && manager.wristPivotCalibrations[this.hand]
-        && manager.wristPivotCalibrations[this.hand].offset_m;
-      if (Array.isArray(value) && value.length === 3) {
-        const parsed = value.map(Number);
-        if (parsed.every(Number.isFinite)) offset = parsed;
-      }
-    }
-    return { mode, offset, key: `${mode}|arc:${arcOn ? 'On' : 'Off'}|${this.hand}|${offset ? offset.join(',') : 'none'}` };
-  },
-
-  getDiagnosticPivotOffset: function() {
-    // Validated per-hand offset for the diagnostic ON path, read
-    // independently of the configured Off/On mode so the ON hypothesis
-    // is computable even when the selected mode is OFF. Strict per-hand:
-    // a missing/malformed record for THIS hand yields null, never a
-    // substitute from the other hand.
-    try {
-      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
-      if (manager && typeof manager._validWristPivotOffset === 'function') {
-        const offset = manager._validWristPivotOffset(
-          (manager.wristPivotCalibrations || {})[this.hand]
-        );
-        return offset ? offset.slice() : null;
-      }
-      const value = manager && manager.wristPivotCalibrations && manager.wristPivotCalibrations[this.hand]
-        && manager.wristPivotCalibrations[this.hand].offset_m;
-      if (Array.isArray(value) && value.length === 3) {
-        const parsed = value.map(Number);
-        if (parsed.every(Number.isFinite)) return parsed;
-      }
-    } catch (_) { /* no diagnostic offset */ }
-    return null;
-  },
-
-  resetPivotAbRun: function() {
-    // Latch a diagnostic-fixed reference at grip-down and reset the
-    // position-only accumulator. Kept independent of the production
-    // mid-grip relatch so one grip window yields one comparable run.
-    try {
-      this.pivotAbRef = {
-        position: this.grabStartPosition.clone(),
-        quaternion: (this.grabStartQuaternion && typeof this.grabStartQuaternion.clone === 'function')
-          ? this.grabStartQuaternion.clone()
-          : this.el.object3D.quaternion.clone(),
-      };
-    } catch (_) {
-      this.pivotAbRef = null;
-    }
-    this.pivotAbRun = {
-      frames: 0,
-      offSumSq: 0, onSumSq: 0,
-      offMax: 0, onMax: 0,
-      offPath: 0, onPath: 0,
-      offStepMax: 0, onStepMax: 0,
-      offPrev: [0, 0, 0], onPrev: [0, 0, 0],
-      offLast: [0, 0, 0], onLast: [0, 0, 0],
-      onAvailable: true,
-    };
-  },
-
-  accumulatePivotAbSample: function(position, quaternion) {
-    const run = this.pivotAbRun;
-    if (!run || !this.pivotAbRef) return;
-    let offVec;
-    try {
-      offVec = computeGrabDelta({
-        position, quaternion,
-        grabStartPosition: this.pivotAbRef.position,
-        grabStartQuaternion: this.pivotAbRef.quaternion,
-        grabYawQuaternion: this.grabYawQuaternion,
-        pivotOffset: null,
-      });
-    } catch (_) {
-      return;
-    }
-    let onVec = null;
-    const diagOffset = this.getDiagnosticPivotOffset();
-    // The ON hypothesis always uses the Full helper math from the same raw
-    // pose (OFF-vs-FULL hypothetical); it never alters the production delta.
-    if (diagOffset) {
-      try {
-        onVec = computeGrabDelta({
-          position, quaternion,
-          grabStartPosition: this.pivotAbRef.position,
-          grabStartQuaternion: this.pivotAbRef.quaternion,
-          grabYawQuaternion: this.grabYawQuaternion,
-          pivotOffset: diagOffset,
-        });
-      } catch (_) {
-        onVec = null;
-      }
-    }
-    if (!onVec) run.onAvailable = false;
-    const accumulate = (key, vec, prevKey) => {
-      const mm = [vec[0] * 1000, vec[1] * 1000, vec[2] * 1000];
-      const norm = Math.sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
-      run[key + 'SumSq'] += norm * norm;
-      if (norm > run[key + 'Max']) run[key + 'Max'] = norm;
-      const prev = run[prevKey];
-      const step = Math.sqrt(
-        (mm[0] - prev[0]) * (mm[0] - prev[0])
-        + (mm[1] - prev[1]) * (mm[1] - prev[1])
-        + (mm[2] - prev[2]) * (mm[2] - prev[2])
-      );
-      run[key + 'Path'] += step;
-      if (step > run[key + 'StepMax']) run[key + 'StepMax'] = step;
-      run[prevKey] = mm;
-      run[key + 'Last'] = mm;
-    };
-    accumulate('off', offVec, 'offPrev');
-    if (onVec) accumulate('on', onVec, 'onPrev');
-    run.frames += 1;
-  },
-
-  emitPivotAbSummary: function() {
-    // Exactly one summary per grip window, on release, only when the run
-    // holds enough frames. Guarded by the existing manager socket; never
-    // alters the selected runtime mode or the FramePacket stream.
-    const run = this.pivotAbRun;
-    if (!run || run.frames < 5) return;
-    const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
-    if (!manager) return;
-    let socketOpen = false;
-    try {
-      const expectedOpen = (typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN !== 'undefined')
-        ? WebSocket.OPEN : 1;
-      socketOpen = !!(manager.isConnected && manager.socket && manager.socket.readyState === expectedOpen);
-    } catch (_) {
-      socketOpen = false;
-    }
-    if (!socketOpen) return;
-    const normOf = (v) => Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    const offRms = Math.sqrt(run.offSumSq / run.frames);
-    const onRms = run.onAvailable ? Math.sqrt(run.onSumSq / run.frames) : 0;
-    // Emit the canonical configured token ("Off"/"On"; legacy "Full" reads
-    // as "On"). When the mode is Off the ON hypothetical above is still the
-    // Full correction (OFF-vs-FULL); see accumulatePivotAbSample.
-    let mode = 'Off';
-    try {
-      mode = normalizeWristPivotOnOff(this.getEffectivePivotConfig().mode);
-    } catch (_) { /* keep default */ }
-    const payload = {
-      type: 'wrist_pivot_ab',
-      hand: this.hand,
-      mode,
-      frames: run.frames,
-      off_net_mm: normOf(run.offLast),
-      on_net_mm: run.onAvailable ? normOf(run.onLast) : 0,
-      off_rms_mm: offRms,
-      on_rms_mm: onRms,
-      off_max_mm: run.offMax,
-      on_max_mm: run.onAvailable ? run.onMax : 0,
-      off_path_mm: run.offPath,
-      on_path_mm: run.onAvailable ? run.onPath : 0,
-      off_step_max_mm: run.offStepMax,
-      on_step_max_mm: run.onAvailable ? run.onStepMax : 0,
-      reduction_pct: (run.onAvailable && offRms > 0) ? ((offRms - onRms) / offRms) * 100 : 0,
-      on_available: run.onAvailable,
-    };
-    try {
-      manager.socket.send(JSON.stringify(payload));
-    } catch (_) { /* diagnostic must never break teleop */ }
-  },
-
   onGripDown: function() {
     if (!this.el.object3D) return;
     // Physical event: record grip state and re-sample the resolver. The
@@ -1491,6 +1257,7 @@ AFRAME.registerComponent('controller-axes', {
     // Authoritative event: any poll-disagreement streak is stale.
     this.gripPressed = true;
     this._gripReleaseMismatchCount = 0;
+    this._gripReleaseMismatchStartMs = null;
     if (!this._ensureControlResolver()) {
       // Legacy path (bindings.js absent): direct latch, exact pre-B7 body.
       this._onEngageRising();
@@ -1521,17 +1288,6 @@ AFRAME.registerComponent('controller-axes', {
     if (this.grabStartQuaternion && typeof this.grabStartQuaternion.copy === 'function') {
       this.grabStartQuaternion.copy(this.el.object3D.quaternion);
     }
-    try {
-      this.grabPivotConfigKey = this.getEffectivePivotConfig().key;
-    } catch (_) {
-      this.grabPivotConfigKey = null;
-    }
-    try {
-      this.resetPivotAbRun();
-    } catch (_) {
-      this.pivotAbRun = null;
-      this.pivotAbRef = null;
-    }
     
     // Get the controller's backward direction (positive Z in local space)
     // This makes Z axis point where the back of the controller is facing
@@ -1551,6 +1307,7 @@ AFRAME.registerComponent('controller-axes', {
     // logical falling-edge handler runs ONLY from a resolver edge below.
     this.gripPressed = false;
     this._gripReleaseMismatchCount = 0;
+    this._gripReleaseMismatchStartMs = null;
     if (!this._ensureControlResolver()) {
       // Legacy path (bindings.js absent): direct release, exact pre-B7 body.
       this._onEngageFalling();
@@ -1563,11 +1320,6 @@ AFRAME.registerComponent('controller-axes', {
 
   _onEngageFalling: function() {
     this.isGrabbing = false;
-    try {
-      this.emitPivotAbSummary();
-    } catch (_) { /* diagnostic must never break teleop */ }
-    this.pivotAbRun = null;
-    this.pivotAbRef = null;
   },
 
   createAxes: function() {
@@ -1645,7 +1397,7 @@ AFRAME.registerComponent('controller-axes', {
     return { container, shaft, cone, label: labelText, axisName: label };
   },
 
-  tick: function() {
+  tick: function(time, delta) {
     if (!this.el.object3D) {
       // Degraded-path safety: without a pose the tick cannot sample, so an
       // engaged latch would persist and the first frame after recovery would
@@ -1667,37 +1419,6 @@ AFRAME.registerComponent('controller-axes', {
       }
       return;
     }
-    const rawTrackedPose = this.getRawTrackedPose();
-    let worldTrackedPose = rawTrackedPose ? this.getWorldTrackedPose(rawTrackedPose) : null;
-    if (rawTrackedPose && this.hasXRSessionSource()) {
-      // Keep the guide/readiness feed on the same current XRFrame -> scene
-      // world conversion that the press-time gate uses.
-      const liveWorldPose = this.getCurrentLiveWorldPose();
-      worldTrackedPose = liveWorldPose ? {
-        position: { x: liveWorldPose.position[0], y: liveWorldPose.position[1], z: liveWorldPose.position[2] },
-        quaternion: { x: liveWorldPose.rotation[0], y: liveWorldPose.rotation[1], z: liveWorldPose.rotation[2], w: liveWorldPose.rotation[3] }
-      } : null;
-    }
-    if (worldTrackedPose && typeof window.webSocketManager?.updateWristPivotWorldPose === 'function') {
-      window.webSocketManager.updateWristPivotWorldPose(this.hand,
-        [worldTrackedPose.position.x, worldTrackedPose.position.y, worldTrackedPose.position.z],
-        [worldTrackedPose.quaternion.x, worldTrackedPose.quaternion.y, worldTrackedPose.quaternion.z, worldTrackedPose.quaternion.w]);
-    } else if (worldTrackedPose && typeof window.webSocketManager?.updateWristPivotHomePose === 'function') {
-      // Compatibility with focused B6.1 harnesses and older page bundles.
-      window.webSocketManager.updateWristPivotHomePose(this.hand,
-        [worldTrackedPose.position.x, worldTrackedPose.position.y, worldTrackedPose.position.z],
-        [worldTrackedPose.quaternion.x, worldTrackedPose.quaternion.y, worldTrackedPose.quaternion.z, worldTrackedPose.quaternion.w]);
-    } else if (typeof window.webSocketManager?.clearWristPivotCurrentWorldPose === 'function') {
-      // A retained Object3D pose is not a current tracking reading; make the
-      // pre-gesture HOME sanity check show RETURN TO HOME instead of reusing it.
-      window.webSocketManager.clearWristPivotCurrentWorldPose(this.hand);
-    }
-    if (rawTrackedPose && typeof window.webSocketManager?.collectWristPivotPose === 'function') {
-      window.webSocketManager.collectWristPivotPose(this.hand,
-        [rawTrackedPose.position.x, rawTrackedPose.position.y, rawTrackedPose.position.z],
-        [rawTrackedPose.quaternion.x, rawTrackedPose.quaternion.y, rawTrackedPose.quaternion.z, rawTrackedPose.quaternion.w]);
-    }
-
     const position = this.el.object3D.position;
     const rotation = this.el.object3D.rotation;
 
@@ -1728,56 +1449,16 @@ AFRAME.registerComponent('controller-axes', {
     if (this.isGrabbing) {
       prefix = 'Δ';
       if (this.data.showPosition) {
-        // Browser-side wrist-pivot correction on absolute poses:
-        // currentPivot = p + R*r, referencePivot = p0 + R0*r, then the
-        // existing grab-yaw transform. OFF (or invalid offset) is the exact
-        // original delta path with no pivot math at all.
-        let pivotOffset = null;
-        let pivotKey = null;
-        try {
-          const config = this.getEffectivePivotConfig();
-          pivotOffset = config.offset;
-          pivotKey = config.key;
-        } catch (_) {
-          pivotOffset = null;
-          pivotKey = null;
-        }
-        if (pivotKey !== null && pivotKey !== this.grabPivotConfigKey) {
-          // B5.1-style rearm: an effective-config/offset change while
-          // grabbing resets the reference to the CURRENT absolute pose, so
-          // the toggle itself generates no motion. grabYawQuaternion is
-          // intentionally kept.
-          this.grabStartPosition.copy(position);
-          if (this.grabStartQuaternion && typeof this.grabStartQuaternion.copy === 'function') {
-            this.grabStartQuaternion.copy(this.el.object3D.quaternion);
-          }
-          this.grabPivotConfigKey = pivotKey;
-          pivotOffset = null;
-          const zeroDelta = new THREE.Vector3(0, 0, 0);
-          displayX = zeroDelta.x;
-          displayY = zeroDelta.y;
-          displayZ = zeroDelta.z;
-        } else {
-          // The pure helper keys only on pivotOffset: null is the exact
-          // original delta (Off), a validated offset is the Full correction.
-          const delta = computeGrabDelta({
-            position,
-            quaternion: this.el.object3D.quaternion,
-            grabStartPosition: this.grabStartPosition,
-            grabStartQuaternion: this.grabStartQuaternion,
-            grabYawQuaternion: this.grabYawQuaternion,
-            pivotOffset,
-          });
-          displayX = delta[0];
-          displayY = delta[1];
-          displayZ = delta[2];
-          // B6.2 diagnostic: accumulate BOTH hypothetical paths from this
-          // same raw pose. Uses its own grip-down reference; never alters
-          // the production delta above.
-          try {
-            this.accumulatePivotAbSample(position, this.el.object3D.quaternion);
-          } catch (_) { /* diagnostic must never break teleop */ }
-        }
+        const delta = computeGrabDelta({
+          position,
+          quaternion: this.el.object3D.quaternion,
+          grabStartPosition: this.grabStartPosition,
+          grabStartQuaternion: this.grabStartQuaternion,
+          grabYawQuaternion: this.grabYawQuaternion,
+        });
+        displayX = delta[0];
+        displayY = delta[1];
+        displayZ = delta[2];
       }
       if (this.data.showRotation) {
         // For rotation, show delta relative to grab start rotation
@@ -1824,21 +1505,6 @@ AFRAME.registerComponent('controller-axes', {
     // disabled. Frames with no edge are byte-identical to before.
     const preSampleGrabbing = this.isGrabbing;
     this.pollGamepadInputs();
-    // Continuity: calibration deactivation is a control-session boundary for
-    // every effective scheme (including Standard). The manager's
-    // setWristPivotCalibrationActive(false) already emits its own neutral
-    // handshake; this only releases the logical engage latch so the next
-    // live frame cannot resume engaged with a pre-suspension reference.
-    try {
-      const manager = (typeof window !== 'undefined') ? window.webSocketManager : null;
-      const calActive = !!(manager && manager.wristPivotCalibrationActive);
-      if (this._lastCalibrationActive === undefined) {
-        this._lastCalibrationActive = calActive;
-      } else if (this._lastCalibrationActive && !calActive) {
-        this._forceControlRelease('calibration-deactivated');
-      }
-      this._lastCalibrationActive = calActive;
-    } catch (_) { /* continuity release is best-effort */ }
     // Feed the resolver with the freshly polled trigger/A/B values. The
     // resolved outputs below drive the packet; `pos` keeps using
     // this.isGrabbing (the logical resolver value). The wire protocol and
@@ -1887,7 +1553,14 @@ AFRAME.registerComponent('controller-axes', {
       // enabled = isGrabbing (logical resolver value)
       const enabled = this.isGrabbing;
 
-      // Update controller data in WebSocket manager (PosePacket format)
+      // Update controller data in WebSocket manager (PosePacket format).
+      // D3C coalescing: the A-Frame frame token is passed through when
+      // finite so the manager emits at most one combined FramePacket per
+      // render frame (microtask fallback covers single-hand frames).
+      // Legacy callers (no/invalid token, e.g. older vm harnesses driving
+      // tick with no args) keep exactly today's behavior: store above, then
+      // send synchronously here.
+      const frameToken = (typeof time === 'number' && Number.isFinite(time)) ? time : null;
       window.webSocketManager.updateControllerData(
         this.hand,
         pos,
@@ -1898,11 +1571,16 @@ AFRAME.registerComponent('controller-axes', {
           trigger: resolvedTrigger,
           buttonA: this.buttonA,
           buttonB: this.buttonB
-        }
+        },
+        frameToken
       );
-      
-      // Send data (the manager will batch both controllers' data as FramePacket)
-      window.webSocketManager.sendControllerData();
+
+      // Send data (the manager will batch both controllers' data as FramePacket).
+      // With a live frame token the manager owns the send timing; without
+      // one this explicit send is the legacy path.
+      if (frameToken === null) {
+        window.webSocketManager.sendControllerData();
+      }
     }
   },
 
@@ -1935,12 +1613,6 @@ AFRAME.registerComponent('controller-axes', {
         delete window.__telerobotGripProbe[this.hand];
       }
     } catch (_) { /* probe teardown must never break remove() */ }
-    if (typeof window.webSocketManager?.setWristPivotPrimaryButtonState === 'function') {
-      window.webSocketManager.setWristPivotPrimaryButtonState(this.hand, false);
-    }
-    if (typeof window.webSocketManager?.abortWristPivotCapture === 'function') {
-      window.webSocketManager.abortWristPivotCapture(this.hand, 'controller removed');
-    }
     window.telerobotHaptics?.unregisterController(this.hand, this);
     // Remove event listeners
     this.el.removeEventListener('gripdown', this.onGripDown);

@@ -10,10 +10,13 @@ Provenance marker design
 
 Migration rule (marker-gated, NOT value-only): when the saved schema is
 missing or < 2, only the two clamp mode keys map ``"Off"`` (or YAML-1.1
-``False``) to ``"High"``. Everything else — other settings, pivot, custom
-magnitudes, missing-key defaults — is unchanged. With schema >= 2 every
-explicit Off/Low/Medium/High/Custom value is honored exactly, so a legacy
-default Off and an intentional Off are distinguished solely by the marker.
+``False``) to ``"High"``. Everything else — other settings, custom
+magnitudes, missing-key defaults — is unchanged. The abandoned
+``wrist_pivot_compensation`` key from legacy files is dropped gracefully
+(never active); it is kept in the fixtures below only as graceful-ignore
+evidence. With schema >= 2 every explicit Off/Low/Medium/High/Custom value
+is honored exactly, so a legacy default Off and an intentional Off are
+distinguished solely by the marker.
 """
 
 from types import SimpleNamespace
@@ -68,7 +71,6 @@ def _cfg():
             gripper_trigger_mode="Press Trigger to Open",
             motion_smoothing="Balanced",
             gripper_speed_mode="Normal",
-            wrist_pivot_compensation="Off",
         ),
         joint_movement_clamp="High",
         joint_movement_clamp_custom_deg=10.0,
@@ -97,7 +99,8 @@ def test_legacy_runtime_off_off_migrates_to_high_high():
     # Customs and unrelated settings are untouched by the migration.
     assert effective["joint_movement_clamp_custom_deg"] == 10.0
     assert effective["end_effector_movement_clamp_custom_cm"] == 0.5
-    assert effective["wrist_pivot_compensation"] == "Off"
+    # The abandoned pivot key from legacy files is ignored, never active.
+    assert "wrist_pivot_compensation" not in effective
     assert effective["workspace_scale"] == "1:1 (Normal)"
 
 
@@ -116,9 +119,11 @@ def test_legacy_config_off_off_migrates_to_high_high():
     settings = launcher_settings_from_document(copy.deepcopy(LEGACY_CONFIG_OFF))
     assert settings.joint_movement_clamp == "High"
     assert settings.end_effector_movement_clamp == "High"
-    # Pivot and customs are preserved exactly; only the Off modes migrate.
-    # (Legacy "On"/"Full" input normalizes to the canonical "On" token.)
-    assert settings.wrist_pivot_compensation == "On"
+    # Customs are preserved exactly; only the Off modes migrate.  The legacy
+    # pivot entry in the fixture above is ignored at the launcher boundary:
+    # no pivot attribute survives on the parsed settings and the key never
+    # reaches any writer output.
+    assert not hasattr(settings, "wrist_pivot_compensation")
     assert settings.joint_movement_clamp_custom_deg == 10.0
     assert settings.end_effector_movement_clamp_custom_cm == 0.5
 

@@ -363,78 +363,20 @@ class B5RearmActionSafetyTests(unittest.TestCase):
         )
         self.assertIn(f"generation={generation}", out)
 
-    def test_calibration_suspension_requires_current_owner(self):
+    def test_calibration_suspension_plumbing_is_removed(self):
+        # The wrist-pivot calibration suspension feature was removed from
+        # production: no suspension entry point, socket set, owner check, or
+        # pivot request handler may remain on the server.
         server = self.make_server()
-        owner = object()
-        intruder = object()
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=True, sequence=0), owner
-        ))
-        rejected = server._set_calibration_suspension(intruder, True)
-        self.assertFalse(rejected["accepted"])
-        self.assertIs(server._observation_owner, owner)
-        self.assertNotIn(intruder, server._calibration_suspension_sockets)
-
-    def test_calibration_timeout_is_quiet_but_still_rearms(self):
-        clock = FakeClock()
-        server = self.make_server(clock)
-        owner = object()
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=True, sequence=0), owner
-        ))
-        self.assertTrue(server._set_calibration_suspension(owner, True)["accepted"])
-        # The one explicit neutral release frame is safe and reclaims the
-        # owner under the ordinary B5 re-arm gate.
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=False, sequence=1), owner
-        ))
-        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
-        self.assertIsNone(server.get_fresh_observation())
-        self.assertFalse(server.consume_input_loss_transition())
-        self.assertTrue(server._teleop_rearm_required)
-        self.assertTrue(server._stale_action_suppressed)
-
-    def test_unexpected_release_during_suspension_is_still_a_loss(self):
-        server = self.make_server()
-        owner = object()
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=True, sequence=0), owner
-        ))
-        self.assertTrue(server._set_calibration_suspension(owner, True)["accepted"])
-        self.assertFalse(server._release_controller_input(owner, intentional=False))
-        self.assertTrue(server.consume_input_loss_transition())
-
-    def test_timeout_race_is_quiet_only_for_validated_suspension_owner(self):
-        clock = FakeClock()
-        server = self.make_server(clock)
-        owner = object()
-        intruder = object()
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=True, sequence=0), owner
-        ))
-        # A stale/non-owner lifecycle message cannot mark the owner as
-        # intentionally suspended.
-        self.assertFalse(server._set_calibration_suspension(intruder, True)["accepted"])
-        clock.advance(CONTROLLER_INPUT_TIMEOUT_SECONDS)
-        self.assertIsNone(server.get_fresh_observation())
-        self.assertTrue(server.consume_input_loss_transition())
-
-    def test_suspended_old_owner_cannot_authorize_after_new_rearm_owner(self):
-        server = self.make_server()
-        old_owner = object()
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=True, sequence=0), old_owner
-        ))
-        self.assertTrue(server._set_calibration_suspension(old_owner, True)["accepted"])
-        new_owner = object()
-        self.assertTrue(server._store_controller_observation(
-            controller_frame(enabled=False, sequence=0), new_owner
-        ))
-        self.assertIs(server._observation_owner, new_owner)
-        self.assertFalse(server._calibration_owner_allowed(old_owner))
-        self.assertFalse(server._solve_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
-        self.assertFalse(server._save_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
-        self.assertFalse(server._clear_wrist_pivot_request({"hand": "right"}, old_owner)["valid"])
+        for missing in (
+            "_set_calibration_suspension",
+            "_calibration_suspension_sockets",
+            "_calibration_owner_allowed",
+            "_solve_wrist_pivot_request",
+            "_save_wrist_pivot_request",
+            "_clear_wrist_pivot_request",
+        ):
+            self.assertFalse(hasattr(server, missing), missing)
 
     def test_runtime_settings_requires_current_owner(self):
         server = self.make_server()

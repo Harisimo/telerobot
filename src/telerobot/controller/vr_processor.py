@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 import logging
 import time
 import math
+import os
 from collections.abc import Callable, Mapping
 
 import numpy as np
@@ -40,7 +41,6 @@ from telerobot.controller.teleop_math import (
     natural_wrist_arc_position,
     shared_wrist_pivot,
 )
-from telerobot.config import canonicalize_wrist_modes, normalize_wrist_pivot_mode
 from telerobot.logger import get_logger
 
 
@@ -68,7 +68,7 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
     the default mode this class delegates directly to LeRobot's implementation
     so B6.2/B6.3 fixed-TCP behavior is byte-for-byte equivalent at the action
     contract.  The robot wrist geometry is read from the same production
-    Placo robot used by ``SORobotKinematics``; no controller pivot calibration
+    Placo robot used by ``SORobotKinematics``; no wrist-calibration
     values are involved.
     """
 
@@ -76,6 +76,12 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
     _natural_wrist_pivot_world: np.ndarray | None = field(default=None, init=False, repr=False)
     _natural_pivot_to_tcp_local: np.ndarray | None = field(default=None, init=False, repr=False)
     _natural_relatch_required: bool = field(default=False, init=False, repr=False)
+    _d1b_gain_diagnostic: dict = field(default_factory=dict, init=False, repr=False)
+    _d1b_diagnostics_enabled: bool = field(
+        default_factory=lambda: os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1",
+        init=False,
+        repr=False,
+    )
 
     @staticmethod
     def _transition_observation(step):
@@ -190,7 +196,25 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
         return changed
 
     def action(self, action):
+        if self._d1b_diagnostics_enabled:
+            self._d1b_gain_diagnostic = {}
         if not self.natural_wrist_arc:
+            if self._d1b_diagnostics_enabled:
+                try:
+                    standard = tuple(
+                        float(action.get(f"target_{axis}", 0.0)) * float(self.end_effector_step_sizes[axis])
+                        for axis in ("x", "y", "z")
+                    )
+                    rotation = tuple(float(action.get(f"target_w{axis}", 0.0)) for axis in ("x", "y", "z"))
+                    self._d1b_gain_diagnostic = {
+                        "arc_enabled": False,
+                        "standard_translation_m": standard,
+                        "controller_rotation_delta": rotation,
+                        "arc_rotation_translation_m": (0.0, 0.0, 0.0),
+                        "target_displacement_magnitude_before_safety": math.sqrt(sum(value * value for value in standard)),
+                    }
+                except (TypeError, ValueError, KeyError, OverflowError):
+                    self._d1b_gain_diagnostic = {}
             return super().action(action)
 
         observation = self._transition_observation(self)
@@ -261,6 +285,21 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
                     translation_delta_world_m=delta_translation,
                 )
                 ref_position = np.asarray(used_reference[:3, 3], dtype=float)
+                if self._d1b_diagnostics_enabled:
+                    try:
+                        self._d1b_gain_diagnostic = {
+                            "arc_enabled": True,
+                            "standard_translation_m": tuple(float(v) for v in delta_translation),
+                            "controller_rotation_delta": (wx, wy, wz),
+                            "arc_rotation_translation_m": tuple(
+                                float(v) for v in natural_target - ref_position - delta_translation
+                            ),
+                            "target_displacement_magnitude_before_safety": float(
+                                np.linalg.norm(natural_target - ref_position)
+                            ),
+                        }
+                    except Exception:
+                        self._d1b_gain_diagnostic = {}
                 action = dict(action)
                 action["target_x"] = float(natural_target[0] - ref_position[0]) / self.end_effector_step_sizes["x"]
                 action["target_y"] = float(natural_target[1] - ref_position[1]) / self.end_effector_step_sizes["y"]
@@ -333,13 +372,6 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
     gripper_speed_scale: float = 1.0
-    # Pivot correction runs browser-side on absolute poses; these fields
-    # only track the requested mode per hand so mode/calibration changes
-    # still relatch safely.  ``None`` is the fail-safe representation for a
-    # missing/invalid hand calibration.  Modes: "Off" / "On".
-    wrist_pivot_mode: str = "Off"
-    wrist_pivot_offset: tuple[float, float, float] | None = None
-    wrist_pivot_hand: str | None = None
     _motion_smoother: MotionSmoother = field(default_factory=MotionSmoother, init=False, repr=False)
 
     # Thumbstick-controlled wrist roll.
@@ -359,49 +391,6 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         self._last_roll_time = None
         self._motion_smoother.reset()
 
-    def set_wrist_pivot_state(
-        self, mode, offset=None, *, hand: str | None = None
-    ) -> bool:
-        """Set the effective hand-specific pivot mode and safely relatch.
-
-        ``offset=None`` is intentional: it means compensation was requested
-        but this hand has no valid calibration, so the exact raw-position
-        baseline remains active.  Stale ``True``/``"On"``/``"Full"``/``"Roll
-        Only"`` spellings normalize to ``"On"``/``"Off"``; anything unknown
-        falls back to ``"Off"``.
-        """
-        normalized = normalize_wrist_pivot_mode(mode)
-        try:
-            candidate = None if offset is None else tuple(float(v) for v in offset)
-        except (TypeError, ValueError, OverflowError):
-            candidate = None
-        new_offset = (
-            candidate
-            if candidate is not None
-            and len(candidate) == 3
-            and all(math.isfinite(value) for value in candidate)
-            else None
-        )
-        new_hand = None if hand is None else str(hand)
-        changed = (
-            normalize_wrist_pivot_mode(getattr(self, "wrist_pivot_mode", "Off")) != normalized
-            or getattr(self, "wrist_pivot_offset", None) != new_offset
-            or getattr(self, "wrist_pivot_hand", None) != new_hand
-        )
-        if changed:
-            self.wrist_pivot_mode = normalized
-            self.wrist_pivot_offset = new_offset
-            self.wrist_pivot_hand = new_hand
-            get_logger().debug(
-                "wrist_pivot state hand=%s requested=%s effective=%s offset=%s relatch=true",
-                new_hand,
-                normalized,
-                normalized != "Off" and new_offset is not None,
-                new_offset,
-            )
-            self.reset_input_state()
-        return changed
-
     def _deadzone(self, value: float, threshold: float = 0.15) -> float:
         return 0.0 if abs(value) < threshold else value
 
@@ -412,9 +401,6 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
-        wrist_pivot_mode: str | None = None,
-        wrist_pivot_offset=None,
-        wrist_pivot_hand: str | None = None,
         defer_reset: bool = False,
         **_legacy,
     ) -> bool:
@@ -424,15 +410,21 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         next VR action re-latches at the current hand pose instead of causing a jump.
 
         ``defer_reset`` is used only by :class:`Controller` while it owns a
-        complete pivot-mode transaction.  That transaction
+        complete natural-arc mode transaction.  That transaction
         resets the mapper together with downstream state through one
         ``release_teleop_input`` call.  Direct mapper callers retain the
         historical local reset by leaving this false.
+
+        Abandoned wrist-pivot keys are ignored when present in legacy
+        callers; they can never become active.
         """
-        # Stale aliases ("Full"/"Roll Only"/bool/"On") normalize to Off/On;
-        # a shelved reduced_wrist_orientation key is ignored, never applied.
-        if wrist_pivot_mode is None and "wrist_pivot_compensation" in _legacy:
-            wrist_pivot_mode = _legacy["wrist_pivot_compensation"]
+        # A shelved reduced_wrist_orientation key and any abandoned
+        # wrist-pivot keys are ignored, never applied.
+        _legacy.pop("reduced_wrist_orientation", None)
+        _legacy.pop("wrist_pivot_mode", None)
+        _legacy.pop("wrist_pivot_offset", None)
+        _legacy.pop("wrist_pivot_hand", None)
+        _legacy.pop("wrist_pivot_compensation", None)
         changed = False
         scale_changed = False
         needs_reset = False
@@ -472,46 +464,6 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self.gripper_speed_scale = new_value
                 changed = True
 
-        if wrist_pivot_mode is not None:
-            new_value = normalize_wrist_pivot_mode(wrist_pivot_mode)
-            if normalize_wrist_pivot_mode(getattr(self, "wrist_pivot_mode", "Off")) != new_value:
-                self.wrist_pivot_mode = new_value
-                changed = True
-                # Changing the positional source while latched would turn the
-                # offset into a robot command.  Reuse the established safe
-                # relatch primitive.
-                needs_reset = True
-
-        if wrist_pivot_hand is not None and getattr(self, "wrist_pivot_hand", None) != str(wrist_pivot_hand):
-            self.wrist_pivot_hand = str(wrist_pivot_hand)
-            changed = True
-            needs_reset = True
-
-        if (
-            wrist_pivot_offset is not None
-            or wrist_pivot_hand is not None
-            or wrist_pivot_mode is not None
-        ):
-            try:
-                candidate_offset = (
-                    None
-                    if wrist_pivot_offset is None
-                    else tuple(float(v) for v in wrist_pivot_offset)
-                )
-            except (TypeError, ValueError, OverflowError):
-                candidate_offset = None
-            new_offset = (
-                candidate_offset
-                if candidate_offset is not None
-                and len(candidate_offset) == 3
-                and all(math.isfinite(value) for value in candidate_offset)
-                else None
-            )
-            if getattr(self, "wrist_pivot_offset", None) != new_offset:
-                self.wrist_pivot_offset = new_offset
-                changed = True
-                needs_reset = True
-
         if scale_changed:
             needs_reset = True
 
@@ -550,14 +502,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         if pos is None or rot is None:
             raise ValueError("pos and rot must be present in action")
 
-        # Pivot correction now happens browser-side on absolute poses
-        # (currentPivot = p + R*r minus referencePivot = p0 + R0*r, before
-        # the grab-yaw transform). The backend consumes the relative delta
-        # only, so no pivot math runs here: applying it to an already
-        # grab-relative delta would double-correct. The pivot state fields
-        # above remain for safe relatch/validation on mode/calibration
-        # changes. ``apply_pivot_correction`` stays in teleop_math.py for
-        # calibration/math only with no live caller here.
+        # The backend consumes the grab-relative delta only.
         positional_source = pos
 
         mapped_pos = (
@@ -708,9 +653,6 @@ def build_vr_to_arm_processor(
     gripper_trigger_mode: str = "Press Trigger to Open",
     motion_smoothing: str = "Balanced",
     gripper_speed_scale: float = 1.0,
-    wrist_pivot_mode: str = "Off",
-    wrist_pivot_offset=None,
-    wrist_pivot_hand: str | None = None,
     natural_wrist_arc: bool = False,
     ee_observer: Callable[[str, RobotAction], None] | None = None,
     **_ignored,
@@ -720,9 +662,23 @@ def build_vr_to_arm_processor(
     # the native step list unchanged and observe only EEBoundsAndSafety at its
     # stable position after EEReferenceAndDelta.
     safety_step_index = 2
+    d1b_timing_enabled = os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1"
+    d1b_stage_state = {"started": {}, "timings_ns": {}}
+    stage_names = ("mapping_smoothing", "ee_reference_arc", "safety_clamp", "gripper_conversion", "ik")
 
     def observe_step(phase: str):
         def hook(index: int, transition) -> None:
+            if d1b_timing_enabled:
+                if phase == "before":
+                    if index == 0:
+                        d1b_stage_state["timings_ns"].clear()
+                    d1b_stage_state["started"][index] = time.perf_counter_ns()
+                else:
+                    started = d1b_stage_state["started"].pop(index, None)
+                    if started is not None and 0 <= index < len(stage_names):
+                        d1b_stage_state["timings_ns"][stage_names[index]] = max(
+                            0, time.perf_counter_ns() - started
+                        )
             if ee_observer is None or index != safety_step_index:
                 return
             action = transition.get("action") if isinstance(transition, Mapping) else None
@@ -731,19 +687,16 @@ def build_vr_to_arm_processor(
 
         return hook
 
-    before_step_hooks = [observe_step("before")] if ee_observer is not None else []
-    after_step_hooks = [observe_step("after")] if ee_observer is not None else []
-    # Stale "Full"/"Roll Only"/bool/"On" spellings normalize to Off/On; a
-    # shelved reduced key in _ignored is dropped, never applied.
-    # Defense-in-depth: if the mapper is ever built while Natural Arc is
-    # On, the pivot is forced Off here too (the controller already
-    # canonicalizes; this keeps the pipeline safe against direct callers).
-    if "wrist_pivot_compensation" in _ignored and wrist_pivot_mode == "Off":
-        wrist_pivot_mode = _ignored["wrist_pivot_compensation"]
-    wrist_pivot_mode, _canonical_arc = canonicalize_wrist_modes(
-        wrist_pivot_mode, "On" if natural_wrist_arc else "Off"
-    )
-    return RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
+    before_step_hooks = [observe_step("before")] if ee_observer is not None or d1b_timing_enabled else []
+    after_step_hooks = [observe_step("after")] if ee_observer is not None or d1b_timing_enabled else []
+    # A shelved reduced key and any abandoned wrist-pivot keys in _ignored
+    # are dropped, never applied.
+    _ignored.pop("reduced_wrist_orientation", None)
+    _ignored.pop("wrist_pivot_mode", None)
+    _ignored.pop("wrist_pivot_offset", None)
+    _ignored.pop("wrist_pivot_hand", None)
+    _ignored.pop("wrist_pivot_compensation", None)
+    pipeline = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
         steps=[
             MapVRActionToRobotAction(
                 position_scale=position_scale,
@@ -751,9 +704,6 @@ def build_vr_to_arm_processor(
                 gripper_trigger_mode=gripper_trigger_mode,
                 motion_smoothing=motion_smoothing,
                 gripper_speed_scale=gripper_speed_scale,
-                wrist_pivot_mode=wrist_pivot_mode,
-                wrist_pivot_offset=wrist_pivot_offset,
-                wrist_pivot_hand=wrist_pivot_hand,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,
@@ -783,3 +733,5 @@ def build_vr_to_arm_processor(
         to_transition=robot_action_observation_to_transition,
         to_output=transition_to_robot_action,
     )
+    pipeline._d1b_stage_state = d1b_stage_state
+    return pipeline

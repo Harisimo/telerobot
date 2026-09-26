@@ -19,8 +19,7 @@ from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 from telerobot.config import (
     load_robot,
-    canonicalize_wrist_modes,
-    normalize_wrist_pivot_mode,
+    normalize_natural_wrist_arc,
 )
 from telerobot.control_bindings import (
     CONTROL_INPUT_IDS,
@@ -44,7 +43,6 @@ from telerobot.logger import (
     maybe_log_loop_timing,
 )
 from telerobot.server import setup_webxr_server, setup_websocket_server
-from telerobot.controller.wrist_pivot_calibration import load_calibrations
 from telerobot.quest_motion_capture import (
     QuestMotionCapture,
     action_clamp_summary,
@@ -53,6 +51,7 @@ from telerobot.quest_motion_capture import (
 )
 from telerobot.quest_motion_capture import replay_capture
 from telerobot.outage_telemetry import (
+    DiagnosticRing,
     FrameTelemetryRing,
     build_frame_snapshot,
     try_write_outage_dump_once,
@@ -283,7 +282,6 @@ def _move_controller_to_dataset_pose(controller, target_state):
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_CONFIG_PATH = str(PROJECT_ROOT / "config.yaml")
 RUNTIME_SETTINGS_PATH = PROJECT_ROOT / "runtime_settings.yaml"
-WRIST_PIVOT_CALIBRATION_PATH = PROJECT_ROOT / "wrist_pivot_calibration.yaml"
 RUNTIME_SETTINGS_RESULT_PATH = PROJECT_ROOT / ".runtime_settings_applied.json"
 SSL_CERT_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.crt")
 SSL_KEY_FILE = str(PROJECT_ROOT / "ssl_cert" / "server.key")
@@ -405,7 +403,6 @@ _RUNTIME_SETTING_OPTIONS = {
     "gripper_trigger_mode": ("Press Trigger to Close", "Press Trigger to Open"),
     "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
     "gripper_speed_mode": ("Normal", "Slow"),
-    "wrist_pivot_compensation": ("Off", "On"),
     "natural_wrist_arc": ("Off", "On"),
     "control_scheme": ("Standard", "Alternative", "Custom"),
     "joint_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
@@ -498,13 +495,12 @@ def apply_legacy_runtime_schema_migration(settings: dict) -> dict:
 def runtime_settings_defaults_from_config(cfg) -> dict:
     """Return the durable config values used when no runtime value is saved."""
     teleop = getattr(cfg, "teleop", None)
-    # The pivot default normalizes stale spellings ("Full"/"Roll Only"/
-    # bool/"On") at this read edge, and Natural Arc On canonically forces
-    # the pivot Off.  A shelved reduced_wrist_orientation key is never
-    # defaulted.
-    pivot_default, arc_default = canonicalize_wrist_modes(
-        getattr(teleop, "wrist_pivot_compensation", "Off"),
-        getattr(teleop, "natural_wrist_arc", "Off"),
+    # The Natural Arc mode normalizes stale spellings at this read edge.  A
+    # shelved reduced_wrist_orientation key is never defaulted.  (The
+    # abandoned wrist_pivot_compensation key is ignored when present in old
+    # files; it can never become active.)
+    arc_default = normalize_natural_wrist_arc(
+        getattr(teleop, "natural_wrist_arc", "Off")
     )
     config_bindings = normalize_control_bindings(
         getattr(teleop, "control_bindings", None)
@@ -516,9 +512,6 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         ),
         "motion_smoothing": getattr(teleop, "motion_smoothing", "Balanced"),
         "gripper_speed_mode": getattr(teleop, "gripper_speed_mode", "Normal"),
-        # The pivot mode is intentionally opt-in by default, but an explicit
-        # durable launcher selection survives restart through config.yaml.
-        "wrist_pivot_compensation": pivot_default,
         "natural_wrist_arc": arc_default,
         # B7 durable control mapping: existing installs with no keys behave
         # exactly as before (Standard).  Unknown config schemes stay
@@ -570,10 +563,6 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
 
     for key, options in _RUNTIME_SETTING_OPTIONS.items():
         value = saved.get(key, defaults[key])
-        if key == "wrist_pivot_compensation":
-            # Normalize stale spellings ("Full"/"Roll Only"/bool/"On") at
-            # every read edge.
-            value = normalize_wrist_pivot_mode(value)
         if value is False and key in {
             "joint_movement_clamp", "end_effector_movement_clamp"
         }:
@@ -635,15 +624,9 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
     ):
         effective["joint_movement_clamp"] = "Off"
 
-    # Authoritative exclusion after the merge: Arc On forces pivot Off, so
-    # the effective settings can never carry Arc On + Pivot On (stale
-    # config, reconnect, or malformed settings).
-    effective["wrist_pivot_compensation"], effective["natural_wrist_arc"] = (
-        canonicalize_wrist_modes(
-            effective.get("wrist_pivot_compensation", "Off"),
-            effective.get("natural_wrist_arc", "Off"),
-        )
-    )
+    # The abandoned wrist_pivot_compensation key is dropped when present in
+    # old files; it can never become active.
+    effective.pop("wrist_pivot_compensation", None)
 
     return effective, source
 
@@ -653,8 +636,11 @@ def merge_runtime_settings_preserving_clamps(
 ) -> dict:
     """Complete a partial VR packet without discarding durable clamp state."""
     packet = settings if isinstance(settings, dict) else {}
-    # Shelved reduced keys are dropped, never merged or persisted.
+    # Shelved reduced keys are dropped, never merged or persisted.  The
+    # abandoned wrist_pivot_compensation key from old clients/files is
+    # likewise dropped gracefully; it can never become active.
     merged = {k: v for k, v in packet.items() if k != "reduced_wrist_orientation"}
+    merged.pop("wrist_pivot_compensation", None)
     existing = existing if isinstance(existing, dict) else {}
     defaults = runtime_settings_defaults_from_config(cfg)
     # Propagate the provenance marker so a marked explicit Off survives the
@@ -680,17 +666,8 @@ def merge_runtime_settings_preserving_clamps(
                 merged[key] = value
             else:
                 merged[key] = defaults[key]
-    if "wrist_pivot_compensation" not in merged:
-        merged["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
-            existing.get(
-                "wrist_pivot_compensation", defaults["wrist_pivot_compensation"]
-            )
-        )
-    else:
-        merged["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
-            merged["wrist_pivot_compensation"]
-        )
     merged.pop("reduced_wrist_orientation", None)
+    merged.pop("wrist_pivot_compensation", None)
     if "natural_wrist_arc" not in merged:
         merged["natural_wrist_arc"] = existing.get(
             "natural_wrist_arc", defaults["natural_wrist_arc"]
@@ -723,13 +700,10 @@ def merge_runtime_settings_preserving_clamps(
             if packet_bindings is not None
             else standard_control_bindings()
         )
-    # Authoritative exclusion after the merge: Arc On forces pivot Off, so a
-    # partial VR packet can never combine Arc On with Pivot On.
-    merged["wrist_pivot_compensation"], merged["natural_wrist_arc"] = (
-        canonicalize_wrist_modes(
-            merged.get("wrist_pivot_compensation", "Off"),
-            merged.get("natural_wrist_arc", "Off"),
-        )
+    # The Natural Arc mode is normalized to its canonical Off/On token so a
+    # stale or malformed partial packet can never carry anything else.
+    merged["natural_wrist_arc"] = normalize_natural_wrist_arc(
+        merged.get("natural_wrist_arc", "Off")
     )
     return merged
 
@@ -740,12 +714,9 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         return False
     workspace_scale = settings.get("workspace_scale", "1:1 (Normal)")
     position_scale, rotation_scale = precision_mode_to_runtime_scales(workspace_scale)
-    # Canonicalize at the apply decision: Arc On forces pivot Off even if a
-    # stale/malformed settings dict carries both On.
-    pivot_mode, arc_mode = canonicalize_wrist_modes(
-        settings.get("wrist_pivot_compensation", "Off"),
-        settings.get("natural_wrist_arc", "Off"),
-    )
+    # Normalize the Natural Arc mode to its canonical Off/On token at the
+    # apply decision.
+    arc_mode = normalize_natural_wrist_arc(settings.get("natural_wrist_arc", "Off"))
     clamp_changed = False
     if hasattr(controller, "update_runtime_clamps"):
         clamp_changed = controller.update_runtime_clamps(
@@ -768,7 +739,6 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         gripper_speed_scale=(
             0.25 if settings.get("gripper_speed_mode", "Normal") == "Slow" else 1.0
         ),
-        wrist_pivot_mode=pivot_mode,
         natural_wrist_arc=(arc_mode == "On"),
         # B7: the stored scheme/draft flows to the controller, which
         # computes the EFFECTIVE config (Standard fallback for invalid
@@ -796,12 +766,8 @@ def write_runtime_settings_result(
     if not isinstance(settings, dict):
         return
     path = RUNTIME_SETTINGS_RESULT_PATH if path is None else Path(path)
-    # Canonicalize the reported pair (Off/On, Arc On forces pivot Off) so
-    # the supervisor result can never show Arc On + Pivot On.
-    pivot_mode, arc_mode = canonicalize_wrist_modes(
-        settings.get("wrist_pivot_compensation", "Off"),
-        settings.get("natural_wrist_arc", "Off"),
-    )
+    # Normalize the reported Arc mode to its canonical Off/On token.
+    arc_mode = normalize_natural_wrist_arc(settings.get("natural_wrist_arc", "Off"))
     result = {
         "generation": settings.get("runtime_settings_generation", 0),
         "source": source,
@@ -813,7 +779,6 @@ def write_runtime_settings_result(
                 "gripper_trigger_mode",
                 "motion_smoothing",
                 "gripper_speed_mode",
-                "wrist_pivot_compensation",
                 "natural_wrist_arc",
                 "control_scheme",
                 "control_bindings",
@@ -827,8 +792,6 @@ def write_runtime_settings_result(
     }
     if error:
         result["error"] = str(error)[:256]
-    if "wrist_pivot_compensation" in result["settings"]:
-        result["settings"]["wrist_pivot_compensation"] = pivot_mode
     if "natural_wrist_arc" in result["settings"]:
         result["settings"]["natural_wrist_arc"] = arc_mode
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -930,9 +893,24 @@ def main():
     robot_connected = False
     teleop_loop_started = False
     quest_capture = None
+    d1b_enabled = os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1"
+    d1b_ring = DiagnosticRing() if d1b_enabled else None
+    d1b_last_tick_ns = None
+    d1b_last_fresh_sequence = None
+    # D4B diagnostic-only Feetech read-attempt telemetry. Installed only
+    # under the D1B gate; the install itself is guarded so control can
+    # never be affected when diagnostics are off or unavailable.
+    feetech_read_diag = None
 
     try:
         duo_robot, cfg = load_robot(args.config)
+        if d1b_enabled:
+            try:
+                from telerobot.feetech_read_diag import FeetechReadDiag
+
+                feetech_read_diag = FeetechReadDiag.install(duo_robot)
+            except Exception:
+                feetech_read_diag = None
         validate_windows_native_camera_sources(getattr(duo_robot, "cameras", None))
         persisted_runtime_settings = load_runtime_settings(RUNTIME_SETTINGS_PATH)
         startup_runtime_settings, startup_runtime_source = resolve_startup_runtime_settings(
@@ -994,21 +972,7 @@ def main():
             action_lock=robot_action_lock,
             local_only=inference_only,
         )
-        if hasattr(teleop_device, "configure_wrist_pivot_calibration"):
-            teleop_device.configure_wrist_pivot_calibration(WRIST_PIVOT_CALIBRATION_PATH, load_calibrations(WRIST_PIVOT_CALIBRATION_PATH))
-
         controller = build_controller(duo_robot, cfg)
-        # B6.2 uses the same B6.1 sidecar records as the calibration UI.  The
-        # server pushes live save/clear changes into this controller; each arm
-        # resolves only its own handedness and relatches safely on change.
-        if hasattr(controller, "configure_wrist_pivot_calibrations"):
-            controller.configure_wrist_pivot_calibrations(
-                load_calibrations(WRIST_PIVOT_CALIBRATION_PATH)
-            )
-        if hasattr(teleop_device, "set_wrist_pivot_calibration_sink"):
-            teleop_device.set_wrist_pivot_calibration_sink(
-                getattr(controller, "set_wrist_pivot_calibration", None)
-            )
         # Apply the effective persisted tuple before any physical connect. The
         # controller method updates cfg, arm limits, and processors atomically;
         # this prevents the later robot handshake from resurrecting config
@@ -1516,15 +1480,12 @@ def main():
                     runtime_settings = apply_legacy_runtime_schema_migration(
                         load_runtime_settings(RUNTIME_SETTINGS_PATH)
                     )
-                    # Canonicalize at this apply decision: a stale or
-                    # malformed file carrying Arc On + Pivot On applies as
-                    # Arc On + Pivot Off, and the published result/defaults
-                    # below stay canonical too.
-                    runtime_settings["wrist_pivot_compensation"], runtime_settings["natural_wrist_arc"] = (
-                        canonicalize_wrist_modes(
-                            runtime_settings.get("wrist_pivot_compensation", "Off"),
-                            runtime_settings.get("natural_wrist_arc", "Off"),
-                        )
+                    # Drop the abandoned pivot key from stale files and
+                    # normalize the Arc mode to its canonical Off/On token;
+                    # the published result/defaults below stay canonical too.
+                    runtime_settings.pop("wrist_pivot_compensation", None)
+                    runtime_settings["natural_wrist_arc"] = normalize_natural_wrist_arc(
+                        runtime_settings.get("natural_wrist_arc", "Off")
                     )
                     # B7: the stored scheme/draft rides through conservatively
                     # normalized (an invalid Custom DRAFT is preserved
@@ -1601,9 +1562,6 @@ def main():
                                 gripper_trigger_mode=gripper_trigger_mode,
                                 motion_smoothing=motion_smoothing,
                                 gripper_speed_scale=gripper_speed_scale,
-                                wrist_pivot_mode=normalize_wrist_pivot_mode(
-                                    runtime_settings.get("wrist_pivot_compensation", "Off")
-                                ),
                                 natural_wrist_arc=(
                                     runtime_settings.get("natural_wrist_arc", "Off") == "On"
                                 ),
@@ -1649,7 +1607,7 @@ def main():
                     if runtime_changed or clamp_changed:
                         log_message(
                             logger,
-                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}, wrist_pivot={runtime_settings.get('wrist_pivot_compensation', 'Off')}",
+                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}",
                         )
 
             # Apply runtime settings sent from the VR/web UI.
@@ -1668,9 +1626,6 @@ def main():
                     vr_runtime_settings.get("joint_movement_clamp_custom_deg"),
                     vr_runtime_settings.get("end_effector_movement_clamp"),
                     vr_runtime_settings.get("end_effector_movement_clamp_custom_cm"),
-                    normalize_wrist_pivot_mode(
-                        vr_runtime_settings.get("wrist_pivot_compensation")
-                    ),
                     vr_runtime_settings.get("natural_wrist_arc"),
                     # B7: scheme conservatively normalized; bindings as a
                     # canonical string so the tuple stays hashable (it is
@@ -1759,9 +1714,6 @@ def main():
                         rotation_scale=rotation_scale,
                         gripper_trigger_mode=gripper_trigger_mode,
                         motion_smoothing=motion_smoothing,
-                        wrist_pivot_mode=normalize_wrist_pivot_mode(
-                            runtime_for_apply.get("wrist_pivot_compensation", "Off")
-                        ),
                         natural_wrist_arc=(
                             runtime_for_apply.get("natural_wrist_arc", "Off") == "On"
                         ),
@@ -1877,11 +1829,11 @@ def main():
                         )
                         if gripper_speed_mode is not None:
                             lines += f'gripper_speed_mode: "{gripper_speed_mode}"\n'
-                        # Shelved reduced keys are never rewritten to the shared
-                        # file; the pivot token persists normalized.
+                        # Shelved reduced keys and the abandoned pivot key are
+                        # never rewritten to the shared file.
                         runtime_for_apply.pop("reduced_wrist_orientation", None)
+                        runtime_for_apply.pop("wrist_pivot_compensation", None)
                         lines += (
-                            f'wrist_pivot_compensation: "{normalize_wrist_pivot_mode(runtime_for_apply.get("wrist_pivot_compensation", "Off"))}"\n'
                             f'natural_wrist_arc: "{runtime_for_apply.get("natural_wrist_arc", "Off")}"\n'
                         )
                         # B7: the stored scheme/draft persists verbatim so
@@ -1916,9 +1868,6 @@ def main():
                             "gripper_trigger_mode": gripper_trigger_mode,
                             "motion_smoothing": motion_smoothing,
                             "gripper_speed_mode": gripper_speed_mode,
-                            "wrist_pivot_compensation": normalize_wrist_pivot_mode(
-                                runtime_for_apply.get("wrist_pivot_compensation", "Off")
-                            ),
                             "natural_wrist_arc": runtime_for_apply.get(
                                 "natural_wrist_arc", "Off"
                             ),
@@ -2307,6 +2256,15 @@ def main():
                                     control_attempted=True,
                                     control_completed=False,
                                 )
+                                # D4B: the failed tick never reaches the
+                                # export drain; drop partial read state so it
+                                # cannot leak into the next tick. Never
+                                # disturbs control/shutdown.
+                                try:
+                                    if feetech_read_diag is not None:
+                                        feetech_read_diag.discard_pending()
+                                except Exception:
+                                    pass
                                 break
 
                             loop_timing.note(
@@ -2317,6 +2275,13 @@ def main():
                                 control_completed=False,
                             )
                             time.sleep(0.25)
+                            # D4B: same discard as the trip path above; the
+                            # retried tick never drains.
+                            try:
+                                if feetech_read_diag is not None:
+                                    feetech_read_diag.discard_pending()
+                            except Exception:
+                                pass
                             continue
                         else:
                             if robot_io_failures:
@@ -2337,6 +2302,36 @@ def main():
                             controller, "last_teleop_timing_ns", None
                         )
                         timing_ns = timing_reader() if callable(timing_reader) else None
+                        # D4C passive read of the same-tick Present_Position
+                        # reuse outcome; copied, never held, never disturbs
+                        # control.
+                        present_pos_reuse = None
+                        try:
+                            reuse_reader = getattr(
+                                controller, "last_present_pos_reuse", None
+                            )
+                            reuse_state = reuse_reader() if callable(reuse_reader) else None
+
+                            def _reuse_entry(entry):
+                                if not isinstance(entry, dict):
+                                    return None
+                                return {
+                                    "present_pos_reused": entry.get("reused"),
+                                    "reuse_age_ms": entry.get("age_ms"),
+                                    "reuse_fallback_reason": entry.get("fallback_reason"),
+                                }
+
+                            if isinstance(reuse_state, dict) and (
+                                "left" in reuse_state or "right" in reuse_state
+                            ):
+                                present_pos_reuse = {
+                                    side: _reuse_entry(reuse_state.get(side))
+                                    for side in ("left", "right")
+                                }
+                            elif isinstance(reuse_state, dict):
+                                present_pos_reuse = _reuse_entry(reuse_state)
+                        except Exception:
+                            present_pos_reuse = None
                         if timing_ns is not None and len(timing_ns) == 3:
                             robot_read_s, ik_s, robot_send_s = (
                                 value / 1_000_000_000.0 for value in timing_ns
@@ -2349,12 +2344,77 @@ def main():
                         if result is not None:
                             control_completed = True
                             obs, action = result
+                            telemetry_frame_index += 1
+                            if d1b_ring is not None:
+                                try:
+                                    now_ns = time.perf_counter_ns()
+                                    sequence = input_metadata.get("sequence") if isinstance(input_metadata, dict) else None
+                                    fresh = input_metadata.get("fresh") if isinstance(input_metadata, dict) else None
+                                    skipped_since_previous = None
+                                    if fresh and isinstance(sequence, int) and isinstance(d1b_last_fresh_sequence, int):
+                                        skipped_since_previous = max(0, sequence - d1b_last_fresh_sequence - 1)
+                                    if fresh and isinstance(sequence, int):
+                                        d1b_last_fresh_sequence = sequence
+                                    stage_reader = getattr(controller, "last_d1b_processor_timings_ns", None)
+                                    stages = stage_reader() if callable(stage_reader) else {}
+                                    arc_gain = stages.get("arc_gain") or {
+                                        side: values.get("arc_gain", {})
+                                        for side, values in stages.items()
+                                        if side in ("left", "right") and isinstance(values, dict)
+                                    }
+                                    if isinstance(stages.get("processor_total"), int):
+                                        processor_total_ms = stages["processor_total"] / 1_000_000.0
+                                        stage_ms = {key: value / 1_000_000.0 for key, value in stages.items() if key not in ("processor_total", "arc_gain") and isinstance(value, int)}
+                                    else:
+                                        processor_total_ms = {
+                                            side: values.get("processor_total", 0) / 1_000_000.0
+                                            for side, values in stages.items()
+                                            if side in ("left", "right") and isinstance(values, dict)
+                                        }
+                                        stage_ms = {
+                                            side: {key: value / 1_000_000.0 for key, value in values.items() if key != "arc_gain" and isinstance(value, int)}
+                                            for side, values in stages.items()
+                                            if side in ("left", "right") and isinstance(values, dict)
+                                        }
+                                    ee_reader = getattr(controller, "last_ee_clamp_observations", None)
+                                    ee_observations = ee_reader() if callable(ee_reader) else {}
+                                    # D4B passive read of the per-tick Feetech
+                                    # attempt buffer; clears it for the next
+                                    # tick and can never disturb control.
+                                    feetech_reads = None
+                                    try:
+                                        if feetech_read_diag is not None:
+                                            feetech_reads = feetech_read_diag.tick_records()
+                                    except Exception:
+                                        feetech_reads = None
+                                    d1b_ring.append({
+                                        "kind": "control_tick",
+                                        "sequence": sequence,
+                                        "fresh": fresh,
+                                        "accepted_to_tick_ms": input_age_s * 1000.0 if isinstance(input_age_s, (int, float)) else None,
+                                        "skipped_since_previous_consumed_new_sequence": skipped_since_previous,
+                                        "post_send_interval_ms": (now_ns - d1b_last_tick_ns) / 1_000_000.0 if d1b_last_tick_ns is not None else None,
+                                        "command_path_over_target_period_ms": max(0.0, (command_path_s - (1.0 / float(cfg.fps))) * 1000.0) if command_path_s is not None else None,
+                                        "perf_counter_ns": now_ns,
+                                        "robot_get_observation_ms": robot_read_s * 1000.0 if robot_read_s is not None else None,
+                                        "processor_total_ms": processor_total_ms if stages else (ik_s * 1000.0 if ik_s is not None else None),
+                                        "processor_stages_ms": stage_ms,
+                                        "send_action_and_feedback_ms": robot_send_s * 1000.0 if robot_send_s is not None else None,
+                                        "command_path_ms": command_path_s * 1000.0 if command_path_s is not None else None,
+                                        "input_fresh": fresh,
+                                        "arc_gain": arc_gain,
+                                        "ee_clamp_observations": ee_observations,
+                                        "feetech_reads": feetech_reads,
+                                        "present_pos_reuse": present_pos_reuse,
+                                    })
+                                    d1b_last_tick_ns = now_ns
+                                except Exception:
+                                    pass
                             # One compact telemetry snapshot per successful
                             # control frame. Values are copied (never held by
                             # reference); any failure is swallowed silently so
                             # telemetry can never disturb control or log spam.
                             try:
-                                telemetry_frame_index += 1
                                 frame_telemetry_ring.append(
                                     build_frame_snapshot(
                                         frame_index=telemetry_frame_index,
@@ -2662,6 +2722,16 @@ def main():
                                     recording = False
                                     loop_timing.reset()
                                     _publish_dataset_state()
+                        else:
+                            # D4B: a None result means the tick produced no
+                            # export drain; drop any partial read state so it
+                            # cannot leak into the next tick. Never disturbs
+                            # control.
+                            try:
+                                if feetech_read_diag is not None:
+                                    feetech_read_diag.discard_pending()
+                            except Exception:
+                                pass
 
             # Camera streaming
             if mock_cameras:
@@ -2775,11 +2845,7 @@ def main():
             )
             if loop_count % TIMING_INTERVAL == 0:
                 ee_clamp_event_reader = getattr(controller, "ee_clamp_event_count", None)
-                ee_clamp_events = (
-                    int(ee_clamp_event_reader())
-                    if callable(ee_clamp_event_reader)
-                    else None
-                )
+                ee_clamp_events = int(ee_clamp_event_reader()) if callable(ee_clamp_event_reader) else None
                 maybe_log_loop_timing(
                     logger,
                     loop_count,
@@ -2847,6 +2913,14 @@ def main():
                 "Server startup cancelled. Partially started resources were released.",
             )
     finally:
+        # D4B: drop any partial read state so shutdown export/diagnostics
+        # never see a stale tick. Diagnostic-only; can never disturb
+        # shutdown.
+        try:
+            if feetech_read_diag is not None:
+                feetech_read_diag.discard_pending()
+        except Exception:
+            pass
         if quest_capture is not None and quest_capture.active:
             try:
                 capture_path = quest_capture.stop()
@@ -2917,6 +2991,18 @@ def main():
                         logger,
                         f"Failed to disconnect robot during shutdown: {type(e).__name__}: {e}",
                     )
+            if d1b_ring is not None:
+                try:
+                    receive_records = teleop_device.get_d1b_diagnostic_snapshot() if teleop_device is not None else []
+                    export_ring = DiagnosticRing(maxlen=max(len(d1b_ring) + len(receive_records), 1))
+                    combined_records = receive_records + d1b_ring.snapshot()
+                    combined_records.sort(key=lambda record: record.get("accepted_perf_ns", record.get("perf_counter_ns", 0)) or 0)
+                    for record in combined_records:
+                        export_ring.append(record)
+                    path = export_ring.dump(Path("_runtime") / f"teleop_trace_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json")
+                    log_message(logger, f"D1B diagnostics saved: {path}")
+                except Exception as exc:
+                    log_message(logger, f"D1B diagnostics export failed: {type(exc).__name__}: {exc}")
             if not shutdown_errors:
                 log_message(logger, "✅ TeLeRobot shut down correctly. Recording, cameras, servers, and robot resources are released.")
 

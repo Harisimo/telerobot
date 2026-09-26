@@ -2,13 +2,18 @@ import asyncio
 from collections import deque
 import ipaddress
 import logging
+import math
 import os
 import re
 import ssl
+import json
+import tempfile
 import threading
 import time
 import socket
 import secrets
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -24,6 +29,9 @@ from telerobot.logger import log_message
 
 
 WEBXR_STARTUP_TIMEOUT_SECONDS = 10.0
+D1B_UPLOAD_MAX_BYTES = 24 * 1024 * 1024
+D1B_UPLOAD_MAX_RECORDS = 16384
+D1B_RUNTIME_DIR = Path(__file__).resolve().parents[3] / "_runtime"
 
 
 @web.middleware
@@ -57,6 +65,164 @@ def get_local_ip():
         return ip
     except Exception:
         return "0.0.0.0"
+
+
+def _reject_nonstandard_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+D3B_MAX_RAW_INTERVALS = 8192
+D3B_MAX_ADMITTED_INTERVALS = 4096
+D3B_MAX_FRAME_RATE_SAMPLES = 512
+D3B_MAX_PROBES = 256
+_D3B_TOP_KEYS = {"raw", "admitted", "same_frame", "frame_rate", "probes", "probe_summary"}
+_D3B_PROBE_KEYS = {"probe_id", "t1_ms", "t2_ns", "t3_ns", "t4_ms", "rtt_ms", "offset_ms"}
+_D3B_SUMMARY_KEYS = {"n", "rtt_min_ms", "rtt_median_ms", "rtt_p95_ms",
+                     "offset_median_ms", "offset_min_ms", "offset_max_ms"}
+
+
+def _d3b_is_finite_number(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _validate_d1b_d3_section(d3) -> None:
+    """Structurally validate the optional D3 capture section (bounded lists, finite numbers)."""
+    if not isinstance(d3, dict) or not set(d3) <= _D3B_TOP_KEYS:
+        raise ValueError("invalid D1 capture d3 section")
+    if "raw" in d3:
+        raw = d3["raw"]
+        if (
+            not isinstance(raw, dict)
+            or set(raw) != {"count", "intervals_ms"}
+            or type(raw.get("count")) is not int
+            or raw["count"] < 0
+            or not isinstance(raw.get("intervals_ms"), list)
+            or len(raw["intervals_ms"]) > D3B_MAX_RAW_INTERVALS
+            or any(not _d3b_is_finite_number(item) for item in raw["intervals_ms"])
+        ):
+            raise ValueError("invalid D1 capture d3.raw section")
+    if "admitted" in d3:
+        admitted = d3["admitted"]
+        if not isinstance(admitted, dict) or not set(admitted) <= {"left", "right"}:
+            raise ValueError("invalid D1 capture d3.admitted section")
+        for hand in ("left", "right"):
+            if hand not in admitted:
+                continue
+            entry = admitted[hand]
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"count", "intervals_ms"}
+                or type(entry.get("count")) is not int
+                or entry["count"] < 0
+                or not isinstance(entry.get("intervals_ms"), list)
+                or len(entry["intervals_ms"]) > D3B_MAX_ADMITTED_INTERVALS
+                or any(not _d3b_is_finite_number(item) for item in entry["intervals_ms"])
+            ):
+                raise ValueError(f"invalid D1 capture d3.admitted.{hand} section")
+    if "same_frame" in d3:
+        same_frame = d3["same_frame"]
+        if (
+            not isinstance(same_frame, dict)
+            or set(same_frame) != {"send_count", "same_frame_sends"}
+            or type(same_frame.get("send_count")) is not int
+            or same_frame["send_count"] < 0
+            or type(same_frame.get("same_frame_sends")) is not int
+            or same_frame["same_frame_sends"] < 0
+        ):
+            raise ValueError("invalid D1 capture d3.same_frame section")
+    if "frame_rate" in d3:
+        frame_rate = d3["frame_rate"]
+        if not isinstance(frame_rate, list) or len(frame_rate) > D3B_MAX_FRAME_RATE_SAMPLES:
+            raise ValueError("invalid D1 capture d3.frame_rate section")
+        for entry in frame_rate:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"t_ms", "frame_rate"}
+                or not _d3b_is_finite_number(entry.get("t_ms"))
+                or (
+                    entry.get("frame_rate") is not None
+                    and not _d3b_is_finite_number(entry.get("frame_rate"))
+                )
+            ):
+                raise ValueError("invalid D1 capture d3.frame_rate entry")
+    if "probes" in d3:
+        probes = d3["probes"]
+        if not isinstance(probes, list) or len(probes) > D3B_MAX_PROBES:
+            raise ValueError("invalid D1 capture d3.probes section")
+        for entry in probes:
+            if not isinstance(entry, dict) or set(entry) != _D3B_PROBE_KEYS:
+                raise ValueError("invalid D1 capture d3.probes entry")
+            probe_id = entry.get("probe_id")
+            if not isinstance(probe_id, str) or not 1 <= len(probe_id) <= 64:
+                raise ValueError("invalid D1 capture d3.probes entry")
+            if (
+                not _d3b_is_finite_number(entry.get("t1_ms"))
+                or type(entry.get("t2_ns")) is not int
+                or type(entry.get("t3_ns")) is not int
+                or not _d3b_is_finite_number(entry.get("t4_ms"))
+                or not _d3b_is_finite_number(entry.get("rtt_ms"))
+                or not _d3b_is_finite_number(entry.get("offset_ms"))
+            ):
+                raise ValueError("invalid D1 capture d3.probes entry")
+    if "probe_summary" in d3:
+        summary = d3["probe_summary"]
+        if (
+            not isinstance(summary, dict)
+            or set(summary) != _D3B_SUMMARY_KEYS
+            or type(summary.get("n")) is not int
+            or summary["n"] < 0
+            or any(
+                not _d3b_is_finite_number(summary.get(key))
+                for key in _D3B_SUMMARY_KEYS - {"n"}
+            )
+        ):
+            raise ValueError("invalid D1 capture d3.probe_summary section")
+
+
+def _serialize_d1b_capture(body: bytes) -> str:
+    payload = json.loads(body.decode("utf-8"), parse_constant=_reject_nonstandard_json_constant)
+    if (
+        not isinstance(payload, dict)
+        or set(payload) not in ({"schema", "version", "records"}, {"schema", "version", "records", "d3"})
+        or payload.get("schema") != "teleop_d1b_browser"
+        or type(payload.get("version")) is not int
+        or payload.get("version") != 1
+        or not isinstance(payload.get("records"), list)
+        or len(payload["records"]) > D1B_UPLOAD_MAX_RECORDS
+        or any(not isinstance(record, dict) for record in payload["records"])
+    ):
+        raise ValueError("expected a D1B browser capture with a records list")
+    if "d3" in payload:
+        _validate_d1b_d3_section(payload["d3"])
+    return json.dumps(payload, allow_nan=False, separators=(",", ":"))
+
+
+def _write_d1b_capture(serialized: str, runtime_dir: Path) -> str:
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    filename = f"teleop_trace_browser_{stamp}_{uuid.uuid4().hex[:8]}.json"
+    destination = runtime_dir / filename
+    temp_path = None
+    try:
+        fd, temp_name = tempfile.mkstemp(prefix=".d1b-browser-", suffix=".tmp", dir=runtime_dir)
+        temp_path = Path(temp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as capture_file:
+            capture_file.write(serialized)
+            capture_file.flush()
+            os.fsync(capture_file.fileno())
+        os.replace(temp_path, destination)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return filename
 
 class CameraFrameSource:
     """Thread-safe latest frame shared by disposable WebRTC tracks."""
@@ -171,6 +337,7 @@ class WebXRServer:
         self.app.router.add_get("/health", self.health_check)
         self.app.router.add_get("/api/control-terminal", self.get_control_terminal)
         self.app.router.add_post("/api/control-terminal", self.update_control_terminal)
+        self.app.router.add_post("/api/d1b/capture", self.save_d1b_capture)
         self.app.router.add_get("/favicon.ico", self.favicon)
         
         web_ui_path = PACKAGE_DIR / "web_ui"
@@ -202,7 +369,8 @@ class WebXRServer:
                 html_content = f.read()
             config_script = (
                 f'<script>window.telerobotConfig = '
-                f'{{ "datasetConfigured": {str(self.dataset_configured).lower()} }};</script>\n'
+                f'{{ "datasetConfigured": {str(self.dataset_configured).lower()}, '
+                f'"d1bDiagnosticsEnabled": {str(os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1").lower()} }};</script>\n'
             )
             html_content = re.sub(
                 r'<script src="js/websocket-manager\.js(\?[^"]*)?"></script>',
@@ -270,6 +438,47 @@ class WebXRServer:
 
         self.terminal_revision += 1
         return web.json_response({"ok": True, "revision": self.terminal_revision})
+
+    async def save_d1b_capture(self, request):
+        """Accept a bounded browser diagnostic snapshot only in D1 mode."""
+        if os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") != "1":
+            return web.json_response(
+                {"ok": False, "error": "Teleop Trace is disabled"}, status=404
+            )
+        if request.content_type != "application/json":
+            return web.json_response(
+                {"ok": False, "error": "Content-Type must be application/json"}, status=415
+            )
+        if request.content_length is not None and request.content_length > D1B_UPLOAD_MAX_BYTES:
+            return web.json_response(
+                {"ok": False, "error": "Capture exceeds the server upload size limit"},
+                status=413,
+            )
+
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(64 * 1024):
+            body.extend(chunk)
+            if len(body) > D1B_UPLOAD_MAX_BYTES:
+                return web.json_response(
+                    {"ok": False, "error": "Capture exceeds the server upload size limit"},
+                    status=413,
+                )
+        try:
+            serialized = await asyncio.to_thread(_serialize_d1b_capture, bytes(body))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            return web.json_response(
+                {"ok": False, "error": f"Invalid D1 capture: {str(exc)[:160]}"},
+                status=400,
+            )
+
+        try:
+            filename = await asyncio.to_thread(_write_d1b_capture, serialized, D1B_RUNTIME_DIR)
+        except OSError:
+            return web.json_response(
+                {"ok": False, "error": "Could not save capture on the TeLeRobot PC"},
+                status=500,
+            )
+        return web.json_response({"ok": True, "filename": filename})
     
     async def wait_for_ice_gathering_complete(self, pc, timeout: float = 5.0):
         if pc.iceGatheringState == "complete":

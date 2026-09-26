@@ -9,7 +9,7 @@ ROBOT_NO_RESPONSE_MESSAGE = (
     "and connected, then start the server again."
 )
 
-# Always hidden regardless of Debug Logs toggle.
+# Always hidden regardless of Debug Mode toggle.
 # These are high-volume HTTP/access-log lines that are never useful in the
 # launcher terminal.
 ALWAYS_HIDDEN_KEYWORDS = [
@@ -102,7 +102,7 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
 
     # The supervisor ingests this machine-readable live state before normal
     # presentation filtering, so the desktop performance panel remains live.
-    # It is intentionally visible when Technical/Debug Logs are enabled.
+    # It is intentionally visible when Technical/Debug Mode is enabled.
     "⏱ Teleop metrics |",
 
     # Admin/UAC setup details.
@@ -126,7 +126,7 @@ NORMAL_MODE_HIDDEN_KEYWORDS = [
 
     # Server/network internals.
     # The concise WebXR-ready milestone is the normal-mode presentation. Keep
-    # the protocol/address breakdown available in Technical/Debug logs.
+    # the protocol/address breakdown available in Technical/Debug Mode logs.
     "🔒 HTTPS WebXR server started",
     "🎥 HTTP WebXR server started",
     "🌐 Access address:",

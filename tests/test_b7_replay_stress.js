@@ -10,8 +10,8 @@
  * Mixed with realistic transitions: engage via grip / trigger-clutch / face
  * button maps (A/X and B/Y clutches; scheme switched mid-run), arm motion,
  * rotation, trigger sweeps, digital open/close holds, wrist roll analog and
- * digital, diagonals, UI vr-button + panel-grab interactions, calibration
- * enter/exit, object3D loss/restore, missing-gamepad frames, controller
+  * digital, diagonals, UI vr-button + panel-grab interactions, mapping-editor
+  * open/close, object3D loss/restore, missing-gamepad frames, controller
  * disconnect/reconnect, socket disconnect/reconnect, `controller_state
  * owner:false` flaps, `controller_rearm_required`, runtime-settings scheme
  * changes (all pairs), valid/invalid Custom drafts, draft-only mode flips,
@@ -23,7 +23,7 @@
  * violation fails the run):
  *  1. `enabled` is a boolean; `trigger` is exactly 0.5 whenever the effective
  *     mapping pins the trigger (bindings.trigger === 'engage') OR a VR-button
- *     interaction is active OR calibration is active OR input is suppressed;
+  *     interaction is active OR the mapping editor is open OR input is suppressed;
  *     `trigger` finite in [0,1] and `joystickX` finite in [-1,1] always;
  *     `pos` zeroed whenever not grabbing; no NaN/Infinity anywhere in a
  *     transmitted packet (stored state + wire frames).
@@ -41,10 +41,12 @@
  *     continuity hold (asserted exactly). Roll (joystickX) intentionally
  *     follows the new mapping immediately (implemented semantics, covered by
  *     test_b7_bindings.js), so roll steps are logged as notes, not failures.
- *  4. Sequence numbers strictly monotonic per connection (a 0 frame is
- *     accepted only as a fresh-connection handshake); no sequenced packet
- *     while calibration is active except the synchronous boundary neutrals
- *     (asserted neutral); wire action is only ever 'none'/'reset' and
+  *  4. Sequence numbers strictly monotonic per connection (a 0 frame is
+  *     accepted only as a fresh-connection handshake); every sequenced packet
+ *     emitted while the mapping editor is open is neutral (steady-state
+ *     editor-open frames asserted neutral here; the synchronous boundary
+ *     neutrals are covered by the toggle wrapper and skipped by sequence);
+  *     wire action is only ever 'none'/'reset' and
  *     'reset' only while a reset pulse is live; trigger-clutch maps transmit
  *     exactly 0.5 (same pin as invariant 1).
  *  5. Malformed physical inputs: outputs stay valid; EVERY malformed value
@@ -188,7 +190,7 @@ const document = {
   querySelectorAll: () => [],
 };
 
-  // Silence per-tick calibration debug chatter inside the vm; the outer
+  // Silence per-tick debug chatter inside the vm; the outer
   // console (summaries, violations) is untouched.
   const vmConsole = {
     log: (...a) => console.log(...a),
@@ -361,7 +363,7 @@ function setPose(inst, p, q) {
 // ---------------------------------------------------------------------------
 // Config pool (valid + invalid Custom drafts)
 // ---------------------------------------------------------------------------
-const PIVOT_BASE = { wrist_pivot_compensation: 'Off', natural_wrist_arc: 'Off' };
+const ARC_BASE = { natural_wrist_arc: 'Off' };
 const CLUTCH_MAP = {
   grip: 'none', trigger: 'engage', face_primary: 'none', face_secondary: 'none',
   thumbstick_y: 'none', thumbstick_x: 'none',
@@ -548,7 +550,7 @@ async function runReplay({ name, seed, scripted }) {
   let expectSeqReset = true;
   const stats = {
     frames: 0, schemeChanges: 0, edges: 0, releases: 0, resetFrames: 0,
-    malformed: 0, uiToggles: 0, calToggles: 0, connFlaps: 0,
+    malformed: 0, uiToggles: 0, edToggles: 0, connFlaps: 0,
   };
   const violate = (check, frame, hand, msg, extra) => {
     violations.push({
@@ -560,8 +562,7 @@ async function runReplay({ name, seed, scripted }) {
 
   // Fresh harness state: full reconnect, cleared logs/cursors.
   if (manager.isConnected) manager.disconnect();
-  manager.runtimeSettings = { ...PIVOT_BASE };
-  manager.wristPivotCalibrations = {};
+  manager.runtimeSettings = { ...ARC_BASE };
   manager.controllerInputSuppressed = false;
   const connected = manager.connect();
   lastSocket().onopen();
@@ -607,18 +608,18 @@ async function runReplay({ name, seed, scripted }) {
     };
   }
 
-  // Calibration window tracking (boundary frames emitted synchronously
+  // Mapping-editor window tracking (boundary frames emitted synchronously
   // inside the call are allowed and must be neutral; their sequences are
   // recorded so the wire checks can exempt them). Any synchronous
   // neutralization also stale-marks the frame: the next batched tick frame
   // legitimately carries the neutralized sibling segment for half a tickBoth.
-  const nativeCal = manager.setWristPivotCalibrationActive.bind(manager);
+  const nativeEd = manager.setMappingEditorActive.bind(manager);
   const boundarySeqs = new Set();
   let midFrameNeutral = false;
-  let calActive = false;
-  manager.setWristPivotCalibrationActive = (active) => {
+  let edActive = false;
+  manager.setMappingEditorActive = (active) => {
     const busBefore = bus.length;
-    const result = nativeCal(active);
+    const result = nativeEd(active);
     const boundary = bus.slice(busBefore).filter((m) => m && typeof m.sequence === 'number');
     if (boundary.length > 0) midFrameNeutral = true;
     for (const frameMsg of boundary) {
@@ -628,14 +629,14 @@ async function runReplay({ name, seed, scripted }) {
         const bad = !seg || seg.enabled !== false || seg.trigger !== 0.5
           || JSON.stringify(seg.pos) !== JSON.stringify([0, 0, 0]);
         if (bad) {
-          violate('calibration-boundary-neutral', currentFrame, hand,
-            'calibration boundary frame is not neutral', { frameMsg });
+          violate('editor-boundary-neutral', currentFrame, hand,
+            'editor boundary frame is not neutral', { frameMsg });
         }
       }
     }
     if (result === true) {
-      calActive = active === true;
-      stats.calToggles += 1;
+      edActive = active === true;
+      stats.edToggles += 1;
     }
     return result;
   };
@@ -652,7 +653,7 @@ async function runReplay({ name, seed, scripted }) {
     const busBefore = bus.length;
     lastSocket().onmessage({ data: JSON.stringify(obj) });
     // controller_rearm_required emits a neutral handshake that keeps the
-    // sequence namespace: same boundary class as calibration neutrals.
+    // sequence namespace: same boundary class as editor neutrals.
     for (const m of bus.slice(busBefore)) {
       if (m && typeof m.sequence === 'number') {
         boundarySeqs.add(m.sequence);
@@ -692,13 +693,13 @@ async function runReplay({ name, seed, scripted }) {
   const uiButtons = [];
   const grabEls = [];
   let resetHold = null;
-  const calPress = { right: 0, left: 0 };
+  const edPress = { right: 0, left: 0 };
   const needFresh = { right: false, left: false };
   const needFreshAtStart = { right: false, left: false };
   const resetInFlight = { value: false };
   let malformedArmed = null;
   let uiWasActive = false;
-  let calWasActiveShadow = false;
+  let edWasActiveShadow = false;
   let pendingConnect = null;
 
   const effEngageInput = (hand) => {
@@ -737,7 +738,7 @@ async function runReplay({ name, seed, scripted }) {
   });
   const pinActiveFor = (hand) => {
     const vrButtons = manager._uiButtonInteractions.size > 0;
-    return effTriggerPinned(hand) || vrButtons || calActive
+    return effTriggerPinned(hand) || vrButtons || edActive
       || manager.controllerInputSuppressed === true;
   };
 
@@ -799,7 +800,7 @@ async function runReplay({ name, seed, scripted }) {
     if (p.grip) definition.onGripDown.call(inst);
     else definition.onGripUp.call(inst);
     definition.onTriggerChanged.call(inst, { detail: { value: p.trigger } });
-    // A/B only while a pose exists (the calibration handler samples it).
+    // A/B only while a pose exists (panel handlers may sample it).
     if (p.buttonA) definition.onAButtonDown.call(inst);
     else definition.onAButtonUp.call(inst);
     if (p.buttonB) definition.onBButtonDown.call(inst);
@@ -864,11 +865,11 @@ async function runReplay({ name, seed, scripted }) {
     // Scheme tour covering all pairs + invalid drafts.
     const tour = [0, 3, 1, 4, 2, 5, 6, 7, 8, 0, 9, 10, 11, 12, 13, 14, 1, 2, 0];
     if (frame % 300 === 0 && frame / 300 < tour.length) {
-      sendSettingsState({ ...PIVOT_BASE, ...CONFIGS[tour[Math.floor(frame / 300)]] });
+      sendSettingsState({ ...ARC_BASE, ...CONFIGS[tour[Math.floor(frame / 300)]] });
     }
     // Draft-only mode flips (never a mapping change).
-    if (at(650)) sendSettingsState({ ...PIVOT_BASE, scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Close' });
-    if (at(700)) sendSettingsState({ ...PIVOT_BASE, scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open' });
+    if (at(650)) sendSettingsState({ ...ARC_BASE, scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Close' });
+    if (at(700)) sendSettingsState({ ...ARC_BASE, scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open' });
     // Scheme change while engaged (both directions across the run).
     if (at(1500) || at(3500)) {
       for (const hand of ['right', 'left']) {
@@ -878,7 +879,7 @@ async function runReplay({ name, seed, scripted }) {
           phys[hand].connected = true;
         }
       }
-      sendSettingsState({ ...PIVOT_BASE, ...(frame < 2000 ? { control_scheme: 'Standard' } : CONFIGS[3]) });
+      sendSettingsState({ ...ARC_BASE, ...(frame < 2000 ? { control_scheme: 'Standard' } : CONFIGS[3]) });
     }
     // UI vr-button + panel-grab toggles.
     if (every(500, 100)) {
@@ -901,11 +902,11 @@ async function runReplay({ name, seed, scripted }) {
       manager.endUiGrabInteraction(grabEls.pop());
       stats.uiToggles += 1;
     }
-    // Calibration windows; A presses during the first window ride the
+    // Mapping-editor windows; A presses during the first window ride the
     // phys program (genuine hold/release cycles through applyPhysical).
-    if (at(1000) || at(3000) || at(5000)) manager.setWristPivotCalibrationActive(true);
-    if (at(1120) || at(3060) || at(5120)) manager.setWristPivotCalibrationActive(false);
-    if (at(1010) || at(1040)) calPress.right = 8;
+    if (at(1000) || at(3000) || at(5000)) manager.setMappingEditorActive(true);
+    if (at(1120) || at(3060) || at(5120)) manager.setMappingEditorActive(false);
+    if (at(1010) || at(1040)) edPress.right = 8;
     // object3D loss/restore on right while moving (recovery pose jumps far).
     if (at(1300)) phys.right.object3D = false;
     if (at(1360)) {
@@ -945,11 +946,11 @@ async function runReplay({ name, seed, scripted }) {
     // A settings change keeps the frame physically quiet so the continuity
     // attribution (unchanged inputs) is exact.
     if (chance(0.003)) {
-      if (sendSettingsState({ ...PIVOT_BASE, ...pick(CONFIGS) })) return 'quiet';
+      if (sendSettingsState({ ...ARC_BASE, ...pick(CONFIGS) })) return 'quiet';
     }
     if (chance(0.0012)) {
       const mode = chance(0.5) ? 'Press Trigger to Open' : 'Press Trigger to Close';
-      if (sendSettingsState({ ...PIVOT_BASE, scheme: 'Alternative', gripper_trigger_mode: mode })) return 'quiet';
+      if (sendSettingsState({ ...ARC_BASE, scheme: 'Alternative', gripper_trigger_mode: mode })) return 'quiet';
     }
     if (chance(0.004)) {
       if (uiButtons.length > 0 && chance(0.5)) manager.endUiButtonInteraction(uiButtons.pop());
@@ -961,7 +962,7 @@ async function runReplay({ name, seed, scripted }) {
       else { const el = { id: `rgrab-${currentFrame}` }; grabEls.push(el); manager.beginUiGrabInteraction(el); }
       stats.uiToggles += 1;
     }
-    if (chance(0.0012)) manager.setWristPivotCalibrationActive(!calActive);
+    if (chance(0.0012)) manager.setMappingEditorActive(!edActive);
     if (chance(0.0012) && phys.right.object3D) {
       phys.right.object3D = false;
     } else if (chance(0.004) && !phys.right.object3D) {
@@ -997,8 +998,8 @@ async function runReplay({ name, seed, scripted }) {
     if (!resetHold && chance(0.001)) resetHold = { startFrame: currentFrame };
     if (resetHold && currentFrame - resetHold.startFrame > 30 + Math.floor(rng() * 30)) resetHold = null;
     if (chance(0.005)) injectMalformed(chance(0.5) ? 'right' : 'left');
-    // A presses during calibration ride the phys program (genuine cycles).
-    if (calActive && chance(0.02) && phys.right.object3D) calPress.right = 5 + Math.floor(rng() * 10);
+    // A presses while the editor is open ride the phys program (genuine cycles).
+    if (edActive && chance(0.02) && phys.right.object3D) edPress.right = 5 + Math.floor(rng() * 10);
     return null;
   }
 
@@ -1021,21 +1022,36 @@ async function runReplay({ name, seed, scripted }) {
       object3D: !!inst.el.object3D, connected: p.connected,
       scheme, engageInput,
       needFresh: needFresh[hand],
-      cal: calActive, ui: manager.hasActiveUiButtonInteraction(),
+      ed: edActive, ui: manager.hasActiveUiButtonInteraction(),
       vrButtons: manager._uiButtonInteractions.size,
       conn: manager.isConnected, suppressed: manager.controllerInputSuppressed,
       stored: manager.controllerData[hand],
     };
   }
 
-  function checkFrame(frame, preGrab, evPre, pinPrev, busBefore, wasCalActive, wireGrace) {
+  function checkFrame(frame, preGrab, evPre, pinPrev, busBefore, wasEdActive, wireGrace) {
     const newFrames = bus.slice(busBefore);
     const seqFrames = newFrames.filter((m) => m && typeof m.sequence === 'number');
 
-    // --- Suspension: no sequenced frames from ticks while active.
-    if (wasCalActive && calActive && seqFrames.length > 0) {
-      violate('calibration-suspension', frame, 'both',
-        `ticks while calibration active emitted ${seqFrames.length} frame(s)`, {});
+    // --- Suspension: while the mapping editor is open for the whole frame,
+    // ticks still emit frames, but every segment must be neutral
+    // (enabled=false, trigger=0.5, pos zeroed). Transition frames are owned
+    // by the boundary wrapper (exempted by sequence) and the pre/post
+    // tolerance below.
+    if (wasEdActive && edActive) {
+      for (const m of seqFrames) {
+        if (boundarySeqs.has(m.sequence)) continue;
+        for (const hand of ['left', 'right']) {
+          const seg = m[hand];
+          if (!seg) continue;
+          const neutral = seg.enabled === false && seg.trigger === 0.5
+            && JSON.stringify(seg.pos) === JSON.stringify([0, 0, 0]);
+          if (!neutral) {
+            violate('editor-suspension-neutral', frame, hand,
+              'frame emitted while the mapping editor is open is not neutral', { seg });
+          }
+        }
+      }
     }
     // --- Sequence monotonicity per connection.
     for (const m of seqFrames) {
@@ -1151,15 +1167,16 @@ async function runReplay({ name, seed, scripted }) {
         if (!isFinitePacket(stored)) {
           violate('packet-finite', frame, hand, 'NaN/Infinity in stored packet', {});
         }
-        // While calibration is active the teleop path is suspended by design:
-        // the logical latch may stay engaged (s5) while stored packets are
-        // neutral. While suppressed (intentional disconnect) stored data is
-        // neutralized regardless of the latch. While disconnected without
-        // suppression, ticks skip updates, so stored data is stale-by-design.
-        // In all three cases only validity + the 0.5 pin are asserted.
-        const stale = !manager.isConnected && !calActive
+        // While the mapping editor is open the teleop path is suspended by
+        // design: the logical latch may stay engaged (s5) while stored
+        // packets are neutral. While suppressed (intentional disconnect)
+        // stored data is neutralized regardless of the latch. While
+        // disconnected without suppression, ticks skip updates, so stored
+        // data is stale-by-design. In all three cases only validity + the
+        // 0.5 pin are asserted.
+        const stale = !manager.isConnected && !edActive
           && manager.controllerInputSuppressed !== true;
-        if (!calActive && !stale && manager.controllerInputSuppressed !== true) {
+        if (!edActive && !stale && manager.controllerInputSuppressed !== true) {
           if (inst.isGrabbing === false) {
             if (stored.enabled !== false) {
               violate('packet-enabled-while-idle', frame, hand,
@@ -1177,13 +1194,13 @@ async function runReplay({ name, seed, scripted }) {
         // --- Trigger pin (stored side; vr-button set only — panel grabs
         // must NOT neutralize per s14d). Skipped for stale disconnected data.
         const vrButtons = manager._uiButtonInteractions.size > 0;
-        const pin = effTriggerPinned(hand) || vrButtons || calActive
+        const pin = effTriggerPinned(hand) || vrButtons || edActive
           || manager.controllerInputSuppressed === true;
         if (pin && !stale && stored.trigger !== 0.5) {
           violate('trigger-pin', frame, hand,
             `trigger ${stored.trigger} !== 0.5 while pinned ` +
             `(clutch=${effTriggerPinned(hand)} vrButtons=${vrButtons} ` +
-            `cal=${calActive} suppressed=${manager.controllerInputSuppressed})`,
+            `ed=${edActive} suppressed=${manager.controllerInputSuppressed})`,
             frameContext(hand));
         }
       }
@@ -1208,17 +1225,21 @@ async function runReplay({ name, seed, scripted }) {
           }
           continue;
         }
-        // Calibration boundary neutrals are asserted neutral in the wrapper;
+        // Editor boundary neutrals are asserted neutral in the wrapper;
         // skip the transition-sensitive checks for them here.
         if (boundarySeqs.has(m.sequence)) continue;
-        if (!wireGrace && !midFrameNeutral
+        // While the editor is open the neutral regime owns the enabled bit
+        // (asserted neutral by the suspension check above): the logical
+        // latch may stay engaged while stored/wire packets are neutral, so
+        // the pre/post match cannot apply. Pin + range checks below still run.
+        if (!edActive && !wireGrace && !midFrameNeutral
           && seg.enabled !== preGrab[hand] && seg.enabled !== inst.isGrabbing) {
           violate('wire-enabled-while-idle', frame, hand,
             `wire enabled=${seg.enabled} matches neither pre nor post grabbing state`,
             { seg, ...frameContext(hand) });
         }
         const vrButtons = manager._uiButtonInteractions.size > 0;
-        const pin = effTriggerPinned(hand) || vrButtons || calActive
+        const pin = effTriggerPinned(hand) || vrButtons || edActive
           || manager.controllerInputSuppressed === true;
         // One-frame grace when the pin newly activated: the sibling tick's
         // batched segment still carries pre-pin data by design.
@@ -1286,7 +1307,7 @@ async function runReplay({ name, seed, scripted }) {
     }
     const mapLogBefore = mappingLog.length;
     const busBefore = bus.length;
-    const wasCalActive = calActive;
+    const wasEdActive = edActive;
     // UI neutralization membership at frame start: the continuity gate
     // compares manager-neutralized values, so a mid-frame UI begin/end
     // legitimately moves the stored trigger with unchanged phys inputs.
@@ -1306,11 +1327,11 @@ async function runReplay({ name, seed, scripted }) {
     }
     if (pendingConnect) await pendingConnect;
 
-    // Calibration A-press holds ride the phys program (genuine cycles).
+    // Editor-open A-press holds ride the phys program (genuine cycles).
     for (const hand of ['right', 'left']) {
-      if (calPress[hand] > 0 && phys[hand].object3D) {
+      if (edPress[hand] > 0 && phys[hand].object3D) {
         phys[hand].buttonA = true;
-        calPress[hand] -= 1;
+        edPress[hand] -= 1;
       }
     }
 
@@ -1353,14 +1374,14 @@ async function runReplay({ name, seed, scripted }) {
     right.__gamepadOverride = null;
     left.__gamepadOverride = null;
 
-    // Calibration deactivation arms the latch for the next frames.
-    if (calWasActiveShadow && !calActive) {
+    // Editor deactivation arms the latch for the next frames.
+    if (edWasActiveShadow && !edActive) {
       needFresh.right = true;
       needFresh.left = true;
     }
-    calWasActiveShadow = calActive;
+    edWasActiveShadow = edActive;
 
-    checkFrame(frame, preGrab, evPre, pinPrev, busBefore, wasCalActive, wireGrace);
+    checkFrame(frame, preGrab, evPre, pinPrev, busBefore, wasEdActive, wireGrace);
 
     // Mapping-change continuity + fresh-latch arming.
     for (let i = mapLogBefore; i < mappingLog.length; i += 1) {
@@ -1385,7 +1406,7 @@ async function runReplay({ name, seed, scripted }) {
       } catch (_) {
         sigStable = false;
       }
-      if (!wasCalActive && !calActive && gpClean && uiStable && sigStable
+      if (!wasEdActive && !edActive && gpClean && uiStable && sigStable
         && typeof entry.preTrigger === 'number' && typeof post === 'number') {
         if (entry.afterBindings.trigger === 'engage') {
           if (post !== 0.5) {
@@ -1411,12 +1432,12 @@ async function runReplay({ name, seed, scripted }) {
     malformedArmed = null;
   }
 
-  manager.setWristPivotCalibrationActive = nativeCal;
+  manager.setMappingEditorActive = nativeEd;
 
   console.log(`${name}: frames=${stats.frames} violations=${violations.length} seed=${seed} ` +
     `schemes=${stats.schemeChanges} edges=${stats.edges} releases=${stats.releases} ` +
     `resetFrames=${stats.resetFrames} malformed=${stats.malformed} ui=${stats.uiToggles} ` +
-    `cal=${stats.calToggles} connflaps=${stats.connFlaps} pinSnaps=${pinSnaps.length}`);
+    `ed=${stats.edToggles} connflaps=${stats.connFlaps} pinSnaps=${pinSnaps.length}`);
   for (const snap of pinSnaps.slice(0, 5)) {
     console.log(`  pin-snap note: frame=${snap.frame} hand=${snap.hand} pre=${snap.pre} -> 0.5`);
   }

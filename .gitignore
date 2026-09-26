@@ -219,7 +219,6 @@ _arm_only_config.yaml
 telerobot_calibration_backup/
 /runtime_settings.yaml
 /.runtime_settings_applied.json
-/wrist_pivot_calibration.yaml
 /captures/
 /.quest_motion_capture_command.json
 /datasets/

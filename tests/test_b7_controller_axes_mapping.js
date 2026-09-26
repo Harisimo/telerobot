@@ -17,12 +17,12 @@
  *  3. Mapping change while engaged, both directions (exactly one falling
  *     edge, fresh-engage latch, zero-delta re-latch, no motion from the
  *     change itself).
- *  4. Continuity with a scheme engaged (connection loss, controller
- *     disconnect, calibration deactivation): universal forced release for
- *     every effective scheme including Standard — a held grip requires a
- *     fresh press (re-latched at the current pose) before enabled=true again.
- *  5. Calibration precedence (neutral packets, A/X still reach the
- *     calibration handlers, forced release of non-Standard on deactivation).
+  *  4. Continuity with a scheme engaged (connection loss, controller
+  *     disconnect, mapping-editor suspension): universal forced release for
+  *     every effective scheme including Standard — a held grip requires a
+  *     fresh press (re-latched at the current pose) before enabled=true again.
+  *  5. Mapping-editor precedence (neutral packets at the source, A/B change
+  *     no engage state, fresh press required after close).
  *  6. Invalid Custom map => Standard fallback + warn-once logging.
  *  7. UI interaction precedence under Alternative (trigger forced 0.5).
  *  8. Unknown/missing scheme or bindings => Standard, no crash.
@@ -345,7 +345,7 @@ function sendSettingsState(detail) {
 function sendSettingsAck(detail) {
   lastSocket().onmessage({ data: JSON.stringify({ type: 'runtime_settings_ack', ...detail }) });
 }
-const PIVOT_BASE = { wrist_pivot_compensation: 'Off', natural_wrist_arc: 'Off' };
+const ARC_BASE = { natural_wrist_arc: 'Off' };
 
 function lastUpdateFor(hand) {
   for (let i = updateLog.length - 1; i >= 0; i -= 1) {
@@ -380,9 +380,8 @@ function assertNeutralStored(hand, note) {
 }
 
 async function main() {
-  // ---- Setup: connect with pivot Off / arc Off ----
-  manager.runtimeSettings = { ...PIVOT_BASE };
-  manager.wristPivotCalibrations = {};
+  // ---- Setup: connect with arc Off ----
+  manager.runtimeSettings = { ...ARC_BASE };
   const connected = manager.connect();
   lastSocket().onopen();
   assert.equal(await connected, true, 'setup connect succeeds');
@@ -412,7 +411,7 @@ async function main() {
 
   // ================= Scenario 1: Alternative via runtime-settings event =================
   sendSettingsState({
-    ...PIVOT_BASE,
+    ...ARC_BASE,
     control_scheme: 'Alternative',
     gripper_trigger_mode: 'Press Trigger to Open',
   });
@@ -450,7 +449,7 @@ async function main() {
   // Flip the trigger mode: logical actions keep meaning, values invert.
   const fallingBeforeFlip = right.__edgeCounts.falling;
   sendSettingsState({
-    ...PIVOT_BASE,
+    ...ARC_BASE,
     control_scheme: 'Alternative',
     gripper_trigger_mode: 'Press Trigger to Close',
   });
@@ -512,7 +511,7 @@ async function main() {
     thumbstick_y: 'none',
     thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   assert.equal(right.controlResolver.getEffectiveConfig().scheme, 'Custom',
     's2: custom clutch map takes effect');
   // FIX4: the effective mapping change armed the fresh-engage latch, so the
@@ -563,7 +562,7 @@ async function main() {
   // ================= Scenario 3: mapping change while engaged =================
   async function mappingChangeDirection(from, to, useAck) {
     releaseAll();
-    sendSettingsState({ ...PIVOT_BASE, control_scheme: from });
+    sendSettingsState({ ...ARC_BASE, control_scheme: from });
     tickBoth();
     const inst = right;
     const before = { ...inst.__edgeCounts };
@@ -577,9 +576,9 @@ async function main() {
     assert.ok(moving.pos.some((v) => v !== 0), `s3 ${from}->${to}: moving frame is nonzero`);
     // Change the mapping while the grip is still physically held.
     if (useAck) {
-      sendSettingsAck({ ...PIVOT_BASE, control_scheme: to });
+      sendSettingsAck({ ...ARC_BASE, control_scheme: to });
     } else {
-      sendSettingsState({ ...PIVOT_BASE, control_scheme: to });
+      sendSettingsState({ ...ARC_BASE, control_scheme: to });
     }
     tickBoth();
     assert.equal(inst.__edgeCounts.falling, before.falling + 1,
@@ -635,7 +634,7 @@ async function main() {
   console.log('ok 3 - mapping change while engaged (both directions)');
 
   // ================= Scenario 4: continuity while engaged (universal release) =================
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Alternative' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Alternative' });
   tickBoth();
   // 4a: connection loss / reconnect.
   releaseAll();
@@ -684,19 +683,19 @@ async function main() {
   assert.equal(right.isGrabbing, true, 's4b: fresh engage works after release/repress');
   gripUp(right);
   tickBoth();
-  // 4c: calibration deactivation.
+  // 4c: mapping-editor open/close.
   setPose(right, P0R, yQuat(0));
   gripDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's4c: engaged before calibration');
+  assert.equal(right.isGrabbing, true, 's4c: engaged before the editor opens');
   const s4cFalling = right.__edgeCounts.falling;
   const s4cRising = right.__edgeCounts.rising;
-  manager.setWristPivotCalibrationActive(true);
+  manager.setMappingEditorActive(true);
   tickBoth();
   tickBoth();
-  manager.setWristPivotCalibrationActive(false);
+  manager.setMappingEditorActive(false);
   tickBoth();
-  assert.equal(right.isGrabbing, false, 's4c: calibration deactivation forces release');
+  assert.equal(right.isGrabbing, false, 's4c: editor open forces release');
   assert.equal(right.__edgeCounts.falling, s4cFalling + 1, 's4c: exactly one falling edge');
   tickBoth();
   assert.equal(right.isGrabbing, false, 's4c: no re-engage while still held');
@@ -710,10 +709,10 @@ async function main() {
   tickBoth();
   // 4d: Standard releases on the continuity hooks exactly like remapped
   // schemes (universal release). A grip held through connection loss,
-  // controller disconnect, or calibration deactivation requires a fresh
+  // controller disconnect, or mapping-editor suspension requires a fresh
   // press before enabled=true again, and the fresh engage re-latches at the
   // current pose (no stale-reference jump).
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   const P1R = [0.34, 1.22, -0.42];
@@ -767,17 +766,17 @@ async function main() {
   assert.equal(right.isGrabbing, true, 's4d: a fresh press re-engages Standard after disconnect');
   gripUp(right);
   tickBoth();
-  // Calibration deactivation releases Standard while engaged.
+  // Mapping-editor suspension releases Standard while engaged.
   gripDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's4d: Standard engaged for the calibration check');
+  assert.equal(right.isGrabbing, true, 's4d: Standard engaged for the editor check');
   const s4dCal = { ...right.__edgeCounts };
-  manager.setWristPivotCalibrationActive(true);
+  manager.setMappingEditorActive(true);
   tickBoth();
   tickBoth();
-  manager.setWristPivotCalibrationActive(false);
+  manager.setMappingEditorActive(false);
   tickBoth();
-  assert.equal(right.isGrabbing, false, 's4d: calibration deactivation releases Standard');
+  assert.equal(right.isGrabbing, false, 's4d: editor suspension releases Standard');
   assert.equal(right.__edgeCounts.falling, s4dCal.falling + 1, 's4d: exactly one falling edge');
   tickBoth();
   assert.equal(right.isGrabbing, false, 's4d: no re-engage while still held');
@@ -786,70 +785,66 @@ async function main() {
   tickBoth();
   gripDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's4d: fresh engage works after calibration release');
+  assert.equal(right.isGrabbing, true, 's4d: fresh engage works after editor suspension');
   gripUp(right);
   tickBoth();
   console.log('ok 4 - continuity hooks (universal release incl. Standard)');
 
-  // ================= Scenario 5: calibration precedence =================
+  // ================= Scenario 5: mapping-editor precedence =================
+  // While the Custom Controller Mapping sub-page is open, teleoperation is
+  // suspended at the source for EVERY scheme: stored/wire packets stay
+  // neutral, A/B change no engage state, and closing the editor needs a
+  // fresh press before enabled=true again.
   sendSettingsState({
-    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
   gripDown(right);
   tickBoth();
-  assert.equal(right.isGrabbing, true, 's5: engaged before calibration');
+  assert.equal(right.isGrabbing, true, 's5: engaged before the editor opens');
   const s5Edges = { ...right.__edgeCounts };
-  let primaryCalls = 0;
-  let primaryStateCalls = 0;
-  const nativePrimary = manager.handleWristPivotPrimaryButton.bind(manager);
-  const nativePrimaryState = manager.setWristPivotPrimaryButtonState.bind(manager);
-  manager.handleWristPivotPrimaryButton = (...args) => { primaryCalls += 1; return nativePrimary(...args); };
-  manager.setWristPivotPrimaryButtonState = (...args) => {
-    primaryStateCalls += 1; return nativePrimaryState(...args);
-  };
-  try {
-    manager.setWristPivotCalibrationActive(true);
-    const busAfterActivation = bus.length;
-    tickBoth();
-    assertNeutralStored('right', 's5: packets neutral while calibrating');
-    // A/X presses reach the calibration handlers but change no teleop state.
-    aDown(right);
-    tickBoth();
-    tickBoth();
-    assertNeutralStored('right', 's5: still neutral with A held during calibration');
-    assert.ok(primaryCalls >= 1, 's5: handleWristPivotPrimaryButton received the A press');
-    assert.ok(primaryStateCalls >= 1, 's5: setWristPivotPrimaryButtonState received the A press');
-    assert.equal(right.isGrabbing, true, 's5: A does not alter the resolver engage state');
-    aUp(right);
-    tickBoth();
-    bDown(right);
-    tickBoth();
-    assertNeutralStored('right', 's5: still neutral with B held during calibration');
-    bUp(right);
-    tickBoth();
-    assert.deepEqual(right.__edgeCounts, s5Edges, 's5: no engage edges from A/B during calibration');
-    assert.deepEqual(
-      bus.slice(busAfterActivation).filter((m) => typeof m.sequence === 'number'), [],
-      's5: no controller frames emitted while suspended');
-  } finally {
-    manager.handleWristPivotPrimaryButton = nativePrimary;
-    manager.setWristPivotPrimaryButtonState = nativePrimaryState;
-  }
-  // Grip is still physically held: deactivation must force-release.
-  bus.length = 0;
-  manager.setWristPivotCalibrationActive(false);
+  manager.setMappingEditorActive(true);
+  const busAfterOpen = bus.length;
   tickBoth();
-  assert.equal(right.isGrabbing, false, 's5: deactivation forces release (non-Standard engaged)');
+  assertNeutralStored('right', 's5: packets neutral while the editor is open');
+  assert.equal(right.isGrabbing, false, 's5: editor open forces release');
+  // A/B presses change no engage state while suspended.
+  aDown(right);
+  tickBoth();
+  tickBoth();
+  assertNeutralStored('right', 's5: still neutral with A held while suspended');
+  assert.equal(right.__edgeCounts.rising, s5Edges.rising, 's5: A causes no rising edge');
+  aUp(right);
+  tickBoth();
+  bDown(right);
+  tickBoth();
+  assertNeutralStored('right', 's5: still neutral with B held while suspended');
+  bUp(right);
+  tickBoth();
   assert.equal(right.__edgeCounts.falling, s5Edges.falling + 1, 's5: exactly one falling edge');
+  assert.equal(right.__edgeCounts.rising, s5Edges.rising, 's5: no rising edge from A/B while suspended');
+  // Frames still flow while suspended, but every wire frame is neutral.
+  const suspendedFrames = bus.slice(busAfterOpen).filter((m) => typeof m.sequence === 'number');
+  assert.ok(suspendedFrames.length > 0, 's5: frames still flow while suspended');
+  for (const frame of suspendedFrames) {
+    assert.equal(frame.right.enabled, false, 's5: suspended wire frame disabled');
+    assert.deepEqual(plain(frame.right.pos), [0, 0, 0], 's5: suspended wire frame neutral');
+    assert.equal(frame.right.trigger, 0.5, 's5: suspended wire frame holds the gripper neutral');
+  }
+  // Grip is still physically held: closing the editor must not re-engage.
+  bus.length = 0;
+  manager.setMappingEditorActive(false);
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 's5: no re-engage after close while still held');
+  assert.equal(right.__edgeCounts.falling, s5Edges.falling + 1, 's5: still exactly one falling edge');
   tickBoth();
   assert.equal(right.isGrabbing, false, 's5: no re-engage while still held');
   gripUp(right);
   tickBoth();
   assertNeutralStored('right', 's5: neutral after release');
-  console.log('ok 5 - calibration precedence');
+  console.log('ok 5 - mapping-editor precedence');
 
   // ================= Scenario 6: invalid Custom map => Standard fallback, warn once =================
   releaseAll();
@@ -862,9 +857,9 @@ async function main() {
     thumbstick_x: 'wrist_roll_analog',
   };
   const warnsBefore = fallbackWarns;
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: invalidMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: invalidMap });
   tickBoth();
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: invalidMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: invalidMap });
   tickBoth();
   assert.equal(fallbackWarns - warnsBefore, 1, 's6: fallback warning logged exactly once');
   const effective = right.controlResolver.getEffectiveConfig();
@@ -891,7 +886,7 @@ async function main() {
 
   // ================= Scenario 7: UI interaction precedence under Alternative =================
   sendSettingsState({
-    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
@@ -934,19 +929,19 @@ async function main() {
   // ================= Scenario 8: unknown/missing scheme or bindings =================
   releaseAll();
   assert.doesNotThrow(() => {
-    sendSettingsState({ ...PIVOT_BASE, control_scheme: 'BogusScheme' });
+    sendSettingsState({ ...ARC_BASE, control_scheme: 'BogusScheme' });
     tickBoth();
   }, 's8: unknown scheme does not crash');
   assert.equal(right.controlResolver.getEffectiveConfig().scheme, 'Standard',
     's8: unknown scheme behaves as Standard');
   assert.doesNotThrow(() => {
-    sendSettingsState({ ...PIVOT_BASE });
+    sendSettingsState({ ...ARC_BASE });
     tickBoth();
   }, 's8: missing scheme does not crash');
   assert.equal(right.controlResolver.getEffectiveConfig().scheme, 'Standard',
     's8: missing scheme behaves as Standard');
   assert.doesNotThrow(() => {
-    sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom' });
+    sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom' });
     tickBoth();
   }, 's8: missing bindings do not crash');
   assert.equal(right.controlResolver.getEffectiveConfig().scheme, 'Standard',
@@ -981,7 +976,7 @@ async function main() {
   // Behavioral: A/B only affect resolver outputs (trigger), never pose/enable,
   // and never fire robot actions.
   sendSettingsState({
-    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
@@ -1020,7 +1015,7 @@ async function main() {
   // ================= Scenario 10: trigger clutch is inert during UI clicks =================
   // A Custom map with trigger = engage must not engage while a Quest UI
   // button interaction is active (UI buttons are clicked with the trigger).
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1082,7 +1077,7 @@ async function main() {
   releaseAll();
   // 10d: Standard (grip engage) is unaffected: grip-engaged motion still
   // flows exactly as before (B6.3) while a UI interaction is active.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1114,7 +1109,7 @@ async function main() {
   // Trigger-clutch suppressed during an active UI interaction; a lost
   // controller mid-press clears the suppression so it cannot stay latched
   // while the socket stays alive; a fresh engage works after release+press.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1154,7 +1149,7 @@ async function main() {
   // ================= Scenario 12: stale physical inputs reset (FIX1) =================
   // 12a: Standard grip engaged -> controller disconnect -> subsequent samples
   // transmit enabled=false with no re-engage; a fresh press re-engages.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1188,7 +1183,7 @@ async function main() {
   console.log('ok 12a - Standard grip stuck-engage cleared by disconnect');
   // 12b: trigger-clutch engaged -> missing gamepad -> falling edge plus a
   // neutral packet (enabled false, trigger 0.5, joystickX 0).
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   triggerOn(right, 0);
@@ -1234,7 +1229,7 @@ async function main() {
     grip: 'none', trigger: 'none', face_primary: 'engage', face_secondary: 'none',
     thumbstick_y: 'none', thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceEngageMap12 });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: faceEngageMap12 });
   tickBoth();
   releaseAll();
   aUp(right);
@@ -1262,7 +1257,7 @@ async function main() {
   // Without a pose the tick cannot sample; the engaged latch must release
   // for ALL schemes (Standard included) so no latch persists and the first
   // frame after recovery sends no jump.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1301,7 +1296,7 @@ async function main() {
     's14: the manager exposes the grab registry');
   assert.equal(typeof manager.endUiGrabInteraction, 'function',
     's14: the manager exposes the grab registry');
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1352,7 +1347,7 @@ async function main() {
   // 14d: panel drags do NOT change trigger/gripper neutralization — the pin
   // stays tied ONLY to the vr-button set.
   sendSettingsState({
-    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
@@ -1375,13 +1370,13 @@ async function main() {
     grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
     thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: analogMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: analogMap });
   tickBoth();
   releaseAll();
   triggerOn(right, 0.8);
   tickBoth();
   assert.equal(stored('right').trigger, 0.8, 's14e: analog trigger passes through');
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   assert.equal(stored('right').trigger, 0.8, 's14e: the mapping change holds the pre-change value');
   const uiHoldButton = { id: 'ui-hold-button' };
@@ -1411,7 +1406,7 @@ async function main() {
     thumbstick_y: 'none', thumbstick_x: 'none',
   };
   // 15a: a face-engage press entirely inside a vr-button interaction never engages.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceEngageMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: faceEngageMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1461,7 +1456,7 @@ async function main() {
   tickBoth();
   console.log('ok 15a-c - face-engage inert during UI interactions, fresh press required');
   // 15d: face-secondary engage is suppressed by a panel-grab interaction.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceSecondaryEngageMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: faceSecondaryEngageMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1496,10 +1491,16 @@ async function main() {
 
   // ================= Scenario 16: debounced grip-release reconciliation =================
   // A dropped gripup/squeezeend with a live gamepad (button 1 released while
-  // gripPressed is true) clears after 5 consecutive polls with exactly one
-  // falling release; a genuinely squeezed grip (button 1 pressed) is never
-  // cleared; a single disagreeing poll does not clear.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  // gripPressed is true) clears once the mismatch has persisted at least
+  // 139 ms of wall-clock time since the first disagreeing poll, with exactly
+  // one falling release. Derivation: the previous 5-poll trip at the
+  // physically measured admitted cadence of 35.97 Hz is
+  // 5 x (1000/35.97) = 139.0 ms; the trip is poll-count independent, so at
+  // this harness's 16 ms cadence it lands on the 10th disagreeing poll
+  // (+144 ms). A genuinely squeezed grip (button 1 pressed) is never
+  // cleared; a disagreeing burst under 139 ms does not clear; any agreeing
+  // poll resets both the diagnostic streak and the window start.
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1514,15 +1515,19 @@ async function main() {
   assert.equal(right.isGrabbing, true, 's16: still engaged');
   assert.deepEqual(right.__edgeCounts, s16genuine, 's16: no edges from agreeing polls');
   // Dropped gripup: the live poll reports released while the event is stuck.
+  // Each tickBoth advances the fake clock 16 ms; polls 1-9 span +128 ms.
   right.__forceGripPollPressed = false;
-  tickBoth();
+  tickBoth(); // 1st disagreeing poll (+0 ms): the window opens, no trip
   assert.equal(right.gripPressed, true, 's16: a single disagreeing poll does not clear');
   assert.equal(right.isGrabbing, true, 's16: still engaged after one disagreeing poll');
-  for (let i = 0; i < 3; i += 1) tickBoth();
-  assert.equal(right.gripPressed, true, 's16: four disagreeing polls do not clear');
+  for (let i = 0; i < 3; i += 1) tickBoth(); // polls 2-4 (+48 ms < 139 ms)
+  assert.equal(right.gripPressed, true, 's16: four disagreeing polls (48 ms) do not clear');
   assert.equal(right.isGrabbing, true, 's16: still engaged before the debounce trips');
+  for (let i = 0; i < 5; i += 1) tickBoth(); // polls 5-9 (+128 ms < 139 ms)
+  assert.equal(right.gripPressed, true, 's16: nine disagreeing polls (128 ms) still do not clear');
+  assert.equal(right.isGrabbing, true, 's16: still engaged under 139 ms');
   const s16drop = { ...right.__edgeCounts };
-  tickBoth(); // 5th consecutive disagreeing poll
+  tickBoth(); // 10th disagreeing poll (+144 ms >= 139 ms): trips
   assert.equal(right.gripPressed, false, 's16: the debounce clears the stuck event state');
   assert.equal(right.isGrabbing, false, 's16: the next sample emits the falling edge');
   assert.equal(right.__edgeCounts.falling, s16drop.falling + 1, 's16: exactly one falling release');
@@ -1531,6 +1536,33 @@ async function main() {
   tickBoth();
   assert.equal(right.__edgeCounts.falling, s16drop.falling + 1, 's16: no further falling edges');
   assert.equal(right.isGrabbing, false, 's16: stays released');
+  right.__forceGripPollPressed = undefined;
+  // Agreeing poll resets the window: re-engage, disagree briefly (< 139 ms),
+  // agree once, then disagree again — the restarted streak needs its own full
+  // 139 ms before it can trip.
+  gripUp(right);
+  tickBoth();
+  gripDown(right);
+  tickBoth();
+  assert.equal(right.isGrabbing, true, 's16: re-engaged for the reset check');
+  right.__forceGripPollPressed = false;
+  for (let i = 0; i < 4; i += 1) tickBoth(); // 4 disagreeing polls (+48 ms)
+  assert.equal(right.gripPressed, true, 's16: a short disagreeing burst does not clear');
+  right.__forceGripPollPressed = true; // one agreeing poll: the window resets
+  tickBoth();
+  assert.equal(right.gripPressed, true, 's16: an agreeing poll keeps the press');
+  assert.equal(right._gripReleaseMismatchStartMs, null, 's16: an agreeing poll clears the window start');
+  assert.equal(right._gripReleaseMismatchCount, 0, 's16: an agreeing poll clears the diagnostic streak');
+  right.__forceGripPollPressed = false; // a new streak starts here
+  for (let i = 0; i < 5; i += 1) tickBoth(); // polls 1-5 of the new streak (+64 ms)
+  assert.equal(right.gripPressed, true, 's16: the restarted streak under 139 ms does not clear');
+  assert.equal(right.isGrabbing, true, 's16: still engaged in the restarted streak');
+  for (let i = 0; i < 4; i += 1) tickBoth(); // polls 6-9 of the new streak (+128 ms)
+  assert.equal(right.gripPressed, true, 's16: the restarted streak at 128 ms still does not clear');
+  const s16restart = { ...right.__edgeCounts };
+  tickBoth(); // poll 10 of the new streak (+144 ms >= 139 ms): trips
+  assert.equal(right.gripPressed, false, 's16: the restarted streak trips at >= 139 ms');
+  assert.equal(right.__edgeCounts.falling, s16restart.falling + 1, 's16: the restarted streak emits one falling release');
   right.__forceGripPollPressed = undefined;
   // A fresh press re-engages normally after the reconciliation.
   gripUp(right);
@@ -1541,7 +1573,7 @@ async function main() {
   gripUp(right);
   tickBoth();
   releaseAll();
-  console.log('ok 16 - debounced grip-release reconciliation (5 polls, single release, no false clear)');
+  console.log('ok 16 - debounced grip-release reconciliation (139 ms wall-clock, single release, no false clear)');
 
   // ================= Scenario 17: tick-sample engage race (phantom-step) =================
   // tick() used to compute display/pos BEFORE pollGamepadInputs() +
@@ -1552,7 +1584,7 @@ async function main() {
   // isGrabbing=false) — a ~1.2 m phantom step that wound up the real IK.
   // Engage purely through the tick sample path here (direct field writes, no
   // events) and pin the fix: the first enabled frame must carry exactly zero.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1606,7 +1638,7 @@ async function main() {
     thumbstick_y: 'none',
     thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: faceClutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: faceClutchMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1635,7 +1667,7 @@ async function main() {
   // edge and is NOT force-released. Covers both the vr-button set and the
   // panel-grab set.
   sendSettingsState({
-    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
@@ -1704,7 +1736,7 @@ async function main() {
     grip: 'engage', trigger: 'none', face_primary: 'none', face_secondary: 'none',
     thumbstick_y: 'none', thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: gripEngageMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: gripEngageMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1727,7 +1759,7 @@ async function main() {
   // released; a genuinely held UI press keeps trigger engage suppressed with
   // zero motion, and re-engage needs release<=0.4 plus a fresh press (a
   // partial release to 0.5 is neither).
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1790,13 +1822,13 @@ async function main() {
   // A stranded entry does not survive a scheme switch (the switch already
   // force-releases + re-arms fresh-engage, so clearing cannot auto-engage).
   // A no-op rebroadcast (changed=false) leaves a genuine held interaction alone.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Alternative' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Alternative' });
   tickBoth();
   releaseAll();
   const strandButton = { id: 'strand-button' };
   manager.beginUiButtonInteraction(strandButton); // stranded: trigger released
   assert.equal(manager.hasActiveUiButtonInteraction(), true, 's20: stranded entry active');
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' }); // effective change
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' }); // effective change
   assert.equal(manager.hasActiveUiButtonInteraction(), false, 's20: scheme change clears stranded entries');
   // No-op rebroadcast keeps a genuine held interaction.
   const heldButton2 = { id: 'held-button-2' };
@@ -1804,7 +1836,7 @@ async function main() {
   triggerOn(right, 0.9);
   tickBoth();
   assert.equal(manager.hasActiveUiButtonInteraction(), true, 's20: held interaction active');
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' }); // same effective mapping
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' }); // same effective mapping
   tickBoth();
   assert.equal(manager.hasActiveUiButtonInteraction(), true,
     's20: no-op rebroadcast keeps a genuine held interaction');
@@ -1824,7 +1856,7 @@ async function main() {
     grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
     thumbstick_y: 'none', thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -1838,7 +1870,7 @@ async function main() {
   assert.equal(manager.hasActiveUiButtonInteraction(), true, 's21: genuine interaction active');
   assert.equal(stored('right').trigger, 0.5, 's21: pin neutralizes the held raw trigger');
   const s21 = { ...right.__edgeCounts };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: analogGripMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: analogGripMap });
   tickBoth();
   assert.equal(manager.hasActiveUiButtonInteraction(), true,
     's21: effective change preserves the genuinely held interaction');
@@ -1875,7 +1907,7 @@ async function main() {
   // ================= Scenario 22: sibling-hand lease =================
   // Own trigger released, sibling trigger held >0.1 with an active
   // interaction: the lease must NOT drain; sibling release drains.
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: clutchMap });
   tickBoth();
   releaseAll();
   triggerOn(right, 0);
@@ -1917,7 +1949,7 @@ async function main() {
   assert.equal(manager.setMappingEditorActive(false), false, 's23: disabling is idempotent');
   // 23a: Alternative grip engaged -> editor opens -> immediate release.
   sendSettingsState({
-    ...PIVOT_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
@@ -1965,7 +1997,7 @@ async function main() {
   // 23c: Standard (grip engage) is suspended too — no Standard exemption.
   manager.setMappingEditorActive(false);
   tickBoth();
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Standard' });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
   tickBoth();
   releaseAll();
   setPose(right, P0R, yQuat(0));
@@ -2020,7 +2052,7 @@ async function main() {
     grip: 'engage', trigger: 'gripper_analog', face_primary: 'gripper_open',
     face_secondary: 'none', thumbstick_y: 'none', thumbstick_x: 'none',
   };
-  sendSettingsState({ ...PIVOT_BASE, control_scheme: 'Custom', control_bindings: gripperComboMap });
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Custom', control_bindings: gripperComboMap });
   tickBoth();
   releaseAll();
   triggerOn(right, 0);
@@ -2064,7 +2096,7 @@ async function main() {
   console.log('ok 23e - analog + digital gripper combo neutral while open, resumes after');
 
   console.log('B7 controller-axes mapping: all 23 scenarios passed '
-    + '(Alternative, clutch-custom, mapping-change x2, continuity, calibration, '
+    + '(Alternative, clutch-custom, mapping-change x2, continuity, editor-precedence, '
     + 'fallback warn-once, UI precedence, unknown-scheme, no-base-behavior, ui-click-clutch, '
     + 'disconnect-clears-ui-latch, stale-input-reset, object3d-loss-release, panel-drag-suppression, '
     + 'nonstandard-ui-suppression, grip-release-debounce, tick-sample-engage-race, '

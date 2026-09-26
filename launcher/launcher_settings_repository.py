@@ -26,7 +26,7 @@ from .launcher_options import (
     JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
     JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
     SETTINGS_SCHEMA_VERSION,
-    canonicalize_wrist_modes,
+    normalize_natural_wrist_arc,
 )
 
 
@@ -68,13 +68,13 @@ class LauncherSettingsRepository:
         # runtime-settings channel, never in durable config.yaml, so a fresh
         # supervisor cannot resurrect a previous session's teleop choices.
         # Existing workspace/trigger/smoothing/speed controls are session-only.
-        # B6.2 pivot compensation and Natural Arc are explicitly persistent
-        # so a restart does not silently revert a user's A/B choice.
-        # (Reduced orientation was shelved; it is never durable.)
+        # Natural Arc is explicitly persistent so a restart does not silently
+        # revert a user's choice.  (Reduced orientation was shelved and the
+        # wrist-pivot compensation was abandoned; neither is ever durable.)
         durable_session_defaults = {
             key: value
             for key, value in TELEOP_SETTING_DEFAULTS.items()
-            if key not in {"wrist_pivot_compensation", "natural_wrist_arc"}
+            if key not in {"natural_wrist_arc"}
         }
         durable_settings = settings.updated(**durable_session_defaults)
         snapshot = config_snapshot_from_settings(
@@ -116,17 +116,13 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     # them from the documented defaults and the launcher/runtime file applies
     # current-session edits explicitly.
     changes = {}
-    # Legacy reduced_wrist_orientation keys are ignored (shelved); they can
-    # never enable anything in production.  Stale "Roll Only"/"Full"
-    # spellings normalize to Off/On, and Natural Arc On canonically forces
-    # the stored pivot Off (Arc Off later leaves it Off).
-    pivot, arc = canonicalize_wrist_modes(
-        teleop.get("wrist_pivot_compensation", "Off"),
-        teleop.get("natural_wrist_arc", "Off"),
+    # Legacy reduced_wrist_orientation and wrist_pivot_compensation keys are
+    # ignored (shelved/abandoned); they can never enable anything in
+    # production.  Natural Arc normalizes tolerantly to Off/On.
+    changes["natural_wrist_arc"] = normalize_natural_wrist_arc(
+        teleop.get("natural_wrist_arc", "Off")
     )
-    changes["wrist_pivot_compensation"] = pivot
-    changes["natural_wrist_arc"] = arc
-    # B7 control mapping is durable like the pivot preference.  Missing keys
+    # B7 control mapping is durable like the Natural Arc preference.  Missing
     # behave exactly as before (Standard); an unknown scheme is treated
     # conservatively (-> Standard); malformed bindings become the Standard
     # preset with a log line.  A semantically invalid Custom DRAFT is kept

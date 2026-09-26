@@ -3,11 +3,11 @@
  *
  * Loads the REAL src/telerobot/web_ui/js/components/controller-axes.js and the
  * REAL src/telerobot/web_ui/js/websocket-manager.js in a Node vm with THREE /
- * A-Frame stubs (same pattern as tests/test_b62_browser_pivot_path.js), drives
- * deterministic Standard-path scenarios (B7 requirement 18: grip
+ * A-Frame stubs (same vm-harness pattern as the other B7 browser suites),
+ * drives deterministic Standard-path scenarios (B7 requirement 18: grip
  * engage/disengage, translation, rotation, trigger sweep, thumbstick roll,
- * reset, continuity/rearm, UI interaction, calibration suspension), and captures
- * the exact logical controller output for BOTH hands.
+ * reset, continuity/rearm, UI interaction, mapping-editor suspension), and
+ * captures the exact logical controller output for BOTH hands.
  *
  * Capture format: JSON array of records
  *   {scenario, step, note, sequence, controllerData: {left, right},
@@ -42,7 +42,7 @@ const { execSync } = require('node:child_process');
 const FIXTURE_PATH = path.join('tests', 'fixtures', 'b7_standard_golden.json');
 const WRITE_MODE = process.argv.includes('--write-golden');
 
-// ---- Accurate minimal THREE stubs (same convention as the B6.2 path tests) ----
+// ---- Accurate minimal THREE stubs (shared vm-harness convention) ----
 class V {
   constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
   copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
@@ -274,7 +274,7 @@ function resetCursors() {
   triggerCursor = triggerCalls.length;
 }
 
-// ---- Component instances (bypass init like the B6.2 harnesses; the REAL
+// ---- Component instances (bypass init like the other B7 vm harnesses; the REAL
 // handleThumbstickReset is kept so the reset path is production code, while
 // pollGamepadInputs stays a noop so trigger/thumbstick are driven through the
 // real onTriggerChanged / onThumbstickMoved event handlers, exactly as a real
@@ -302,11 +302,8 @@ function makeInstance(hand) {
     grabStartPosition: new V(),
     grabStartRotation: new E(),
     grabStartQuaternion: new Q(),
-    grabPivotConfigKey: null,
     grabYawAngle: 0,
     grabYawQuaternion: new Q(),
-    pivotAbRun: null,
-    pivotAbRef: null,
     controllerTracked: true,
     joystickX: 0,
     triggerValue: 0,
@@ -354,9 +351,8 @@ function baselineCommit() {
 }
 
 async function runAll() {
-  // ---- Setup: connect (Standard path: pivot Off, arc Off, no calibrations) ----
-  manager.runtimeSettings = { wrist_pivot_compensation: 'Off', natural_wrist_arc: 'Off' };
-  manager.wristPivotCalibrations = {};
+  // ---- Setup: connect (Standard path: arc Off, no mapping editor) ----
+  manager.runtimeSettings = { natural_wrist_arc: 'Off' };
   const connected = manager.connect();
   lastSocket().onopen();
   assert.equal(await connected, true, 'setup connect succeeds');
@@ -499,35 +495,69 @@ async function runAll() {
   assert.equal(after.controllerData.right.trigger, 0.95,
     'after UI release the raw trigger value is transmitted again');
 
-  // ---- Scenario 8: calibration suspension (packets exactly as the manager emits) ----
-  assert.equal(manager.wristPivotCalibrationActive, false, 'calibration starts inactive');
-  manager.setWristPivotCalibrationActive(true);
-  const calOn = snap('calibration_suspension', 0, 'calibration active: suspension message + neutral frame');
-  assert.ok(calOn.sends.some((m) => m && m.type === 'wrist_pivot_calibration_active'),
-    'activation emits the suspension notice');
+  // ---- Scenario 8: mapping-editor suspension (packets exactly as the manager emits) ----
+  // Successor of the removed calibration-suspension path: the Custom
+  // Controller Mapping sub-page suspends teleoperation page-locally via
+  // setMappingEditorActive (neutralize + controller-axes force-release
+  // gate), so neutral frames still flow while suspended and a fresh
+  // engage is required after exit. No backend protocol message exists.
+  assert.equal(manager.mappingEditorActive, false, 'mapping editor starts inactive');
+  assert.equal(manager.setMappingEditorActive(true), true, 'opening the editor reports a change');
+  const editorOn = snap('mapping_editor_suspension', 0, 'editor open: stored state neutralized, no notice packet');
+  assert.deepEqual(editorOn.sends, [], 'opening the editor emits no protocol message');
+  assert.deepEqual(editorOn.controllerData.right.pos, [0, 0, 0],
+    'stored pose is neutral while the editor is open');
+  assert.equal(editorOn.controllerData.right.trigger, 0.5,
+    'stored trigger is neutral while the editor is open');
+  assert.equal(editorOn.controllerData.right.enabled, false,
+    'stored enabled is false while the editor is open');
   triggerOn(right, 0.9);
   setPose(right, [P0R[0] + 0.02, P0R[1], P0R[2]], yQuat(10));
   definition.onGripDown.call(right);
   tickBoth();
   tickBoth();
-  const suspended = snap('calibration_suspension', 1, 'ticks while suspended: suppressed neutral, no frames');
-  assert.deepEqual(suspended.sends, [], 'no controller frames are emitted while suspended');
+  const suspended = snap('mapping_editor_suspension', 1, 'ticks while suspended: neutral frames still flow');
+  assert.ok(suspended.sends.length > 0, 'neutral controller frames are emitted while suspended');
+  for (const m of suspended.sends) {
+    assert.deepEqual(m.right.pos, [0, 0, 0], 'suspended frame carries a neutral pose');
+    assert.equal(m.right.enabled, false, 'suspended frame carries enabled=false');
+    assert.equal(m.right.trigger, 0.5, 'suspended frame carries a neutral trigger');
+  }
   assert.deepEqual(suspended.controllerData.right.pos, [0, 0, 0],
     'stored pose is neutral while suspended');
   assert.equal(suspended.controllerData.right.trigger, 0.5,
     'stored trigger is neutral while suspended');
   assert.equal(suspended.controllerData.right.enabled, false,
     'stored enabled is false while suspended');
+  assert.equal(right.isGrabbing, false, 'grip held into the editor never latches');
+  assert.equal(manager.setMappingEditorActive(false), true, 'closing the editor reports a change');
+  const editorOff = snap('mapping_editor_suspension', 2, 'editor closed: no notice packet, still neutral');
+  assert.deepEqual(editorOff.sends, [], 'closing the editor emits no protocol message');
+  assert.equal(manager.mappingEditorActive, false, 'mapping editor reads inactive after close');
+  assert.equal(editorOff.controllerData.right.enabled, false,
+    'close alone does not re-engage');
+  tickBoth();
+  assert.equal(right.isGrabbing, false, 'held grip stays disengaged after exit until a fresh press');
+  assert.equal(manager.controllerData.right.enabled, false,
+    'held frame after exit stays disabled');
   definition.onGripUp.call(right);
-  manager.setWristPivotCalibrationActive(false);
-  const calOff = snap('calibration_suspension', 2, 'calibration inactive: notice + neutral rearm handshake');
-  assert.ok(calOff.sends.some((m) => m && m.type === 'wrist_pivot_calibration_inactive'),
-    'deactivation emits the inactive notice');
+  definition.onGripDown.call(right);
+  setPose(right, [P0R[0] + 0.005, P0R[1], P0R[2]], yQuat(5));
   tickBoth();
   tickBoth();
-  const resumed = snap('calibration_suspension', 3, 'live packets resume after suspension');
+  const resumed = snap('mapping_editor_suspension', 3, 'fresh engage after exit resumes live packets');
+  assert.equal(resumed.controllerData.right.enabled, true,
+    'fresh press after exit re-engages');
   assert.equal(resumed.controllerData.right.trigger, 0.9,
-    'raw trigger flows again after suspension ends');
+    'raw trigger flows again after a fresh engage');
+  assert.equal(resumed.sends.at(-1).right.enabled, true,
+    'live frame after a fresh engage carries enabled=true');
+  // Leave the physical state exactly as the retired path did (grip
+  // released, raw trigger held, pose at the pre-suspension offset) so the
+  // later scenarios resume from the same hand state. No tick here, so no
+  // frame is emitted outside a record.
+  definition.onGripUp.call(right);
+  setPose(right, [P0R[0] + 0.02, P0R[1], P0R[2]], yQuat(10));
 
   // ---- Scenario 9: continuity/rearm (close, owner loss, reconnect) ----
   manager.triggerAction('reset', 500);

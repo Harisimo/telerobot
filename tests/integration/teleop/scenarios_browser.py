@@ -52,7 +52,7 @@ BROWSER_ORDER = [
 
 BROWSER_SCENARIOS = {
     "b7_visual": {
-        "description": "real production-page B7 visual inspection: (A) Controls without Teleoperation, (B) valid mapping draft, (C) two-clutch block, (D) duplicate-analog warning, (E) mixed-wrist warning, (F) Arc-On greyed pivot, plus layout metadata",
+        "description": "real production-page B7 visual inspection: (A) Controls without Teleoperation, (B) valid mapping draft, (C) two-clutch block, (D) duplicate-analog warning, (E) mixed-wrist warning, (F) Arc-On with no retired wrist row, plus layout metadata",
         "expects": {
             "visual_min": 6,
         },
@@ -109,7 +109,7 @@ BROWSER_SCENARIOS = {
         "description": "Standard->Alternative->Custom->Standard via real UI, engaged + disengaged; scheme taps never auto-open the editor",
         "expects": {
             "applies_min": 3,
-            "arc_pivot_survive": True,
+            "arc_survive": True,
         },
         "invariants": [
             "mapping_change_alone_causes_no_motion",

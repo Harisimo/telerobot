@@ -116,6 +116,8 @@ class LinuxBackendProcessTests(unittest.TestCase):
             self.assertTrue(kwargs["start_new_session"])
             self.assertEqual(kwargs["cwd"], str(Path(temporary) / "project"))
             self.assertEqual(kwargs["env"]["TELEROBOT_MOCK_CAMERAS"], "1")
+            self.assertEqual(kwargs["env"]["TELEROBOT_DEBUG"], "1")
+            self.assertEqual(kwargs["env"]["TELEROBOT_D1B_DIAGNOSTICS"], "1")
             self.assertEqual(kwargs["env"]["TELEROBOT_INFERENCE_ONLY"], "1")
             self.assertEqual(kwargs["env"]["TELEROBOT_LAN_IP"], "192.168.1.20")
             self.assertEqual(
@@ -145,6 +147,32 @@ class LinuxBackendProcessTests(unittest.TestCase):
             self.assertIsNone(runtime.action_secret)
             self.assertEqual(lifecycle.snapshot()["status"], "idle")
             self.assertEqual(lifecycle.snapshot()["last_error_code"], "backend_spawn_failed")
+
+    def test_debug_mode_off_overrides_ambient_diagnostics_env(self):
+        calls = []
+
+        def spawn(command, **kwargs):
+            calls.append((command, kwargs))
+            return FakeProcess()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime, lifecycle = self._runtime(
+                temporary,
+                process_factory=spawn,
+                base_environment={
+                    "PATH": "/usr/bin",
+                    "TELEROBOT_DEBUG": "1",
+                    "TELEROBOT_D1B_DIAGNOSTICS": "1",
+                },
+            )
+            lifecycle.begin()
+            runtime.start(
+                settings=LauncherSettings(debug_logs=False),
+                detected_port="/dev/ttyACM0",
+            )
+        environment = calls[0][1]["env"]
+        self.assertEqual(environment["TELEROBOT_DEBUG"], "0")
+        self.assertEqual(environment["TELEROBOT_D1B_DIAGNOSTICS"], "0")
 
     def test_stdout_emits_output_ready_and_exit_with_one_identity(self):
         events = []

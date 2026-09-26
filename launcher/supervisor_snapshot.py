@@ -26,7 +26,6 @@ from .launcher_options import (
     CAMERA_ROLE_PRESETS,
     END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS,
     TELEOP_SETTING_OPTIONS,
-    WRIST_PIVOT_COMPENSATION_OPTIONS,
     NATURAL_WRIST_ARC_OPTIONS,
     JOINT_MOVEMENT_CLAMP_OPTIONS,
 )
@@ -139,7 +138,6 @@ def project_supervisor_observation(
             **{key: list(values) for key, values in TELEOP_SETTING_OPTIONS.items()},
             "joint_movement_clamp": list(JOINT_MOVEMENT_CLAMP_OPTIONS),
             "end_effector_movement_clamp": list(END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS),
-            "wrist_pivot_compensation": list(WRIST_PIVOT_COMPENSATION_OPTIONS),
             "natural_wrist_arc": list(NATURAL_WRIST_ARC_OPTIONS),
             "control_scheme": list(CONTROL_SCHEME_OPTIONS),
             "control_scheme_labels": dict(CONTROL_SCHEME_LABELS),

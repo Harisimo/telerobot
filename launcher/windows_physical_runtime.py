@@ -16,7 +16,7 @@ from .control_bindings import (
     normalize_control_scheme,
     standard_control_bindings,
 )
-from .launcher_options import SETTINGS_SCHEMA_VERSION, canonicalize_wrist_modes
+from .launcher_options import SETTINGS_SCHEMA_VERSION, normalize_natural_wrist_arc
 from .launcher_settings import LauncherSettings
 from .path_utils import to_wsl_path
 from .usb import (
@@ -209,12 +209,10 @@ class WindowsPhysicalRuntime:
         """Write live teleoperation settings consumed by the backend."""
         self._require_settings(settings)
         try:
-            # Canonical output only (Off/On, Arc On forces pivot Off).
+            # Canonical output only (Off/On).
             # LauncherSettings.__post_init__ already canonicalizes, but
             # stale input must never reach the persisted runtime file.
-            pivot, arc = canonicalize_wrist_modes(
-                settings.wrist_pivot_compensation, settings.natural_wrist_arc
-            )
+            arc = normalize_natural_wrist_arc(settings.natural_wrist_arc)
             scheme = normalize_control_scheme(
                 getattr(settings, "control_scheme", "Standard")
             )
@@ -235,7 +233,6 @@ class WindowsPhysicalRuntime:
                 f'gripper_trigger_mode: "{settings.gripper_trigger_mode}"\n'
                 f'motion_smoothing: "{settings.motion_smoothing}"\n'
                 f'gripper_speed_mode: "{settings.gripper_speed_mode}"\n'
-                f'wrist_pivot_compensation: "{pivot}"\n'
                 f'natural_wrist_arc: "{arc}"\n'
                 f'control_scheme: "{scheme}"\n'
                 f"control_bindings: {bindings_yaml}\n"

@@ -174,7 +174,7 @@ const TELEOP_API_SRC = `
   window.addEventListener('telerobot-runtime-settings', (e) => {
     const d = (e && e.detail) || {};
     states.push({ t: Date.now(), scheme: d.control_scheme, revision: d.revision,
-      arc: d.natural_wrist_arc, pivot: d.wrist_pivot_compensation,
+      arc: d.natural_wrist_arc,
       smoothing: d.motion_smoothing, gripSpeed: d.gripper_speed_mode });
     if (states.length > 400) states.shift();
   });
@@ -1183,7 +1183,6 @@ const TELEOP_API_SRC = `
           ['tab-general', p.tabGeneralButton, 'tabs'],
           ['tab-recording', p.tabRecordingButton, 'tabs'],
           ['trigger', p.triggerModeButton, 'controls'],
-          ['wrist-pivot', p.wristPivotCompensationButton, 'controls'],
           ['natural-arc', p.naturalWristArcButton, 'controls'],
           ['control-scheme', p.controlSchemeButton, 'controls'],
           ['mapping-nav', p.mappingNavButton, 'controls'],
@@ -1231,10 +1230,18 @@ const TELEOP_API_SRC = `
             warnings.push('mapping rows overlap: ' + yRows[i].name + '/' + yRows[j].name);
           }
         }
-        const isOn = (value) => value === true || String(value || '').trim().toLowerCase() === 'on';
-        const expectedPivotDisabled = isOn(p.naturalWristArc);
-        const pivot = elements.find((x) => x.name === 'wrist-pivot');
-        if (expectedPivotDisabled && pivot && !pivot.disabled) warnings.push('Natural Arc On did not disable Wrist Pivot');
+        // The retired wrist-compensation row must be absent page-side: scan
+        // every live button label for the retired 'Wrist ... Compensation'
+        // wording (matched as two halves so the retired token never
+        // re-enters the harness) and warn if it resurfaces.
+        const retiredRows = Array.from(document.querySelectorAll('[vr-button]'))
+          .map((el) => el && el.components && el.components['vr-button'])
+          .filter((c) => c && c.data && typeof c.data.text === 'string'
+            && c.data.text.indexOf('Wrist') !== -1
+            && c.data.text.indexOf('Compensation') !== -1)
+          .map((c) => c.data.text);
+        if (retiredRows.length) warnings.push('retired wrist compensation row present: '
+          + retiredRows.join(' | '));
         const trigger = elements.find((x) => x.name === 'trigger');
         if (String(p.controlScheme || '').toLowerCase() === 'alternative'
           && trigger && (!trigger.visible || !trigger.disabled)) {
@@ -1285,6 +1292,7 @@ const TELEOP_API_SRC = `
         return {
           activeTab: p.activeTab || null, scheme: p.controlScheme || null,
           mappingOpen: !!p.mappingOpen, naturalArc: p.naturalWristArc || null,
+          retiredRows,
           viewport: { width: window.innerWidth, height: window.innerHeight,
             devicePixelRatio: window.devicePixelRatio },
           elements, duplicateLabels, warnings, viewportViolations,
@@ -1319,7 +1327,7 @@ const TELEOP_API_SRC = `
         // descendant of the production teleoperation panel.
         const entities = [
           p.panel, p.tabControlButton, p.tabGeneralButton, p.tabRecordingButton,
-          p.triggerModeButton, p.wristPivotCompensationButton,
+          p.triggerModeButton,
           p.naturalWristArcButton,           p.controlSchemeButton, p.mappingNavButton,
           p.mappingApplyButton, p.mappingBackButton,
           ...((p.mappingInputOrder || []).map((input) =>
@@ -2047,7 +2055,6 @@ function makeHelpers(cdp, opts, shared) {
           scheme: state?.panel?.scheme || null,
           mappingOpen: !!state?.panel?.mappingOpen,
           naturalArc: state?.runtime?.natural_wrist_arc || audit?.naturalArc || null,
-          pivot: state?.runtime?.wrist_pivot_compensation || null,
           draft: state?.panel?.draft || null,
           bindings: state?.panel?.bindings || null,
           status: state?.panel?.mappingStatus || null,
@@ -2091,7 +2098,6 @@ function makeHelpers(cdp, opts, shared) {
           scheme: state?.panel?.scheme || null,
           mappingOpen: !!state?.panel?.mappingOpen,
           naturalArc: state?.runtime?.natural_wrist_arc || audit?.naturalArc || null,
-          pivot: state?.runtime?.wrist_pivot_compensation || null,
           draft: state?.panel?.draft || null,
           bindings: state?.panel?.bindings || null,
           status: state?.panel?.mappingStatus || null,
@@ -2878,14 +2884,13 @@ async function scen_browser_scheme_switch(h, result, opts) {
   }
   phaseSeq(result, 'switch_engaged_std_alt', w0, w1, { hold: true });
   result.snapshots.switch1 = { acks: s.acks.slice(-2) };
-  // Arc/Pivot baseline starts AFTER the first apply+ack: manager runtime
+  // Arc baseline starts AFTER the first apply+ack: manager runtime
   // hydrates from authoritative broadcasts, so a pre-switch capture is
   // still empty (vacuous undefined-vs-value mismatch). The server-side
-  // switch:arc-pivot check independently covers every acked apply.
+  // switch:arc-survive check independently covers every acked apply.
   const arcBefore = (await h.readState()).runtime || {};
-  if (arcBefore.natural_wrist_arc === undefined
-    || arcBefore.wrist_pivot_compensation === undefined) {
-    fail(result, 'Arc/Pivot baseline not hydrated after first switch', arcBefore);
+  if (arcBefore.natural_wrist_arc === undefined) {
+    fail(result, 'Arc baseline not hydrated after first switch', arcBefore);
   }
 
   // Disengaged switches: Alternative -> Custom -> Standard. 6-row model:
@@ -2912,13 +2917,12 @@ async function scen_browser_scheme_switch(h, result, opts) {
     await sleep(450);
   }
   const arcAfter = (await h.readState()).runtime || {};
-  result.snapshots.arcPivot = {
-    before: { arc: arcBefore.natural_wrist_arc, pivot: arcBefore.wrist_pivot_compensation },
-    after: { arc: arcAfter.natural_wrist_arc, pivot: arcAfter.wrist_pivot_compensation },
+  result.snapshots.arcSurvive = {
+    before: { arc: arcBefore.natural_wrist_arc },
+    after: { arc: arcAfter.natural_wrist_arc },
   };
-  if (arcBefore.natural_wrist_arc !== arcAfter.natural_wrist_arc
-    || arcBefore.wrist_pivot_compensation !== arcAfter.wrist_pivot_compensation) {
-    fail(result, 'Arc/Pivot values did not survive scheme switches', result.snapshots.arcPivot);
+  if (arcBefore.natural_wrist_arc !== arcAfter.natural_wrist_arc) {
+    fail(result, 'Arc value did not survive scheme switches', result.snapshots.arcSurvive);
   }
   result.snapshots.schemeNoAutoOpen = noAutoOpen;
 }
@@ -4565,8 +4569,8 @@ async function scen_browser_clutch_stress(h, result, opts) {
   // Hold rows: ALWAYS enabled + visible on the Control tab in every
   // scheme/mapping. Smooth/Scale/Natural Arc/Joint never disable or hide
   // (Trigger disables without gripper_analog; Grip Speed hides with no
-  // gripper motion; pivot disables under Arc; scheme/nav freeze during
-  // mapping sends). Cancel-releases never fire, so labels stay stable
+  // gripper motion; scheme/nav freeze during mapping sends).
+  // Cancel-releases never fire, so labels stay stable
   // across all hold cycles.
   const rows = ['Smooth: Balanced', 'Workspace Scale: 1:1', 'Natural Arc: Off', 'Joint: High'];
   let rowAt = 0;
@@ -5102,7 +5106,7 @@ async function scen_b7_visual(h, result, opts) {
   //   (C) two Clutches: red block + Apply visibly disabled;
   //   (D) duplicate Gripper Analog: amber warning + Apply enabled;
   //   (E) mixed digital+analog wrist roll: amber warning + Apply enabled;
-  //   (F) Arc ON: 'Wrist Pivot Compensation' visible/greyed/readable.
+  //   (F) Arc ON: no retired wrist-compensation row; Natural Arc reads On.
   await h.ensureConnected();
   await h.setScheme('Standard');
   // (A) main Controls page: the removed Quest 'Teleoperation' title must be
@@ -5211,8 +5215,8 @@ async function scen_b7_visual(h, result, opts) {
       === JSON.stringify(draftAfterBack.panel?.bindings || null),
   };
 
-  // (F) Natural Arc ON: 'Wrist Pivot Compensation' stays visible but
-  // greyed (disabled, non-interactive) with a readable label.
+  // (F) Natural Arc ON with the editor closed: the retired
+  // wrist-compensation row stays absent while Natural Arc reads On.
   await h.setScheme('Standard');
   let arcState = (await h.readState()).runtime?.natural_wrist_arc || 'Off';
   const arcIsOn = (value) => value === true
@@ -5229,9 +5233,9 @@ async function scen_b7_visual(h, result, opts) {
   await h.waitFor(async () => (await h.ev('window.__teleop.ackCount()')) > arcAck,
     { desc: 'Natural Arc On ack' });
   await h.settle();
-  await h.captureVisual('arc-on-pivot-disabled', {
+  await h.captureVisual('arc-on-legacy-absent', {
     state: 'Controls / Natural Arc On',
-    description: 'Wrist Pivot Compensation visible but disabled',
+    description: 'No retired wrist row; Natural Arc On readable',
   });
 
   // Leave the page in the ordinary baseline state for the final snapshot and

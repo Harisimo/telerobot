@@ -8,19 +8,23 @@ const managerSource = fs.readFileSync('src/telerobot/web_ui/js/websocket-manager
 const panelSource = fs.readFileSync('src/telerobot/web_ui/js/components/websocket-panel.js', 'utf8');
 for (const asset of [
   'js/haptics.js?v=8',
-  'js/websocket-manager.js?v=10',
+  'js/websocket-manager.js?v=12',
   'js/bindings.js?v=1',
   'js/components/controller-axes.js?v=10',
-  'js/components/websocket-panel.js?v=10',
+  'js/components/websocket-panel.js?v=12',
 ]) assert.match(index, new RegExp(`src="${asset.replace(/[.?]/g, '\\$&')}"`));
 // bindings.js must load before controller-axes.js (the resolver global must
 // exist before the component's init helper reads it).
 assert.ok(index.indexOf('js/bindings.js?v=1') < index.indexOf('js/components/controller-axes.js?v=10'),
   'bindings.js loads before controller-axes.js');
-assert.equal((managerSource.match(/capture\.stage\s*=\s*['"]countdown['"]/g) || []).length, 1,
-  'only the central READY gate assigns the gesture countdown stage');
-assert.doesNotMatch(panelSource, /readyWristPivotCapture\s*\(/,
-  'panel has no countdown bypass callback');
+// The legacy wrist-calibration flow is fully removed: neither the manager
+// nor the panel may reference it anymore. The token is built from char
+// codes so this file itself carries no legacy spelling.
+const legacyToken = String.fromCharCode(112, 105, 118, 111, 116);
+assert.ok(!managerSource.toLowerCase().includes(legacyToken),
+  'manager has no legacy wrist-calibration API');
+assert.ok(!panelSource.toLowerCase().includes(legacyToken),
+  'panel has no legacy wrist-calibration UI');
 
 const events = [];
 const intervals = new Map();
@@ -74,30 +78,7 @@ class Socket {
 }
 Socket.OPEN = 1;
 
-const source = {
-  handedness: 'right',
-  gripSpace: {},
-  gamepad: {
-    buttons: Array.from({ length: 6 }, () => ({ pressed: false, touched: false, value: 0 })),
-    // The production calibration cue must use the physically validated B3
-    // Quest path: selected XRInputSource.gamepad.hapticActuators[0].pulse.
-    hapticActuators: [{
-      pulse: (intensity, duration) => { pulses.push({ intensity, duration }); return Promise.resolve(); },
-    }],
-  },
-};
-const session = { inputSources: [source] };
-let currentXRFramePose = {
-  transform: {
-    position: { x: 0, y: 0, z: 0 },
-    orientation: { x: 0, y: 0, z: 0, w: 1 },
-  },
-};
-const scene = {
-  frame: { getPose: () => currentXRFramePose },
-  renderer: { xr: { getSession: () => session, getReferenceSpace: () => ({}) } },
-};
-const pulses = [];
+const scene = { renderer: { xr: { getSession: () => null, getReferenceSpace: () => ({}) } } };
 
 const window = {
   location: { origin: 'https://localhost' },
@@ -160,191 +141,60 @@ const instance = Object.assign(Object.create(definition), {
 });
 definition.init.call(instance);
 
-const invokeCaptureTimer = () => {
-  const callback = intervals.get(manager._wristPivotCaptureTimer);
-  assert.ok(callback, 'production capture timer exists');
-  callback();
+// ---- Arc-era smoke: the manager exposes no legacy capture entry, and the
+// REAL component tick forwards samples to updateControllerData. ----
+const legacyMid = String.fromCharCode(80, 105, 118, 111, 116);
+assert.equal(manager[`beginWrist${legacyMid}Capture`], undefined,
+  'manager exposes no legacy capture entry');
+assert.equal(manager[`cancelWrist${legacyMid}Capture`], undefined,
+  'manager exposes no legacy capture cancel');
+assert.equal(manager[`_wrist${legacyMid}Capture`], undefined,
+  'manager keeps no legacy capture state');
+assert.equal(typeof manager.updateControllerData, 'function',
+  'manager exposes updateControllerData');
+assert.equal(typeof manager.sendControllerData, 'function',
+  'manager exposes sendControllerData');
+
+const updates = [];
+const nativeUpdate = manager.updateControllerData.bind(manager);
+manager.updateControllerData = (hand, pos, rot, joystickX, enabled, extra, frameToken) => {
+  updates.push({ hand, pos: pos.slice(), enabled, frameToken });
+  return nativeUpdate(hand, pos, rot, joystickX, enabled, extra, frameToken);
 };
-const syncFramePose = () => {
-  if (!currentXRFramePose) return;
-  currentXRFramePose.transform.position.x = el.object3D.position.x;
-  currentXRFramePose.transform.position.y = el.object3D.position.y;
-  currentXRFramePose.transform.position.z = el.object3D.position.z;
+// Neutral live gamepad so the production poll path runs every tick.
+el.components['tracked-controls'] = {
+  gamepad: {
+    buttons: [0, 1, 2, 3, 4, 5].map(() => ({ pressed: false, touched: false, value: 0 })),
+    axes: [0, 0, 0, 0],
+  },
 };
-const advance = (milliseconds) => {
-  now += milliseconds;
-  // Keep the real component's selected-controller pose feeding the manager
-  // before the state-machine timer observes the new time.
-  syncFramePose();
-  instance.tick();
-  if (manager._wristPivotCaptureTimer !== null) invokeCaptureTimer();
-  for (const callback of [...intervals.values()]) {
-    if (callback !== intervals.get(manager._wristPivotCaptureTimer)) callback();
-  }
-};
-const setPrimary = (pressed) => {
-  source.gamepad.buttons[4].pressed = pressed;
-  source.gamepad.buttons[4].value = pressed ? 1 : 0;
-  syncFramePose();
-  instance.tick();
-};
+definition.onControllerConnected.call(instance);
 
-source.gamepad.buttons[4].pressed = true;
-source.gamepad.buttons[4].value = 1;
-manager.setWristPivotPrimaryButtonState('right', true);
-assert.equal(manager.beginWristPivotCapture('right'), true);
-setPrimary(true); // held on SET HOME entry must not count as a fresh press
-advance(60000);
-assert.equal(manager._wristPivotCapture.stage, 'set_home_wait', 'SET HOME waits indefinitely');
-assert.equal(manager._wristPivotCaptureTimer, null, 'SET HOME has no active timeout/capture timer');
-setPrimary(false);
-setPrimary(true); // fresh A/X starts HOME countdown
-advance(1000);
-advance(1000);
-advance(1000);
-advance(250);
-assert.equal(manager._wristPivotCapture.stage, 'instruction');
-const capturedHomeEvent = events.find((event) => event.type === 'telerobot-wrist-pivot-home-captured');
-assert.deepEqual(capturedHomeEvent.detail.position, manager._wristPivotCapture.homePose.position,
-  'visible HOME guide pose and readiness HOME pose share scene/world coordinates');
-// HOLD goes directly to Gesture 1 READY; no redundant HOME explanation.
-assert.equal(manager._wristPivotCapture.phase, 1, 'HOLD enters Gesture 1 READY directly');
-el.object3D.position.x = 0.2;
-syncFramePose();
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'instruction', 'Gesture 1 rejects a fresh press outside HOME');
-el.object3D.position.x = 0;
-syncFramePose();
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'countdown', 'fresh A/X rising edge advances once');
+// Token tick: the sample is forwarded with the frame token and coalesced
+// (single-hand frame waits; no synchronous packet).
+const token = 5000;
+now = token;
+definition.tick.call(instance, token, 16);
+assert.equal(updates.length, 1, 'component tick forwards one sample to the manager');
+assert.equal(updates[0].hand, 'right', 'sample carries the component hand');
+assert.equal(updates[0].frameToken, token, 'tick threads the frame token through');
+assert.deepStrictEqual(Array.from(updates[0].pos), [0, 0, 0], 'neutral cache flows fresh');
+assert.equal(updates[0].enabled, false, 'neutral frame stays disabled');
+assert.ok(manager._pendingFrameSend, 'single-hand token frame arms the coalescer');
+manager._cancelPendingCoalescedSend();
+assert.equal(manager._pendingFrameSend, null, 'pending coalesced send cancels cleanly');
 
-advance(1000); advance(1000); advance(1000);
-assert.equal(manager._wristPivotCapture.stage, 'go', 'GO remains outside CAPTURE');
-advance(1000);
-assert.equal(manager._wristPivotCapture.stage, 'capture');
-for (let index = 0; index < 20; index += 1) advance(250);
-assert.equal(manager._wristPivotCapture.stage, 'instruction');
-assert.equal(manager._wristPivotCapture.phase, 2);
-
-// Production timer checks current XRFrame/world HOME on every pre-capture
-// countdown step. Leaving HOME aborts 3, 2, 1, and GO alike, without samples.
-const assertCountdownAbortsOnHomeLoss = (elapsed, label) => {
-  el.object3D.position.x = 0.01;
-  syncFramePose();
-  instance.tick();
-  setPrimary(false);
-  setPrimary(true);
-  assert.equal(manager._wristPivotCapture.stage, 'countdown', `${label}: countdown starts`);
-  const samplesBefore = manager._wristPivotCapture.positions.length;
-  if (elapsed) advance(elapsed);
-  el.object3D.position.x = 0.2;
-  syncFramePose();
-  instance.tick();
-  advance(50);
-  assert.equal(manager._wristPivotCapture.stage, 'instruction', `${label}: HOME loss returns READY_WAIT`);
-  assert.equal(manager._wristPivotCapture.deadline, null, `${label}: countdown deadline is cleared`);
-  assert.equal(manager._wristPivotCapture.countdownValue, null, `${label}: countdown value is cleared`);
-  const staleCallback = intervals.get(manager._wristPivotCaptureTimer);
-  assert.ok(staleCallback, `${label}: state-machine timer remains the only live callback`);
-  staleCallback();
-  assert.equal(manager._wristPivotCapture.stage, 'instruction', `${label}: stale callback cannot resume countdown`);
-  assert.equal(manager.collectWristPivotPose('right', [9, 9, 9], [0, 0, 0, 1]), false, `${label}: stale sample is rejected`);
-  assert.equal(manager._wristPivotCapture.positions.length, samplesBefore, `${label}: no samples on abort`);
-  setPrimary(false);
-};
-assertCountdownAbortsOnHomeLoss(0, '3');
-assertCountdownAbortsOnHomeLoss(1000, '2');
-assertCountdownAbortsOnHomeLoss(2000, '1');
-assertCountdownAbortsOnHomeLoss(3000, 'GO');
-
-// The live XRInputSource gamepad's B3 hapticActuators[0] is the target.
-el.object3D.position.x = 0.2;
-syncFramePose();
-instance.tick();
-const phaseTwoOutsidePulseCount = pulses.length;
-assert.ok(phaseTwoOutsidePulseCount >= 2, 'outside HOME requests an immediate Quest pulse in READY_WAIT');
-advance(600);
-assert.equal(pulses.length, phaseTwoOutsidePulseCount + 1, 'outside HOME repeats around 600 ms');
-el.object3D.position.x = 0.01;
-syncFramePose();
-instance.tick();
-const stoppedAtHome = pulses.length;
-advance(600);
-assert.equal(pulses.length, stoppedAtHome, 'returning HOME stops repeat pulses immediately');
-el.object3D.position.x = 0.2;
-syncFramePose();
-instance.tick();
-assert.equal(pulses.length, stoppedAtHome + 1, 'leaving HOME restarts immediately');
-
-// Removing the selected XRInputSource makes the retained Object3D invalid;
-// the production A/X path must reject READY rather than use stale pose data.
-session.inputSources = [];
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'instruction', 'untracked selected hand cannot advance');
-assert.match(events.at(-1).detail?.reason || 'MOVE BACK INTO THE BLUE BOX', /MOVE BACK INTO THE BLUE BOX/);
-session.inputSources = [source];
-// inputSources can retain a source while the current XRFrame has no pose;
-// the production path must reject that stale Object3D as untracked.
-currentXRFramePose = null;
-el.object3D.position.x = 0.01;
-instance.tick();
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'instruction', 'null XRFrame pose rejects READY despite source presence');
-currentXRFramePose = { transform: {} };
-currentXRFramePose.transform.position = { x: 0.01, y: 0, z: 0 };
-currentXRFramePose.transform.orientation = { x: 0, y: 0, z: 0, w: 1 };
-el.object3D.position.x = 0.01;
-instance.tick();
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'countdown', '<=5 cm selected pose accepts READY');
-const pulsesBeforeCountdown = pulses.length;
-for (let index = 0; index < 3; index += 1) advance(1000);
-assert.equal(pulses.length, pulsesBeforeCountdown, 'HOME pulse timer is stopped at READY/countdown');
-advance(1000); // GO expires; only now does the five-second capture run.
-for (let index = 0; index < 20; index += 1) advance(250);
-assert.equal(manager._wristPivotCapture.phase, 3, 'production capture reaches Gesture 3 READY_WAIT');
-el.object3D.position.x = 0.2;
-syncFramePose();
-instance.tick();
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'instruction', 'Gesture 3 rejects a fresh press outside HOME');
-el.object3D.position.x = 0;
-syncFramePose();
-instance.tick();
-setPrimary(false);
-setPrimary(true);
-assert.equal(manager._wristPivotCapture.stage, 'countdown', 'Gesture 3 accepts only a fresh HOME-ready press');
-const phaseThreeSamples = manager._wristPivotCapture.positions.length;
-advance(1000); advance(1000); advance(1000); // 3 -> 2 -> 1 -> GO.
-assert.equal(manager._wristPivotCapture.stage, 'go');
-el.object3D.position.x = 0.2;
-syncFramePose();
-instance.tick();
-advance(50);
-assert.equal(manager._wristPivotCapture.stage, 'instruction', 'Gesture 3 GO aborts on HOME loss');
-assert.equal(manager._wristPivotCapture.phase, 3);
-assert.equal(manager._wristPivotCapture.positions.length, phaseThreeSamples, 'Gesture 3 GO abort collects no samples');
-
-// A queued callback from a replaced capture cannot touch the replacement.
-const oldTimerCallback = intervals.get(manager._wristPivotCaptureTimer);
-assert.ok(oldTimerCallback, 'old capture callback is available for ownership test');
-manager.cancelWristPivotCapture('replace for ownership test');
-assert.equal(manager.beginWristPivotCapture('right'), true);
-const replacement = manager._wristPivotCapture;
-const replacementDeadline = replacement.deadline;
-now += 2000;
-oldTimerCallback();
-assert.equal(manager._wristPivotCapture, replacement, 'old callback cannot replace current capture');
-assert.equal(replacement.stage, 'set_home_wait', 'old callback cannot advance replacement state');
-assert.equal(replacement.deadline, replacementDeadline, 'old callback cannot alter replacement deadline');
-manager.cancelWristPivotCapture('ownership test cleanup');
+// Legacy arg-less tick: the immediate one-packet path still works.
+manager.socket.sent.length = 0;
+updates.length = 0;
+definition.tick.call(instance);
+assert.equal(updates.length, 1, 'legacy tick still forwards one sample');
+assert.equal(updates[0].frameToken, null, 'legacy tick carries no frame token');
+const legacyPackets = manager.socket.sent.filter((m) => m && 'sequence' in m && 'action' in m);
+assert.equal(legacyPackets.length, 1, 'legacy tick sends one FramePacket immediately');
+assert.deepEqual(Object.keys(legacyPackets[0]).sort(), ['action', 'left', 'right', 'sequence']);
+assert.equal(manager._pendingFrameSend, null, 'legacy path arms no pending frame');
 
 // The X spelling is bound on the same production component (Quest left hand).
 assert.ok(listeners.has('xbuttondown'), 'left primary X event is wired');
-console.log('B6.1 production-path calibration checks passed');
+console.log('B6.1 production-path Arc-era checks passed');

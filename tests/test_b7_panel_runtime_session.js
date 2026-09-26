@@ -128,8 +128,6 @@ const window = {
     },
     requestDatasetState: () => true,
     triggerAction: async () => {},
-    setWristPivotCalibrationActive: () => true,
-    wristPivotCalibrations: {},
   },
 };
 const document = {
@@ -240,7 +238,7 @@ async function main() {
     // Stage Standard -> Alternative (scheme-only: no stored bindings yet).
     panel.onControlSchemeButtonAction();
     assert.ok(panel.controlMappingPending !== null, 'tap stages a pending send');
-    assert.equal(lastSend()[7], 'Alternative');
+    assert.equal(lastSend()[6], 'Alternative');
     // An unrelated state (different scheme + draft) updates the display but
     // must NOT end the pending send.
     const customDraft = Bindings.alternativeBindings();
@@ -291,7 +289,7 @@ async function main() {
     const sendsBefore = settingsSends.length;
     panel.sendCurrentRuntimeSettings();
     assert.equal(settingsSends.length, sendsBefore + 1);
-    const outgoing = lastSend()[8];
+    const outgoing = lastSend()[7];
     assert.ok(outgoing && !('jetpack' in outgoing), 'outgoing packet has no unknown keys');
     for (const key of Object.keys(outgoing || {})) {
       assert.ok(Bindings.INPUT_IDS.includes(key), `outgoing key ${key} is a known input`);

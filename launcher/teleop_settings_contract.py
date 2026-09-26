@@ -25,9 +25,6 @@ from .launcher_options import (
     TELEOP_FREQUENCY_MIN,
     TELEOP_SETTING_OPTIONS,
     NATURAL_WRIST_ARC_OPTIONS,
-    WRIST_PIVOT_COMPENSATION_OPTIONS,
-    is_strict_wrist_pivot_mode,
-    normalize_wrist_pivot_mode,
 )
 
 
@@ -75,9 +72,8 @@ TELEOP_SETTING_ACCEPTED_KEYS = (
 # but they are NOT enumerated as key-set tuples: the strict edge rejects
 # non-option values (e.g. a bare "Off" filler) for them, so they are
 # validated for value-shape below and then removed from the key set before
-# the membership check -- exactly like wrist_pivot_compensation and
-# natural_wrist_arc above.  The tuples stay byte-identical for backward
-# compatibility.
+# the membership check -- exactly like natural_wrist_arc above.  The tuples
+# stay byte-identical for backward compatibility.
 
 
 def is_valid_teleop_settings_payload(payload: object) -> bool:
@@ -92,26 +88,16 @@ def is_valid_teleop_settings_payload(payload: object) -> bool:
         return False
     # Shelved reduced_wrist_orientation keys from old dashboards are ignored,
     # not rejected (Mapping-safe pop so non-dict mappings cannot crash).
+    # The abandoned wrist_pivot_compensation key from legacy files/clients
+    # is likewise dropped here: it is never validated, never stored, and
+    # never becomes active.
     try:
         payload = dict(payload)
     except (TypeError, ValueError):
         return False
     payload.pop("reduced_wrist_orientation", None)
+    payload.pop("wrist_pivot_compensation", None)
     payload_keys = set(payload)
-    if "wrist_pivot_compensation" in payload_keys:
-        # Strict edge: accept canonical tokens plus known aliases (bool/
-        # "On"/"off"/"true"/"false" and the stale development values "Full"/
-        # "Roll Only"), but reject any other value outright (no silent
-        # coercion to "Off").  Tolerant persistence readers keep the
-        # normalize fallback elsewhere.
-        if not is_strict_wrist_pivot_mode(payload["wrist_pivot_compensation"]):
-            return False
-        payload["wrist_pivot_compensation"] = normalize_wrist_pivot_mode(
-            payload["wrist_pivot_compensation"]
-        )
-        if payload["wrist_pivot_compensation"] not in WRIST_PIVOT_COMPENSATION_OPTIONS:
-            return False
-        payload_keys.remove("wrist_pivot_compensation")
     for key, options in (
         ("natural_wrist_arc", NATURAL_WRIST_ARC_OPTIONS),
     ):

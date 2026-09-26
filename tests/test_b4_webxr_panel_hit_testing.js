@@ -130,11 +130,6 @@ const window = {
     },
     requestDatasetState: () => true,
     triggerAction: async (action) => { recordingActions.push(action); },
-    beginWristPivotCapture: () => true,
-    cancelWristPivotCapture: () => true,
-    saveWristPivotCalibration: (hand) => { window._savedCalibrationHand = hand; return true; },
-    clearWristPivotCalibration: (hand) => { window._clearedCalibrationHand = hand; return true; },
-    wristPivotCalibrations: { right: { sample_count: 7 } },
   },
 };
 const document = {
@@ -226,8 +221,8 @@ function xOf(entity) {
   return Number(entity.getAttribute('position').split(' ')[0]);
 }
 function raycastClick(button) {
-  // Pivot and Natural Arc are full-width Control rows in the control group,
-  // so they are covered by the same interactive-target set as every row.
+  // Natural Arc is a full-width Control row in the control group, so it is
+  // covered by the same interactive-target set as every row.
   assert.ok(interactiveTargets(panel.controlGroup).includes(button) ||
     interactiveTargets(panel.generalGroup).includes(button) ||
     interactiveTargets(panel.recordingGroup).includes(button) ||
@@ -273,7 +268,7 @@ assert.equal(panel.panel.getAttribute('position'), '-1.35 1.5 -1.5',
 assert.ok(Math.abs(panel.topAnchor - 1.92) < 1e-9, 'topAnchor = 1.5 + 0.42');
 assert.equal(panel.generalGroup.getAttribute('visible'), true);
 assert.equal(interactiveTargets(panel.controlGroup).length, 0);
-assert.equal(interactiveTargets(panel.generalGroup).length, 6);
+assert.equal(interactiveTargets(panel.generalGroup).length, 5);
 assert.equal(toggles, 0);
 const initialRefreshes = raycaster.components.raycaster.refreshes;
 const statusWidth = panel.statusText.getAttribute('width');
@@ -293,9 +288,15 @@ assert.equal(panel.workspaceScale, '2:1 (Delicate)');
 assert.equal(panel.reducedWristOrientationButton, undefined, 'Reduced Orientation control is removed');
 assert.ok(!panel.controlRows.includes(panel.reducedWristOrientationButton),
   'Reduced Orientation is gone from the control-row exclusivity set');
-assert.ok(panel.controlRows.includes(panel.wristPivotCompensationButton));
-assert.equal(panel.wristPivotCompensationButton.classList.contains('clickable'), true,
-  'Wrist Pivot is clickable on the Control tab');
+// The legacy wrist row is fully removed: no button, state, or raycast
+// target exists. (The legacy token is built from char codes so this file
+// itself carries no legacy spelling.)
+const legacyMid = String.fromCharCode(80, 105, 118, 111, 116);
+const legacyLow = String.fromCharCode(112, 105, 118, 111, 116);
+assert.equal(panel[`wrist${legacyMid}CompensationButton`], undefined, 'no legacy row button');
+assert.equal(panel[`wrist${legacyMid}Compensation`], undefined, 'no legacy mode state');
+assert.ok(!panel.controlRows.includes(panel[`wrist${legacyMid}CompensationButton`]),
+  'legacy row is gone from the control-row exclusivity set');
 assert.ok(panel.controlRows.includes(panel.naturalWristArcButton));
 assert.equal(panel.naturalWristArcButton.classList.contains('clickable'), true,
   'Natural Arc is clickable on the Control tab');
@@ -303,7 +304,7 @@ assert.equal(panel.naturalWristArcButton.classList.contains('clickable'), true,
 raycastClick(panel.tabGeneralButton);
 assert.equal(panel.activeTab, 'general');
 assert.equal(interactiveTargets(panel.controlGroup).length, 0);
-assert.equal(interactiveTargets(panel.generalGroup).length, 6, 'disabled Reset is not a ray target');
+assert.equal(interactiveTargets(panel.generalGroup).length, 5, 'disabled Reset is not a ray target');
 const generalHeight = panelHeight();
 assert.ok(Math.abs(generalHeight - 0.84) < 1e-9, 'General uses the compact common height');
 assertTopAnchored(generalHeight, 'General');
@@ -457,68 +458,34 @@ assert.ok(raycaster.components.raycaster.refreshes >= initialRefreshes + 16,
 // raycast targets and their values remain available when selected again.
 raycastClick(panel.tabControlButton);
 const compactControlHeight = panelHeight();
-assert.ok(Math.abs(compactControlHeight - 1.035) < 1e-9, 'Control uses its fitted compact height (0.955 + one mapping nav row)');
+assert.ok(Math.abs(compactControlHeight - 0.955) < 1e-9, 'Control uses its fitted compact height');
 assertTopAnchored(compactControlHeight, 'Control compact');
-// Pivot and Natural Arc each own a full-width row: x=0, full button width,
-// consecutive slots at the compact control cadence.
-for (const [button, slot] of [
-  [panel.wristPivotCompensationButton, 4],
-  [panel.naturalWristArcButton, 5],
-]) {
+// Natural Arc owns a full-width row: x=0, full button width, control slot 4
+// at the compact control cadence.
+{
+  const button = panel.naturalWristArcButton;
   const buttonData = button.getAttribute('vr-button');
-  assert.equal(xOf(button), 0, `${buttonData.text} owns a full-width row at x=0`);
+  assert.equal(xOf(button), 0, 'Natural Arc owns a full-width row at x=0');
   assert.ok(Math.abs(buttonData.width - 0.86 * 0.78) < 1e-9,
-    `${buttonData.text} uses the full button width`);
-  assert.ok(Math.abs(yOf(button) - (0.090 - slot * 0.070)) < 1e-9,
-    `${buttonData.text} sits in consecutive slot ${slot}`);
-  assertInsidePanel(button, 0.066 / 2, compactControlHeight, `${buttonData.text} row`);
+    'Natural Arc uses the full button width');
+  assert.ok(Math.abs(yOf(button) - (0.090 - 4 * 0.070)) < 1e-9,
+    'Natural Arc sits in control slot 4');
+  assertInsidePanel(button, 0.066 / 2, compactControlHeight, 'Natural Arc row');
 }
-assert.ok(Math.abs(yOf(panel.wristPivotCompensationButton) - yOf(panel.naturalWristArcButton) - 0.070) < 1e-9,
-  'pivot/natural rows are consecutive');
-// Pivot is a 2-state toggle Off <-> On through the raycast path,
-// emitting exactly one settings update per step.
-const pivotPostsBefore = settingsPosts;
-raycastClick(panel.wristPivotCompensationButton);
-assert.equal(panel.wristPivotCompensation, 'On', 'Wrist Pivot toggles to On through the raycast path');
-assert.match(panel.wristPivotCompensationButton.getAttribute('vr-button').text, /^Wrist Pivot Compensation: On/);
-assert.equal(settingsPosts, pivotPostsBefore + 1, 'On emits exactly one settings update');
-raycastClick(panel.wristPivotCompensationButton);
-assert.equal(panel.wristPivotCompensation, 'Off', 'Wrist Pivot cycles back to Off through the raycast path');
-assert.match(panel.wristPivotCompensationButton.getAttribute('vr-button').text, /^Wrist Pivot Compensation: Off/);
-assert.equal(settingsPosts, pivotPostsBefore + 2, 'Off emits exactly one settings update');
-// The label states the EFFECTIVE behavior: this harness calibrations record
-// ({right: {sample_count: 7}}) carries no valid offset_m for the selected
-// hand, so an armed mode advertises the Off baseline it actually runs.
-raycastClick(panel.wristPivotCompensationButton);
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-  'Wrist Pivot Compensation: On (no calibration → Off)');
-panel.calibrationState = { right: { offset_m: [0.04, 0.03, 0.05], sample_count: 7 } };
-panel.updateControlControls();
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-  'Wrist Pivot Compensation: On (Calibrated)');
-panel.calibrationState = { right: { sample_count: 7 } };
-panel.wristPivotCompensation = 'Off';
-panel.updateControlControls();
 // A mode toggle while disconnected is refused through the raycast path too:
 // the displayed mode stays authoritative and nothing is sent.
 {
   const postsBeforeDisconnect = settingsPosts;
   window.webSocketManager.isConnected = false;
-  raycastClick(panel.wristPivotCompensationButton);
-  assert.equal(panel.wristPivotCompensation, 'Off', 'disconnected raycast toggle keeps the authoritative mode');
-  assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, 'Wrist Pivot Compensation: Off');
-  assert.equal(settingsPosts, postsBeforeDisconnect, 'disconnected raycast toggle sends nothing');
-  // The Natural Arc toggle refuses while disconnected too: the mode stays
-  // Off and nothing is sent (same guard shape as the pivot handler).
   raycastClick(panel.naturalWristArcButton);
   assert.equal(panel.naturalWristArc, 'Off', 'disconnected raycast arc toggle keeps the authoritative mode');
   assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').text, 'Natural Arc: Off');
   assert.equal(settingsPosts, postsBeforeDisconnect, 'disconnected raycast arc toggle sends nothing');
   window.webSocketManager.isConnected = true;
-  raycastClick(panel.wristPivotCompensationButton);
-  assert.equal(panel.wristPivotCompensation, 'On', 'reconnected raycast toggle cycles again');
+  raycastClick(panel.naturalWristArcButton);
+  assert.equal(panel.naturalWristArc, 'On', 'reconnected raycast toggle cycles again');
   assert.equal(settingsPosts, postsBeforeDisconnect + 1, 'reconnected raycast toggle sends exactly once');
-  panel.wristPivotCompensation = 'Off';
+  panel.naturalWristArc = 'Off';
   panel.updateControlControls();
 }
 // Natural Arc keeps the same full-row raycast exclusivity set and the same
@@ -535,58 +502,6 @@ raycastClick(panel.naturalWristArcButton);
 assert.equal(panel.naturalWristArc, 'Off');
 assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').text, 'Natural Arc: Off');
 assert.equal(settingsPosts, naturalPostsBefore + 2, 'Natural Arc Off emits exactly one settings update');
-// Mutual exclusion through the raycast path: enabling Arc forces a live
-// pivot On back to Off; while Arc is On the pivot row is not a ray target
-// (grey/disabled) and cannot fire; disabling Arc restores clickability but
-// pivot stays Off (never auto-to-On).
-raycastClick(panel.wristPivotCompensationButton);
-assert.equal(panel.wristPivotCompensation, 'On', 'pivot arms through the raycast path before exclusion');
-const exclusionPostsBefore = settingsPosts;
-raycastClick(panel.naturalWristArcButton);
-assert.equal(panel.naturalWristArc, 'On', 'Natural Arc toggles through the raycast path');
-assert.equal(panel.wristPivotCompensation, 'Off', 'enabling Arc forces pivot Off');
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text,
-  'Wrist Pivot Compensation: Unavailable');
-assert.equal(panel.wristPivotCompensationButton.classList.contains('clickable'), false,
-  'excluded pivot is not a raycast target');
-// The fake element collapses 3-arg material writes, so the grey paint itself
-// is not readable back here: assert the disabled data bit that production
-// vr-button renders as #888888 grey.
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').disabled, true,
-  'excluded pivot is disabled (grey)');
-assert.equal(settingsPosts, exclusionPostsBefore + 1, 'Arc enable emits exactly one settings update');
-// A direct activation while excluded cannot fire: the panel action guard
-// requires the clickable raycast bit, so the mode stays Off and nothing posts.
-panel.wristPivotCompensationButton.emit('button-action');
-assert.equal(panel.wristPivotCompensation, 'Off', 'excluded pivot cannot activate');
-assert.equal(settingsPosts, exclusionPostsBefore + 1, 'excluded pivot sends nothing');
-// A Control→General→Control tab round-trip while Arc is On must not re-arm
-// the excluded pivot: every _syncInteractiveTargets() call keeps the
-// disabled row non-clickable, so it still cannot fire.
-raycastClick(panel.tabGeneralButton);
-assert.equal(panel.activeTab, 'general');
-raycastClick(panel.tabControlButton);
-assert.equal(panel.activeTab, 'control');
-assert.equal(panel.wristPivotCompensationButton.classList.contains('clickable'), false,
-  'excluded pivot survives a tab round-trip without re-arming');
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').disabled, true,
-  'excluded pivot stays disabled (grey) across a tab round-trip');
-const roundTripPostsBefore = settingsPosts;
-panel.wristPivotCompensationButton.emit('button-action');
-assert.equal(panel.wristPivotCompensation, 'Off', 'round-tripped excluded pivot cannot activate');
-assert.equal(settingsPosts, roundTripPostsBefore, 'round-tripped excluded pivot sends nothing');
-raycastClick(panel.naturalWristArcButton);
-assert.equal(panel.naturalWristArc, 'Off');
-assert.equal(panel.wristPivotCompensation, 'Off', 'disabling Arc never auto-enables pivot');
-assert.equal(panel.wristPivotCompensationButton.classList.contains('clickable'), true,
-  'pivot is clickable again after Arc Off');
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').disabled, false,
-  'pivot is re-enabled after Arc Off');
-assert.equal(panel.wristPivotCompensationButton.getAttribute('vr-button').text, 'Wrist Pivot Compensation: Off');
-raycastClick(panel.wristPivotCompensationButton);
-assert.equal(panel.wristPivotCompensation, 'On', 'pivot toggles again after Arc Off');
-panel.wristPivotCompensation = 'Off';
-panel.updateControlControls();
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
@@ -594,12 +509,13 @@ assert.equal(panel.jointCustomButton.getAttribute('visible'), true);
 assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), true);
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.endEffectorCustomButton.classList.contains('clickable'), true);
-assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampButton) - 0.080)) < 1e-9);
+assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampButton) - 0.070)) < 1e-9,
+  'joint Custom packs one compact 0.070 step below the EE clamp row (index 7)');
 assert.ok(Math.abs(yOf(panel.endEffectorCustomButton) - (yOf(panel.jointCustomButton) - 0.080)) < 1e-9);
 const bothCustomHeight = panelHeight();
 assert.ok(bothCustomHeight > compactControlHeight);
-assert.ok(Math.abs(bothCustomHeight - 1.275) < 1e-9,
-  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height (1.195 + one mapping nav row)');
+assert.ok(Math.abs(bothCustomHeight - 1.195) < 1e-9,
+  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height');
 assertTopAnchored(bothCustomHeight, 'both-Custom');
 for (const row of panel.controlRows) {
   assertInsidePanel(row, 0.066 / 2, bothCustomHeight, 'both-Custom Control row');
@@ -643,12 +559,12 @@ for (const [joint, ee] of [['Custom', 'Off'], ['Off', 'Custom']]) {
   }
 }
 const jointOnlyHeight = panelHeight();
-assert.ok(Math.abs(jointOnlyHeight - 1.195) < 1e-9,
-  'single-Custom plus the shared block fits the measured single height (1.115 + one mapping nav row)');
+assert.ok(Math.abs(jointOnlyHeight - 1.115) < 1e-9,
+  'single-Custom plus the shared block fits the measured single height');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
-assert.ok(Math.abs(panelHeight() - 1.275) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.195) < 1e-9,
   'both-Custom restores the measured both height');
 
 // Custom entities stay visible as stateful controls while General is active,
@@ -774,8 +690,8 @@ assert.equal(panel.activeTab, 'control');
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.tabGeneralButton.classList.contains('clickable'), true);
 assert.equal(keypadKey('Apply').classList.contains('clickable'), false);
-assert.ok(Math.abs(panelHeight() - 1.195) < 1e-9,
-  'single-Custom help layout restores the fitted panel height (1.115 + one mapping nav row)');
+assert.ok(Math.abs(panelHeight() - 1.115) < 1e-9,
+  'single-Custom help layout restores the fitted panel height');
 assertTopAnchored(panelHeight(), 'single-Custom');
 
 // The modal fits without clipping.
@@ -867,7 +783,7 @@ assertTopAnchored(compactControlHeight, 'compact restore');
 // A grabbed (user-moved) panel keeps its top edge across fits instead of
 // snapping back to the default anchor. The move re-pins through grab-end
 // (the only live position read); fits then use component-owned pose state.
-// The control compact height is 1.035 (0.955 + one mapping nav row), so the moved top edge is 2.0175.
+// The control compact height is 0.955, so the moved top edge is 1.9775.
 const movedTop = 1.5 + compactControlHeight / 2;
 panel.panel.setAttribute('position', '-1 1.5 -1.2');
 panel.panel.emit('grab-end');
@@ -944,8 +860,8 @@ assert.equal(panel.mappingNavButton.classList.contains('clickable'), true,
   'nav stays clickable on Control');
 const actionButtons = [
   panel.scaleButton, panel.connectButton, panel.tabGeneralButton,
-  panel.tabRecordingButton, panel.recordButton, panel.discardButton, panel.finalizeButton,
-  panel.wristPivotCompensationButton, panel.naturalWristArcButton,
+  panel.tabRecordingButton,   panel.recordButton, panel.discardButton, panel.finalizeButton,
+  panel.naturalWristArcButton,
   panel.keypadButtonByLabel['Apply'], panel.keypadButtonByLabel['1'], panel.keypadButtonByLabel['Cancel'],
 ];
 panel.remove();
@@ -955,7 +871,7 @@ for (const button of actionButtons) {
 }
 assert.equal((windowListeners.get('telerobot-runtime-settings') || []).length, 0);
 assert.equal((windowListeners.get('telerobot-runtime-settings-ack') || []).length, 0);
-assert.equal((windowListeners.get('telerobot-wrist-pivot-home-readiness') || []).length, 0);
+assert.equal((windowListeners.get('telerobot-ar-unsupported') || []).length, 0);
 assert.equal((windowListeners.get('telerobot-recording-stop-requested') || []).length, 0);
 assert.equal(window.webSocketManager.datasetListeners.length, 0);
 assert.equal(root.children.length, 0, 'remove() removes the panel surface');
@@ -1018,7 +934,7 @@ hostileB.updateControlControls();
 heightB = rawHeight(hostileB);
 assert.ok(Math.abs(rawPosY(hostileB) + heightB / 2 - 1.92) < 1e-9,
   'tB: collapsed top edge stays 1.92 under hostile reads');
-// The control compact height is 1.035 (pivot + natural rows + one B7 scheme
+// The control compact height is 0.955 (natural row + one B7 scheme
 // row + one mapping nav row), so the collapsed pose keeps x/z exactly
 // while y follows h/2 below the anchor.
 {
@@ -1079,75 +995,28 @@ hostileD.remove();
 assert.equal((hostileD.panel.listeners.get('grab-end') || []).length, 0,
   'remove() detaches the grab-end listener');
 
-// B6.1: the launcher is a real General row, included in layout and raycast
-// targets, and the modal replaces the tab content without overlap.
+// The wrist-calibration flow is fully removed: General has no launcher row,
+// the panel exposes no calibration modal, state, or handlers, and no
+// calibration UI nodes exist anywhere.
 panel.onConnectionChange('connected');
 panel._setActiveTab('general');
-assert.ok(panel.generalRows.includes(panel.wristPivotButton));
-assert.ok(interactiveTargets(panel.generalGroup).includes(panel.wristPivotButton));
-for (const row of panel.generalRows) assertInsidePanel(row, 0.066 / 2, panelHeight(), 'B6.1 General row');
-panel.onWristPivotButtonAction();
-assert.equal(panel.calibrationOpen, true);
-assert.equal(panel.calibrationGroup.getAttribute('visible'), true);
-assert.equal(panel.generalGroup.getAttribute('visible'), false);
-for (const button of [panel.calibrationHandButton, panel.calibrationStartButton,
-  panel.calibrationReadyButton, panel.calibrationSaveButton, panel.calibrationRetryButton,
-  panel.calibrationClearButton, panel.calibrationCancelButton]) {
-  assertInsidePanel(button, 0.066 / 2, panelHeight(), 'B6.1 modal button');
+assert.equal(panel[`wrist${legacyMid}Button`], undefined, 'no General calibration entry');
+assert.ok(!panel.generalRows.includes(panel[`wrist${legacyMid}Button`]),
+  'no calibration entry in the General layout rows');
+assert.equal(panel.calibrationGroup, undefined, 'no calibration modal group');
+assert.equal(panel.calibrationOpen, undefined, 'no calibration open flag');
+assert.equal(panel.calibrationHandButton, undefined, 'no calibration hand button');
+assert.equal(panel.calibrationStartButton, undefined, 'no calibration start button');
+assert.equal(panel.calibrationInstructionText, undefined, 'no calibration instruction text');
+assert.equal(typeof panel[`onWrist${legacyMid}ButtonAction`], 'undefined', 'no calibration launcher handler');
+assert.equal(typeof panel.onCalibrationSaveAction, 'undefined', 'no calibration save handler');
+assert.equal(typeof panel.onCalibrationCancelAction, 'undefined', 'no calibration cancel handler');
+assert.equal(panel.generalGroup.children.length, 6, 'General keeps its six non-calibration rows');
+for (const row of panel.generalRows) assertInsidePanel(row, 0.066 / 2, panelHeight(), 'General row without calibration');
+for (const row of [...panel.controlRows, ...panel.generalRows]) {
+  const label = String((row.getAttribute('vr-button') || {}).text || '');
+  assert.ok(!label.toLowerCase().includes(legacyLow), 'no legacy row label');
 }
-assert.equal(interactiveTargets(panel.calibrationGroup).length, 3,
-  'only hand/start/cancel are active on the intro screen');
-panel.onWristPivotCaptureStarted({ detail: { hand: 'right', phase: 0, totalPhases: 3, stage: 'set_home_wait', home: true } });
-assert.match(panel.calibrationInstructionText.getAttribute('value'), /normal teleop position/);
-panel.onWristPivotHomeCaptured({ detail: { hand: 'right', position: [1, 2, 3], rotation: [0, 0, 0, 1] } });
-assert.equal(panel.calibrationHomeGuide.getAttribute('position'), '1 2 3');
-const homeGuide = panel.calibrationHomeGuide;
-panel.onWristPivotCapturePhase({ detail: { hand: 'right', phase: 1, totalPhases: 3, stage: 'instruction' } });
-assert.match(panel.calibrationInstructionText.getAttribute('value'), /blue HOME box/);
-assert.equal(homeGuide.getAttribute('position'), '1 2 3', 'HOME guide remains world locked');
-assert.equal(homeGuide.parentNode !== null, true);
-panel.onWristPivotCaptureProcessing();
-panel.onWristPivotResult({ detail: {
-  hand: 'right', valid: true, offset_m: [0.01, 0.02, 0.03], sample_count: 40,
-  matrix_rank: 6, condition_indicator: 12.5, residual_rms_m: 0.001, residual_max_m: 0.002,
-} });
-assert.match(panel.calibrationTitleText.getAttribute('value'), /CALIBRATION COMPLETE/);
-assert.match(panel.calibrationInstructionText.getAttribute('value'), /Offset/);
-assert.match(panel.calibrationStatusText.getAttribute('value'), /RMS error/);
-assert.match(panel.calibrationMetricText.getAttribute('value'), /Max error/);
-assert.match(panel.calibrationDetailText.getAttribute('value'), /Samples/);
-assert.ok(interactiveTargets(panel.calibrationGroup).includes(panel.calibrationSaveButton));
-assert.ok(interactiveTargets(panel.calibrationGroup).includes(panel.calibrationRetryButton));
-panel.onCalibrationSaveAction();
-assert.equal(window._savedCalibrationHand, 'right');
-panel.onCalibrationClearAction();
-assert.equal(window._clearedCalibrationHand, 'right');
-panel.onCalibrationCancelAction();
-assert.equal(panel.calibrationOpen, false);
-assert.equal(panel.generalGroup.getAttribute('visible'), true);
-assert.equal(interactiveTargets(panel.calibrationGroup).length, 0,
-  'wizard buttons are not stale raycast targets after Cancel');
-panel.onWristPivotButtonAction();
-panel.calibrationPhase = 'result';
-panel.calibrationResult = { valid: true };
-panel.onCalibrationSaveAction();
-panel.onCalibrationCancelAction();
-panel.onWristPivotButtonAction();
-panel.onWristPivotSaved({ detail: { hand: 'right', valid: true, calibration: { offset_m: [9, 9, 9] } } });
-assert.equal(panel.calibrationPhase, 'intro', 'late Save response cannot close or overwrite a reopened wizard');
-panel.onWristPivotResult({ detail: {
-  hand: 'right', valid: true, offset_m: [0.9, 0.9, 0.9], sample_count: 99,
-} });
-assert.equal(panel.calibrationPhase, 'intro', 'delayed result cannot replace a reopened intro');
-panel.onWristPivotHomeCaptured({ detail: { hand: 'right', position: [4, 5, 6], rotation: [0, 0, 0, 1] } });
-assert.ok(panel.calibrationHomeGuide, 'HOME guide exists before disconnect');
-panel.calibrationHomeCaptured = true;
-panel.onConnectionChange('disconnected');
-assert.equal(panel.calibrationPhase, 'error');
-assert.match(panel.calibrationInstructionText.getAttribute('value'), /WebSocket disconnected/);
-assert.equal(panel.calibrationHomeGuide, null, 'disconnect removes scene-root HOME guide');
-assert.equal(panel.calibrationHomeCaptured, false, 'disconnect resets HOME guide state');
-panel.onCalibrationCancelAction();
 // B7 FIX7: an analog trigger rest (e.g. 0.04) must end a pressed UI button:
 // the release path fires at/below UI_TRIGGER_RELEASE_THRESHOLD (0.1), not
 // only at exactly 0, so the manager interaction set cannot stick occupied

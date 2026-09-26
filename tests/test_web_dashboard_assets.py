@@ -502,6 +502,10 @@ class WebDashboardAssetTests(unittest.TestCase):
         for control in ("dummy-mode", "no-cameras-mode", "debug-logs"):
             self.assertIn(f'id="{control}"', index)
         self.assertIn("/api/v1/launcher/toggles", script)
+        self.assertRegex(
+            index,
+            r'<label class="check"><input id="debug-logs"[^>]*> Debug Mode</label>',
+        )
 
     def test_dashboard_formats_structured_progress_and_connection_loss(self):
         script = _dashboard_script()

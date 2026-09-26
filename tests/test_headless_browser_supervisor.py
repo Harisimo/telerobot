@@ -999,6 +999,55 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertFalse(supervisor.settings.reset_after_recording)
             self.assertEqual(supervisor.settings.teleop_frequency, 24)
 
+    def test_debug_mode_toggle_round_trip_drives_diagnostics_gate(self):
+        from launcher.linux_backend_process import LinuxBackendProcess
+        from launcher.supervisor_runtime import BackendLifecycle
+
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            result = self._apply(
+                supervisor,
+                "launcher.toggles",
+                {"dummy_mode": False, "no_cameras_mode": False, "debug_logs": True},
+                "toggles-debug-on",
+            )
+            self.assertEqual(result["status"], "succeeded")
+            self.assertTrue(supervisor.settings.debug_logs)
+            desired = supervisor._build_observation()["settings"]["desired"]
+            self.assertTrue(desired["launcher_toggles"]["debug_logs"])
+            backend = LinuxBackendProcess(
+                root_dir=Path(directory),
+                runtime_dir=Path(directory) / "runtime",
+                config_path=Path(directory) / "config.yaml",
+                python_executable="python3",
+                lifecycle=BackendLifecycle(),
+                emit_event=lambda _event: None,
+                base_environment={},
+            )
+            environment = backend.build_environment(
+                supervisor.settings,
+                detected_port="dummy",
+                inference_only=False,
+                secret_path=Path(directory) / "secret.txt",
+            )
+            self.assertEqual(environment["TELEROBOT_DEBUG"], "1")
+            self.assertEqual(environment["TELEROBOT_D1B_DIAGNOSTICS"], "1")
+            off = self._apply(
+                supervisor,
+                "launcher.toggles",
+                {"dummy_mode": False, "no_cameras_mode": False, "debug_logs": False},
+                "toggles-debug-off",
+            )
+            self.assertEqual(off["status"], "succeeded")
+            self.assertFalse(supervisor.settings.debug_logs)
+            disabled = backend.build_environment(
+                supervisor.settings,
+                detected_port="dummy",
+                inference_only=False,
+                secret_path=Path(directory) / "secret.txt",
+            )
+            self.assertEqual(disabled["TELEROBOT_D1B_DIAGNOSTICS"], "0")
+
     def test_stopped_frequency_is_durable_for_next_backend_and_telemetry(self):
         from launcher.launcher_settings_repository import LauncherSettingsRepository
         from telerobot.config import load_config

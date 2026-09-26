@@ -234,9 +234,14 @@ class ControllerMappingStructureTests(unittest.TestCase):
         self.assertNotIn("Clutch / Engage Input", script)
         self.assertIn("— Clutch", script)
 
-    def test_wrist_pivot_row_has_a_toggleable_id(self):
+    def test_abandoned_pivot_control_is_absent_from_the_dashboard(self):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="teleop-wrist-pivot-row"', html)
+        self.assertNotIn("teleop-wrist-pivot", html)
+        self.assertNotIn("Wrist Pivot Compensation", html)
+        self.assertNotIn("wrist_pivot_compensation", html)
+        # The Wrist heading and the Natural Arc row remain.
+        self.assertIn("Wrist", html)
+        self.assertIn('id="teleop-natural-wrist-arc"', html)
 
 
 class ControllerMappingRenderTests(unittest.TestCase):
@@ -325,23 +330,23 @@ class ControllerMappingRenderTests(unittest.TestCase):
             render.index("triggerRow.hidden"),
         )
 
-    def test_arc_on_disables_but_never_hides_the_pivot_row(self):
+    def test_render_teleop_has_no_pivot_row_or_exclusion_logic(self):
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
         teleop = view.split("function renderTeleop")[1].split(
             "function syncClampCustomVisibility", 1
         )[0]
-        # Preference reversal: the row stays VISIBLE in both states; Arc On
-        # only disables the select (non-interactive) with the hint shown.
-        self.assertIn("teleop-wrist-pivot-row", teleop)
-        self.assertIn("pivotRow.hidden = false", teleop)
-        self.assertNotIn("pivotRow.hidden = arcExcluding", teleop)
-        self.assertIn("teleop-wrist-pivot-hint", teleop)
+        # The abandoned pivot control is gone: no pivot row, hint, or
+        # exclusion branch remains in the teleop render...
+        self.assertNotIn("pivot", teleop.lower())
+        self.assertNotIn("wrist_pivot", teleop)
+        # ...while the Natural Arc select renders as an ordinary
+        # option-driven row.
+        self.assertIn("teleop-natural-wrist-arc", teleop)
+        self.assertIn("natural_wrist_arc", teleop)
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        arc_handler = app.split('if (target.id === "teleop-natural-wrist-arc")')[1].split(
-            "teleopChanged(event);", 1
-        )[0]
-        self.assertIn("pivotRow.hidden = false", arc_handler)
-        self.assertNotIn("pivotRow.hidden = true", arc_handler)
+        self.assertNotIn("teleop-wrist-pivot", app)
+        self.assertNotIn("wrist_pivot_compensation", app)
+        self.assertNotIn('if (target.id === "teleop-natural-wrist-arc")', app)
 
     def test_non_analog_gripper_disables_but_never_hides_the_trigger_row(self):
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
@@ -870,7 +875,6 @@ seedSelect("teleop-workspace-scale", "1:1 (Normal)");
 seedSelect("teleop-gripper-trigger", "Press Trigger to Open");
 seedSelect("teleop-motion-smoothing", "Balanced");
 seedSelect("teleop-gripper-speed", "Normal");
-seedSelect("teleop-wrist-pivot-compensation", "Off");
 seedSelect("teleop-natural-wrist-arc", "Off");
 seedSelect("teleop-joint-movement-clamp", "High");
 seedSelect("teleop-end-effector-movement-clamp", "High");
@@ -1321,7 +1325,6 @@ seedSelect("teleop-workspace-scale", "1:1 (Normal)");
 seedSelect("teleop-gripper-trigger", "Press Trigger to Open");
 seedSelect("teleop-motion-smoothing", "Balanced");
 seedSelect("teleop-gripper-speed", "Normal");
-seedSelect("teleop-wrist-pivot-compensation", "Off");
 seedSelect("teleop-natural-wrist-arc", "Off");
 seedSelect("teleop-joint-movement-clamp", "High");
 seedSelect("teleop-end-effector-movement-clamp", "High");
@@ -1540,13 +1543,13 @@ globalThis.window = {};
 const core = await import("./dashboard_core.js");
 const { renderTeleop } = await import("./dashboard_view.js");
 const fail = (message) => { console.log(`MAPPING-VIEW FAIL ${message}`); process.exit(1); };
-for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-pivot-compensation", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
+for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
 for (const id of ["teleop-binding-grip-label", "teleop-binding-trigger-label", "teleop-binding-face_primary-label", "teleop-binding-face_secondary-label", "teleop-binding-thumbstick_y-label", "teleop-binding-thumbstick_x-label"]) byId(id);
 for (const id of ["teleop-joint-custom-deg", "teleop-end-effector-custom-cm", "teleop-frequency"]) { const el = byId(id); el.tagName = "INPUT"; el.type = "number"; }
-for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-wrist-pivot-row", "teleop-wrist-pivot-hint", "teleop-controls-main", "teleop-mapping-open", "teleop-mapping-subpage", "teleop-mapping-back", "teleop-mapping-apply", "teleop-mapping-notice", "teleop-control-bindings", "teleop-mapping-summary", "teleop-gripper-trigger-row", "teleop-gripper-speed-row", "teleop-control-mapping-status", "teleop-status"]) byId(id);
+for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-controls-main", "teleop-mapping-open", "teleop-mapping-subpage", "teleop-mapping-back", "teleop-mapping-apply", "teleop-mapping-notice", "teleop-control-bindings", "teleop-mapping-summary", "teleop-gripper-trigger-row", "teleop-gripper-speed-row", "teleop-control-mapping-status", "teleop-status"]) byId(id);
 const OPTIONS = {
   workspace_scale: ["1:1 (Normal)"], gripper_trigger_mode: ["Press Trigger to Open"], motion_smoothing: ["Balanced"], gripper_speed_mode: ["Normal"],
-  wrist_pivot_compensation: ["Off"], natural_wrist_arc: ["Off", "On"], joint_movement_clamp: ["High"], end_effector_movement_clamp: ["High"],
+  natural_wrist_arc: ["Off", "On"], joint_movement_clamp: ["High"], end_effector_movement_clamp: ["High"],
   control_scheme: ["Standard", "Alternative", "Custom"],
   control_scheme_labels: { Standard: "Standard", Alternative: "Alternative", Custom: "Custom" },
   control_binding_inputs: ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"],
@@ -1568,7 +1571,7 @@ const OPTIONS = {
     Alternative: { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
   },
 };
-const BASE = { workspace_scale: "1:1 (Normal)", gripper_trigger_mode: "Press Trigger to Open", motion_smoothing: "Balanced", gripper_speed_mode: "Normal", wrist_pivot_compensation: "Off", natural_wrist_arc: "Off", joint_movement_clamp: "High", joint_movement_clamp_custom_deg: 10, end_effector_movement_clamp: "High", end_effector_movement_clamp_custom_cm: 10, teleop_frequency: 30 };
+const BASE = { workspace_scale: "1:1 (Normal)", gripper_trigger_mode: "Press Trigger to Open", motion_smoothing: "Balanced", gripper_speed_mode: "Normal", natural_wrist_arc: "Off", joint_movement_clamp: "High", joint_movement_clamp_custom_deg: 10, end_effector_movement_clamp: "High", end_effector_movement_clamp_custom_cm: 10, teleop_frequency: 30 };
 const STANDARD_BINDINGS = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
 const ALTERNATIVE_BINDINGS = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
 core.state.serverStatus = "idle";
@@ -1576,8 +1579,7 @@ core.state.mappingDraftActive = false;
 // 1: Standard — every row offers its full compat list (eligible rows offer
 // engage, axes do not); the engage action reads "Clutch"; only the holder
 // row carries the suffix; no row is locked; the summary names no clutch;
-// the pivot and trigger rows stay visible and interactive with Arc Off /
-// analog gripper.
+// the trigger row stays visible and interactive with analog gripper.
 renderTeleop({ ...BASE, control_scheme: "Standard", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 1);
 {
   const gripOptions = Object.fromEntries(byId("teleop-binding-grip").options.map((option) => [option.value, option.textContent]));
@@ -1607,20 +1609,19 @@ renderTeleop({ ...BASE, control_scheme: "Standard", control_bindings: { ...STAND
     fail(`summary wrong: ${byId("teleop-mapping-summary").textContent}`);
   }
   if (registry.has("teleop-clutch-input") || registry.has("teleop-clutch-input-label")) fail("view touched the removed clutch selector");
-  if (byId("teleop-wrist-pivot-row").hidden !== false) fail("pivot row hidden with Arc Off");
-  if (byId("teleop-wrist-pivot-compensation").disabled !== false) fail("pivot select disabled with Arc Off");
   if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for Standard");
   if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select disabled for Standard");
   if (byId("teleop-gripper-speed-row").hidden !== false) fail("speed row hidden for Standard");
   if (byId("teleop-mapping-subpage").hidden !== true) fail("sub-page shown outside the draft");
   if (byId("teleop-controls-main").hidden !== false) fail("main page hidden outside the draft");
 }
-// 2: Arc On keeps the pivot row VISIBLE but disables its select; hint shows.
-renderTeleop({ ...BASE, natural_wrist_arc: "On", wrist_pivot_compensation: "Off", control_scheme: "Standard", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 2);
-if (byId("teleop-wrist-pivot-row").hidden !== false) fail("pivot row hidden with Arc On (must stay visible)");
-if (byId("teleop-wrist-pivot-compensation").disabled !== true) fail("pivot select interactive with Arc On");
-if (byId("teleop-wrist-pivot-hint").hidden !== false) fail("pivot hint hidden with Arc On");
-if (byId("teleop-wrist-pivot-compensation").value !== "Off") fail("pivot value not preserved with Arc On");
+// 2: Arc On renders as an ordinary option-driven row: the select keeps its
+// posted value and stays interactive; the removed pivot control is never
+// touched by the view.
+renderTeleop({ ...BASE, natural_wrist_arc: "On", control_scheme: "Standard", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 2);
+if (byId("teleop-natural-wrist-arc").value !== "On") fail("arc value not rendered with Arc On");
+if (byId("teleop-natural-wrist-arc").disabled !== false) fail("arc select disabled with Arc On");
+if (registry.has("teleop-wrist-pivot-compensation") || registry.has("teleop-wrist-pivot-row") || registry.has("teleop-wrist-pivot-hint")) fail("view touched the removed pivot control");
 // 3: Alternative — no analog gripper: trigger row stays VISIBLE with its
 // select disabled (never hidden); speed row stays visible as before.
 renderTeleop({ ...BASE, control_scheme: "Alternative", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Alternative", effective_control_bindings: { ...ALTERNATIVE_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 3);
@@ -1677,7 +1678,6 @@ if (!byId("teleop-binding-trigger").options.some((option) => option.value === "e
 if (byId("teleop-binding-thumbstick_x").options.some((option) => option.value === "engage")) fail("axis row offers engage in draft mode");
 if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row stopped following the effective mapping in draft mode");
 if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select stopped following the effective mapping in draft mode");
-if (byId("teleop-wrist-pivot-row").hidden !== false) fail("pivot row hidden in draft mode (must stay visible)");
 if (byId("teleop-control-mapping-status").textContent !== "DRAFT-OWNED") fail("snapshot render overwrote the draft-owned inline status");
 if (registry.has("teleop-clutch-input") || registry.has("teleop-clutch-input-label")) fail("view touched the removed clutch selector in draft mode");
 // 6: draft mode with zero engage — no row carries the suffix.
@@ -1687,7 +1687,7 @@ for (const input of ["grip", "trigger", "face_primary", "face_secondary", "thumb
   if (byId(`teleop-binding-${input}-label`).textContent.includes("Clutch")) fail(`zero-engage draft shows a Clutch suffix on ${input}`);
 }
 core.state.mappingDraftActive = false;
-console.log("MAPPING-VIEW PASS standard/arc-disable/alternative/invalid/applied-flash/draft/zero-engage ok");
+console.log("MAPPING-VIEW PASS standard/arc-row/alternative/invalid/applied-flash/draft/zero-engage ok");
 '''
 
 

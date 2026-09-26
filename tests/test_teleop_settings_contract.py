@@ -23,7 +23,6 @@ def _base_payload():
         "gripper_trigger_mode": "Press Trigger to Open",
         "motion_smoothing": "Balanced",
         "gripper_speed_mode": "Normal",
-        "wrist_pivot_compensation": "Off",
         "natural_wrist_arc": "Off",
         "teleop_frequency": 30,
     }
@@ -56,7 +55,6 @@ def _owner_accepts(payload):
         gripper_trigger_mode="Press Trigger to Open",
         motion_smoothing="Balanced",
         gripper_speed_mode="Normal",
-        wrist_pivot_compensation="Off",
         natural_wrist_arc="Off",
         teleop_frequency=30,
         joint_movement_clamp="Off",
@@ -77,72 +75,57 @@ def _owner_accepts(payload):
 class TeleopSettingsContractTests(unittest.TestCase):
     def test_api_owner_and_shared_contract_agree_on_every_accepted_key_shape(self):
         for keys in TELEOP_SETTING_ACCEPTED_KEYS:
-            # 2-state pivot plus known aliases ("On"/"Full"/bools normalize to
-            # On, stale "Roll Only" normalizes to Off before validation); the
-            # shelved reduced key is dropped, never validated.
-            for pivot in (None, "Off", "On", "Full", "Roll Only", True, False):
-                for natural in (None, "Off", "On"):
+            # Natural Arc Off/On round-trips; the shelved reduced key and
+            # the abandoned pivot key are dropped, never validated.
+            for natural in (None, "Off", "On"):
+                for stale_pivot in (None, "Off", "On"):
                     for stale_reduced in (None, "Off", "On"):
                         payload = _base_payload()
-                        if pivot is None:
-                            payload.pop("wrist_pivot_compensation")
-                        else:
-                            payload["wrist_pivot_compensation"] = pivot
                         if natural is None:
                             payload.pop("natural_wrist_arc")
                         else:
                             payload["natural_wrist_arc"] = natural
+                        if stale_pivot is not None:
+                            payload["wrist_pivot_compensation"] = stale_pivot
                         if stale_reduced is not None:
                             payload["reduced_wrist_orientation"] = stale_reduced
                         for key in keys - payload.keys():
                             payload[key] = 10.0 if key.endswith(("_deg", "_cm")) else "Off"
-                        with self.subTest(keys=keys, pivot=pivot, natural=natural, stale_reduced=stale_reduced):
+                        with self.subTest(keys=keys, natural=natural, stale_pivot=stale_pivot, stale_reduced=stale_reduced):
                             self.assertTrue(is_valid_teleop_settings_payload(payload))
                             self.assertEqual(_api_accepts(payload), (True, None))
                             self.assertEqual(_owner_accepts(payload), (True, None))
 
-    def test_stale_pivot_aliases_accepted_and_normalized_unknown_rejected(self):
-        from launcher.launcher_options import normalize_wrist_pivot_mode
-
-        # Stale dashboard spellings stay accepted at the strict edge and
-        # normalize to the canonical Off/On tokens.
-        assert is_valid_teleop_settings_payload(
-            {**_base_payload(), "wrist_pivot_compensation": "Roll Only"}
-        )
-        assert is_valid_teleop_settings_payload(
-            {**_base_payload(), "wrist_pivot_compensation": "Full"}
-        )
-        assert normalize_wrist_pivot_mode("Roll Only") == "Off"
-        assert normalize_wrist_pivot_mode("Full") == "On"
-        self.assertEqual(
-            _owner_accepts({**_base_payload(), "wrist_pivot_compensation": "Roll Only"}),
-            (True, None),
-        )
-        self.assertEqual(
-            _owner_accepts({**_base_payload(), "wrist_pivot_compensation": "Full"}),
-            (True, None),
-        )
-        # Unknown tokens are rejected outright (no silent coercion to Off).
-        for bad in ("Unsafe", "ROLL ONLY", "", 123, None, ["On"]):
-            payload = {**_base_payload(), "wrist_pivot_compensation": bad}
-            self.assertFalse(is_valid_teleop_settings_payload(payload))
-            self.assertEqual(_api_accepts(payload), (False, "invalid_payload"))
-            self.assertEqual(
-                _owner_accepts(payload),
-                (False, "unsupported_teleop_setting"),
-            )
-        # The shelved reduced key is ignored, never validated.
+    def test_legacy_pivot_key_is_ignored_never_validated_at_all_edges(self):
+        # Old dashboards/files may still send wrist_pivot_compensation with
+        # any spelling (canonical tokens, stale aliases, or garbage): the
+        # key is dropped before validation, so every spelling is accepted
+        # and none can become active state.
+        for stale in ("Off", "On", "Full", "Roll Only", "Unsafe", "ROLL ONLY", "", 123, None, True, False, ["On"]):
+            payload = {**_base_payload(), "wrist_pivot_compensation": stale}
+            with self.subTest(stale=stale):
+                self.assertTrue(is_valid_teleop_settings_payload(payload))
+                self.assertEqual(_api_accepts(payload), (True, None))
+                self.assertEqual(_owner_accepts(payload), (True, None))
+        # The shelved reduced key is likewise ignored, never validated.
         self.assertTrue(
             is_valid_teleop_settings_payload(
                 {**_base_payload(), "reduced_wrist_orientation": "On"}
             )
         )
 
+    def test_natural_wrist_arc_round_trips_off_and_on_at_all_edges(self):
+        for token in ("Off", "On"):
+            payload = {**_base_payload(), "natural_wrist_arc": token}
+            with self.subTest(token=token):
+                self.assertTrue(is_valid_teleop_settings_payload(payload))
+                self.assertEqual(_api_accepts(payload), (True, None))
+                self.assertEqual(_owner_accepts(payload), (True, None))
+
     def test_invalid_unknown_and_out_of_range_values_are_rejected_by_both_edges(self):
         invalid = (
             {**_base_payload(), "unexpected": True},
             {**_base_payload(), "motion_smoothing": "Unsafe"},
-            {**_base_payload(), "wrist_pivot_compensation": "Unsafe"},
             {**_base_payload(), "natural_wrist_arc": "Unsafe"},
             {**_base_payload(), "teleop_frequency": 61},
             {**_base_payload(), "teleop_frequency": True},

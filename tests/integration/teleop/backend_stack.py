@@ -289,10 +289,6 @@ class TeleopStack:
             outcome = {"outcome": "rejected", "log_len": len(self.robot.log)}
             self.pump_log.append(outcome)
             return outcome
-        if owner in self.server._calibration_suspension_sockets:
-            outcome = {"outcome": "suspended", "log_len": len(self.robot.log)}
-            self.pump_log.append(outcome)
-            return outcome
         vr_obs = self.server.get_fresh_observation()
         if self.server.consume_input_loss_transition():
             vr_obs = None

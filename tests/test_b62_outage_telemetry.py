@@ -14,6 +14,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from telerobot.outage_telemetry import (  # noqa: E402
+    D1B_DIAGNOSTIC_RING_CAPACITY,
+    DiagnosticRing,
     TELEMETRY_RING_CAPACITY,
     FrameTelemetryRing,
     build_frame_snapshot,
@@ -21,6 +23,29 @@ from telerobot.outage_telemetry import (  # noqa: E402
     try_write_outage_dump_once,
     write_outage_dump,
 )
+
+
+def test_d1b_ring_is_bounded_and_snapshot_is_independent(tmp_path):
+    ring = DiagnosticRing(maxlen=3)
+    for sequence in range(5):
+        ring.append({"sequence": sequence})
+    snapshot = ring.snapshot()
+    assert ring.capacity == 3
+    assert [row["sequence"] for row in snapshot] == [2, 3, 4]
+    snapshot[0]["sequence"] = -1
+    assert ring.snapshot()[0]["sequence"] == 2
+    path = ring.dump(tmp_path / "d1b.json")
+    exported = json.loads(path.read_text(encoding="utf-8"))
+    assert exported["schema"] == "teleop_d1b_diagnostics"
+    assert exported["record_count"] == 3
+    assert D1B_DIAGNOSTIC_RING_CAPACITY >= 9000  # 60 s at ~120 input + 30 tick records/s
+
+
+def test_d1b_diagnostics_are_opt_in_and_separate_from_outage_ring():
+    source = (PROJECT_ROOT / "src/telerobot/server/websocket_server.py").read_text(encoding="utf-8")
+    assert 'os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1"' in source
+    assert "self._d1b_diagnostic_ring = DiagnosticRing() if self._d1b_diagnostics_enabled else None" in source
+    assert TELEMETRY_RING_CAPACITY == 90
 
 
 class _FakeArray:
@@ -37,7 +62,7 @@ class _StubController:
     """Duck-typed controller: only the cheap diagnostic readers are used."""
 
     def __init__(self):
-        self._runtime_wrist_pivot_compensation = True
+        self._runtime_natural_wrist_arc = False
         self.sent = {"shoulder_pan": 0.5}
         self.ee_obs = {"right": {"ee_clamped": False, "target_before": [0.1, 0.0, 0.0]}}
 
@@ -217,128 +242,57 @@ def test_telemetry_path_never_logs_per_frame():
     assert "except Exception" in window
 
 
-# B6.5: pivot telemetry follows the 2-state Off/On wrist_pivot_mode, with a
-# safe fallback to the legacy bool attr.  "requested" stays "On" for the
-# active mode and "Off" otherwise; "mode" carries the canonical token.
-# Mutual exclusion applies: Natural Arc On forces the effective pivot Off.
-def test_compensation_snapshot_reports_two_state_pivot_mode():
+# Wrist-pivot removal: the compensation snapshot now exposes ONLY the
+# Natural Arc token (``{"natural_wrist_arc": "Off"/"On"}``).  The pivot
+# "requested"/"mode"/"effective"/"hands"/"selected_hand" shape is gone, and
+# any legacy pivot state on the controller is ignored, never reported.
+def test_compensation_snapshot_reports_natural_arc_only():
     from types import SimpleNamespace
 
-    for raw, requested, mode in (
-        ("Off", "Off", "Off"),
-        ("On", "On", "On"),
-        (True, "On", "On"),  # legacy bool alias
-        (False, "Off", "Off"),
-        ("Full", "On", "On"),  # stale token alias
-        ("Roll Only", "Off", "Off"),  # stale token alias
-        ("bogus", "Off", "Off"),
-        (None, "Off", "Off"),
+    for raw, expected in (
+        ("Off", "Off"),
+        ("On", "On"),
+        (True, "On"),  # bool alias
+        (False, "Off"),
+        ("bogus", "Off"),
+        (None, "Off"),
     ):
-        controller = SimpleNamespace(_runtime_wrist_pivot_mode=raw)
+        controller = SimpleNamespace(_runtime_natural_wrist_arc=raw)
         frame = build_frame_snapshot(frame_index=0, controller=controller)
-        assert frame["compensation"]["requested"] == requested, raw
-        assert frame["compensation"]["mode"] == mode, raw
-        # Requested On without Arc means the effective behavior is On.
-        assert frame["compensation"]["effective"] == requested, raw
-
-    legacy = SimpleNamespace()
-    legacy._runtime_wrist_pivot_compensation = True
-    frame = build_frame_snapshot(frame_index=0, controller=legacy)
-    assert frame["compensation"]["requested"] == "On"
-    assert frame["compensation"]["mode"] == "On"
+        assert frame["compensation"] == {"natural_wrist_arc": expected}, raw
 
     missing = SimpleNamespace()
     frame = build_frame_snapshot(frame_index=0, controller=missing)
-    assert frame["compensation"]["requested"] == "Off"
-    assert frame["compensation"]["mode"] == "Off"
+    assert frame["compensation"] == {"natural_wrist_arc": "Off"}
+
+    frame = build_frame_snapshot(frame_index=0, controller=None)
+    assert frame["compensation"] == {"natural_wrist_arc": "Off"}
 
 
-def test_compensation_snapshot_effective_off_when_arc_on():
+def test_compensation_snapshot_ignores_legacy_pivot_state():
     from types import SimpleNamespace
 
+    # A controller carrying abandoned pivot state (pre-removal shape) must
+    # still report only the Natural Arc token: no pivot keys, no failure.
     controller = SimpleNamespace(
         _runtime_wrist_pivot_mode="On",
+        _runtime_wrist_pivot_compensation=True,
         _runtime_natural_wrist_arc=True,
-    )
-    frame = build_frame_snapshot(frame_index=0, controller=controller)
-    # Arc On implies pivot Off: requested stays On, effective is Off.
-    assert frame["compensation"]["requested"] == "On"
-    assert frame["compensation"]["mode"] == "On"
-    assert frame["compensation"]["natural_wrist_arc"] == "On"
-    assert frame["compensation"]["effective"] == "Off"
-
-
-def test_compensation_snapshot_supports_string_step_modes_with_legacy_fallback():
-    from types import SimpleNamespace
-
-    step = SimpleNamespace(
-        wrist_pivot_hand="right",
-        wrist_pivot_mode="On",
-        wrist_pivot_offset=(0.01, 0.02, 0.03),
-    )
-    legacy_step = SimpleNamespace(
-        wrist_pivot_hand="left",
-        wrist_pivot_compensation=True,
-        wrist_pivot_offset=None,
-    )
-    controller = SimpleNamespace(
-        _runtime_wrist_pivot_mode="On",
         processors={
-            "right": SimpleNamespace(steps=[step]),
-            "left": SimpleNamespace(steps=[legacy_step]),
+            "right": SimpleNamespace(
+                steps=[
+                    SimpleNamespace(
+                        wrist_pivot_hand="right",
+                        wrist_pivot_mode="On",
+                        wrist_pivot_offset=(0.01, 0.02, 0.03),
+                    )
+                ]
+            ),
         },
     )
     frame = build_frame_snapshot(frame_index=0, controller=controller)
-    hands = frame["compensation"]["hands"]
-    assert hands["right"]["requested"] == "On"
-    assert hands["right"]["mode"] == "On"
-    assert hands["right"]["effective"] == "On"
-    assert hands["left"]["requested"] == "On"
-    assert hands["left"]["mode"] == "On"
-    # Requested On but no valid offset: the effective behavior is Off.
-    assert hands["left"]["effective"] == "Off"
-    assert frame["compensation"]["selected_hand"] is None
-    # With two hands there is no single-hand selection; the top-level
-    # effective stays the controller-level requested behavior.
-    assert frame["compensation"]["effective"] == "On"
+    assert frame["compensation"] == {"natural_wrist_arc": "On"}
 
-
-def test_compensation_snapshot_effective_mode_tracks_single_hand():
-    from types import SimpleNamespace
-
-    step = SimpleNamespace(
-        wrist_pivot_hand="right",
-        wrist_pivot_mode="On",
-        wrist_pivot_offset=(0.01, 0.02, 0.03),
-    )
-    controller = SimpleNamespace(
-        _runtime_wrist_pivot_mode="On",
-        processors={"right": SimpleNamespace(steps=[step])},
-    )
+    controller._runtime_natural_wrist_arc = False
     frame = build_frame_snapshot(frame_index=0, controller=controller)
-    assert frame["compensation"]["selected_hand"] == "right"
-    assert frame["compensation"]["effective"] == "On"
-
-    step.wrist_pivot_offset = None
-    frame = build_frame_snapshot(frame_index=0, controller=controller)
-    assert frame["compensation"]["effective"] == "Off"
-
-
-def test_compensation_snapshot_hands_effective_off_when_arc_on():
-    from types import SimpleNamespace
-
-    step = SimpleNamespace(
-        wrist_pivot_hand="right",
-        wrist_pivot_mode="On",
-        wrist_pivot_offset=(0.01, 0.02, 0.03),
-    )
-    controller = SimpleNamespace(
-        _runtime_wrist_pivot_mode="On",
-        _runtime_natural_wrist_arc=True,
-        processors={"right": SimpleNamespace(steps=[step])},
-    )
-    frame = build_frame_snapshot(frame_index=0, controller=controller)
-    assert frame["compensation"]["hands"]["right"]["requested"] == "On"
-    assert frame["compensation"]["hands"]["right"]["mode"] == "On"
-    assert frame["compensation"]["hands"]["right"]["effective"] == "Off"
-    assert frame["compensation"]["effective"] == "Off"
+    assert frame["compensation"] == {"natural_wrist_arc": "Off"}

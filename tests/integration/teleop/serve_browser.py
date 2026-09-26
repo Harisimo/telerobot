@@ -4,7 +4,7 @@ Runs the REAL backend stack against a REAL browser page over a REAL
 websocket, with fake hardware only:
 
 Real: ``WebSocketServer(use_ssl=False)`` (ownership, rearm, sequence,
-runtime-settings accept, calibration suspension, reset suppression,
+runtime-settings accept, reset suppression,
 stale-action suppression, loss transitions), ``SingleController`` with the
 real ``build_vr_to_arm_processor`` + ``build_kinematics`` pipeline and the
 real ``update_runtime_settings`` effective-mapping transaction, and the

@@ -24,6 +24,7 @@ from pathlib import Path
 
 #: Bounded ring capacity: ~3 s at 30 Hz.
 TELEMETRY_RING_CAPACITY = 90
+D1B_DIAGNOSTIC_RING_CAPACITY = 16384
 
 #: Sides mirrored from the VR FramePacket.
 TELEMETRY_SIDES = ("left", "right")
@@ -93,26 +94,6 @@ def _safe_call(reader):
         return None
 
 
-def _normalize_pivot_mode(value):
-    """Mirror ``normalize_wrist_pivot_mode`` without importing numpy/lerobot.
-
-    Canonical tokens: "Off", "On" (default "Off").
-    Aliases True/"On"/"Full" (any case) map to "On"; False/None/"Roll Only"
-    (any case)/unknown map to "Off".
-    """
-    if isinstance(value, bool):
-        return "On" if value else "Off"
-    if value is None or not isinstance(value, str):
-        return "Off"
-    text = value.strip()
-    if text in ("Off", "On"):
-        return text
-    lowered = text.lower()
-    if lowered in ("true", "on", "full"):
-        return "On"
-    return "Off"
-
-
 def _normalize_arc_mode(value):
     """Mirror the Natural Wrist Arc canonical token without extra imports."""
     if isinstance(value, bool):
@@ -123,18 +104,13 @@ def _normalize_arc_mode(value):
 
 
 def _compensation_snapshot(controller):
-    """Read pivot-compensation/latch state without touching the robot.
+    """Read natural-wrist-arc state without touching the robot.
 
-    Requested/effective values are Off/On tokens with mutual exclusion
-    applied: when Natural Arc is On the effective pivot is Off.
+    Reports the canonical Natural Arc Off/On token.  (The abandoned wrist
+    calibration feature reports no per-processor state.)
     """
     info = {
-        "requested": None,
-        "mode": None,
-        "effective": None,
         "natural_wrist_arc": "Off",
-        "selected_hand": None,
-        "hands": {},
     }
     if controller is None:
         return info
@@ -144,71 +120,6 @@ def _compensation_snapshot(controller):
         arc_raw = False
     arc_on = _normalize_arc_mode(arc_raw) == "On"
     info["natural_wrist_arc"] = "On" if arc_on else "Off"
-    try:
-        # Current Off/On mode first; legacy attr only as a fallback for
-        # older in-memory controllers.
-        raw_mode = getattr(controller, "_runtime_wrist_pivot_mode", None)
-        if raw_mode is None:
-            raw_mode = getattr(controller, "_runtime_wrist_pivot_compensation", None)
-    except Exception:
-        raw_mode = None
-    mode = _normalize_pivot_mode(raw_mode)
-    info["mode"] = mode
-    info["requested"] = "On" if mode != "Off" else "Off"
-    info["effective"] = "Off" if arc_on or mode == "Off" else "On"
-    try:
-        iterator = getattr(controller, "_iter_vr_processors", None)
-        processors = list(iterator()) if callable(iterator) else []
-    except Exception:
-        processors = []
-    if not processors and isinstance(getattr(controller, "processors", None), Mapping):
-        try:
-            processors = list(controller.processors.values())
-        except Exception:
-            processors = []
-    for processor in processors:
-        try:
-            steps = getattr(processor, "steps", ())
-        except Exception:
-            continue
-        for step in steps or ():
-            try:
-                hand = getattr(step, "wrist_pivot_hand", None)
-                step_requested = getattr(step, "wrist_pivot_mode", None)
-                if step_requested is None:
-                    step_requested = getattr(step, "wrist_pivot_compensation", None)
-                offset = getattr(step, "wrist_pivot_offset", None)
-            except Exception:
-                continue
-            if hand not in ("left", "right"):
-                continue
-            try:
-                pending = bool(getattr(step, "_pending_latch", False))
-                has_pos = getattr(step, "_pos_reference", None) is not None
-                has_rot = getattr(step, "_rotvec_reference", None) is not None
-                enabled_prev = bool(getattr(step, "_enabled_prev", False))
-            except Exception:
-                pending, has_pos, has_rot, enabled_prev = False, False, False, False
-            step_mode = _normalize_pivot_mode(step_requested)
-            step_on = step_mode != "Off"
-            # Effective honors calibration presence and mutual exclusion:
-            # Natural Arc On forces the effective pivot Off.
-            effective = step_on and offset is not None and not arc_on
-            info["hands"][str(hand)] = {
-                "requested": "On" if step_on else "Off",
-                "mode": step_mode,
-                "effective": "On" if effective else "Off",
-                "offset": _json_safe_copy(offset),
-                "pending_latch": pending,
-                "has_pos_reference": has_pos,
-                "has_rotvec_reference": has_rot,
-                "enabled_prev": enabled_prev,
-            }
-    hands = info["hands"]
-    if len(hands) == 1:
-        sole = next(iter(hands))
-        info["selected_hand"] = sole
-        info["effective"] = hands[sole]["effective"]
     return info
 
 
@@ -348,6 +259,27 @@ class FrameTelemetryRing:
             "capacity": self._frames.maxlen,
             "frame_count": len(self._frames),
             "frames": self.snapshot(),
+        }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, default=repr)
+        return target
+
+
+class DiagnosticRing(FrameTelemetryRing):
+    """Opt-in D1 diagnostic records with enough bounded room for a short run."""
+
+    def __init__(self, maxlen=D1B_DIAGNOSTIC_RING_CAPACITY):
+        super().__init__(maxlen=maxlen)
+
+    def dump(self, path):
+        target = Path(path)
+        payload = {
+            "schema": "teleop_d1b_diagnostics",
+            "version": 1,
+            "capacity": self.capacity,
+            "record_count": len(self),
+            "records": self.snapshot(),
         }
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("w", encoding="utf-8") as handle:

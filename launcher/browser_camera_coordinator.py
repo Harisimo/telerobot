@@ -394,7 +394,7 @@ class BrowserCameraCoordinator:
         if available != expected:
             # This is a technical transition detail. The supervisor emits a
             # concise actionable warning for normal mode when the topology
-            # actually changed, while Debug Logs retain this full trace.
+            # actually changed, while Debug Mode retains this full trace.
             self.log(
                 "[camera-identities] Windows camera availability changed. "
                 "Capturing previews for role confirmation.\n"

@@ -737,7 +737,7 @@ def analyze(scenario, driver, entries, failures):
             "controls-standard",
             "mapping-valid", "mapping-two-clutch",
             "mapping-duplicate-analog", "mapping-mixed-wrist",
-            "arc-on-pivot-disabled",
+            "arc-on-legacy-absent",
         }
         check("visual:exact-capture-names", set(by_name) == expected_names,
               "visual scenario did not produce the exact named capture set",
@@ -893,26 +893,19 @@ def analyze(scenario, driver, entries, failures):
               "disabled Apply is not distinguishable from enabled Apply",
               failures, {"enabled": apply_b, "disabled": apply_c})
 
-        # (F) Arc ON: 'Wrist Pivot Compensation' stays visible but greyed
-        # (disabled, non-interactive) with a readable label; its style must
-        # differ from the enabled pivot on the main Controls capture.
-        std_pivot = element(by_name.get("controls-standard") or {}, "wrist-pivot")
-        arc_on_pivot = element(by_name.get("arc-on-pivot-disabled") or {}, "wrist-pivot")
-        check("visual:F-pivot-greyed",
-              state_is("arc-on-pivot-disabled", scheme="Standard", mapping_open=False, arc="On")
-              and bool(arc_on_pivot and arc_on_pivot.get("visible")
-                       and arc_on_pivot.get("disabled") and not arc_on_pivot.get("interactive")
-                       and isinstance(arc_on_pivot.get("text"), str)
-                       and arc_on_pivot["text"].startswith("Wrist Pivot Compensation")),
-              "Arc On must leave Wrist Pivot Compensation visible but disabled",
-              failures, arc_on_pivot)
-        if std_pivot and arc_on_pivot:
-            check("visual:F-disabled-style-distinct",
-                  bool(std_pivot.get("visible") and not std_pivot.get("disabled"))
-                  and (std_pivot.get("style") or {}).get("materialColor")
-                  != (arc_on_pivot.get("style") or {}).get("materialColor"),
-                  "disabled Wrist Pivot style must differ from enabled style", failures,
-                  {"off": std_pivot.get("style"), "on": arc_on_pivot.get("style")})
+        # (F) Arc ON, retired-row-free page: the removed wrist-compensation
+        # row is absent from both captures (page-side visualAudit scans live
+        # button labels for the retired wording and exposes retiredRows);
+        # Natural Arc still reads On with the editor closed.
+        def retired_rows(name):
+            return ((by_name.get(name) or {}).get("layout", {}) or {}).get("retiredRows") or []
+        std_retired = retired_rows("controls-standard")
+        arc_retired = retired_rows("arc-on-legacy-absent")
+        check("visual:F-no-legacy-row",
+              state_is("arc-on-legacy-absent", scheme="Standard", mapping_open=False, arc="On")
+              and not std_retired and not arc_retired,
+              "retired wrist-compensation row resurfaced on the Controls page",
+              failures, {"std": std_retired, "arc_on": arc_retired})
         selected_tab = element(by_name.get("controls-standard") or {}, "tab-control")
         normal_tab = element(by_name.get("controls-standard") or {}, "tab-general")
         if selected_tab and normal_tab:
@@ -1384,11 +1377,12 @@ def analyze(scenario, driver, entries, failures):
               "scheme apply sequence incomplete", failures, {"schemes": schemes})
         arcs = {(a.get("settings") or {}).get("natural_wrist_arc")
                 for a in acked}
-        pivots = {(a.get("settings") or {}).get("wrist_pivot_compensation")
-                  for a in acked}
-        check("switch:arc-pivot", len(arcs) == 1 and len(pivots) == 1,
-              "Arc/Pivot values changed across switches", failures,
-              {"arcs": sorted(arcs), "pivots": sorted(pivots)})
+        legacy_keys = [a for a in acked
+                       if any("wrist" in str(k) and "compensation" in str(k)
+                              for k in (a.get("settings") or {}))]
+        check("switch:arc-survive", len(arcs) == 1 and not legacy_keys,
+              "Arc values changed across switches or a retired wrist key resurfaced", failures,
+              {"arcs": sorted(arcs), "legacy_keys": legacy_keys})
         check("switch:no-auto-open",
               ((driver.get("snapshots") or {}).get("schemeNoAutoOpen") is True),
               "scheme cycling auto-opened the mapping editor", failures,

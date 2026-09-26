@@ -236,6 +236,27 @@ class InputAgeTests(unittest.TestCase):
         self.assertEqual(counters["skipped"], 1)
         self.assertEqual(counters["no_fresh"], 1)
 
+    def test_d1b_receive_accept_records_are_opt_in_and_retrievable(self):
+        with patch.dict("os.environ", {"TELEROBOT_D1B_DIAGNOSTICS": "1"}):
+            server = WebSocketServer(use_ssl=False)
+        owner = object()
+        receive_ns = time.perf_counter_ns() - 3_000_000
+        parsed_ns = receive_ns + 1_000_000
+        self.assertTrue(server._store_controller_observation(
+            frame(3), owner, receive_perf_ns=receive_ns, parsed_perf_ns=parsed_ns
+        ))
+        records = server.get_d1b_diagnostic_snapshot()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["sequence"], 3)
+        self.assertGreaterEqual(records[0]["receive_to_parse_ms"], 1.0)
+        self.assertGreaterEqual(records[0]["receive_to_accept_ms"], records[0]["receive_to_parse_ms"])
+
+    def test_d1b_receive_ring_is_absent_when_disabled(self):
+        with patch.dict("os.environ", {"TELEROBOT_D1B_DIAGNOSTICS": "0"}):
+            server = WebSocketServer(use_ssl=False)
+        self.assertIsNone(server._d1b_diagnostic_ring)
+        self.assertEqual(server.get_d1b_diagnostic_snapshot(), [])
+
 
 class ControllerBoundaryTests(unittest.TestCase):
     def test_single_controller_timing_wraps_existing_one_read_one_send(self):

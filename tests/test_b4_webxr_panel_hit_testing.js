@@ -458,18 +458,18 @@ assert.ok(raycaster.components.raycaster.refreshes >= initialRefreshes + 16,
 // raycast targets and their values remain available when selected again.
 raycastClick(panel.tabControlButton);
 const compactControlHeight = panelHeight();
-assert.ok(Math.abs(compactControlHeight - 0.955) < 1e-9, 'Control uses its fitted compact height');
+assert.ok(Math.abs(compactControlHeight - 1.15) < 1e-9, 'Control uses its fitted compact height');
+// Natural Arc owns a full-width row: x=0, full button width, control slot 5
+// (E1 inserts the Wrist Roll Speed row at slot 4) at the compact cadence.
 assertTopAnchored(compactControlHeight, 'Control compact');
-// Natural Arc owns a full-width row: x=0, full button width, control slot 4
-// at the compact control cadence.
 {
   const button = panel.naturalWristArcButton;
   const buttonData = button.getAttribute('vr-button');
   assert.equal(xOf(button), 0, 'Natural Arc owns a full-width row at x=0');
   assert.ok(Math.abs(buttonData.width - 0.86 * 0.78) < 1e-9,
     'Natural Arc uses the full button width');
-  assert.ok(Math.abs(yOf(button) - (0.090 - 4 * 0.070)) < 1e-9,
-    'Natural Arc sits in control slot 4');
+  assert.ok(Math.abs(yOf(button) - (0.090 - 5 * 0.070)) < 1e-9,
+    'Natural Arc sits in control slot 5');
   assertInsidePanel(button, 0.066 / 2, compactControlHeight, 'Natural Arc row');
 }
 // A mode toggle while disconnected is refused through the raycast path too:
@@ -509,13 +509,13 @@ assert.equal(panel.jointCustomButton.getAttribute('visible'), true);
 assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), true);
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.endEffectorCustomButton.classList.contains('clickable'), true);
-assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampButton) - 0.070)) < 1e-9,
-  'joint Custom packs one compact 0.070 step below the EE clamp row (index 7)');
+assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampButton) - 0.080)) < 1e-9,
+  'joint Custom packs one packed 0.080 step below the EE clamp row (index 8)');
 assert.ok(Math.abs(yOf(panel.endEffectorCustomButton) - (yOf(panel.jointCustomButton) - 0.080)) < 1e-9);
 const bothCustomHeight = panelHeight();
 assert.ok(bothCustomHeight > compactControlHeight);
-assert.ok(Math.abs(bothCustomHeight - 1.195) < 1e-9,
-  'both Custom rows plus the ONE shared three-line help block determine the fitted panel height');
+assert.ok(Math.abs(bothCustomHeight - 1.39) < 1e-9,
+  'both Custom rows plus the ONE shared three-line help block plus the precision status determine the fitted panel height');
 assertTopAnchored(bothCustomHeight, 'both-Custom');
 for (const row of panel.controlRows) {
   assertInsidePanel(row, 0.066 / 2, bothCustomHeight, 'both-Custom Control row');
@@ -559,12 +559,12 @@ for (const [joint, ee] of [['Custom', 'Off'], ['Off', 'Custom']]) {
   }
 }
 const jointOnlyHeight = panelHeight();
-assert.ok(Math.abs(jointOnlyHeight - 1.115) < 1e-9,
+assert.ok(Math.abs(jointOnlyHeight - 1.31) < 1e-9,
   'single-Custom plus the shared block fits the measured single height');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
-assert.ok(Math.abs(panelHeight() - 1.195) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.39) < 1e-9,
   'both-Custom restores the measured both height');
 
 // Custom entities stay visible as stateful controls while General is active,
@@ -690,7 +690,7 @@ assert.equal(panel.activeTab, 'control');
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.tabGeneralButton.classList.contains('clickable'), true);
 assert.equal(keypadKey('Apply').classList.contains('clickable'), false);
-assert.ok(Math.abs(panelHeight() - 1.115) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.31) < 1e-9,
   'single-Custom help layout restores the fitted panel height');
 assertTopAnchored(panelHeight(), 'single-Custom');
 
@@ -783,15 +783,22 @@ assertTopAnchored(compactControlHeight, 'compact restore');
 // A grabbed (user-moved) panel keeps its top edge across fits instead of
 // snapping back to the default anchor. The move re-pins through grab-end
 // (the only live position read); fits then use component-owned pose state.
-// The control compact height is 0.955, so the moved top edge is 1.9775.
+// The control compact height is 1.15, so the moved top edge is 2.075.
 const movedTop = 1.5 + compactControlHeight / 2;
 panel.panel.setAttribute('position', '-1 1.5 -1.2');
 panel.panel.emit('grab-end');
 panel.updateControlControls();
 assert.ok(Math.abs(panel.topAnchor - movedTop) < 1e-9,
   'moved compact re-derives the top edge from the live position');
-assert.equal(panel.panel.getAttribute('position'), '-1 1.5 -1.2',
-  'compact fit preserves a user-moved panel pose');
+{
+  // The taller E1 compact height leaves binary float residue in the
+  // recomposed position string (2.075 - 1.15/2 ~= 1.5000000000000002), so
+  // the pose-preservation pin compares numerically like every other fit.
+  const movedPos = panel.panel.getAttribute('position').split(' ').map(Number);
+  assert.equal(movedPos[0], -1, 'compact fit preserves the moved x');
+  assert.ok(Math.abs(movedPos[1] - 1.5) < 1e-9, 'compact fit preserves the moved y');
+  assert.equal(movedPos[2], -1.2, 'compact fit preserves the moved z');
+}
 assertTopAnchored(panelHeight(), 'moved compact', movedTop);
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
@@ -807,13 +814,23 @@ assert.ok(Math.abs(Number(movedParts[1]) + panelHeight() / 2 - movedTop) < 1e-9,
 panel.jointClampMode = 'Off';
 panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
-assert.equal(panel.panel.getAttribute('position'), '-1 1.5 -1.2',
-  'collapse returns to the moved compact pose');
+{
+  // Same binary float residue as above: compare numerically.
+  const collapsed = panel.panel.getAttribute('position').split(' ').map(Number);
+  assert.equal(collapsed[0], -1, 'collapse restores the moved x');
+  assert.ok(Math.abs(collapsed[1] - 1.5) < 1e-9, 'collapse restores the moved y');
+  assert.equal(collapsed[2], -1.2, 'collapse restores the moved compact pose');
+}
 panel.panel.setAttribute('position', '-1.35 1.5 -1.5');
 panel.panel.emit('grab-end');
 panel.updateControlControls();
-assert.equal(panel.panel.getAttribute('position'), '-1.35 1.5 -1.5',
-  'restoring the default pose re-anchors exactly');
+{
+  // Same binary float residue as above: compare numerically.
+  const restored = panel.panel.getAttribute('position').split(' ').map(Number);
+  assert.equal(restored[0], -1.35, 'restored x is exact');
+  assert.ok(Math.abs(restored[1] - 1.5) < 1e-9, 'restored y re-anchors');
+  assert.equal(restored[2], -1.5, 'restored z is exact');
+}
 
 // Both tab buttons remain reachable and their extents fit inside the panel.
 const tabWidth = panel.tabControlButton.getAttribute('vr-button').width;
@@ -934,9 +951,9 @@ hostileB.updateControlControls();
 heightB = rawHeight(hostileB);
 assert.ok(Math.abs(rawPosY(hostileB) + heightB / 2 - 1.92) < 1e-9,
   'tB: collapsed top edge stays 1.92 under hostile reads');
-// The control compact height is 0.955 (natural row + one B7 scheme
-// row + one mapping nav row), so the collapsed pose keeps x/z exactly
-// while y follows h/2 below the anchor.
+// The control compact height is 1.15 (wrist row + precision status alongside
+// the natural row, one B7 scheme row + one mapping nav row), so the
+// collapsed pose keeps x/z exactly while y follows h/2 below the anchor.
 {
   const parts = rawPos(hostileB).split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'tB: collapse restores x exactly under hostile reads');

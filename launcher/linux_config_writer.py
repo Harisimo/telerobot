@@ -19,7 +19,11 @@ from .control_bindings import (
     normalize_control_scheme,
     standard_control_bindings,
 )
-from .launcher_options import SETTINGS_SCHEMA_VERSION, normalize_natural_wrist_arc
+from .launcher_options import (
+    SETTINGS_SCHEMA_VERSION,
+    TELEOP_SETTING_DEFAULTS,
+    normalize_natural_wrist_arc,
+)
 from .launcher_settings import LauncherSettings
 
 
@@ -160,6 +164,11 @@ def build_linux_config_document(
             "gripper_trigger_mode": settings.gripper_trigger_mode,
             "motion_smoothing": settings.motion_smoothing,
             "gripper_speed_mode": settings.gripper_speed_mode,
+            "wrist_roll_speed_mode": getattr(
+                settings,
+                "wrist_roll_speed_mode",
+                TELEOP_SETTING_DEFAULTS["wrist_roll_speed_mode"],
+            ),
             # Defensive: LauncherSettings.__post_init__ already canonicalizes,
             # but stale input must never reach the persisted document.
             "natural_wrist_arc": arc,

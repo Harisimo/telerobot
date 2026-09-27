@@ -211,6 +211,27 @@ manager.triggerAction = (action, durationMs) => {
   promise.catch(() => {});
   return promise;
 };
+// E1.3 precision-suppression capture: the component reads
+// window.telerobotHaptics (absent by default, so cues are skipped); the
+// stub records every cue. Window precision-change events are logged so
+// suppressed edges can assert no broadcast.
+const hapticCalls = [];
+window.telerobotHaptics = {
+  registerController() {},
+  unregisterController() {},
+  pulsePrecisionFeedback(hand, active) {
+    hapticCalls.push({ hand, active });
+    return true;
+  },
+};
+const precisionEvents = [];
+window.addEventListener('telerobot-precision-change', (event) => {
+  precisionEvents.push(event && event.detail);
+});
+function resetPrecisionCaps() {
+  hapticCalls.length = 0;
+  precisionEvents.length = 0;
+}
 // Fallback-log counter: only the bindings invalid-map warning counts.
 const origWarn = console.warn;
 let fallbackWarns = 0;
@@ -328,6 +349,7 @@ const gripDown = (inst) => definition.onGripDown.call(inst);
 const gripUp = (inst) => definition.onGripUp.call(inst);
 const triggerOn = (inst, value) => definition.onTriggerChanged.call(inst, { detail: { value } });
 const stickOn = (inst, x) => definition.onThumbstickMoved.call(inst, { detail: { x } });
+const stickYOn = (inst, y) => definition.onThumbstickMoved.call(inst, { detail: { x: inst.joystickX, y } });
 const aDown = (inst) => definition.onAButtonDown.call(inst);
 const aUp = (inst) => definition.onAButtonUp.call(inst);
 const bDown = (inst) => definition.onBButtonDown.call(inst);
@@ -428,25 +450,58 @@ async function main() {
   assert.equal(stored('right').trigger, 0.5, 's1: analog absent => trigger exactly 0.5');
   assert.equal(lastUpdateFor('right').enabled, true, 's1: update args carry enabled true');
   assert.equal(lastUpdateFor('right').extra.trigger, 0.5, 's1: update args carry trigger 0.5');
-  // Physical trigger must not leak through while it maps to nothing.
+  // Physical trigger carries no gripper output, but its 0 -> 0.9 edge
+  // toggles session-global precision ON exactly once (Alternative binds
+  // the trigger to precision_toggle with the shared analog hysteresis).
   triggerOn(right, 0.9);
   tickBoth();
   assert.equal(stored('right').trigger, 0.5, 's1: raw trigger 0.9 still transmits 0.5');
   assert.equal(right.isGrabbing, true, 's1: still engaged');
-  // A (close) press => 0.0, release => 0.5; B (open) press => 1.0 (mode Open).
+  assert.equal(stored('right').precision, true, 's1: trigger edge toggles precision ON exactly once');
+  // E1 Alternative: A/B drive digital wrist roll in opposite directions
+  // (A right => joystickX +1, B left => -1, both cancel to 0); the analog
+  // gripper lives on thumbstick Y (up => 1.0 open, down => 0.0 close);
+  // thumbstick X is freed (none); Alternative binds trigger to Precision Mode
+  // (face-primary A/X still toggles in Standard).
   aDown(right);
   tickBoth();
-  assert.equal(stored('right').trigger, 0.0, 's1: A press closes => trigger 0.0 (mode Open)');
+  assert.equal(stored('right').joystickX, 1.0, 's1: A press rolls right => joystickX +1.0');
+  assert.equal(stored('right').trigger, 0.5, 's1: A press does not move the gripper');
+  assert.equal(stored('right').precision, true, 's1: A roll leaves the trigger-toggled precision ON');
   aUp(right);
   tickBoth();
-  assert.equal(stored('right').trigger, 0.5, 's1: A release returns to 0.5');
+  assert.equal(stored('right').joystickX, 0, 's1: A release returns roll to 0');
   bDown(right);
   tickBoth();
-  assert.equal(stored('right').trigger, 1.0, 's1: B press opens => trigger 1.0 (mode Open)');
+  assert.equal(stored('right').joystickX, -1.0, 's1: B press rolls left => joystickX -1.0');
   bUp(right);
   tickBoth();
-  assert.equal(stored('right').trigger, 0.5, 's1: B release returns to 0.5');
-  // Flip the trigger mode: logical actions keep meaning, values invert.
+  assert.equal(stored('right').joystickX, 0, 's1: B release returns roll to 0');
+  aDown(right);
+  bDown(right);
+  tickBoth();
+  assert.equal(stored('right').joystickX, 0, 's1: A+B cancel to 0');
+  aUp(right);
+  bUp(right);
+  tickBoth();
+  // Thumbstick Y drives the analog gripper (mode Open).
+  stickYOn(right, -1.0);
+  tickBoth();
+  assert.equal(stored('right').trigger, 1.0, 's1: stick up opens => trigger 1.0 (mode Open)');
+  stickYOn(right, 1.0);
+  tickBoth();
+  assert.equal(stored('right').trigger, 0.0, 's1: stick down closes => trigger 0.0 (mode Open)');
+  stickYOn(right, 0);
+  tickBoth();
+  assert.equal(stored('right').trigger, 0.5, 's1: stick centered returns to 0.5');
+  // Thumbstick X is freed: full deflection commands nothing.
+  stickOn(right, 0.7);
+  tickBoth();
+  assert.equal(stored('right').joystickX, 0, 's1: freed thumbstick X stays 0');
+  stickOn(right, 0);
+  tickBoth();
+  // Flip the trigger mode: logical actions keep meaning, values invert for
+  // digitals; the analog stick wire and digital roll are mode-independent.
   const fallingBeforeFlip = right.__edgeCounts.falling;
   sendSettingsState({
     ...ARC_BASE,
@@ -458,22 +513,23 @@ async function main() {
   assert.equal(right.__edgeCounts.falling, fallingBeforeFlip, 's1: mode flip fires no edge');
   aDown(right);
   tickBoth();
-  assert.equal(stored('right').trigger, 1.0, 's1: A still closes => trigger 1.0 (mode Close)');
+  assert.equal(stored('right').joystickX, 1.0, 's1: A still rolls right (mode Close)');
   aUp(right);
   tickBoth();
   bDown(right);
   tickBoth();
-  assert.equal(stored('right').trigger, 0.0, 's1: B still opens => trigger 0.0 (mode Close)');
+  assert.equal(stored('right').joystickX, -1.0, 's1: B still rolls left (mode Close)');
   bUp(right);
   tickBoth();
-  // Thumbstick X still passes through while engaged.
+  stickYOn(right, -1.0);
+  tickBoth();
+  assert.equal(stored('right').trigger, 1.0, 's1: stick up still wires 1.0 (mode Close)');
+  stickYOn(right, 0);
+  tickBoth();
+  // Thumbstick X is freed (none): deflection commands nothing.
   stickOn(right, 0.7);
   tickBoth();
-  assert.equal(stored('right').joystickX, 0.7, 's1: thumbstick X passes through engaged');
-  assert.equal(lastUpdateFor('right').joystickX, 0.7, 's1: update args carry joystickX');
-  stickOn(right, -0.4);
-  tickBoth();
-  assert.equal(stored('right').joystickX, -0.4, 's1: negative thumbstick X passes through');
+  assert.equal(stored('right').joystickX, 0, 's1: freed thumbstick X stays 0 (mode Close)');
   stickOn(right, 0);
   tickBoth();
   // Left hand uses the same mapping (mode Close now active).
@@ -483,18 +539,32 @@ async function main() {
   assert.equal(stored('left').trigger, 0.5, 's1: left trigger neutral 0.5');
   aDown(left);
   tickBoth();
-  assert.equal(stored('left').trigger, 1.0, 's1: left A closes => 1.0 (mode Close)');
+  assert.equal(stored('left').joystickX, 1.0, 's1: left A rolls right (mode Close)');
   aUp(left);
   tickBoth();
   bDown(left);
   tickBoth();
-  assert.equal(stored('left').trigger, 0.0, 's1: left B opens => 0.0 (mode Close)');
+  assert.equal(stored('left').joystickX, -1.0, 's1: left B rolls left (mode Close)');
   bUp(left);
+  tickBoth();
+  stickYOn(left, 1.0);
+  tickBoth();
+  assert.equal(stored('left').trigger, 0.0, 's1: left stick down wires 0.0 (mode Close)');
+  stickYOn(left, 0);
   tickBoth();
   stickOn(left, 0.5);
   tickBoth();
-  assert.equal(stored('left').joystickX, 0.5, 's1: left thumbstick X passes through');
+  assert.equal(stored('left').joystickX, 0, 's1: left freed thumbstick X stays 0');
   stickOn(left, 0);
+  tickBoth();
+  // Cleanup: release + fresh trigger edge toggles precision back OFF so
+  // later scenarios start from the documented OFF state.
+  triggerOn(right, 0);
+  tickBoth();
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's1: second trigger edge toggles precision OFF');
+  triggerOn(right, 0);
   tickBoth();
   releaseAll();
   assert.equal(right.isGrabbing, false, 's1: cleanup releases right');
@@ -885,6 +955,10 @@ async function main() {
   console.log('ok 6 - invalid Custom map falls back to Standard with warn-once');
 
   // ================= Scenario 7: UI interaction precedence under Alternative =================
+  // E1 Alternative drives the gripper from thumbstick Y (B is wrist roll
+  // now): hold stick-up for a 1.0 open demand, then verify the UI press
+  // pins stored/wire trigger to 0.5 while the update args keep the
+  // resolved 1.0.
   sendSettingsState({
     ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
@@ -892,20 +966,20 @@ async function main() {
   releaseAll();
   setPose(right, P0R, yQuat(0));
   gripDown(right);
-  bDown(right);
+  stickYOn(right, -1.0);
   tickBoth();
-  assert.equal(stored('right').trigger, 1.0, 's7: B press opens => 1.0 before UI interaction');
+  assert.equal(stored('right').trigger, 1.0, 's7: stick-up opens => 1.0 before UI interaction');
   const uiButton = { id: 'ui-test-button' };
   manager.beginUiButtonInteraction(uiButton);
   // Genuine-active shape: the UI press holds the physical trigger, so the
   // poll lease (which drains only trigger-released entries) leaves the set
-  // intact. Alternative maps trigger to nothing, so the hold changes no
-  // resolved output.
+  // intact. Alternative binds trigger to Precision Mode (no gripper output),
+  // so the hold changes no resolved gripper output.
   triggerOn(right, 0.9);
   tickBoth();
   assert.equal(stored('right').trigger, 0.5,
-    's7: UI interaction forces stored/transmitted trigger to 0.5 while B held');
-  // Layering pin: the component still resolves B=>1.0 in its update args;
+    's7: UI interaction forces stored/transmitted trigger to 0.5 while stick held');
+  // Layering pin: the component still resolves stick=>1.0 in its update args;
   // the manager neutralizes to 0.5 in stored state and on the wire.
   assert.equal(lastUpdateFor('right').extra.trigger, 1.0,
     's7: update args still carry the resolved 1.0 pre-neutralization');
@@ -918,10 +992,10 @@ async function main() {
   manager.endUiButtonInteraction(uiButton);
   triggerOn(right, 0);
   tickBoth();
-  assert.equal(stored('right').trigger, 1.0, 's7: end restores normal mapping (B still held)');
-  bUp(right);
+  assert.equal(stored('right').trigger, 1.0, 's7: end restores normal mapping (stick still held)');
+  stickYOn(right, 0);
   tickBoth();
-  assert.equal(stored('right').trigger, 0.5, 's7: B release returns to 0.5');
+  assert.equal(stored('right').trigger, 0.5, 's7: stick centered returns to 0.5');
   gripUp(right);
   tickBoth();
   console.log('ok 7 - UI interaction precedence under Alternative');
@@ -1345,22 +1419,23 @@ async function main() {
   releaseAll();
   console.log('ok 14a-c - panel drags suppress trigger-engage, grab-end needs a fresh press');
   // 14d: panel drags do NOT change trigger/gripper neutralization — the pin
-  // stays tied ONLY to the vr-button set.
+  // stays tied ONLY to the vr-button set. E1 Alternative holds the open
+  // demand on thumbstick Y (B is wrist roll now).
   sendSettingsState({
     ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
   });
   tickBoth();
   releaseAll();
-  bDown(right);
+  stickYOn(right, -1.0);
   tickBoth();
-  assert.equal(stored('right').trigger, 1.0, 's14d: B press opens => 1.0 before the drag');
+  assert.equal(stored('right').trigger, 1.0, 's14d: stick-up opens => 1.0 before the drag');
   manager.beginUiGrabInteraction(panelEl);
   tickBoth();
   assert.equal(stored('right').trigger, 1.0, 's14d: a drag does not neutralize the gripper output');
   assert.equal(lastUpdateFor('right').extra.trigger, 1.0, 's14d: update args still carry 1.0');
   manager.endUiGrabInteraction(panelEl);
   tickBoth();
-  bUp(right);
+  stickYOn(right, 0);
   tickBoth();
   releaseAll();
   console.log('ok 14d - panel drags leave B6.3 trigger/gripper behavior unchanged');
@@ -2095,13 +2170,131 @@ async function main() {
   manager.setMappingEditorActive(false); // safe no-op (already closed)
   console.log('ok 23e - analog + digital gripper combo neutral while open, resumes after');
 
-  console.log('B7 controller-axes mapping: all 23 scenarios passed '
+  // ================= Scenario 24: E1.3 precision inhibited during UI/editor suspension =================
+  // Control case (no suspension): the same Alternative trigger edge toggles
+  // exactly once, with one haptic cue and one window event — no regression.
+  sendSettingsState({
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+  });
+  tickBoth();
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  setPose(right, P0R, yQuat(0));
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's24: unsuspended trigger edge toggles precision ON');
+  assert.equal(hapticCalls.length, 1, 's24: exactly one haptic cue on the edge');
+  assert.deepEqual([hapticCalls[0].hand, hapticCalls[0].active], ['right', true],
+    's24: cue fires on the triggering hand with ON');
+  assert.equal(precisionEvents.length, 1, 's24: exactly one precision event on the edge');
+  assert.deepEqual([precisionEvents[0].active, precisionEvents[0].hand], [true, 'right'],
+    's24: event carries ON + hand');
+  triggerOn(right, 0);
+  tickBoth();
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24: second unsuspended edge toggles OFF');
+  assert.equal(hapticCalls.length, 2, 's24: second edge cues again');
+  triggerOn(right, 0);
+  tickBoth();
+  resetPrecisionCaps();
+  assert.equal(stored('right').precision, false, 's24: precondition precision OFF');
+  // 24a: Alternative + UI interaction + trigger cross => no toggle, no
+  // haptic, no event, global state unchanged.
+  const uiPrecisionButton = { id: 'ui-precision-button' };
+  manager.beginUiButtonInteraction(uiPrecisionButton);
+  triggerOn(right, 0.9);
+  tickBoth();
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24a: trigger cross during UI toggles nothing');
+  assert.equal(hapticCalls.length, 0, 's24a: no haptic cue during UI');
+  assert.equal(precisionEvents.length, 0, 's24a: no precision event during UI');
+  assert.equal(TelerobotBindings.isPrecisionActive(), false, 's24a: global state unchanged during UI');
+  // Exit UI while still held => still no toggle (no queued edge).
+  manager.endUiButtonInteraction(uiPrecisionButton);
+  tickBoth();
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24a: exit-while-held fires no queued edge');
+  assert.equal(hapticCalls.length, 0, 's24a: still no haptic after exit-while-held');
+  assert.equal(precisionEvents.length, 0, 's24a: still no event after exit-while-held');
+  // Release + repress => exactly one toggle.
+  triggerOn(right, 0);
+  tickBoth();
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's24a: release+repress toggles ON exactly once');
+  assert.equal(hapticCalls.length, 1, 's24a: exactly one cue after re-press');
+  assert.equal(precisionEvents.length, 1, 's24a: exactly one event after re-press');
+  triggerOn(right, 0);
+  tickBoth();
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24a: cleanup toggles OFF');
+  triggerOn(right, 0);
+  tickBoth();
+  releaseAll();
+  console.log('ok 24a - Alternative trigger precision inhibited during UI clicks, re-arms on release');
+  // 24b: Standard + mapping editor open + A press => no toggle/haptic/event;
+  // close while held => no toggle; release+repress => one toggle. Control
+  // case first: unsuspended A toggles exactly once.
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
+  tickBoth();
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  setPose(right, P0R, yQuat(0));
+  aDown(right);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's24b: unsuspended A toggles precision ON');
+  assert.equal(hapticCalls.length, 1, 's24b: exactly one haptic cue on the control edge');
+  assert.equal(precisionEvents.length, 1, 's24b: exactly one precision event on the control edge');
+  aUp(right);
+  tickBoth();
+  aDown(right);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24b: control cleanup toggles OFF');
+  aUp(right);
+  tickBoth();
+  resetPrecisionCaps();
+  assert.equal(stored('right').precision, false, 's24b: precondition precision OFF');
+  manager.setMappingEditorActive(true);
+  aDown(right);
+  tickBoth();
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24b: A press with editor open toggles nothing');
+  assert.equal(hapticCalls.length, 0, 's24b: no haptic cue with editor open');
+  assert.equal(precisionEvents.length, 0, 's24b: no precision event with editor open');
+  assert.equal(TelerobotBindings.isPrecisionActive(), false, 's24b: global state unchanged with editor open');
+  manager.setMappingEditorActive(false);
+  tickBoth();
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's24b: close-while-held fires no queued edge');
+  assert.equal(hapticCalls.length, 0, 's24b: still no haptic after close-while-held');
+  assert.equal(precisionEvents.length, 0, 's24b: still no event after close-while-held');
+  aUp(right);
+  tickBoth();
+  aDown(right);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's24b: release+repress toggles ON exactly once');
+  assert.equal(hapticCalls.length, 1, 's24b: exactly one cue after re-press');
+  assert.equal(precisionEvents.length, 1, 's24b: exactly one event after re-press');
+  aUp(right);
+  tickBoth();
+  releaseAll();
+  manager.setMappingEditorActive(false); // safe no-op (already closed)
+  console.log('ok 24b - Standard A/X precision inhibited while the mapping editor is open');
+
+  console.log('B7 controller-axes mapping: all 24 scenarios passed '
     + '(Alternative, clutch-custom, mapping-change x2, continuity, editor-precedence, '
     + 'fallback warn-once, UI precedence, unknown-scheme, no-base-behavior, ui-click-clutch, '
     + 'disconnect-clears-ui-latch, stale-input-reset, object3d-loss-release, panel-drag-suppression, '
     + 'nonstandard-ui-suppression, grip-release-debounce, tick-sample-engage-race, '
     + 'grip-never-suppressed, poll-lease-ghosts-vs-held, config-change-clears-stranded, '
-    + 'config-change-keeps-genuine-pin, sibling-lease, mapping-editor-suspension)');
+    + 'config-change-keeps-genuine-pin, sibling-lease, mapping-editor-suspension, '
+    + 'precision-inhibit-ui-editor)');
 }
 
 main().then(

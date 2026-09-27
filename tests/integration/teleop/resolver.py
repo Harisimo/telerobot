@@ -47,6 +47,22 @@ except Exception:  # pragma: no cover - import-time fallback for skip gating
 ENGAGE_ON = 0.6
 ENGAGE_OFF = 0.4
 
+# E1 session-global Precision Mode: ONE toggle shared by both hand mirrors
+# in the harness session, mirroring the module-shared browser state in
+# ``bindings.js``. Reset via :func:`reset_precision_for_tests`.
+_PRECISION_ACTIVE = False
+
+
+def is_precision_active() -> bool:
+    """Return the session-global precision level shared by both mirrors."""
+    return _PRECISION_ACTIVE is True
+
+
+def reset_precision_for_tests() -> None:
+    """Reset the session-global precision mode to OFF (tests only)."""
+    global _PRECISION_ACTIVE
+    _PRECISION_ACTIVE = False
+
 # Float-rounding epsilon band, mirroring production ``bindings.js``
 # ``ANALOG_EPSILON``: just-outside-range values clamp into range
 # (1+5e-7 -> 1, -5e-7 -> 0); just outside the band (1+2e-6) is malformed.
@@ -88,6 +104,15 @@ class BrowserResolverMirror:
         self.gripper_hold = None
         self.gripper_arb = {"owner": None, "last": {}, "digitalActive": False}
         self.roll_arb = {"owner": None, "last": {}}
+        # E1 precision-toggle edge state (per mirror; the ACTIVE level is
+        # the module-shared session-global above). Starts un-rearmed.
+        self.precision_prev_level = False
+        self.precision_needs_neutral = True
+        self.precision_latch = {"trigger_held": False, "stick_held": False}
+        # E1.3 suspension inhibit (UI interaction / mapping-editor open):
+        # while set, levels/latches track normally but the session-global
+        # never toggles and no edge is emitted.
+        self.precision_inhibited = False
         self.set_config(scheme, bindings, gripper_trigger_mode, _initial=True)
 
     def _refresh_effective(self):
@@ -134,6 +159,10 @@ class BrowserResolverMirror:
             # both analog actions; the next sample re-establishes baselines.
             self.gripper_arb = {"owner": None, "last": {}, "digitalActive": False}
             self.roll_arb = {"owner": None, "last": {}}
+            # E1: a mapping/preset change never toggles precision and never
+            # resets the session-global active state; the (possibly rebound)
+            # precision input must read neutral once before toggling again.
+            self.precision_needs_neutral = True
         self.scheme = requested_scheme
         self.bindings = requested_bindings
         self.effective = next_effective
@@ -206,6 +235,50 @@ class BrowserResolverMirror:
         if input_id == "face_secondary":
             return self._strict_pressed(physical.get("buttonB"))
         return False
+
+    def _precision_level(self, physical, bound_inputs):
+        """Mirror of the bindings.js precision combined level + hysteresis."""
+        level = False
+        stick_mag = None
+        trigger_bound = False
+        stick_bound = False
+        for entry in bound_inputs:
+            if entry in ("grip", "face_primary", "face_secondary"):
+                if self._digital_active(entry, physical):
+                    level = True
+            elif entry == "trigger":
+                trigger_bound = True
+                trig = self._sanitize_trigger(physical.get("trigger"))
+                if trig is None:
+                    self.precision_latch["trigger_held"] = False
+                elif trig >= ENGAGE_ON:
+                    self.precision_latch["trigger_held"] = True
+                elif trig <= ENGAGE_OFF:
+                    self.precision_latch["trigger_held"] = False
+            elif entry in ("thumbstick_x", "thumbstick_y"):
+                stick_bound = True
+                axis = self._sanitize_axis(
+                    physical.get("joystickX" if entry == "thumbstick_x" else "joystickY")
+                )
+                if axis is not None:
+                    mag = abs(axis)
+                    stick_mag = mag if stick_mag is None else max(stick_mag, mag)
+        if not trigger_bound:
+            self.precision_latch["trigger_held"] = False
+        elif self.precision_latch["trigger_held"]:
+            level = True
+        if not stick_bound:
+            self.precision_latch["stick_held"] = False
+        else:
+            if stick_mag is None:
+                self.precision_latch["stick_held"] = False
+            elif stick_mag >= ENGAGE_ON:
+                self.precision_latch["stick_held"] = True
+            elif stick_mag <= ENGAGE_OFF:
+                self.precision_latch["stick_held"] = False
+            if self.precision_latch["stick_held"]:
+                level = True
+        return level
 
     @staticmethod
     def _clamp_unit(value):
@@ -467,6 +540,29 @@ class BrowserResolverMirror:
             self.engaged = True
             engage_rising = True
 
+        # E1 precision toggle synthesis (edge-triggered, session-global).
+        global _PRECISION_ACTIVE
+        precision_toggled = False
+        precision_level_now = self._precision_level(
+            physical, self._inputs_for_action("precision_toggle")
+        )
+        if self.precision_inhibited:
+            # E1.3 suspension inhibit: track level/latches, never toggle,
+            # never emit; force neutral-rearm so a held input cannot toggle
+            # until it reads neutral once after resume. No edge is queued.
+            self.precision_needs_neutral = True
+            self.precision_prev_level = precision_level_now
+        elif self.precision_needs_neutral:
+            if not precision_level_now:
+                self.precision_needs_neutral = False
+            self.precision_prev_level = precision_level_now
+        elif precision_level_now and not self.precision_prev_level:
+            _PRECISION_ACTIVE = not _PRECISION_ACTIVE
+            precision_toggled = True
+            self.precision_prev_level = precision_level_now
+        else:
+            self.precision_prev_level = precision_level_now
+
         self.last_trigger_out = trigger_out
         self.last_gripper_sig = gripper_sig
         return {
@@ -475,15 +571,29 @@ class BrowserResolverMirror:
             "joystickX": roll_out,
             "engageRising": engage_rising,
             "engageFalling": engage_falling,
+            "precision": _PRECISION_ACTIVE is True,
+            "precisionToggled": precision_toggled,
         }
 
-    def force_release(self):
-        if not self.engaged:
-            self.require_fresh_engage = True
-            return False
+    def set_precision_inhibited(self, inhibited):
+        """Set the E1.3 suspension inhibit (see bindings.js)."""
+        self.precision_inhibited = inhibited is True
+
+    def force_release(self, reason=None):
+        fell = self.engaged is True
         self.engaged = False
         self.require_fresh_engage = True
-        return True
+        # E1: lifecycle boundaries reset the session-global mode to OFF;
+        # mapping-editor, UI-interaction, and missing-object3d suspensions
+        # only re-arm (missing-object3d is a pose/engage suspension, not a
+        # lifecycle boundary).
+        global _PRECISION_ACTIVE
+        keep_precision = reason in ("mapping-editor-open", "ui-button-interaction",
+                                    "missing-object3d")
+        if not keep_precision:
+            _PRECISION_ACTIVE = False
+        self.precision_needs_neutral = True
+        return fell
 
 
 def valid_trigger_clutch_bindings():

@@ -180,6 +180,9 @@ AFRAME.registerComponent('controller-axes', {
     this.controlResolver = null;
     this._resolvedTrigger = 0;
     this._resolvedJoystickX = 0;
+    // E1 session-global precision level from the last resolver sample
+    // (both hands share the level; each hand's packet carries it).
+    this._resolvedPrecision = false;
     // Change-key for the throttled UI-clutch diagnostic (one console.debug
     // line per state change, never per frame). Null until the first
     // gate-block or grip-engage-while-active evaluation.
@@ -395,6 +398,7 @@ AFRAME.registerComponent('controller-axes', {
       // behavior for older vm harnesses.
       this._resolvedTrigger = this.triggerValue;
       this._resolvedJoystickX = this.joystickX;
+      this._resolvedPrecision = false;
       return { enabled: this.isGrabbing, engageRising: false, engageFalling: false };
     }
     // UI-interaction engage gate (non-Standard, non-grip engage inputs): a
@@ -486,6 +490,25 @@ AFRAME.registerComponent('controller-axes', {
     // machinery, no parallel state machine) but drops the Standard/grip
     // exemptions: every clutch is suspended while the editor is open.
     const editorSuspended = editorBlocked === true;
+    // E1.3: precision inhibit precedes sampling on EVERY sample path (this
+    // is the single resolver.sample funnel: tick and all event-driven
+    // samples route through _sampleControlBindings). While ANY UI interaction
+    // (button click or panel drag, every scheme, no Standard/grip exemptions)
+    // or the mapping editor suspends teleoperation, precision-bound inputs
+    // track levels/latches but never toggle the session-global, never emit
+    // an edge, and force neutral rearm — so a held input cannot toggle
+    // until it reads neutral once after resume, and no edge is queued. The
+    // inhibit is deliberately broader than the engage gate above: a precision
+    // edge is a global mode change, not motion, and the Alternative clutch
+    // (grip) would otherwise leave trigger-bound precision uninhibited
+    // during UI clicks. Standard s10d behavior is unaffected (no precision
+    // input is pressed there). The existing post-gate forceRelease engage
+    // behavior below is unchanged.
+    try {
+      if (resolver && typeof resolver.setPrecisionInhibited === 'function') {
+        resolver.setPrecisionInhibited((uiButtonActive || editorSuspended) === true);
+      }
+    } catch (_) { /* older resolvers lack the inhibit API */ }
     let out = null;
     try {
       // grip stays a strict boolean (Clutch/engage + Standard semantics
@@ -512,7 +535,33 @@ AFRAME.registerComponent('controller-axes', {
       // pre-exception command.
       this._resolvedTrigger = 0.5;
       this._resolvedJoystickX = 0;
+      this._resolvedPrecision = false;
       return { enabled: this.isGrabbing, engageRising: false, engageFalling: false };
+    }
+    // E1: the session-global precision level rides every sample (both
+    // hands share it). A toggle edge fires exactly once per press: one
+    // distinct haptic pulse on the triggering controller (best-effort) plus
+    // a window event for the panel status text. Never repeats while held
+    // (edge semantics live in the resolver).
+    this._resolvedPrecision = out.precision === true;
+    if (out.precisionToggled === true) {
+      try {
+        const haptics = (typeof window !== 'undefined' && window)
+          ? window.telerobotHaptics : null;
+        if (haptics && typeof haptics.pulsePrecisionFeedback === 'function') {
+          haptics.pulsePrecisionFeedback(this.hand, this._resolvedPrecision);
+        }
+      } catch (_) { /* haptics are best-effort only */ }
+      try {
+        if (typeof window !== 'undefined' && window
+          && typeof window.dispatchEvent === 'function') {
+          const EventCtor = (typeof window.CustomEvent === 'function')
+            ? window.CustomEvent : CustomEvent;
+          window.dispatchEvent(new EventCtor('telerobot-precision-change', {
+            detail: { active: this._resolvedPrecision, hand: this.hand },
+          }));
+        }
+      } catch (_) { /* status broadcast is best-effort only */ }
     }
     if (uiClutchBlocked || editorSuspended) {
       // Force-release first: this clears a held engage and (re)arms the
@@ -1536,6 +1585,9 @@ AFRAME.registerComponent('controller-axes', {
       ? this._resolvedTrigger : this.triggerValue;
     const resolvedJoystickX = (typeof this._resolvedJoystickX === 'number')
       ? this._resolvedJoystickX : this.joystickX;
+    // E1 session-global precision level from this tick's resolver sample
+    // (both hands share the level; this hand's sample carries it).
+    const resolvedPrecision = this._resolvedPrecision === true;
     this.handleThumbstickReset();
 
     // Send controller delta data via WebSocket if connected
@@ -1570,7 +1622,8 @@ AFRAME.registerComponent('controller-axes', {
         {
           trigger: resolvedTrigger,
           buttonA: this.buttonA,
-          buttonB: this.buttonB
+          buttonB: this.buttonB,
+          precision: resolvedPrecision
         },
         frameToken
       );

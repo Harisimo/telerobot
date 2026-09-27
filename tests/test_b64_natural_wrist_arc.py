@@ -850,6 +850,7 @@ def test_arc_modes_are_structurally_valid():
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
+            "wrist_roll_speed_mode": "Normal",
             "natural_wrist_arc": natural,
             "teleop_frequency": 30,
         }
@@ -1071,6 +1072,7 @@ def test_ik_still_runs_on_arc_output_with_joint_clamp_settings():
         "gripper_trigger_mode": "Press Trigger to Open",
         "motion_smoothing": "Balanced",
         "gripper_speed_mode": "Normal",
+        "wrist_roll_speed_mode": "Normal",
         "natural_wrist_arc": "On",
         "teleop_frequency": 30,
         "joint_movement_clamp": "High",

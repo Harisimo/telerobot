@@ -48,6 +48,12 @@ from tests.integration.teleop.fake_robot import (  # noqa: E402
 from tests.integration.teleop.resolver import BrowserResolverMirror  # noqa: E402
 
 try:  # noqa: E402
+    from telerobot.config import (
+        gripper_speed_scale_for_mode,
+        normalize_gripper_speed_mode,
+        normalize_wrist_roll_speed_mode,
+        wrist_roll_speed_scale_for_mode,
+    )
     from telerobot.control_bindings import (
         effective_control_config,
         normalize_control_bindings,
@@ -65,6 +71,25 @@ except Exception:
     normalize_control_bindings = None
     normalize_control_scheme = None
     standard_control_bindings = None
+
+    def _fallback_gripper_scale(mode):
+        return {"Slow": 0.625, "Normal": 1.25, "Fast": 1.875}.get(mode, 1.25)
+
+    def _fallback_normalize_gripper(mode):
+        return mode if mode in ("Slow", "Normal", "Fast") else "Normal"
+
+    def _fallback_normalize_wrist(mode):
+        return mode if mode in ("Slow", "Normal", "Fast") else "Normal"
+
+    def _fallback_wrist_scale(mode):
+        return {"Slow": 1.125, "Normal": 1.5, "Fast": 1.875}.get(
+            _fallback_normalize_wrist(mode), 1.5
+        )
+
+    gripper_speed_scale_for_mode = _fallback_gripper_scale
+    normalize_gripper_speed_mode = _fallback_normalize_gripper
+    normalize_wrist_roll_speed_mode = _fallback_normalize_wrist
+    wrist_roll_speed_scale_for_mode = _fallback_wrist_scale
     SingleController = None
     _vr_processor_module = None
     CONTROLLER_INPUT_TIMEOUT_SECONDS = 0.3
@@ -213,6 +238,7 @@ class TeleopStack:
             "gripper_trigger_mode": self.resolver.gripper_trigger_mode,
             "motion_smoothing": "Off",
             "gripper_speed_mode": "Normal",
+            "wrist_roll_speed_mode": "Normal",
             "control_scheme": self.resolver.scheme,
             "control_bindings": dict(self.resolver.bindings),
         }
@@ -233,7 +259,10 @@ class TeleopStack:
                 "(pump a neutral frame first; mirrors production ordering)"
             )
         position_scale, rotation_scale = position_scales(effective.get("workspace_scale"))
-        speed_mode = effective.get("gripper_speed_mode", "Normal")
+        speed_mode = normalize_gripper_speed_mode(effective.get("gripper_speed_mode", "Normal"))
+        wrist_mode = normalize_wrist_roll_speed_mode(
+            effective.get("wrist_roll_speed_mode", "Normal")
+        )
         resolver_outcome = self.resolver.set_config(
             effective.get("control_scheme", "Standard"),
             effective.get("control_bindings"),
@@ -244,7 +273,10 @@ class TeleopStack:
             rotation_scale=rotation_scale,
             gripper_trigger_mode=effective.get("gripper_trigger_mode", "Press Trigger to Open"),
             motion_smoothing=effective.get("motion_smoothing", "Off"),
-            gripper_speed_scale=0.25 if speed_mode == "Slow" else 1.0,
+            gripper_speed_scale=gripper_speed_scale_for_mode(speed_mode),
+            gripper_speed_mode=speed_mode,
+            wrist_roll_speed_scale=wrist_roll_speed_scale_for_mode(wrist_mode),
+            wrist_roll_speed_mode=wrist_mode,
             control_scheme=normalize_control_scheme(effective.get("control_scheme", "Standard")),
             control_bindings=(
                 normalize_control_bindings(effective.get("control_bindings"))
@@ -280,6 +312,7 @@ class TeleopStack:
                 "rot": [float(value) for value in (rot if rot is not None else [0.0, 0.0, 0.0, 1.0])],
                 "joystickX": float(sampled["joystickX"]),
                 "trigger": float(sampled["trigger"]),
+                "precision": bool(sampled.get("precision", False)),
             }
             self.pump_log.append({"sampled": sampled})
         frame = {"action": action, "left": dict(packet), "right": dict(packet), "sequence": seq}

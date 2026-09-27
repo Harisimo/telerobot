@@ -132,6 +132,7 @@ class B2SettingsTests(unittest.TestCase):
                 "gripper_trigger_mode": "Press Trigger to Open",
                 "motion_smoothing": "Balanced",
                 "gripper_speed_mode": "Normal",
+                "wrist_roll_speed_mode": "Normal",
                 "teleop_frequency": 30,
                 "joint_movement_clamp": "Off",
                 "end_effector_movement_clamp": "Custom",

@@ -53,6 +53,7 @@ CONTROL_ACTION_IDS = (
     "wrist_roll_analog",
     "wrist_roll_left",
     "wrist_roll_right",
+    "precision_toggle",
 )
 
 # Compatibility: input -> allowed actions.  One action per input is inherent
@@ -70,8 +71,11 @@ CONTROL_ACTION_IDS = (
 CONTROL_BINDING_COMPATIBILITY = {
     # Grip carries ``gripper_analog``: Meta Quest Grip/squeeze confirmed
     # analog 0.0-1.0 (no longer evidence-pending).
-    "grip": ("none", "engage", "gripper_analog"),
-    "trigger": ("none", "engage", "gripper_analog"),
+    # ``precision_toggle`` is offered on every input (digital and analog):
+    # it is an edge-triggered logical action resolved by the same resolver
+    # system, so Custom maps support it with no special-casing.
+    "grip": ("none", "engage", "gripper_analog", "precision_toggle"),
+    "trigger": ("none", "engage", "gripper_analog", "precision_toggle"),
     "face_primary": (
         "none",
         "engage",
@@ -79,6 +83,7 @@ CONTROL_BINDING_COMPATIBILITY = {
         "gripper_close",
         "wrist_roll_left",
         "wrist_roll_right",
+        "precision_toggle",
     ),
     "face_secondary": (
         "none",
@@ -87,9 +92,20 @@ CONTROL_BINDING_COMPATIBILITY = {
         "gripper_close",
         "wrist_roll_left",
         "wrist_roll_right",
+        "precision_toggle",
     ),
-    "thumbstick_y": ("none", "gripper_analog", "wrist_roll_analog"),
-    "thumbstick_x": ("none", "gripper_analog", "wrist_roll_analog"),
+    "thumbstick_y": (
+        "none",
+        "gripper_analog",
+        "wrist_roll_analog",
+        "precision_toggle",
+    ),
+    "thumbstick_x": (
+        "none",
+        "gripper_analog",
+        "wrist_roll_analog",
+        "precision_toggle",
+    ),
 }
 
 # Analog actions: duplicate holders are LEGAL (resolved at runtime by
@@ -103,7 +119,7 @@ def standard_control_bindings() -> dict[str, str]:
     return {
         "grip": "engage",
         "trigger": "gripper_analog",
-        "face_primary": "none",
+        "face_primary": "precision_toggle",
         "face_secondary": "none",
         "thumbstick_y": "none",
         "thumbstick_x": "wrist_roll_analog",
@@ -111,14 +127,21 @@ def standard_control_bindings() -> dict[str, str]:
 
 
 def alternative_control_bindings() -> dict[str, str]:
-    """Return the Alternative preset (digital gripper on the face buttons)."""
+    """Return the Alternative preset.
+
+    Thumbstick Y drives the analog gripper (up = open, down = close via the
+    shared Y-up sign), A/B drive digital wrist roll in opposite directions,
+    the trigger toggles session-global Precision Mode (edge-triggered with
+    the shared analog hysteresis), and thumbstick X is freed (``none``) to
+    avoid crosstalk.  The clutch stays on grip alone.
+    """
     return {
         "grip": "engage",
-        "trigger": "none",
-        "face_primary": "gripper_close",
-        "face_secondary": "gripper_open",
-        "thumbstick_y": "none",
-        "thumbstick_x": "wrist_roll_analog",
+        "trigger": "precision_toggle",
+        "face_primary": "wrist_roll_right",
+        "face_secondary": "wrist_roll_left",
+        "thumbstick_y": "gripper_analog",
+        "thumbstick_x": "none",
     }
 
 
@@ -128,7 +151,7 @@ DEFAULT_CONTROL_BINDINGS = standard_control_bindings()
 CONTROL_SCHEME_OPTIONS = list(CONTROL_SCHEMES)
 CONTROL_SCHEME_LABELS = {
     "Standard": "Standard (grip clutch, analog trigger/roll)",
-    "Alternative": "Alternative (grip clutch, face-button gripper)",
+    "Alternative": "Alternative (grip clutch, stick gripper, face-button roll, trigger precision)",
     "Custom": "Custom (user-defined bindings)",
 }
 CONTROL_INPUT_LABELS = {
@@ -162,6 +185,7 @@ CONTROL_ACTION_LABELS = {
     "wrist_roll_analog": "Wrist roll (analog)",
     "wrist_roll_left": "Wrist roll left (digital)",
     "wrist_roll_right": "Wrist roll right (digital)",
+    "precision_toggle": "Precision Mode",
 }
 
 

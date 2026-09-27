@@ -30,7 +30,7 @@ D1B_DIAGNOSTIC_RING_CAPACITY = 16384
 TELEMETRY_SIDES = ("left", "right")
 
 #: VR packet fields copied per side when cheaply available.
-TELEMETRY_VR_FIELDS = ("pos", "rot", "enabled", "joystickX", "trigger")
+TELEMETRY_VR_FIELDS = ("pos", "rot", "enabled", "joystickX", "trigger", "precision")
 
 #: Mapper action targets copied when cheaply available.
 TELEMETRY_MAPPER_FIELDS = (
@@ -103,6 +103,52 @@ def _normalize_arc_mode(value):
     return "On" if value.strip().lower() == "on" else "Off"
 
 
+def _mode_snapshot(controller, *, precision_mode_active=None,
+                   selected_gripper_speed=None,
+                   selected_wrist_roll_speed=None):
+    """Read E1 session modes without touching the robot.
+
+    Reports the session-global precision level (True when any hand observes
+    it ON) and the selected gripper/wrist-roll speed modes. Explicit
+    overrides win (used by callers that already hold the authoritative
+    values); otherwise the controller's remembered runtime state applies.
+    Missing pieces fall back to OFF/Normal rather than raising, so
+    per-frame telemetry can never break the control loop.
+    """
+    info = {
+        "precision_mode_active": False,
+        "selected_gripper_speed": "Normal",
+        "selected_wrist_roll_speed": "Normal",
+    }
+    if controller is not None:
+        try:
+            reader = getattr(controller, "last_precision_by_side", None)
+            by_side = reader() if callable(reader) else None
+            if isinstance(by_side, Mapping) and by_side:
+                info["precision_mode_active"] = any(
+                    value is True for value in by_side.values()
+                )
+        except Exception:
+            pass
+        for key, attr in (
+            ("selected_gripper_speed", "_runtime_gripper_speed_mode"),
+            ("selected_wrist_roll_speed", "_runtime_wrist_roll_speed_mode"),
+        ):
+            try:
+                value = getattr(controller, attr, None)
+            except Exception:
+                value = None
+            if isinstance(value, str) and value:
+                info[key] = value
+    if precision_mode_active is not None:
+        info["precision_mode_active"] = bool(precision_mode_active)
+    if isinstance(selected_gripper_speed, str) and selected_gripper_speed:
+        info["selected_gripper_speed"] = selected_gripper_speed
+    if isinstance(selected_wrist_roll_speed, str) and selected_wrist_roll_speed:
+        info["selected_wrist_roll_speed"] = selected_wrist_roll_speed
+    return info
+
+
 def _compensation_snapshot(controller):
     """Read natural-wrist-arc state without touching the robot.
 
@@ -162,6 +208,9 @@ def build_frame_snapshot(
     action=None,
     timing_s=None,
     monotonic_s=None,
+    precision_mode_active=None,
+    selected_gripper_speed=None,
+    selected_wrist_roll_speed=None,
 ):
     """Build ONE compact JSON-safe snapshot dict (no I/O, no logging).
 
@@ -191,6 +240,16 @@ def build_frame_snapshot(
         "input_age_s": None,
         "vr": sides,
         "compensation": _compensation_snapshot(controller),
+        # E1 session modes (flat keys per the telemetry contract).
+        **{
+            key: _json_safe_copy(value)
+            for key, value in _mode_snapshot(
+                controller,
+                precision_mode_active=precision_mode_active,
+                selected_gripper_speed=selected_gripper_speed,
+                selected_wrist_roll_speed=selected_wrist_roll_speed,
+            ).items()
+        },
         "mapper_action": _pick(action, TELEMETRY_MAPPER_FIELDS),
         "sent_action": _json_safe_copy(_safe_call(getattr(controller, "last_sent_action", None))),
         "ee_clamp_observations": _json_safe_copy(

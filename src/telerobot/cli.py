@@ -18,8 +18,12 @@ from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 from telerobot.config import (
+    gripper_speed_scale_for_mode,
     load_robot,
+    normalize_gripper_speed_mode,
     normalize_natural_wrist_arc,
+    normalize_wrist_roll_speed_mode,
+    wrist_roll_speed_scale_for_mode,
 )
 from telerobot.control_bindings import (
     CONTROL_INPUT_IDS,
@@ -402,7 +406,8 @@ _RUNTIME_SETTING_OPTIONS = {
     "workspace_scale": ("1:1 (Normal)", "2:1 (Delicate)"),
     "gripper_trigger_mode": ("Press Trigger to Close", "Press Trigger to Open"),
     "motion_smoothing": ("Off", "Light", "Balanced", "Smooth", "Very Smooth"),
-    "gripper_speed_mode": ("Normal", "Slow"),
+    "gripper_speed_mode": ("Slow", "Normal", "Fast"),
+    "wrist_roll_speed_mode": ("Slow", "Normal", "Fast"),
     "natural_wrist_arc": ("Off", "On"),
     "control_scheme": ("Standard", "Alternative", "Custom"),
     "joint_movement_clamp": ("Off", "Low", "Medium", "High", "Custom"),
@@ -512,6 +517,7 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         ),
         "motion_smoothing": getattr(teleop, "motion_smoothing", "Balanced"),
         "gripper_speed_mode": getattr(teleop, "gripper_speed_mode", "Normal"),
+        "wrist_roll_speed_mode": getattr(teleop, "wrist_roll_speed_mode", "Normal"),
         "natural_wrist_arc": arc_default,
         # B7 durable control mapping: existing installs with no keys behave
         # exactly as before (Standard).  Unknown config schemes stay
@@ -729,6 +735,16 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
                 "end_effector_movement_clamp_custom_cm"
             ),
         )
+    # E1: speed modes resolve through the canonical tables (no inline
+    # ternaries). Modes ride alongside the derived scales so the controller
+    # remembers the selection for telemetry/rollback; both apply live with
+    # no latch reset.
+    gripper_speed_mode = normalize_gripper_speed_mode(
+        settings.get("gripper_speed_mode", "Normal")
+    )
+    wrist_roll_speed_mode = normalize_wrist_roll_speed_mode(
+        settings.get("wrist_roll_speed_mode", "Normal")
+    )
     runtime_changed = controller.update_runtime_settings(
         position_scale=position_scale,
         rotation_scale=rotation_scale,
@@ -736,9 +752,10 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
             "gripper_trigger_mode", "Press Trigger to Open"
         ),
         motion_smoothing=settings.get("motion_smoothing", "Balanced"),
-        gripper_speed_scale=(
-            0.25 if settings.get("gripper_speed_mode", "Normal") == "Slow" else 1.0
-        ),
+        gripper_speed_scale=gripper_speed_scale_for_mode(gripper_speed_mode),
+        gripper_speed_mode=gripper_speed_mode,
+        wrist_roll_speed_scale=wrist_roll_speed_scale_for_mode(wrist_roll_speed_mode),
+        wrist_roll_speed_mode=wrist_roll_speed_mode,
         natural_wrist_arc=(arc_mode == "On"),
         # B7: the stored scheme/draft flows to the controller, which
         # computes the EFFECTIVE config (Standard fallback for invalid
@@ -779,6 +796,7 @@ def write_runtime_settings_result(
                 "gripper_trigger_mode",
                 "motion_smoothing",
                 "gripper_speed_mode",
+                "wrist_roll_speed_mode",
                 "natural_wrist_arc",
                 "control_scheme",
                 "control_bindings",
@@ -1527,11 +1545,18 @@ def main():
                         "motion_smoothing",
                         getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = runtime_settings.get(
-                        "gripper_speed_mode",
-                        getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
+                    gripper_speed_mode = normalize_gripper_speed_mode(
+                        runtime_settings.get(
+                            "gripper_speed_mode",
+                            getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
+                        )
                     )
-                    gripper_speed_scale = 0.25 if gripper_speed_mode == "Slow" else 1.0
+                    wrist_roll_speed_mode = normalize_wrist_roll_speed_mode(
+                        runtime_settings.get(
+                            "wrist_roll_speed_mode",
+                            getattr(cfg.teleop, "wrist_roll_speed_mode", "Normal"),
+                        )
+                    )
 
                     with robot_action_lock:
                         clamp_changed = False
@@ -1561,7 +1586,14 @@ def main():
                                 rotation_scale=rotation_scale,
                                 gripper_trigger_mode=gripper_trigger_mode,
                                 motion_smoothing=motion_smoothing,
-                                gripper_speed_scale=gripper_speed_scale,
+                                gripper_speed_scale=gripper_speed_scale_for_mode(
+                                    gripper_speed_mode
+                                ),
+                                gripper_speed_mode=gripper_speed_mode,
+                                wrist_roll_speed_scale=wrist_roll_speed_scale_for_mode(
+                                    wrist_roll_speed_mode
+                                ),
+                                wrist_roll_speed_mode=wrist_roll_speed_mode,
                                 natural_wrist_arc=(
                                     runtime_settings.get("natural_wrist_arc", "Off") == "On"
                                 ),
@@ -1607,7 +1639,7 @@ def main():
                     if runtime_changed or clamp_changed:
                         log_message(
                             logger,
-                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}",
+                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}, wrist_roll_speed={wrist_roll_speed_mode}",
                         )
 
             # Apply runtime settings sent from the VR/web UI.
@@ -1622,6 +1654,7 @@ def main():
                     vr_runtime_settings.get("gripper_trigger_mode"),
                     vr_runtime_settings.get("motion_smoothing"),
                     vr_runtime_settings.get("gripper_speed_mode"),
+                    vr_runtime_settings.get("wrist_roll_speed_mode"),
                     vr_runtime_settings.get("joint_movement_clamp"),
                     vr_runtime_settings.get("joint_movement_clamp_custom_deg"),
                     vr_runtime_settings.get("end_effector_movement_clamp"),
@@ -1700,9 +1733,17 @@ def main():
                         "motion_smoothing",
                         getattr(cfg.teleop, "motion_smoothing", "Balanced"),
                     )
-                    gripper_speed_mode = runtime_for_apply.get(
-                        "gripper_speed_mode",
-                        getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
+                    gripper_speed_mode = normalize_gripper_speed_mode(
+                        runtime_for_apply.get(
+                            "gripper_speed_mode",
+                            getattr(cfg.teleop, "gripper_speed_mode", "Normal"),
+                        )
+                    )
+                    wrist_roll_speed_mode = normalize_wrist_roll_speed_mode(
+                        runtime_for_apply.get(
+                            "wrist_roll_speed_mode",
+                            getattr(cfg.teleop, "wrist_roll_speed_mode", "Normal"),
+                        )
                     )
 
                     position_scale, rotation_scale = precision_mode_to_runtime_scales(
@@ -1714,6 +1755,14 @@ def main():
                         rotation_scale=rotation_scale,
                         gripper_trigger_mode=gripper_trigger_mode,
                         motion_smoothing=motion_smoothing,
+                        gripper_speed_scale=gripper_speed_scale_for_mode(
+                            gripper_speed_mode
+                        ),
+                        gripper_speed_mode=gripper_speed_mode,
+                        wrist_roll_speed_scale=wrist_roll_speed_scale_for_mode(
+                            wrist_roll_speed_mode
+                        ),
+                        wrist_roll_speed_mode=wrist_roll_speed_mode,
                         natural_wrist_arc=(
                             runtime_for_apply.get("natural_wrist_arc", "Off") == "On"
                         ),
@@ -1732,12 +1781,8 @@ def main():
                             or standard_control_bindings()
                         ),
                     )
-                    gripper_speed_scale = None
-                    if gripper_speed_mode is not None:
-                        gripper_speed_scale = (
-                            0.25 if gripper_speed_mode == "Slow" else 1.0
-                        )
-                        controller_kwargs["gripper_speed_scale"] = gripper_speed_scale
+                    # E1: controller_kwargs above already carries the canonical
+                    # gripper/wrist scales and modes; no re-derivation here.
 
                     with robot_action_lock:
                         # Capture rollback objects only after taking the same
@@ -1800,7 +1845,7 @@ def main():
                     if apply_succeeded and (runtime_changed or clamp_changed):
                         log_message(
                             logger,
-                            f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode or '(unchanged)'}",
+                            f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode or '(unchanged)'}, wrist_roll_speed={wrist_roll_speed_mode or '(unchanged)'}",
                         )
 
                     # Keep runtime_settings.yaml in sync so launcher/server state agrees.
@@ -1829,6 +1874,8 @@ def main():
                         )
                         if gripper_speed_mode is not None:
                             lines += f'gripper_speed_mode: "{gripper_speed_mode}"\n'
+                        if wrist_roll_speed_mode is not None:
+                            lines += f'wrist_roll_speed_mode: "{wrist_roll_speed_mode}"\n'
                         # Shelved reduced keys and the abandoned pivot key are
                         # never rewritten to the shared file.
                         runtime_for_apply.pop("reduced_wrist_orientation", None)
@@ -1868,6 +1915,7 @@ def main():
                             "gripper_trigger_mode": gripper_trigger_mode,
                             "motion_smoothing": motion_smoothing,
                             "gripper_speed_mode": gripper_speed_mode,
+                            "wrist_roll_speed_mode": wrist_roll_speed_mode,
                             "natural_wrist_arc": runtime_for_apply.get(
                                 "natural_wrist_arc", "Off"
                             ),
@@ -2378,6 +2426,37 @@ def main():
                                         }
                                     ee_reader = getattr(controller, "last_ee_clamp_observations", None)
                                     ee_observations = ee_reader() if callable(ee_reader) else {}
+                                    # E1 session modes for the tick record (best
+                                    # effort; any failure is swallowed by the
+                                    # surrounding guard so telemetry never
+                                    # disturbs control).
+                                    try:
+                                        _tick_precision_by_side = controller.last_precision_by_side()
+                                        tick_precision_active = (
+                                            isinstance(_tick_precision_by_side, dict)
+                                            and any(
+                                                value is True
+                                                for value in _tick_precision_by_side.values()
+                                            )
+                                        )
+                                    except Exception:
+                                        tick_precision_active = False
+                                    try:
+                                        tick_gripper_speed = getattr(
+                                            controller, "_runtime_gripper_speed_mode", "Normal"
+                                        )
+                                        if not isinstance(tick_gripper_speed, str):
+                                            tick_gripper_speed = "Normal"
+                                    except Exception:
+                                        tick_gripper_speed = "Normal"
+                                    try:
+                                        tick_wrist_speed = getattr(
+                                            controller, "_runtime_wrist_roll_speed_mode", "Normal"
+                                        )
+                                        if not isinstance(tick_wrist_speed, str):
+                                            tick_wrist_speed = "Normal"
+                                    except Exception:
+                                        tick_wrist_speed = "Normal"
                                     # D4B passive read of the per-tick Feetech
                                     # attempt buffer; clears it for the next
                                     # tick and can never disturb control.
@@ -2406,6 +2485,9 @@ def main():
                                         "ee_clamp_observations": ee_observations,
                                         "feetech_reads": feetech_reads,
                                         "present_pos_reuse": present_pos_reuse,
+                                        "precision_mode_active": tick_precision_active,
+                                        "selected_gripper_speed": tick_gripper_speed,
+                                        "selected_wrist_roll_speed": tick_wrist_speed,
                                     })
                                     d1b_last_tick_ns = now_ns
                                 except Exception:

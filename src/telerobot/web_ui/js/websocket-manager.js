@@ -444,7 +444,9 @@ class WebSocketManager {
       // 0.5 is the neutral gripper command: hold its current position.
       trigger: 0.5,
       buttonA: false,
-      buttonB: false
+      buttonB: false,
+      // E1: neutral handshakes always carry precision OFF.
+      precision: false
     });
     this.controllerData.left = neutral();
     this.controllerData.right = neutral();
@@ -454,6 +456,18 @@ class WebSocketManager {
   sendNeutralControllerHandshake({ resetSequence = true } = {}) {
     if (resetSequence) this.controllerSequence = 0;
     this.neutralizeControllerData();
+    // E1 lifecycle boundary (connect, server rearm, intentional
+    // disconnect): the session-global precision mode resets to OFF. Held
+    // precision inputs cannot synthesize a toggle afterwards (the resolver
+    // edge requires a fresh false->true transition).
+    try {
+      const api = (typeof TelerobotBindings !== 'undefined' && TelerobotBindings)
+        || (typeof window !== 'undefined' && window && window.TelerobotBindings)
+        || null;
+      if (api && typeof api.resetPrecisionState === 'function') {
+        api.resetPrecisionState();
+      }
+    } catch (_) { /* precision reset is best-effort */ }
     return this.sendControllerData({ allowCalibrationNeutral: true });
   }
 
@@ -510,7 +524,9 @@ class WebSocketManager {
         // Keep the gripper at its current position while disconnecting.
         trigger: 0.5,
         buttonA: false,
-        buttonB: false
+        buttonB: false,
+        // E1: suspended/disconnect frames carry precision OFF.
+        precision: false
       };
     } else {
       const controllerData = {
@@ -987,7 +1003,7 @@ class WebSocketManager {
    * @param {string} workspaceScale - "1:1 (Normal)" or "2:1 (Delicate)"
    * @param {string} gripperTriggerMode - "Press Trigger to Close" or "Press Trigger to Open"
    */
-  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = 'Normal', clamps = {}, naturalWristArc = 'Off', controlScheme = undefined, controlBindings = undefined) {
+  sendRuntimeSettings(workspaceScale, gripperTriggerMode, motionSmoothing = 'Balanced', gripperSpeedMode = undefined, clamps = {}, naturalWristArc = 'Off', controlScheme = undefined, controlBindings = undefined, wristRollSpeedMode = undefined) {
     if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       console.warn('⚠️ Cannot send runtime settings: WebSocket not connected');
       return false;
@@ -999,9 +1015,18 @@ class WebSocketManager {
       workspace_scale: workspaceScale,
       gripper_trigger_mode: gripperTriggerMode,
       motion_smoothing: motionSmoothing,
-      gripper_speed_mode: gripperSpeedMode,
       natural_wrist_arc: arc
     };
+    // E1.3: speed keys ride the same partial-packet rule as the
+    // controller-mapping fields — included only when defined so a
+    // pre-hydration send can never clobber persisted speeds with defaults.
+    // The backend preserves omitted speed fields.
+    if (gripperSpeedMode !== undefined) {
+      payload.gripper_speed_mode = gripperSpeedMode;
+    }
+    if (wristRollSpeedMode !== undefined) {
+      payload.wrist_roll_speed_mode = wristRollSpeedMode;
+    }
     if (clamps && typeof clamps.joint_movement_clamp === 'string') {
       payload.joint_movement_clamp = clamps.joint_movement_clamp;
       payload.joint_movement_clamp_custom_deg = Number(clamps.joint_movement_clamp_custom_deg);

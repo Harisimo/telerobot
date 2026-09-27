@@ -489,7 +489,7 @@ const TELEOP_MAPPING_IDS = ["teleop-control-scheme", "teleop-binding-grip", "tel
 // Clutch (engage) is an ordinary action on the eligible binding rows, so
 // there is no separate selector: the mapping draft is exactly the scheme
 // plus the six binding rows below.
-const TELEOP_AUTO_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency"];
+const TELEOP_AUTO_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency"];
 const TELEOP_IDS = [...TELEOP_AUTO_IDS, ...TELEOP_MAPPING_IDS];
 // B7 binding selects, in editor display order.
 const CONTROL_BINDING_IDS = TELEOP_MAPPING_IDS.filter((id) => id.startsWith("teleop-binding-"));
@@ -505,6 +505,7 @@ function readTeleopValues() {
     "teleop-gripper-trigger": readControlValue(byId("teleop-gripper-trigger")),
     "teleop-motion-smoothing": readControlValue(byId("teleop-motion-smoothing")),
     "teleop-gripper-speed": readControlValue(byId("teleop-gripper-speed")),
+    "teleop-wrist-roll-speed": readControlValue(byId("teleop-wrist-roll-speed")),
     "teleop-natural-wrist-arc": readControlValue(byId("teleop-natural-wrist-arc")),
     "teleop-joint-movement-clamp": readControlValue(byId("teleop-joint-movement-clamp")),
     "teleop-joint-custom-deg": readControlValue(byId("teleop-joint-custom-deg")),
@@ -594,6 +595,7 @@ async function saveTeleop() {
         gripper_trigger_mode: values["teleop-gripper-trigger"],
         motion_smoothing: values["teleop-motion-smoothing"],
         gripper_speed_mode: values["teleop-gripper-speed"],
+        wrist_roll_speed_mode: values["teleop-wrist-roll-speed"],
         natural_wrist_arc: values["teleop-natural-wrist-arc"],
         joint_movement_clamp: values["teleop-joint-movement-clamp"],
         joint_movement_clamp_custom_deg: Number(values["teleop-joint-custom-deg"]),
@@ -1935,7 +1937,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);

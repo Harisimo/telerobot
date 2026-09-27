@@ -244,6 +244,7 @@ class DesktopApplyResultTests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Close",
             "motion_smoothing": "Smooth",
             "gripper_speed_mode": "Slow",
+            "wrist_roll_speed_mode": "Slow",
             "joint_movement_clamp": "High",
             "joint_movement_clamp_custom_deg": 8.0,
             "end_effector_movement_clamp": "Low",

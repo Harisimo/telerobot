@@ -135,10 +135,26 @@
     return pulsePattern(hand, 0.18, [[55, 'calibration-home']], 'calibration');
   }
 
+  // E1 precision-toggle local cue. Reuses the same best-effort Gamepad
+  // primitive (pulsePattern) as every other cue: ON is one short
+  // identifiable pulse, OFF is a distinct subtle pulse, each on the
+  // triggering controller only. The caller fires this exactly once per
+  // resolver toggle edge, so it can never repeat while held. ON and OFF use
+  // separate cooldown namespaces so a legitimate second edge inside the
+  // generic 250 ms window still gets its cue; same-direction repeats stay
+  // cooldown-gated. Never part of the teleoperation control path.
+  function pulsePrecisionFeedback(hand, active) {
+    if (active === true) {
+      return pulsePattern(hand, 0.5, [[40, 'precision-on']], 'precision-on');
+    }
+    return pulsePattern(hand, 0.22, [[25, 'precision-off']], 'precision-off');
+  }
+
   window.telerobotHaptics = {
     registerController: registerController,
     unregisterController: unregisterController,
     handleEvent: handleEvent,
-    pulseCalibrationHome: pulseCalibrationHome
+    pulseCalibrationHome: pulseCalibrationHome,
+    pulsePrecisionFeedback: pulsePrecisionFeedback
   };
 })();

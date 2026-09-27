@@ -59,6 +59,16 @@ _NATURAL_ARC_FALLBACK_ERRORS = (
 )
 
 
+# E1 Temporary Precision Mode multiplier, defined once in this module: when
+# the session-global precision flag is ON, every user-commanded manipulation
+# motion (translation, rotation, wrist roll accumulation, gripper velocity)
+# is scaled by exactly this factor relative to the configured
+# workspace/speed values. OFF applies exactly 1.0, so D behavior is
+# bit-identical when precision is off. No other 0.5 literal in this module
+# implements precision scaling.
+PRECISION_MULTIPLIER = 0.5
+
+
 @dataclass
 class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
     """LeRobot EE reference stage with the optional Natural Wrist Arc target.
@@ -378,8 +388,18 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     # This accumulates while grip/sculpting is enabled, making the thumbstick
     # behave like a slow roll velocity control.
     wrist_roll_rate: float = 0.7  # radians/second at full thumbstick
+    # E1 universal wrist roll speed scale (Slow=1.125, Normal=1.5, Fast=1.875:
+    # linear symmetric effective rates 0.7875/1.05/1.3125 rad/s over the 0.7
+    # base). The default stays 1.0: direct mapper construction without runtime
+    # settings keeps its historical 0.7 rad/s neutral rate; the runtime layer
+    # resolves the persisted Normal mode to 1.5.
+    wrist_roll_speed_scale: float = 1.0
     _wrist_roll_offset: float = field(default=0.0, init=False, repr=False)
     _last_roll_time: float | None = field(default=None, init=False, repr=False)
+    # E1 session-global precision level as last observed on the wire. Reset
+    # to OFF by reset_input_state (release/new session); the per-packet flag
+    # is the browser-side source of truth afterwards.
+    _precision_active: bool = field(default=False, init=False, repr=False)
 
     def reset_input_state(self) -> None:
         """Forget controller latches without rebuilding the robot pipeline."""
@@ -389,6 +409,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         self._rotvec_reference = None
         self._wrist_roll_offset = 0.0
         self._last_roll_time = None
+        self._precision_active = False
         self._motion_smoother.reset()
 
     def _deadzone(self, value: float, threshold: float = 0.15) -> float:
@@ -401,6 +422,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
+        wrist_roll_speed_scale: float | None = None,
         defer_reset: bool = False,
         **_legacy,
     ) -> bool:
@@ -464,6 +486,14 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self.gripper_speed_scale = new_value
                 changed = True
 
+        # E1 wrist roll speed (and gripper speed above) apply live: they
+        # scale velocities only, so no latch reset is needed.
+        if wrist_roll_speed_scale is not None:
+            new_value = float(wrist_roll_speed_scale)
+            if self.wrist_roll_speed_scale != new_value:
+                self.wrist_roll_speed_scale = new_value
+                changed = True
+
         if scale_changed:
             needs_reset = True
 
@@ -495,6 +525,10 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         action.pop("buttonA", None)
         action.pop("buttonB", None)
         action.pop("buttonsRaw", None)
+        # E1 session-global precision level for this packet. Missing (old
+        # captures/replay) means OFF; the transport already rejects
+        # malformed non-bool values before they reach this mapper.
+        precision = bool(action.pop("precision", False))
 
         pos = action.pop("pos")
         rot = action.pop("rot")
@@ -527,6 +561,13 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         # Thumbstick roll is allowed to control the wrist even when grip is not held.
         control_enabled = enabled or abs(roll_input) > 0.0
 
+        # E1 precision scale for this frame: exactly 1.0 when OFF so D
+        # behavior is bit-identical, PRECISION_MULTIPLIER when ON. It
+        # composes with the configured workspace/speed scales at the same
+        # application points below.
+        old_precision_scale = PRECISION_MULTIPLIER if self._precision_active else 1.0
+        precision_scale = PRECISION_MULTIPLIER if precision else 1.0
+
         if control_enabled:
             # Rising edge: grip/sculpting was just pressed.
             if (
@@ -541,14 +582,48 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self._last_roll_time = now
                 self._motion_smoother.reset()
                 self._pending_latch = False
+                # A pending latch re-anchors at the current hand pose, so a
+                # precision change on this frame needs no rebase: the fresh
+                # references already emit a zero target under the new scale.
+                self._precision_active = precision
+                old_precision_scale = precision_scale
+            elif precision != self._precision_active:
+                # Mid-grab/mid-clutch toggle while latched: rebase the
+                # position and rotation references so the commanded target is
+                # continuous at the toggle instant (within float tolerance),
+                # then the new multiplier applies immediately. The wrist roll
+                # offset is already accumulated (no instant change), so only
+                # future accumulation uses the new scale.
+                ratio = old_precision_scale / precision_scale
+                self._pos_reference = tuple(
+                    mapped - (mapped - ref) * ratio
+                    for mapped, ref in zip(mapped_pos, self._pos_reference)
+                )
+                self._rotvec_reference = tuple(
+                    mapped - (mapped - ref) * ratio
+                    for mapped, ref in zip(mapped_rotvec, self._rotvec_reference)
+                )
+                self._precision_active = precision
 
-            target_x = (mapped_pos[0] - self._pos_reference[0]) * self.position_scale
-            target_y = (mapped_pos[1] - self._pos_reference[1]) * self.position_scale
-            target_z = (mapped_pos[2] - self._pos_reference[2]) * self.position_scale
+            # E1.4: Precision composes through the SAME scale path/semantics
+            # as Workspace Scale (Normal workspace + Precision ON is exactly
+            # 2:1 Delicate + Precision OFF on translation/rotation): the
+            # effective scales are the per-frame product. Bit-exact: scaling
+            # by 1.0 and 0.5 (powers of two) is exact, so d*(ps*prec) ==
+            # (d*ps)*prec for normal doubles (proven numerically; see
+            # tests/test_e1_precision_workspace_equivalence.py). Wrist roll
+            # and gripper keep precision_scale exactly once below (they are
+            # intentionally NOT workspace-scaled).
+            effective_position_scale = self.position_scale * precision_scale
+            effective_rotation_scale = self.rotation_scale * precision_scale
 
-            target_wx = (mapped_rotvec[0] - self._rotvec_reference[0]) * self.rotation_scale
-            target_wy = (mapped_rotvec[1] - self._rotvec_reference[1]) * self.rotation_scale
-            target_wz = (mapped_rotvec[2] - self._rotvec_reference[2]) * self.rotation_scale
+            target_x = (mapped_pos[0] - self._pos_reference[0]) * effective_position_scale
+            target_y = (mapped_pos[1] - self._pos_reference[1]) * effective_position_scale
+            target_z = (mapped_pos[2] - self._pos_reference[2]) * effective_position_scale
+
+            target_wx = (mapped_rotvec[0] - self._rotvec_reference[0]) * effective_rotation_scale
+            target_wy = (mapped_rotvec[1] - self._rotvec_reference[1]) * effective_rotation_scale
+            target_wz = (mapped_rotvec[2] - self._rotvec_reference[2]) * effective_rotation_scale
 
             # Thumbstick X now controls wrist/gripper roll.
             # Use time-based accumulation so the speed is stable even if loop FPS changes.
@@ -558,7 +633,13 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             dt = max(0.0, min(now - self._last_roll_time, 0.1))
             self._last_roll_time = now
 
-            self._wrist_roll_offset += roll_input * self.wrist_roll_rate * dt
+            self._wrist_roll_offset += (
+                roll_input
+                * self.wrist_roll_rate
+                * self.wrist_roll_speed_scale
+                * precision_scale
+                * dt
+            )
             target_wz += self._wrist_roll_offset
 
         else:
@@ -567,6 +648,9 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             self._rotvec_reference = None
             self._wrist_roll_offset = 0.0
             self._last_roll_time = None
+            # Track the wire level while disengaged so no stale rebase can
+            # arm; the next latch re-anchors under the then-current scale.
+            self._precision_active = precision
 
             target_x = 0.0
             target_y = 0.0
@@ -598,7 +682,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         else:
             gripper_vel = 1.0 - (trigger * 2.0)
 
-        gripper_vel = gripper_vel * self.gripper_speed_scale
+        gripper_vel = gripper_vel * self.gripper_speed_scale * precision_scale
 
         action["enabled"] = control_enabled
         action["target_x"] = target_x
@@ -621,6 +705,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             "buttonA",
             "buttonB",
             "buttonsRaw",
+            "precision",
         ]:
             features[PipelineFeatureType.ACTION].pop(feat, None)
 
@@ -653,6 +738,7 @@ def build_vr_to_arm_processor(
     gripper_trigger_mode: str = "Press Trigger to Open",
     motion_smoothing: str = "Balanced",
     gripper_speed_scale: float = 1.0,
+    wrist_roll_speed_scale: float = 1.0,
     natural_wrist_arc: bool = False,
     ee_observer: Callable[[str, RobotAction], None] | None = None,
     **_ignored,
@@ -704,6 +790,7 @@ def build_vr_to_arm_processor(
                 gripper_trigger_mode=gripper_trigger_mode,
                 motion_smoothing=motion_smoothing,
                 gripper_speed_scale=gripper_speed_scale,
+                wrist_roll_speed_scale=wrist_roll_speed_scale,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,

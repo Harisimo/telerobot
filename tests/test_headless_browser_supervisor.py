@@ -966,6 +966,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                     "gripper_trigger_mode": "Press Trigger to Close",
                     "motion_smoothing": "Smooth",
                     "gripper_speed_mode": "Slow",
+                    "wrist_roll_speed_mode": "Slow",
                     "teleop_frequency": 24,
                 },
                 "teleop-1",
@@ -1059,6 +1060,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "gripper_trigger_mode": supervisor.settings.gripper_trigger_mode,
                 "motion_smoothing": supervisor.settings.motion_smoothing,
                 "gripper_speed_mode": supervisor.settings.gripper_speed_mode,
+                "wrist_roll_speed_mode": supervisor.settings.wrist_roll_speed_mode,
                 "teleop_frequency": 50,
             }
             result = self._apply(supervisor, "teleop.settings", payload, "freq-50")
@@ -1080,6 +1082,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "gripper_trigger_mode": "Press Trigger to Close",
                 "motion_smoothing": "Smooth",
                 "gripper_speed_mode": "Slow",
+                "wrist_roll_speed_mode": "Slow",
                 "teleop_frequency": supervisor.settings.teleop_frequency,
             }
             result = self._apply(supervisor, "teleop.settings", payload, "live-only")
@@ -1088,9 +1091,15 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn('workspace_scale: "2:1 (Delicate)"', runtime)
+            self.assertIn('gripper_speed_mode: "Slow"', runtime)
+            self.assertIn('wrist_roll_speed_mode: "Slow"', runtime)
             persisted = (Path(directory) / "config.yaml").read_text(encoding="utf-8")
             self.assertIn('workspace_scale: "1:1 (Normal)"', persisted)
             self.assertNotIn('workspace_scale: "2:1 (Delicate)"', persisted)
+            # E1.1 durable speeds: the session-only workspace choice resets,
+            # but the selected speeds persist into config.yaml.
+            self.assertIn('gripper_speed_mode: "Slow"', persisted)
+            self.assertIn('wrist_roll_speed_mode: "Slow"', persisted)
 
             fresh = HeadlessBrowserSupervisor(
                 config_path=Path(directory) / "config.yaml",
@@ -1102,7 +1111,9 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 fresh.settings.gripper_trigger_mode, "Press Trigger to Open"
             )
             self.assertEqual(fresh.settings.motion_smoothing, "Balanced")
-            self.assertEqual(fresh.settings.gripper_speed_mode, "Normal")
+            # E1.1: speeds are durable, so the fresh supervisor keeps them.
+            self.assertEqual(fresh.settings.gripper_speed_mode, "Slow")
+            self.assertEqual(fresh.settings.wrist_roll_speed_mode, "Slow")
 
     def test_applied_vr_clamps_are_promoted_durably_but_session_controls_reset(self):
         from launcher.launcher_settings import LauncherSettings
@@ -1143,6 +1154,8 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(persisted.joint_movement_clamp, "High")
             self.assertEqual(persisted.end_effector_movement_clamp, "Low")
             self.assertEqual(persisted.end_effector_movement_clamp_custom_cm, 3.0)
+            # E1.1: the applied speed is durable, so promotion persists it.
+            self.assertEqual(persisted.gripper_speed_mode, "Slow")
             fresh = HeadlessBrowserSupervisor(
                 config_path=config,
                 launch_server=lambda *_args: True,
@@ -1154,7 +1167,138 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             self.assertEqual(fresh.settings.workspace_scale, "1:1 (Normal)")
             self.assertEqual(fresh.settings.gripper_trigger_mode, "Press Trigger to Open")
             self.assertEqual(fresh.settings.motion_smoothing, "Balanced")
-            self.assertEqual(fresh.settings.gripper_speed_mode, "Normal")
+            # E1.1: the applied Slow gripper speed persists (durable); the
+            # wrist mode was absent from the old-style result file, so it
+            # falls back to the previous Normal default.
+            self.assertEqual(fresh.settings.gripper_speed_mode, "Slow")
+            self.assertEqual(fresh.settings.wrist_roll_speed_mode, "Normal")
+
+    def test_applied_result_wrist_roll_speed_falls_back_and_normalizes(self):
+        from launcher.launcher_settings import LauncherSettings
+
+        class Repository:
+            def __init__(self):
+                self.value = LauncherSettings()
+            def load(self):
+                return self.value
+            def save(self, value):
+                self.value = value
+
+        def applied_for(extra_settings):
+            with tempfile.TemporaryDirectory() as directory:
+                repository = Repository()
+                supervisor = HeadlessBrowserSupervisor(
+                    config_path=Path(directory) / "config.yaml",
+                    launch_server=lambda *_args: True,
+                    stop_server=lambda _request: None,
+                    settings_repository=repository,
+                )
+                result = Path(directory) / ".runtime_settings_applied.json"
+                settings = {
+                    "workspace_scale": "1:1 (Normal)",
+                    "gripper_trigger_mode": "Press Trigger to Open",
+                    "motion_smoothing": "Balanced",
+                    "gripper_speed_mode": "Normal",
+                    "joint_movement_clamp": "High",
+                    "joint_movement_clamp_custom_deg": 10.0,
+                    "end_effector_movement_clamp": "High",
+                    "end_effector_movement_clamp_custom_cm": 10.0,
+                }
+                settings.update(extra_settings)
+                result.write_text(json.dumps({
+                    "generation": 1,
+                    "status": "applied",
+                    "settings": settings,
+                }), encoding="utf-8")
+                supervisor.run_once()
+                return supervisor._applied_teleop_settings
+
+        # E1: a pre-E1 result file without the wrist key still applies,
+        # falling back to the previous value.
+        self.assertEqual(
+            applied_for({})["wrist_roll_speed_mode"], "Normal"
+        )
+        # A present value rides through; an unknown one normalizes to Normal.
+        self.assertEqual(
+            applied_for({"wrist_roll_speed_mode": "Fast"})["wrist_roll_speed_mode"],
+            "Fast",
+        )
+        self.assertEqual(
+            applied_for({"wrist_roll_speed_mode": "Turbo"})["wrist_roll_speed_mode"],
+            "Normal",
+        )
+
+    def test_stored_garbage_wrist_speed_never_reaches_runtime_file(self):
+        # Reviewer finding #1: _teleop_field_value normalizes the wrist mode,
+        # so a stored garbage value cannot propagate raw into the runtime
+        # YAML writer (which reads through the same helper).
+        from launcher.headless_browser_supervisor import _teleop_field_value
+        from launcher.launcher_settings import LauncherSettings
+
+        for bad in ("slow", "TURBO", "", "Medium", None):
+            settings = LauncherSettings(wrist_roll_speed_mode=bad)
+            self.assertEqual(
+                _teleop_field_value(settings, "wrist_roll_speed_mode"),
+                "Normal",
+                msg=f"stored={bad!r}",
+            )
+        settings = LauncherSettings(wrist_roll_speed_mode="Fast")
+        self.assertEqual(
+            _teleop_field_value(settings, "wrist_roll_speed_mode"), "Fast"
+        )
+
+    def test_speeds_survive_restart_cycle_while_precision_resets_off(self):
+        # E1.1 (g): set Gripper=Fast + Wrist=Slow through the real settings
+        # path, save, simulate restart (repository round-trip + session
+        # reset + config/runtime reload), and verify both speeds survive.
+        # Precision state is never serialized anywhere, so a restart always
+        # resolves it OFF (fresh backend/mapper defaults + missing flag).
+        from launcher.launcher_settings_repository import LauncherSettingsRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            supervisor, _launches = self._supervisor(directory)
+            payload = {
+                "workspace_scale": "2:1 (Delicate)",
+                "gripper_trigger_mode": "Press Trigger to Close",
+                "motion_smoothing": "Smooth",
+                "gripper_speed_mode": "Fast",
+                "wrist_roll_speed_mode": "Slow",
+                "teleop_frequency": supervisor.settings.teleop_frequency,
+            }
+            result = self._apply(supervisor, "teleop.settings", payload, "speeds-1")
+            self.assertEqual(result["status"], "succeeded")
+            self.assertEqual(supervisor.settings.gripper_speed_mode, "Fast")
+            self.assertEqual(supervisor.settings.wrist_roll_speed_mode, "Slow")
+            config_path = Path(directory) / "config.yaml"
+            runtime_path = Path(directory) / "runtime_settings.yaml"
+            config_text = config_path.read_text(encoding="utf-8")
+            self.assertIn('gripper_speed_mode: "Fast"', config_text)
+            self.assertIn('wrist_roll_speed_mode: "Slow"', config_text)
+            # No precision state key is serialized in either file (the
+            # binding action id may appear inside control_bindings, but no
+            # mode/state key exists at any level).
+            for text in (config_text, runtime_path.read_text(encoding="utf-8")):
+                self.assertNotIn("precision_mode_active", text)
+                self.assertNotIn("precision_active", text)
+            # Simulate restart: repository round-trip + fresh supervisor.
+            repository = LauncherSettingsRepository(config_path)
+            reloaded = repository.load()
+            self.assertEqual(reloaded.gripper_speed_mode, "Fast")
+            self.assertEqual(reloaded.wrist_roll_speed_mode, "Slow")
+            self.assertFalse(hasattr(reloaded, "precision_mode_active"))
+            fresh = HeadlessBrowserSupervisor(
+                config_path=config_path,
+                launch_server=lambda *_args: True,
+                stop_server=lambda _request: None,
+                settings_repository=repository,
+            )
+            self.assertEqual(fresh.settings.gripper_speed_mode, "Fast")
+            self.assertEqual(fresh.settings.wrist_roll_speed_mode, "Slow")
+            # Session-only choices still reset; precision has no field to
+            # restore, so it resolves OFF by construction.
+            self.assertEqual(fresh.settings.workspace_scale, "1:1 (Normal)")
+            self.assertFalse(hasattr(fresh.settings, "precision_mode_active"))
+            self.assertFalse(hasattr(fresh.settings, "precision_active"))
 
     def test_backend_stop_resets_live_controls_before_next_start(self):
         from types import SimpleNamespace
@@ -1166,6 +1310,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "gripper_trigger_mode": "Press Trigger to Close",
                 "motion_smoothing": "Smooth",
                 "gripper_speed_mode": "Slow",
+                "wrist_roll_speed_mode": "Slow",
                 "teleop_frequency": supervisor.settings.teleop_frequency,
             }
             self.assertEqual(
@@ -1189,7 +1334,10 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
             )
             self.assertEqual(supervisor.settings.workspace_scale, "1:1 (Normal)")
             self.assertEqual(supervisor.settings.motion_smoothing, "Balanced")
-            self.assertEqual(supervisor.settings.gripper_speed_mode, "Normal")
+            # E1.1: speeds are durable, so the backend-stop session reset
+            # keeps the selected speeds while clearing session-only choices.
+            self.assertEqual(supervisor.settings.gripper_speed_mode, "Slow")
+            self.assertEqual(supervisor.settings.wrist_roll_speed_mode, "Slow")
 
     def test_running_frequency_change_is_rejected_without_telemetry_drift(self):
         from types import SimpleNamespace
@@ -1207,6 +1355,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                 "gripper_trigger_mode": current.gripper_trigger_mode,
                 "motion_smoothing": current.motion_smoothing,
                 "gripper_speed_mode": current.gripper_speed_mode,
+                "wrist_roll_speed_mode": current.wrist_roll_speed_mode,
                 "teleop_frequency": current.teleop_frequency + 1,
             }
             result = self._apply(supervisor, "teleop.settings", payload, "freq-live")
@@ -1249,6 +1398,7 @@ class HeadlessBrowserSupervisorTests(unittest.TestCase):
                         "gripper_trigger_mode": "Press Trigger to Open",
                         "motion_smoothing": "Balanced",
                         "gripper_speed_mode": "Normal",
+                        "wrist_roll_speed_mode": "Normal",
                         "teleop_frequency": 61,
                     },
                     "bad-frequency",

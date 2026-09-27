@@ -54,9 +54,13 @@ if str(PROJECT_ROOT) not in sys.path:
 from tests.integration.teleop import no_hardware  # noqa: E402
 from tests.integration.teleop.backend_stack import (  # noqa: E402
     arm_cfg,
+    gripper_speed_scale_for_mode,
+    normalize_gripper_speed_mode,
+    normalize_wrist_roll_speed_mode,
     position_scales,
     run_server,
     teleop_cfg,
+    wrist_roll_speed_scale_for_mode,
 )
 from tests.integration.teleop.fake_robot import FakeRobotActionSink  # noqa: E402
 
@@ -257,14 +261,20 @@ async def serve_forever(args):
                             before = dict(real.last_runtime_settings or {})
                             position_scale, rotation_scale = position_scales(
                                 cur.get("workspace_scale"))
-                            speed_mode = cur.get("gripper_speed_mode", "Normal")
+                            speed_mode = normalize_gripper_speed_mode(
+                                cur.get("gripper_speed_mode", "Normal"))
+                            wrist_mode = normalize_wrist_roll_speed_mode(
+                                cur.get("wrist_roll_speed_mode", "Normal"))
                             changed = controller.update_runtime_settings(
                                 position_scale=position_scale,
                                 rotation_scale=rotation_scale,
                                 gripper_trigger_mode=cur.get(
                                     "gripper_trigger_mode", "Press Trigger to Open"),
                                 motion_smoothing=cur.get("motion_smoothing", "Off"),
-                                gripper_speed_scale=0.25 if speed_mode == "Slow" else 1.0,
+                                gripper_speed_scale=gripper_speed_scale_for_mode(speed_mode),
+                                gripper_speed_mode=speed_mode,
+                                wrist_roll_speed_scale=wrist_roll_speed_scale_for_mode(wrist_mode),
+                                wrist_roll_speed_mode=wrist_mode,
                                 control_scheme=normalize_control_scheme(
                                     cur.get("control_scheme", "Standard")),
                                 control_bindings=(

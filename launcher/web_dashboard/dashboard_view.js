@@ -132,6 +132,7 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-trigger"] = desired.gripper_trigger_mode || "";
   values["teleop-motion-smoothing"] = desired.motion_smoothing || "";
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
+  values["teleop-wrist-roll-speed"] = desired.wrist_roll_speed_mode || "";
   values["teleop-natural-wrist-arc"] = desired.natural_wrist_arc || "Off";
   values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "High";
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
@@ -485,12 +486,17 @@ function renderControlMapping(settings, options, revision = state.revision) {
   const effectiveActions = Object.values(settings.effective_control_bindings || {});
   const hasAnalogGripper = effectiveActions.includes("gripper_analog");
   const hasAnyGripperMotion = effectiveActions.some((action) => action === "gripper_analog" || action === "gripper_open" || action === "gripper_close");
+  // E1: the wrist roll speed row mirrors the grip-speed hide convention
+  // over the roll actions (analog or digital).
+  const hasAnyWristRollMotion = effectiveActions.some((action) => action === "wrist_roll_analog" || action === "wrist_roll_left" || action === "wrist_roll_right");
   const triggerRow = byId("teleop-gripper-trigger-row");
   if (triggerRow) triggerRow.hidden = false;
   const triggerSelect = byId("teleop-gripper-trigger");
   if (triggerSelect && !hasAnalogGripper) triggerSelect.disabled = true;
   const speedRow = byId("teleop-gripper-speed-row");
   if (speedRow) speedRow.hidden = !hasAnyGripperMotion;
+  const wristSpeedRow = byId("teleop-wrist-roll-speed-row");
+  if (wristSpeedRow) wristSpeedRow.hidden = !hasAnyWristRollMotion;
   // Server-derived validity display when NOT editing: formats the backend's
   // verdict only. While the draft is active the inline status line is owned
   // by the local draft validator (app.js) so polling can never overwrite an
@@ -527,6 +533,7 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-gripper-trigger", "gripper_trigger_mode"],
     ["teleop-motion-smoothing", "motion_smoothing"],
     ["teleop-gripper-speed", "gripper_speed_mode"],
+    ["teleop-wrist-roll-speed", "wrist_roll_speed_mode"],
     ["teleop-natural-wrist-arc", "natural_wrist_arc"],
     ["teleop-joint-movement-clamp", "joint_movement_clamp"],
     ["teleop-end-effector-movement-clamp", "end_effector_movement_clamp"]

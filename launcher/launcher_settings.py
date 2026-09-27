@@ -25,6 +25,7 @@ class LauncherSettings:
     gripper_trigger_mode: str = TELEOP_SETTING_DEFAULTS["gripper_trigger_mode"]
     motion_smoothing: str = TELEOP_SETTING_DEFAULTS["motion_smoothing"]
     gripper_speed_mode: str = TELEOP_SETTING_DEFAULTS["gripper_speed_mode"]
+    wrist_roll_speed_mode: str = TELEOP_SETTING_DEFAULTS["wrist_roll_speed_mode"]
     natural_wrist_arc: str = TELEOP_SETTING_DEFAULTS["natural_wrist_arc"]
     # B7 configurable controller mapping.  Both keys are durable (persisted
     # across supervisor restarts like the Natural Arc preference, never reset as

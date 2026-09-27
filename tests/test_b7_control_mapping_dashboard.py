@@ -733,15 +733,16 @@ class ControllerMappingSnapshotMetadataTests(unittest.TestCase):
         from launcher.control_bindings import CONTROL_BINDING_COMPATIBILITY
 
         options = self._teleop_options()
-        # Snapshot behavior pin: grip offers None/Clutch/Gripper Analog —
-        # the removed Grip Open/Close actions must never appear on grip.
+        # Snapshot behavior pin: grip offers None/Clutch/Gripper Analog plus
+        # E1 Precision Mode — the removed Grip Open/Close actions must never
+        # appear on grip.
         self.assertEqual(
             list(options["control_binding_compatibility"]["grip"]),
-            ["none", "engage", "gripper_analog"],
+            ["none", "engage", "gripper_analog", "precision_toggle"],
         )
         self.assertEqual(
             list(CONTROL_BINDING_COMPATIBILITY["grip"]),
-            ["none", "engage", "gripper_analog"],
+            ["none", "engage", "gripper_analog", "precision_toggle"],
         )
         for removed in ("gripper_open", "gripper_close"):
             self.assertNotIn(

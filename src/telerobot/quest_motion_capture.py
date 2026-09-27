@@ -17,6 +17,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from telerobot.config import (
+    gripper_speed_scale_for_mode,
+    normalize_gripper_speed_mode,
+    normalize_wrist_roll_speed_mode,
+    wrist_roll_speed_scale_for_mode,
+)
 from telerobot.controller.kinematics import build_kinematics
 from telerobot.controller.controller import get_arm_motor_names
 from telerobot.controller.vr_processor import build_vr_to_arm_processor
@@ -200,6 +206,7 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
             "gripper_trigger_mode": getattr(getattr(cfg, "teleop", None), "gripper_trigger_mode", "Press Trigger to Open"),
             "motion_smoothing": getattr(getattr(cfg, "teleop", None), "motion_smoothing", "Balanced"),
             "gripper_speed_mode": getattr(getattr(cfg, "teleop", None), "gripper_speed_mode", "Normal"),
+            "wrist_roll_speed_mode": getattr(getattr(cfg, "teleop", None), "wrist_roll_speed_mode", "Normal"),
         },
         "safety": {
             "joint_movement_clamp": joint_mode,
@@ -424,9 +431,13 @@ def _validate_metadata(metadata: Any) -> Mapping[str, Any]:
     for key in ("position_scale", "rotation_scale", "gripper_trigger_mode", "motion_smoothing", "gripper_speed_mode"):
         if key not in teleop:
             raise ValueError(f"capture teleop metadata missing {key}")
+    # E1: old captures predate the wrist roll speed setting; missing means
+    # the Normal default (backward compatible).
+    if "wrist_roll_speed_mode" not in teleop:
+        teleop["wrist_roll_speed_mode"] = "Normal"
     _finite(teleop["position_scale"], "capture.teleop.position_scale")
     _finite(teleop["rotation_scale"], "capture.teleop.rotation_scale")
-    for key in ("gripper_trigger_mode", "motion_smoothing", "gripper_speed_mode"):
+    for key in ("gripper_trigger_mode", "motion_smoothing", "gripper_speed_mode", "wrist_roll_speed_mode"):
         if not isinstance(teleop[key], str):
             raise ValueError(f"capture.teleop.{key} must be a string")
     safety = capture.get("safety")
@@ -594,7 +605,12 @@ def replay_capture(path: str | Path, output: str | Path | None = None) -> Path:
             rotation_scale=float(teleop.get("rotation_scale", 1.0)),
             gripper_trigger_mode=str(teleop.get("gripper_trigger_mode", "Press Trigger to Open")),
             motion_smoothing=str(teleop.get("motion_smoothing", "Balanced")),
-            gripper_speed_scale=0.25 if teleop.get("gripper_speed_mode") == "Slow" else 1.0,
+            gripper_speed_scale=gripper_speed_scale_for_mode(
+                normalize_gripper_speed_mode(teleop.get("gripper_speed_mode"))
+            ),
+            wrist_roll_speed_scale=wrist_roll_speed_scale_for_mode(
+                normalize_wrist_roll_speed_mode(teleop.get("wrist_roll_speed_mode"))
+            ),
         )
     if output is None:
         output = Path(path) / "replay.jsonl"

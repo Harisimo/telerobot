@@ -26,7 +26,9 @@ from .launcher_options import (
     JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
     JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG,
     SETTINGS_SCHEMA_VERSION,
+    normalize_gripper_speed_mode,
     normalize_natural_wrist_arc,
+    normalize_wrist_roll_speed_mode,
 )
 
 
@@ -64,17 +66,14 @@ class LauncherSettingsRepository:
         detected_port: str = "/dev/ttyACM0",
         detected_cameras=(),
     ) -> None:
-        # These four controls are live session state.  Keep them in the
-        # runtime-settings channel, never in durable config.yaml, so a fresh
-        # supervisor cannot resurrect a previous session's teleop choices.
-        # Existing workspace/trigger/smoothing/speed controls are session-only.
-        # Natural Arc is explicitly persistent so a restart does not silently
-        # revert a user's choice.  (Reduced orientation was shelved and the
+        # E1.1: workspace/trigger/smoothing stay session-only, but the two
+        # speed modes are durable (like Natural Arc below) so a normal
+        # restart preserves them.  (Reduced orientation was shelved and the
         # wrist-pivot compensation was abandoned; neither is ever durable.)
         durable_session_defaults = {
             key: value
             for key, value in TELEOP_SETTING_DEFAULTS.items()
-            if key not in {"natural_wrist_arc"}
+            if key not in {"natural_wrist_arc", "gripper_speed_mode", "wrist_roll_speed_mode"}
         }
         durable_settings = settings.updated(**durable_session_defaults)
         snapshot = config_snapshot_from_settings(
@@ -111,11 +110,19 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     robot = document.get("robot")
     robot = robot if isinstance(robot, dict) else {}
 
-    # The four teleop controls are intentionally session-only.  Ignore legacy
-    # values still present in older config.yaml files; a new supervisor starts
-    # them from the documented defaults and the launcher/runtime file applies
-    # current-session edits explicitly.
+    # Workspace/trigger/smoothing stay session-only: ignore legacy values
+    # still present in older config.yaml files; a new supervisor starts them
+    # from the documented defaults and the launcher/runtime file applies
+    # current-session edits explicitly.  E1.1: the two speed modes are
+    # durable — they load here (unknown/legacy spellings -> Normal) and are
+    # preserved by save above.
     changes = {}
+    changes["gripper_speed_mode"] = normalize_gripper_speed_mode(
+        teleop.get("gripper_speed_mode", "Normal")
+    )
+    changes["wrist_roll_speed_mode"] = normalize_wrist_roll_speed_mode(
+        teleop.get("wrist_roll_speed_mode", "Normal")
+    )
     # Legacy reduced_wrist_orientation and wrist_pivot_compensation keys are
     # ignored (shelved/abandoned); they can never enable anything in
     # production.  Natural Arc normalizes tolerantly to Off/On.

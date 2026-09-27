@@ -56,6 +56,74 @@ def precision_mode_to_scales(mode: str) -> tuple[float, float]:
     return 1.0, 1.0
 
 
+# E1 canonical speed tables (single source of truth for the Python runtime).
+#
+# Gripper Speed is universal over digital and analog gripper inputs, with
+# linear symmetric spacing around Normal (step 0.625):
+#   Slow   -> 0.625 x
+#   Normal -> 1.250 x
+#   Fast   -> 1.875 x
+# Wrist Roll Speed is universal over digital and analog roll inputs.  The
+# mapper keeps the full-stick base rate (``WRIST_ROLL_BASE_RATE_RAD_S``
+# = 0.7 rad/s) and applies a scale chosen for linear symmetric effective
+# rates around Normal (step 0.2625 rad/s):
+#   Slow   -> 1.125 x = 0.7875 rad/s
+#   Normal -> 1.500 x = 1.0500 rad/s
+#   Fast   -> 1.875 x = 1.3125 rad/s
+# Unknown spellings conservatively fall back to the Normal behavior, never
+# to a faster one.
+GRIPPER_SPEED_MODES = ("Slow", "Normal", "Fast")
+DEFAULT_GRIPPER_SPEED_MODE = "Normal"
+GRIPPER_SPEED_SCALES = {
+    "Slow": 0.625,
+    "Normal": 1.25,
+    "Fast": 1.875,
+}
+
+WRIST_ROLL_SPEED_MODES = ("Slow", "Normal", "Fast")
+DEFAULT_WRIST_ROLL_SPEED_MODE = "Normal"
+WRIST_ROLL_BASE_RATE_RAD_S = 0.7
+WRIST_ROLL_SPEED_SCALES = {
+    "Slow": 1.125,
+    "Normal": 1.5,
+    "Fast": 1.875,
+}
+
+
+def normalize_gripper_speed_mode(value: object) -> str:
+    """Return the canonical gripper speed token, defaulting to Normal."""
+    if isinstance(value, str) and value in GRIPPER_SPEED_MODES:
+        return value
+    return DEFAULT_GRIPPER_SPEED_MODE
+
+
+def gripper_speed_scale_for_mode(mode: object) -> float:
+    """Return the velocity scale for a gripper speed mode (unknown -> 1.25)."""
+    return GRIPPER_SPEED_SCALES.get(
+        normalize_gripper_speed_mode(mode), GRIPPER_SPEED_SCALES["Normal"]
+    )
+
+
+def normalize_wrist_roll_speed_mode(value: object) -> str:
+    """Return the canonical wrist roll speed token, defaulting to Normal."""
+    if isinstance(value, str) and value in WRIST_ROLL_SPEED_MODES:
+        return value
+    return DEFAULT_WRIST_ROLL_SPEED_MODE
+
+
+def wrist_roll_speed_scale_for_mode(mode: object) -> float:
+    """Return the rate scale for a wrist roll speed mode (unknown -> 1.5)."""
+    return WRIST_ROLL_SPEED_SCALES.get(
+        normalize_wrist_roll_speed_mode(mode),
+        WRIST_ROLL_SPEED_SCALES["Normal"],
+    )
+
+
+def wrist_roll_rate_for_mode(mode: object) -> float:
+    """Return the effective full-input wrist roll rate in rad/s."""
+    return WRIST_ROLL_BASE_RATE_RAD_S * wrist_roll_speed_scale_for_mode(mode)
+
+
 @dataclass
 class CameraConfig:
     """Configuration for a camera."""
@@ -104,6 +172,7 @@ class TeleopConfig:
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
     gripper_speed_mode: str = "Normal"
+    wrist_roll_speed_mode: str = "Normal"
     # Durable B6.2/B6.3 preferences; the live runtime file may override them
     # for the current session while these config values remain restart fallbacks.
     # (The abandoned wrist_pivot_compensation key is ignored when present in
@@ -343,7 +412,12 @@ def load_config(path: str | Path) -> RobotConfig:
         rotation_scale=teleop_section.get("rotation_scale", default_rotation_scale),
         gripper_trigger_mode=teleop_section.get("gripper_trigger_mode", "Press Trigger to Open"),
         motion_smoothing=teleop_section.get("motion_smoothing", "Balanced"),
-        gripper_speed_mode=teleop_section.get("gripper_speed_mode", "Normal"),
+        gripper_speed_mode=normalize_gripper_speed_mode(
+            teleop_section.get("gripper_speed_mode", "Normal")
+        ),
+        wrist_roll_speed_mode=normalize_wrist_roll_speed_mode(
+            teleop_section.get("wrist_roll_speed_mode", "Normal")
+        ),
         natural_wrist_arc=canonical_arc,
         control_scheme=normalize_control_scheme(teleop_section.get("control_scheme")),
         control_bindings=(

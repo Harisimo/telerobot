@@ -32,6 +32,15 @@ AFRAME.registerComponent('websocket-panel', {
     this.motionSmoothing = 'Balanced';
     this.motionSmoothingPresets = ['Off', 'Light', 'Balanced', 'Smooth', 'Very Smooth'];
     this.gripperSpeedMode = 'Normal';
+    // E1 universal wrist roll speed (Slow/Normal/Fast, default Normal).
+    this.wristRollSpeedMode = 'Normal';
+    // E1.3 pre-hydration speed gate: per-key dirty flags following the same
+    // partial-packet rule as clamps/mapping. Each speed key is sent only
+    // after authoritative hydration or an intentional user change of that
+    // key this session, so a pre-hydration send of an unrelated setting can
+    // never clobber persisted speeds with defaults.
+    this.gripperSpeedDirty = false;
+    this.wristRollSpeedDirty = false;
     this.naturalWristArc = 'Off';
     this.jointClampMode = 'High';
     this.endEffectorClampMode = 'High';
@@ -84,6 +93,14 @@ AFRAME.registerComponent('websocket-panel', {
     // the corresponding gripper action. Hidden rows keep stored values.
     this.triggerRowVisible = true;
     this.gripSpeedRowVisible = true;
+    // E1: wrist roll speed row mirrors the grip-speed hidden convention.
+    this.wristRollRowVisible = true;
+    // E1 session precision display (never a setting): mirrors the shared
+    // browser resolver level; refreshed from the precision-change broadcast
+    // and from isPrecisionActive() on every control refresh.
+    this.precisionActive = false;
+    this._precisionUnsubscribe = null;
+    this._onPrecisionChangeEvent = null;
     // Fixed sub-panel content: one row per supported input in display order,
     // with short VR-readable labels on both sides of the colon.
     this.mappingInputOrder = [
@@ -106,7 +123,8 @@ AFRAME.registerComponent('websocket-panel', {
       gripper_close: 'Gripper Close',
       wrist_roll_analog: 'Wrist Roll Analog',
       wrist_roll_left: 'Wrist Roll Left',
-      wrist_roll_right: 'Wrist Roll Right'
+      wrist_roll_right: 'Wrist Roll Right',
+      precision_toggle: 'Precision Mode'
     };
     // In-scene numeric keypad for Custom clamp entry. The keypad modal is
     // created once in createPanel and reused; typing into it never sends
@@ -146,6 +164,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.onTriggerModeButtonAction = this.onTriggerModeButtonAction.bind(this);
     this.onSmoothingButtonAction = this.onSmoothingButtonAction.bind(this);
     this.onGripSpeedButtonAction = this.onGripSpeedButtonAction.bind(this);
+    this.onWristRollSpeedButtonAction = this.onWristRollSpeedButtonAction.bind(this);
     this.onControlSchemeButtonAction = this.onControlSchemeButtonAction.bind(this);
     this.onMappingApplyAction = this.onMappingApplyAction.bind(this);
     this.onMappingBackAction = this.onMappingBackAction.bind(this);
@@ -207,6 +226,28 @@ AFRAME.registerComponent('websocket-panel', {
     window.addEventListener('telerobot-runtime-settings-ack', this.onRuntimeSettingsAck);
     window.addEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.addEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
+    // E1 precision status: reflect the shared resolver level (display
+    // only). Prefer the direct subscription; the toggle broadcast keeps
+    // older harnesses without it current.
+    try {
+      const bindingsApi = this._bindingsLib();
+      if (bindingsApi && typeof bindingsApi.onPrecisionChange === 'function') {
+        this._precisionUnsubscribe = bindingsApi.onPrecisionChange((active) => {
+          this.precisionActive = active === true;
+          this._updatePrecisionText();
+        });
+      }
+    } catch (_) { /* precision display is best-effort */ }
+    try {
+      this._onPrecisionChangeEvent = (event) => {
+        this.precisionActive = !!(event && event.detail && event.detail.active);
+        this._updatePrecisionText();
+      };
+      window.addEventListener('telerobot-precision-change', this._onPrecisionChangeEvent);
+    } catch (_) { /* precision display is best-effort */ }
+    try {
+      this._refreshPrecisionFromBindings();
+    } catch (_) { /* precision display is best-effort */ }
     this.refreshRecordingUi();
   },
 
@@ -225,6 +266,14 @@ AFRAME.registerComponent('websocket-panel', {
     if (typeof settings.gripper_trigger_mode === 'string') this.gripperTriggerMode = settings.gripper_trigger_mode;
     if (typeof settings.motion_smoothing === 'string') this.motionSmoothing = settings.motion_smoothing;
     if (typeof settings.gripper_speed_mode === 'string') this.gripperSpeedMode = settings.gripper_speed_mode;
+    // E1: unknown wrist tokens keep the last displayed mode (same
+    // conservative rule as the other enumerated settings); absence keeps
+    // the Normal default from init.
+    if (settings.wrist_roll_speed_mode === 'Slow'
+      || settings.wrist_roll_speed_mode === 'Normal'
+      || settings.wrist_roll_speed_mode === 'Fast') {
+      this.wristRollSpeedMode = settings.wrist_roll_speed_mode;
+    }
     // Obsolete removed setting keys are ignored (never surfaced or applied).
     if (settings.natural_wrist_arc === 'On' || settings.natural_wrist_arc === 'Off') this.naturalWristArc = settings.natural_wrist_arc;
     if (typeof settings.joint_movement_clamp === 'string') this.jointClampMode = settings.joint_movement_clamp;
@@ -454,6 +503,8 @@ AFRAME.registerComponent('websocket-panel', {
     this.triggerModeButton = controlButton('Trigger: Open', 0, this.onTriggerModeButtonAction, '#E91E63');
     this.smoothingButton = controlButton('Smooth: Balanced', 0, this.onSmoothingButtonAction, '#2196F3');
     this.gripSpeedButton = controlButton('Grip Speed: Normal', 0, this.onGripSpeedButtonAction, '#009688');
+    // E1 universal wrist roll speed (same 3-way cycle style as grip speed).
+    this.wristRollSpeedButton = controlButton('Wrist Roll Speed: Normal', 0, this.onWristRollSpeedButtonAction, '#00897B');
     this.naturalWristArcButton = controlButton('Natural Arc: Off', 0, this.onNaturalWristArcButtonAction, '#2E7D32');
     this.jointClampButton = controlButton('Joint: High', 0, this.onJointClampButtonAction, '#546E7A');
     this.endEffectorClampButton = controlButton('EE: High', 0, this.onEndEffectorClampButtonAction, '#37474F');
@@ -535,9 +586,17 @@ AFRAME.registerComponent('websocket-panel', {
     this.recordButton = recordingButton('Start Recording', 0.025, this.onRecordAction, '#4CAF50');
     this.discardButton = recordingButton('Discard Episode', -0.067, this.onDiscardAction, '#FB8C00');
     this.finalizeButton = recordingButton('Finalize Dataset', -0.159, this.onFinalizeAction, '#2196F3');
+    // E1 compact precision status (display only, never a setting): one
+    // short line under the Control rows reading "Precision: ON/OFF".
+    // Positioned per-tick by _layoutContent; hidden off the Control tab.
+    this.precisionStatusText = text('Precision: OFF', 0, 0, {
+      width: width * 0.92, color: '#B0BEC5'
+    });
+    this.precisionStatusText.setAttribute('visible', false);
     this.controlRows = [
       this.scaleButton, this.triggerModeButton, this.smoothingButton,
       this.gripSpeedButton,
+      this.wristRollSpeedButton,
       this.naturalWristArcButton,
       this.jointClampButton, this.endEffectorClampButton,
       this.jointCustomButton, this.endEffectorCustomButton,
@@ -958,8 +1017,10 @@ AFRAME.registerComponent('websocket-panel', {
       this.recordingGroup?.setAttribute('visible', false);
       this.keypadGroup?.setAttribute('visible', false);
       this.mappingGroup?.setAttribute('visible', false);
-      this.d1bGroup.setAttribute('visible', true);
-      this.d1bTitleText?.setAttribute('position', '0 0.26 0.018');
+      // E1 precision status lives on the tab layer, not in any group:
+      // hide it explicitly under every modal.
+      this.precisionStatusText?.setAttribute('visible', false);
+      this.d1bGroup.setAttribute('visible', true);      this.d1bTitleText?.setAttribute('position', '0 0.26 0.018');
       this.d1bStatusText?.setAttribute('position', '0 0.17 0.018');
       this.d1bSaveResultText?.setAttribute('position', '0 0.105 0.018');
       this.d1bHelpText?.setAttribute('position', '0 0.07 0.018');
@@ -981,6 +1042,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.customHelpLine1?.setAttribute('visible', false);
       this.customHelpLine2?.setAttribute('visible', false);
       this.customHelpLine3?.setAttribute('visible', false);
+      this.precisionStatusText?.setAttribute('visible', false);
       this.keypadGroup.setAttribute('visible', true);
       if (this.keypadTitleText) this.keypadTitleText.setAttribute('position', '0 0.10 0.015');
       if (this.keypadDisplayText) this.keypadDisplayText.setAttribute('position', '0 0.03 0.015');
@@ -1017,6 +1079,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.customHelpLine2?.setAttribute('visible', false);
       this.customHelpLine3?.setAttribute('visible', false);
       this.keypadGroup?.setAttribute('visible', false);
+      this.precisionStatusText?.setAttribute('visible', false);
       this.mappingGroup.setAttribute('visible', true);
       if (this.mappingDivider) this.mappingDivider.setAttribute('position', '0 0.14 0.015');
       if (this.mappingTitleText) this.mappingTitleText.setAttribute('position', '0 0.08 0.015');
@@ -1099,6 +1162,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.triggerModeButton,
       this.smoothingButton,
       this.gripSpeedRowVisible ? this.gripSpeedButton : null,
+      this.wristRollRowVisible ? this.wristRollSpeedButton : null,
       this.naturalWristArcButton,
       this.jointClampButton, this.endEffectorClampButton,
       this.jointClampMode === 'Custom' ? this.jointCustomButton : null,
@@ -1154,6 +1218,21 @@ AFRAME.registerComponent('websocket-panel', {
         helpY -= 0.040;
       }
       bottom = helpY;
+    }
+    // E1 precision status: one compact line anchored below whatever the
+    // tab already seated (Custom help block or the last row) on the
+    // Control tab only; other tabs are untouched and keep their exact
+    // geometry.
+    const showPrecision = this.activeTab === 'control';
+    try {
+      this.precisionStatusText?.setAttribute('visible', showPrecision);
+    } catch (_) { /* display must never break layout */ }
+    if (showPrecision && this.precisionStatusText) {
+      const precisionY = bottom - 0.020;
+      try {
+        this.precisionStatusText.setAttribute('position', `0 ${precisionY} 0.015`);
+      } catch (_) { /* display must never break layout */ }
+      bottom = precisionY - 0.020 - this.layout.bottomPadding;
     }
     // Top-edge-anchored shared fit: the root top edge stays at topAnchor
     // and the bottom edge extends downward, so compact tabs share the 0.84
@@ -1272,7 +1351,8 @@ AFRAME.registerComponent('websocket-panel', {
       // (Trigger without analog) stays a non-target through its disabled
       // bit below.
       const visibilityGated = button === this.jointCustomButton || button === this.endEffectorCustomButton
-        || button === this.triggerModeButton || button === this.gripSpeedButton;
+        || button === this.triggerModeButton || button === this.gripSpeedButton
+        || button === this.wristRollSpeedButton;
       const customVisible = !visibilityGated
         || (button.getAttribute('visible') !== false && button.getAttribute('visible') !== 'false');
       // A disabled row is never raycastable, mirroring the
@@ -1333,6 +1413,7 @@ AFRAME.registerComponent('websocket-panel', {
     setText(this.triggerModeButton, this.gripperTriggerMode === 'Press Trigger to Open' ? 'Trigger: Open' : 'Trigger: Close');
     setText(this.smoothingButton, `Smooth: ${this.motionSmoothing}`);
     setText(this.gripSpeedButton, `Grip Speed: ${this.gripperSpeedMode}`);
+    setText(this.wristRollSpeedButton, `Wrist Roll Speed: ${this.wristRollSpeedMode}`);
     setText(this.naturalWristArcButton, `Natural Arc: ${this.naturalWristArc}`);
     setText(this.jointClampButton, `Joint: ${this.jointClampMode}`);
     setText(this.endEffectorClampButton, `EE: ${this.endEffectorClampMode}`);
@@ -1357,17 +1438,29 @@ AFRAME.registerComponent('websocket-panel', {
       const effective = this._effectiveControlBindings() || {};
       let hasAnalog = false;
       let hasGripperMotion = false;
+      let hasWristRollMotion = false;
       for (const key of Object.keys(effective)) {
         if (effective[key] === 'gripper_analog') hasAnalog = true;
         if (effective[key] === 'gripper_analog' || effective[key] === 'gripper_open'
           || effective[key] === 'gripper_close') hasGripperMotion = true;
+        // E1: the wrist roll speed row mirrors the grip-speed hidden
+        // convention over the roll actions (analog or digital).
+        if (effective[key] === 'wrist_roll_analog' || effective[key] === 'wrist_roll_left'
+          || effective[key] === 'wrist_roll_right') hasWristRollMotion = true;
       }
       this.triggerRowVisible = hasAnalog;
       this.gripSpeedRowVisible = hasGripperMotion;
+      this.wristRollRowVisible = hasWristRollMotion;
       this.triggerModeButton?.setAttribute('visible', this.activeTab === 'control');
       this.setButtonDisabled(this.triggerModeButton, !hasAnalog);
       this.gripSpeedButton?.setAttribute('visible', hasGripperMotion);
+      this.wristRollSpeedButton?.setAttribute('visible', hasWristRollMotion);
     }
+    // E1 precision status follows the shared resolver level on every
+    // control refresh (the broadcast updates it between refreshes).
+    try {
+      this._refreshPrecisionFromBindings();
+    } catch (_) { /* display must never break control refresh */ }
     this._updateMappingUi();
     this._layoutContent();
     this._syncInteractiveTargets();
@@ -1654,15 +1747,25 @@ AFRAME.registerComponent('websocket-panel', {
       bindings: (this.controlBindings && typeof this.controlBindings === 'object'
         && !Array.isArray(this.controlBindings)) ? { ...this.controlBindings } : undefined
     } : { scheme: undefined, bindings: undefined });
+    // E1.3: speed keys ride the same partial-packet rule — included only
+    // after hydration or an explicit user change of that key this session,
+    // so a pre-hydration send can never clobber stored speeds with defaults.
+    // The manager omits undefined fields, so the packet shape is unchanged
+    // until the gate opens.
+    const gripperSpeed = (this.gripperSpeedDirty || this.runtimeSettingsHydrated)
+      ? this.gripperSpeedMode : undefined;
+    const wristRollSpeed = (this.wristRollSpeedDirty || this.runtimeSettingsHydrated)
+      ? this.wristRollSpeedMode : undefined;
     window.webSocketManager.sendRuntimeSettings(
       this.workspaceScale,
       this.gripperTriggerMode,
       this.motionSmoothing,
-      this.gripperSpeedMode,
+      gripperSpeed,
       clamps,
       this.naturalWristArc,
       mapping.scheme,
-      mapping.bindings
+      mapping.bindings,
+      wristRollSpeed
     );
   },
 
@@ -1824,13 +1927,54 @@ AFRAME.registerComponent('websocket-panel', {
   },
 
   onGripSpeedButtonAction: function(event) {
-    this.gripperSpeedMode = this.gripperSpeedMode === 'Normal' ? 'Slow' : 'Normal';
+    // E1 3-way cycle: Slow -> Normal -> Fast -> Slow (was Normal/Slow).
+    // Offline guard (same shape as the Natural Arc button): while
+    // disconnected the click is ignored — never mutating the effective
+    // selection or the display, with no offline queue and no persistence
+    // write (the send below no-ops offline).
+    if (!window.webSocketManager || !window.webSocketManager.isConnected) {
+      console.warn('⚠️ WebSocket not connected; gripper speed not changed');
+      return;
+    }
+    const modes = ['Slow', 'Normal', 'Fast'];
+    const currentIndex = modes.indexOf(this.gripperSpeedMode);
+    this.gripperSpeedMode = modes[(currentIndex + 1) % modes.length];
+    // E1.3: an intentional change arms the pre-hydration send gate for this
+    // key (see sendCurrentRuntimeSettings).
+    this.gripperSpeedDirty = true;
 
     const buttonComponent = this.gripSpeedButton.components['vr-button'];
     if (buttonComponent) {
-      const isSlow = this.gripperSpeedMode === 'Slow';
-      buttonComponent.setText(isSlow ? 'Grip Speed: Slow' : 'Grip Speed: Normal');
-      buttonComponent.setColor(isSlow ? '#FF5722' : '#009688');
+      buttonComponent.setText(`Grip Speed: ${this.gripperSpeedMode}`);
+      const colors = { Slow: '#FF5722', Normal: '#009688', Fast: '#2E7D32' };
+      buttonComponent.setColor(colors[this.gripperSpeedMode] || '#009688');
+    }
+
+    this.sendCurrentRuntimeSettings();
+  },
+
+  onWristRollSpeedButtonAction: function(event) {
+    // E1 universal wrist roll speed: same 3-way cycle as grip speed.
+    // Offline guard (same shape as the Natural Arc button): while
+    // disconnected the click is ignored — never mutating the effective
+    // selection or the display, with no offline queue and no persistence
+    // write (the send below no-ops offline).
+    if (!window.webSocketManager || !window.webSocketManager.isConnected) {
+      console.warn('⚠️ WebSocket not connected; wrist roll speed not changed');
+      return;
+    }
+    const modes = ['Slow', 'Normal', 'Fast'];
+    const currentIndex = modes.indexOf(this.wristRollSpeedMode);
+    this.wristRollSpeedMode = modes[(currentIndex + 1) % modes.length];
+    // E1.3: an intentional change arms the pre-hydration send gate for this
+    // key (see sendCurrentRuntimeSettings).
+    this.wristRollSpeedDirty = true;
+
+    const buttonComponent = this.wristRollSpeedButton.components['vr-button'];
+    if (buttonComponent) {
+      buttonComponent.setText(`Wrist Roll Speed: ${this.wristRollSpeedMode}`);
+      const colors = { Slow: '#FF5722', Normal: '#00897B', Fast: '#2E7D32' };
+      buttonComponent.setColor(colors[this.wristRollSpeedMode] || '#00897B');
     }
 
     this.sendCurrentRuntimeSettings();
@@ -1855,9 +1999,33 @@ AFRAME.registerComponent('websocket-panel', {
     }
     return {
       grip: 'engage', trigger: 'gripper_analog',
-      face_primary: 'none', face_secondary: 'none',
+      face_primary: 'precision_toggle', face_secondary: 'none',
       thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog'
     };
+  },
+
+  // E1 precision display (compact status only, never a setting). Reads
+  // the shared resolver level when available; otherwise keeps the last
+  // broadcast value.
+  _refreshPrecisionFromBindings: function() {
+    try {
+      const lib = this._bindingsLib();
+      if (lib && typeof lib.isPrecisionActive === 'function') {
+        this.precisionActive = lib.isPrecisionActive() === true;
+      }
+    } catch (_) { /* display keeps its last value */ }
+    this._updatePrecisionText();
+  },
+
+  _updatePrecisionText: function() {
+    try {
+      if (!this.precisionStatusText) return;
+      const active = this.precisionActive === true;
+      if (typeof this.precisionStatusText.setAttribute === 'function') {
+        this.precisionStatusText.setAttribute('value', active ? 'Precision: ON' : 'Precision: OFF');
+        this.precisionStatusText.setAttribute('color', active ? '#69F0AE' : '#B0BEC5');
+      }
+    } catch (_) { /* display must never break control refresh */ }
   },
 
   _effectiveControlBindings: function() {
@@ -2700,6 +2868,9 @@ AFRAME.registerComponent('websocket-panel', {
     if (this.gripSpeedButton) {
       removeAction(this.gripSpeedButton, this.onGripSpeedButtonAction);
     }
+    if (this.wristRollSpeedButton) {
+      removeAction(this.wristRollSpeedButton, this.onWristRollSpeedButtonAction);
+    }
     removeAction(this.naturalWristArcButton, this.onNaturalWristArcButtonAction);
     removeAction(this.jointClampButton, this.onJointClampButtonAction);
     removeAction(this.endEffectorClampButton, this.onEndEffectorClampButtonAction);
@@ -2755,6 +2926,17 @@ AFRAME.registerComponent('websocket-panel', {
     window.removeEventListener('telerobot-runtime-settings-ack', this.onRuntimeSettingsAck);
     window.removeEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
+    // E1 precision display teardown (best-effort; never breaks remove).
+    try {
+      if (typeof this._precisionUnsubscribe === 'function') this._precisionUnsubscribe();
+    } catch (_) { /* teardown */ }
+    this._precisionUnsubscribe = null;
+    try {
+      if (this._onPrecisionChangeEvent) {
+        window.removeEventListener('telerobot-precision-change', this._onPrecisionChangeEvent);
+      }
+    } catch (_) { /* teardown */ }
+    this._onPrecisionChangeEvent = null;
     if (this.panel && this.onPanelGrabEnd) {
       this.panel.removeEventListener('grab-end', this.onPanelGrabEnd);
     }

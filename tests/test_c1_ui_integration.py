@@ -79,6 +79,7 @@ _TELEOP_SEMANTICS = {
     "Gripper Trigger Mode": ("gripper_trigger_mode", "Release Trigger to Open", "Press Trigger to Open"),
     "Motion Smoothing": ("motion_smoothing", "Light", "Balanced"),
     "Gripper Speed": ("gripper_speed_mode", "Slow", "Normal"),
+    "Wrist Roll Speed": ("wrist_roll_speed_mode", "Fast", "Normal"),
     "Natural Wrist Arc": ("natural_wrist_arc", "On", "Off"),
     "Joint Movement Clamp": ("joint_movement_clamp", "Medium", "Off"),
     "Custom Joint Step (deg/tick @ 30 Hz)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
@@ -234,9 +235,10 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             _copy_dashboard(directory)
             completed = self._run_m1(directory)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        # 10 auto-save loop posts + arc On + arc Off; the draft-scoped
-        # scheme change posts nothing.
-        self.assertIn("M1 PASS discovered=11 posts=12 guard=clean", completed.stdout)
+        # 11 auto-save loop posts + arc On + arc Off; the draft-scoped
+        # scheme change posts nothing. (E1 adds the wrist-roll-speed
+        # control: discovered=12 posts=13.)
+        self.assertIn("M1 PASS discovered=12 posts=13 guard=clean", completed.stdout)
 
     def test_m1_fault_injection_missing_listener_fails(self):
         if _node() is None:
@@ -369,6 +371,7 @@ class SupervisorRoundTripIntegrationTests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
+            "wrist_roll_speed_mode": "Normal",
             "teleop_frequency": 50,
             "joint_movement_clamp": "Medium",
             "joint_movement_clamp_custom_deg": 10,

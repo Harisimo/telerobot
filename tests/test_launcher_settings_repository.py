@@ -26,6 +26,8 @@ class LauncherSettingsRepositoryTests(unittest.TestCase):
         settings = LauncherSettings().updated(
             workspace_scale="2:1 (Delicate)",
             motion_smoothing="Smooth",
+            gripper_speed_mode="Fast",
+            wrist_roll_speed_mode="Slow",
             teleop_frequency=24,
             camera_resolution="960x720",
             camera_fps="20",
@@ -51,10 +53,46 @@ class LauncherSettingsRepositoryTests(unittest.TestCase):
 
         self.assertEqual(loaded.workspace_scale, LauncherSettings().workspace_scale)
         self.assertEqual(loaded.motion_smoothing, LauncherSettings().motion_smoothing)
+        # E1.1: speeds are durable, so they round-trip (workspace/smoothing
+        # still reset to defaults).
+        self.assertEqual(loaded.gripper_speed_mode, "Fast")
+        self.assertEqual(loaded.wrist_roll_speed_mode, "Slow")
         self.assertEqual(loaded.teleop_frequency, 24)
         self.assertEqual(loaded.camera_resolution, "960x720")
         self.assertEqual(loaded.camera_fps, "20")
         self.assertFalse(loaded.recording_enabled)
+
+    def test_speed_modes_load_conservatively(self):
+        from launcher.launcher_settings_repository import (
+            launcher_settings_from_document,
+        )
+
+        # Missing keys default to Normal; legacy Slow/Normal load exactly;
+        # unknown/garbage spellings normalize to Normal.
+        self.assertEqual(
+            launcher_settings_from_document({"teleop": {}}).gripper_speed_mode,
+            "Normal",
+        )
+        self.assertEqual(
+            launcher_settings_from_document({"teleop": {}}).wrist_roll_speed_mode,
+            "Normal",
+        )
+        for good in ("Slow", "Normal", "Fast"):
+            with self.subTest(mode=good):
+                loaded = launcher_settings_from_document(
+                    {"teleop": {"gripper_speed_mode": good,
+                                "wrist_roll_speed_mode": good}}
+                )
+                self.assertEqual(loaded.gripper_speed_mode, good)
+                self.assertEqual(loaded.wrist_roll_speed_mode, good)
+        for bad in ("slow", "TURBO", "", None, 42, True):
+            with self.subTest(mode=bad):
+                loaded = launcher_settings_from_document(
+                    {"teleop": {"gripper_speed_mode": bad,
+                                "wrist_roll_speed_mode": bad}}
+                )
+                self.assertEqual(loaded.gripper_speed_mode, "Normal")
+                self.assertEqual(loaded.wrist_roll_speed_mode, "Normal")
 
     def test_dataset_fields_and_invalid_values_are_loaded_conservatively(self):
         content = """cameras: {}

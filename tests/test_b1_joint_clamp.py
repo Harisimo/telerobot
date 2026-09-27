@@ -206,6 +206,7 @@ class SettingsAndPresentationTests(unittest.TestCase):
                 "gripper_trigger_mode": supervisor.settings.gripper_trigger_mode,
                 "motion_smoothing": supervisor.settings.motion_smoothing,
                 "gripper_speed_mode": supervisor.settings.gripper_speed_mode,
+                "wrist_roll_speed_mode": supervisor.settings.wrist_roll_speed_mode,
                 "teleop_frequency": supervisor.settings.teleop_frequency,
                 "joint_movement_clamp": "Medium",
             }

@@ -74,7 +74,7 @@ def _grip_analog_custom():
 EXPECTED_STANDARD = {
     "grip": "engage",
     "trigger": "gripper_analog",
-    "face_primary": "none",
+    "face_primary": "precision_toggle",
     "face_secondary": "none",
     "thumbstick_y": "none",
     "thumbstick_x": "wrist_roll_analog",
@@ -82,11 +82,11 @@ EXPECTED_STANDARD = {
 
 EXPECTED_ALTERNATIVE = {
     "grip": "engage",
-    "trigger": "none",
-    "face_primary": "gripper_close",
-    "face_secondary": "gripper_open",
-    "thumbstick_y": "none",
-    "thumbstick_x": "wrist_roll_analog",
+    "trigger": "precision_toggle",
+    "face_primary": "wrist_roll_right",
+    "face_secondary": "wrist_roll_left",
+    "thumbstick_y": "gripper_analog",
+    "thumbstick_x": "none",
 }
 
 
@@ -113,7 +113,8 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(
             list(canonical.CONTROL_ACTION_IDS),
             ["none", "engage", "gripper_analog", "gripper_open", "gripper_close",
-             "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"],
+             "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right",
+             "precision_toggle"],
         )
 
     def test_presets_return_fresh_dicts(self):
@@ -126,9 +127,10 @@ class CompatibilityTests(unittest.TestCase):
     def test_grip_offers_analog_not_digitals(self):
         # Meta Quest Grip/squeeze is confirmed analog 0.0-1.0: grip carries
         # gripper_analog, while gripper_open/gripper_close live on the faces.
+        # E1: precision_toggle is additionally offered on grip.
         self.assertEqual(
             set(canonical.CONTROL_BINDING_COMPATIBILITY["grip"]),
-            {"none", "engage", "gripper_analog"},
+            {"none", "engage", "gripper_analog", "precision_toggle"},
         )
         self.assertNotIn("gripper_open", canonical.CONTROL_BINDING_COMPATIBILITY["grip"])
         self.assertNotIn("gripper_close", canonical.CONTROL_BINDING_COMPATIBILITY["grip"])
@@ -137,7 +139,7 @@ class CompatibilityTests(unittest.TestCase):
     def test_trigger_allows_only_none_engage_analog(self):
         self.assertEqual(
             set(canonical.CONTROL_BINDING_COMPATIBILITY["trigger"]),
-            {"none", "engage", "gripper_analog"},
+            {"none", "engage", "gripper_analog", "precision_toggle"},
         )
 
     def test_faces_reject_analog(self):
@@ -146,15 +148,18 @@ class CompatibilityTests(unittest.TestCase):
             self.assertNotIn("gripper_analog", allowed)
             self.assertNotIn("wrist_roll_analog", allowed)
             for action in ("none", "engage", "gripper_open", "gripper_close",
-                           "wrist_roll_left", "wrist_roll_right"):
+                           "wrist_roll_left", "wrist_roll_right",
+                           "precision_toggle"):
                 self.assertIn(action, allowed)
 
-    def test_thumbstick_axes_offer_exactly_two_analogs_without_engage(self):
+    def test_thumbstick_axes_offer_analogs_plus_precision_without_engage(self):
+        # E1: precision_toggle joins the two analog actions on both axes.
         for axis in ("thumbstick_y", "thumbstick_x"):
             with self.subTest(axis=axis):
                 self.assertEqual(
                     set(canonical.CONTROL_BINDING_COMPATIBILITY[axis]),
-                    {"none", "gripper_analog", "wrist_roll_analog"},
+                    {"none", "gripper_analog", "wrist_roll_analog",
+                     "precision_toggle"},
                 )
                 self.assertNotIn("engage", canonical.CONTROL_BINDING_COMPATIBILITY[axis])
                 self.assertNotIn("gripper_open", canonical.CONTROL_BINDING_COMPATIBILITY[axis])

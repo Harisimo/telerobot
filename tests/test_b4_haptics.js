@@ -57,4 +57,27 @@ context.window.telerobotHaptics.pulseCalibrationHome('right');
 if (rightActuator.calls.length !== 8 || rightActuator.calls[7][0] !== 0.18 || rightActuator.calls[7][1] !== 55) {
   throw new Error('calibration HOME cue did not use the subtle local pulse');
 }
+
+// E1.3 precision cues use per-direction cooldown namespaces: a legitimate
+// second edge inside the generic 250 ms window still gets exactly one cue,
+// while same-direction repeats (held-input spam shape) stay gated.
+const precisionActuator = actuator();
+context.window.telerobotHaptics.registerController('precision-hand', controller('precision-hand', precisionActuator));
+context.window.telerobotHaptics.pulsePrecisionFeedback('precision-hand', true);
+if (precisionActuator.calls.length !== 1) throw new Error('precision ON edge produced no cue');
+advance(100);
+context.window.telerobotHaptics.pulsePrecisionFeedback('precision-hand', false);
+if (precisionActuator.calls.length !== 2) throw new Error('legitimate precision OFF edge <250ms lost its cue');
+if (precisionActuator.calls[0][0] !== 0.5 || precisionActuator.calls[0][1] !== 40) {
+  throw new Error('precision ON cue did not use the distinct ON pulse');
+}
+if (precisionActuator.calls[1][0] !== 0.22 || precisionActuator.calls[1][1] !== 25) {
+  throw new Error('precision OFF cue did not use the distinct subtle pulse');
+}
+advance(100);
+context.window.telerobotHaptics.pulsePrecisionFeedback('precision-hand', false);
+if (precisionActuator.calls.length !== 2) throw new Error('same-direction precision cue escaped the cooldown');
+advance(251);
+context.window.telerobotHaptics.pulsePrecisionFeedback('precision-hand', false);
+if (precisionActuator.calls.length !== 3) throw new Error('precision cue did not recover after cooldown');
 console.log('B4 haptics behavioral checks passed');

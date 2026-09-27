@@ -24,6 +24,10 @@ from telerobot.control_bindings import (
     normalize_control_scheme,
     standard_control_bindings,
 )
+from telerobot.config import (
+    normalize_gripper_speed_mode,
+    normalize_wrist_roll_speed_mode,
+)
 from telerobot.logger import get_logger
 from telerobot.outage_telemetry import DiagnosticRing
 
@@ -471,6 +475,13 @@ class WebSocketServer:
                 or not 0.0 <= float(trigger) <= 1.0
             ):
                 return None
+            # E1 precision is an OPTIONAL session-global mode flag (missing
+            # in old captures/replay means OFF). A present non-bool value is
+            # malformed under the same strict policy: reject the frame so
+            # the rearm gate treats it as input loss. It is a mode flag, not
+            # motion, so the neutral/rearm check below ignores it.
+            if "precision" in packet and not isinstance(packet["precision"], bool):
+                return None
             packets.append(packet)
         return packets or None
 
@@ -842,6 +853,7 @@ class WebSocketServer:
             "gripper_trigger_mode",
             "motion_smoothing",
             "gripper_speed_mode",
+            "wrist_roll_speed_mode",
             "joint_movement_clamp",
             "joint_movement_clamp_custom_deg",
             "end_effector_movement_clamp",
@@ -886,6 +898,7 @@ class WebSocketServer:
         gripper_trigger_mode = data.get("gripper_trigger_mode")
         motion_smoothing = data.get("motion_smoothing", "Off")
         gripper_speed_mode = data.get("gripper_speed_mode")
+        wrist_roll_speed_mode = data.get("wrist_roll_speed_mode")
         # The abandoned wrist_pivot_compensation key is ignored when present
         # (graceful old-client tolerance); it is never validated, stored, or
         # forwarded.  A stray shelved reduced key is likewise ignored.
@@ -951,8 +964,14 @@ class WebSocketServer:
         valid_smoothing_presets = (
             "Off", "Light", "Balanced", "Smooth", "Very Smooth"
         )
-        if gripper_speed_mode is not None and gripper_speed_mode not in ("Normal", "Slow"):
-            gripper_speed_mode = "Normal"
+        # E1: unknown speed spellings coerce conservatively to Normal via
+        # the canonical tables (gripper Slow=0.625/Normal=1.25/Fast=1.875
+        # and wrist Slow=1.125/Normal=1.5/Fast=1.875 scales). A missing key
+        # stays missing so the stored default survives partial packets.
+        if gripper_speed_mode is not None:
+            gripper_speed_mode = normalize_gripper_speed_mode(gripper_speed_mode)
+        if wrist_roll_speed_mode is not None:
+            wrist_roll_speed_mode = normalize_wrist_roll_speed_mode(wrist_roll_speed_mode)
 
         if (
             workspace_scale not in ("1:1 (Normal)", "2:1 (Delicate)")
@@ -991,6 +1010,8 @@ class WebSocketServer:
         }
         if gripper_speed_mode is not None:
             runtime_dict["gripper_speed_mode"] = gripper_speed_mode
+        if wrist_roll_speed_mode is not None:
+            runtime_dict["wrist_roll_speed_mode"] = wrist_roll_speed_mode
         for key in (
             "joint_movement_clamp",
             "joint_movement_clamp_custom_deg",
@@ -1026,7 +1047,8 @@ class WebSocketServer:
                 current = self.last_runtime_settings or {}
                 for key in (
                     "workspace_scale", "gripper_trigger_mode", "motion_smoothing",
-                    "gripper_speed_mode", "joint_movement_clamp",
+                    "gripper_speed_mode", "wrist_roll_speed_mode",
+                    "joint_movement_clamp",
                     "joint_movement_clamp_custom_deg", "end_effector_movement_clamp",
                     "end_effector_movement_clamp_custom_cm",
                     "natural_wrist_arc",

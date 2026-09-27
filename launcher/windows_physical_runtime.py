@@ -233,6 +233,7 @@ class WindowsPhysicalRuntime:
                 f'gripper_trigger_mode: "{settings.gripper_trigger_mode}"\n'
                 f'motion_smoothing: "{settings.motion_smoothing}"\n'
                 f'gripper_speed_mode: "{settings.gripper_speed_mode}"\n'
+                f'wrist_roll_speed_mode: "{getattr(settings, "wrist_roll_speed_mode", "Normal")}"\n'
                 f'natural_wrist_arc: "{arc}"\n'
                 f'control_scheme: "{scheme}"\n'
                 f"control_bindings: {bindings_yaml}\n"
@@ -246,7 +247,8 @@ class WindowsPhysicalRuntime:
                 self.log_to_terminal(
                     "⚙️ Runtime settings sent: "
                     f"{settings.workspace_scale}, {settings.gripper_trigger_mode}, "
-                    f"gripper_speed={settings.gripper_speed_mode}\n"
+                    f"gripper_speed={settings.gripper_speed_mode}, "
+                    f"wrist_roll_speed={getattr(settings, 'wrist_roll_speed_mode', 'Normal')}\n"
                 )
         except Exception as exc:
             self.log_to_terminal(f"⚠️ Failed to write runtime settings: {exc}\n")

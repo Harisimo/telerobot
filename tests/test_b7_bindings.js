@@ -76,25 +76,25 @@ function main() {
   assert.equal(Bindings.ENGAGE_OFF_THRESHOLD, 0.4, 'engage off threshold');
   assert.deepEqual(Bindings.INPUT_IDS, ['grip', 'trigger', 'face_primary', 'face_secondary',
     'thumbstick_y', 'thumbstick_x']);
-  assert.deepEqual(Bindings.COMPATIBILITY.grip, ['none', 'engage', 'gripper_analog'],
+  assert.deepEqual(Bindings.COMPATIBILITY.grip, ['none', 'engage', 'gripper_analog', 'precision_toggle'],
     'grip offers the analog squeeze (Quest Grip confirmed 0.0-1.0), never open/close');
-  assert.deepEqual(Bindings.COMPATIBILITY.thumbstick_y, ['none', 'gripper_analog', 'wrist_roll_analog']);
-  assert.deepEqual(Bindings.COMPATIBILITY.thumbstick_x, ['none', 'gripper_analog', 'wrist_roll_analog']);
+  assert.deepEqual(Bindings.COMPATIBILITY.thumbstick_y, ['none', 'gripper_analog', 'wrist_roll_analog', 'precision_toggle']);
+  assert.deepEqual(Bindings.COMPATIBILITY.thumbstick_x, ['none', 'gripper_analog', 'wrist_roll_analog', 'precision_toggle']);
 
   // ---- Presets resolve exactly ----
   const std = Bindings.resolveEffectiveConfig('Standard', undefined);
   assert.equal(std.scheme, 'Standard');
   assert.equal(std.fallback, false);
   assert.deepEqual(std.bindings, {
-    grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
+    grip: 'engage', trigger: 'gripper_analog', face_primary: 'precision_toggle', face_secondary: 'none',
     thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
   });
   const alt = Bindings.resolveEffectiveConfig('Alternative', undefined);
   assert.equal(alt.scheme, 'Alternative');
   assert.equal(alt.fallback, false);
   assert.deepEqual(alt.bindings, {
-    grip: 'engage', trigger: 'none', face_primary: 'gripper_close', face_secondary: 'gripper_open',
-    thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
+    grip: 'engage', trigger: 'precision_toggle', face_primary: 'wrist_roll_right', face_secondary: 'wrist_roll_left',
+    thumbstick_y: 'gripper_analog', thumbstick_x: 'none',
   });
   // Unknown scheme falls back to Standard.
   const bogus = Bindings.resolveEffectiveConfig('Bogus', undefined);
@@ -258,30 +258,38 @@ function main() {
   assert.deepEqual([out.enabled, out.trigger, out.joystickX], [false, 0.5, 0],
     'neutral (enabled false + trigger 0.5 + joystickX 0) achievable after release');
 
-  // ---- Alternative scheme: digital gripper on faces ----
+  // ---- Alternative scheme: face-button roll + stick-Y gripper ----
   r = freshResolver();
   r.setConfig({ scheme: 'Alternative', bindings: undefined, gripper_trigger_mode: 'Press Trigger to Open' });
   out = r.sample(physical({ buttonA: true, trigger: 1.0 }));
-  assert.equal(out.trigger, 0.0, 'face_primary closes (0.0 in Press Trigger to Open)');
+  assert.equal(out.joystickX, 1.0, 'face_primary rolls right under Alternative');
+  assert.equal(out.trigger, 0.5, 'raw trigger is Precision Mode (not gripper) in Alternative even at 1.0');
   assert.equal(out.enabled, false, 'face press does not engage');
   out = r.sample(physical({ buttonB: true }));
-  assert.equal(out.trigger, 1.0, 'face_secondary opens (1.0 in Press Trigger to Open)');
+  assert.equal(out.joystickX, -1.0, 'face_secondary rolls left under Alternative');
   out = r.sample(physical({ buttonA: true, buttonB: true }));
-  assert.equal(out.trigger, 0.5, 'both faces pressed => 0.5 (no motion)');
+  assert.equal(out.joystickX, 0, 'both faces pressed => 0 roll (no motion)');
   out = r.sample(physical({}));
-  assert.equal(out.trigger, 0.5, 'release => 0.5');
-  out = r.sample(physical({ trigger: 1.0, joystickX: 0.8 }));
-  assert.equal(out.trigger, 0.5, 'raw trigger unused in Alternative even at 1.0');
-  assert.equal(out.joystickX, 0.8, 'thumbstick roll pass-through unchanged in Alternative');
-  // Direction flip follows gripper_trigger_mode; mode-only change is not a mapping change.
+  assert.equal(out.joystickX, 0, 'release => 0 roll');
+  out = r.sample(physical({ joystickY: -1 }));
+  assert.equal(out.trigger, 1.0, 'stick up opens the gripper under Alternative');
+  out = r.sample(physical({ joystickY: 1 }));
+  assert.equal(out.trigger, 0.0, 'stick down closes the gripper under Alternative');
+  out = r.sample(physical({ joystickX: 0.8 }));
+  assert.equal(out.joystickX, 0, 'freed thumbstick X commands no roll under Alternative');
+  // Mode flip changes no Alternative behavior: roll is digital and the
+  // stick wire is mode-independent (the backend interprets it).
+  // A mode-only change is not a mapping change.
   r.sample(physical({ grip: false }));
   const modeOnly = r.setConfig({ scheme: 'Alternative', bindings: undefined, gripper_trigger_mode: 'Press Trigger to Close' });
   assert.equal(modeOnly.changed, false, 'gripper_trigger_mode alone is not a mapping change');
   assert.equal(modeOnly.forcedRelease, false);
   out = r.sample(physical({ buttonA: true }));
-  assert.equal(out.trigger, 1.0, 'face_primary closes (1.0 in Press Trigger to Close)');
+  assert.equal(out.joystickX, 1.0, 'face_primary still rolls right (Press Trigger to Close)');
   out = r.sample(physical({ buttonB: true }));
-  assert.equal(out.trigger, 0.0, 'face_secondary opens (0.0 in Press Trigger to Close)');
+  assert.equal(out.joystickX, -1.0, 'face_secondary still rolls left (Press Trigger to Close)');
+  out = r.sample(physical({ joystickY: -1 }));
+  assert.equal(out.trigger, 1.0, 'stick up still wires 1.0 (Press Trigger to Close)');
 
   // ---- Analog wrist roll on either axis (valid Custom paths) ----
   r = freshResolver();
@@ -463,7 +471,7 @@ function main() {
   r.setConfig({ scheme: 'Alternative', bindings: undefined });
   for (const value of [0.0, 0.5, 1.0]) {
     out = r.sample(physical({ grip: false, gripAnalog: value, trigger: 0.9 }));
-    assert.equal(out.trigger, 0.5, `Alternative ignores squeeze ${value} (trigger unused)`);
+    assert.equal(out.trigger, 0.5, `Alternative ignores squeeze ${value} (trigger is Precision Mode: no gripper output)`);
   }
   // (c) Grip not the holder: gripAnalog has zero effect on the wire.
   r = freshResolver();
@@ -528,15 +536,16 @@ function main() {
   assert.equal(out.trigger, 0.2, 'trigger motion releases the hold: new synthesis applies');
   out = r.sample(physical({ trigger: 0, gripAnalog: 0 }));
   assert.equal(out.trigger, 0, 'releasing the trigger returns the holder synthesis');
-  // (f) Presets are frozen: Standard/Alternative never change (grip=engage,
-  // trigger analog, X analog roll; Alternative faces digital + trigger none).
+  // (f) Presets are frozen: Standard (grip=engage, trigger analog, A =
+  // precision, X analog roll) and Alternative (grip=engage, trigger
+  // precision, A/B digital roll, Y analog gripper, X none).
   assert.deepEqual(Bindings.standardBindings(), {
-    grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
+    grip: 'engage', trigger: 'gripper_analog', face_primary: 'precision_toggle', face_secondary: 'none',
     thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
   }, 'Standard preset frozen');
   assert.deepEqual(Bindings.alternativeBindings(), {
-    grip: 'engage', trigger: 'none', face_primary: 'gripper_close', face_secondary: 'gripper_open',
-    thumbstick_y: 'none', thumbstick_x: 'wrist_roll_analog',
+    grip: 'engage', trigger: 'precision_toggle', face_primary: 'wrist_roll_right', face_secondary: 'wrist_roll_left',
+    thumbstick_y: 'gripper_analog', thumbstick_x: 'none',
   }, 'Alternative preset frozen');
 
   // ---- Mapping change while engaged: one falling edge + fresh-engage latch ----
@@ -1083,7 +1092,7 @@ function main() {
   out = r.sample(physical({ trigger: 0.2 }));
   assert.equal(out.trigger, 0.2, 'Standard -> Alternative at rest holds the pre-change value');
   out = r.sample(physical({ trigger: 0.25 }));
-  assert.equal(out.trigger, 0.5, 'movement resumes the new mapping (Alternative ignores raw trigger)');
+  assert.equal(out.trigger, 0.5, 'movement resumes the new mapping (Alternative trigger is Precision Mode, not gripper)');
   // Custom analog -> Standard with the same raw value: no step either way.
   const analogCustom = {
     grip: 'engage', trigger: 'gripper_analog', face_primary: 'none', face_secondary: 'none',
@@ -1098,10 +1107,17 @@ function main() {
   out = r.sample(physical({ grip: false, trigger: 0.3 }));
   assert.equal(out.trigger, 0.3, 'same raw value across the change produces no step');
   // A held digital button keeps the old command until release/re-press.
+  // (E1 Alternative carries no digital gripper action, so this uses an
+  // equivalent Custom digital-close map; faces still allow gripper_close.)
+  const digitalCloseMap = {
+    grip: 'engage', trigger: 'none', face_primary: 'gripper_close', face_secondary: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'none',
+  };
+  assert.equal(Bindings.validateBindings(digitalCloseMap).valid, true, 'digital-close map is valid');
   r = freshResolver();
-  r.setConfig({ scheme: 'Alternative', bindings: undefined, gripper_trigger_mode: 'Press Trigger to Open' });
+  r.setConfig({ scheme: 'Custom', bindings: digitalCloseMap, gripper_trigger_mode: 'Press Trigger to Open' });
   out = r.sample(physical({ buttonA: true, trigger: 0 }));
-  assert.equal(out.trigger, 0.0, 'A held: close command under Alternative');
+  assert.equal(out.trigger, 0.0, 'A held: close command under the digital-close map');
   r.setConfig({ scheme: 'Standard', bindings: undefined });
   out = r.sample(physical({ buttonA: true, trigger: 0 }));
   assert.equal(out.trigger, 0.0, 'held digital button keeps the old command across the change');
@@ -1109,9 +1125,9 @@ function main() {
   assert.equal(out.trigger, 0.6, 'release resumes raw synthesis under the new mapping');
   // Draft-only changes (changed===false) never arm the hold.
   r = freshResolver();
-  r.setConfig({ scheme: 'Alternative', bindings: undefined });
+  r.setConfig({ scheme: 'Custom', bindings: digitalCloseMap });
   r.sample(physical({}));
-  const modeFlip = r.setConfig({ scheme: 'Alternative', bindings: undefined, gripper_trigger_mode: 'Press Trigger to Close' });
+  const modeFlip = r.setConfig({ scheme: 'Custom', bindings: digitalCloseMap, gripper_trigger_mode: 'Press Trigger to Close' });
   assert.equal(modeFlip.changed, false, 'mode-only change is not a mapping change');
   out = r.sample(physical({ buttonA: true }));
   assert.equal(out.trigger, 1.0, 'draft-only change arms no hold: the new mode applies immediately');
@@ -1374,8 +1390,10 @@ function main() {
   assert.equal(r.getEffectiveConfig().scheme, 'Standard');
 
   // ---- Unknown gripper_trigger_mode defaults to Press Trigger to Open ----
+  // (E1 Alternative carries no digital gripper action, so this uses the
+  // Custom digital-close map.)
   r = freshResolver();
-  r.setConfig({ scheme: 'Alternative', bindings: undefined, gripper_trigger_mode: 'nonsense' });
+  r.setConfig({ scheme: 'Custom', bindings: digitalCloseMap, gripper_trigger_mode: 'nonsense' });
   assert.equal(r.getEffectiveConfig().gripper_trigger_mode, 'Press Trigger to Open');
   out = r.sample(physical({ buttonA: true }));
   assert.equal(out.trigger, 0.0, 'unknown mode behaves as Press Trigger to Open');

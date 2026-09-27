@@ -305,16 +305,21 @@ class DurableRoundTripTests(unittest.TestCase):
             workspace_scale="2:1 (Delicate)",
             control_scheme="Custom",
             control_bindings=_valid_custom(),
+            gripper_speed_mode="Fast",
+            wrist_roll_speed_mode="Slow",
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
             repository = LauncherSettingsRepository(path)
             repository.save(edited, detected_port="dummy")
             restored = repository.load()
-            # Session-only workspace choice resets; durable control keys stay.
+            # Session-only workspace choice resets; durable control keys
+            # and (E1.1) durable speed choices stay.
             self.assertEqual(restored.workspace_scale, "1:1 (Normal)")
             self.assertEqual(restored.control_scheme, "Custom")
             self.assertEqual(restored.control_bindings, _valid_custom())
+            self.assertEqual(restored.gripper_speed_mode, "Fast")
+            self.assertEqual(restored.wrist_roll_speed_mode, "Slow")
 
     def test_unknown_stored_scheme_is_conservative(self):
         settings = launcher_settings_from_document(
@@ -357,6 +362,7 @@ class ContractTests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
+            "wrist_roll_speed_mode": "Normal",
             "natural_wrist_arc": "Off",
             "teleop_frequency": 30,
         }
@@ -633,11 +639,15 @@ class OneInFlightGuardB7ReachabilityTests(unittest.TestCase):
     def test_non_b7_coercion_mismatch_still_latches_pre_existing(self):
         # Pre-existing mechanism (not B7): an invalid gripper_speed_mode is
         # repaired to "Normal" on accept, so acknowledging against the raw
-        # packet mismatches and the guard stays armed.
+        # packet mismatches and the guard stays armed. E1 made "Fast" a
+        # valid mode, so the repair case uses a genuinely unknown token.
         server, owner = self._owned_server()
-        packet = _runtime_packet(gripper_speed_mode="Fast")
+        packet = _runtime_packet(gripper_speed_mode="Turbo")
         self.assertTrue(
             server._accept_runtime_settings(dict(packet), owner)
+        )
+        self.assertEqual(
+            server.last_runtime_settings["gripper_speed_mode"], "Normal"
         )
         self.assertFalse(
             server.acknowledge_runtime_settings(
@@ -648,6 +658,28 @@ class OneInFlightGuardB7ReachabilityTests(unittest.TestCase):
         self.assertFalse(
             server._accept_runtime_settings(_runtime_packet(), owner)
         )
+
+    def test_fast_gripper_speed_is_valid_and_acknowledges_cleanly(self):
+        # E1: Slow/Normal/Fast are all transport-valid speed modes; a Fast
+        # packet acknowledges against the raw packet with no coercion.
+        server, owner = self._owned_server()
+        packet = _runtime_packet(gripper_speed_mode="Fast",
+                                 wrist_roll_speed_mode="Fast")
+        self.assertTrue(
+            server._accept_runtime_settings(dict(packet), owner)
+        )
+        self.assertEqual(
+            server.last_runtime_settings["gripper_speed_mode"], "Fast"
+        )
+        self.assertEqual(
+            server.last_runtime_settings["wrist_roll_speed_mode"], "Fast"
+        )
+        self.assertTrue(
+            server.acknowledge_runtime_settings(
+                owner, applied=True, expected_settings=packet
+            )
+        )
+        self.assertNotIn(owner, server._runtime_settings_previous)
 
 
 @_NEEDS_BACKEND
@@ -828,6 +860,7 @@ class SupervisorPlumbingTests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Balanced",
             "gripper_speed_mode": "Normal",
+            "wrist_roll_speed_mode": "Normal",
             "natural_wrist_arc": "Off",
             "teleop_frequency": 30,
             "control_scheme": "Custom",
@@ -1226,6 +1259,8 @@ class SupervisorPlumbingTests(unittest.TestCase):
             "natural_wrist_arc": "On",
             "control_scheme": "Alternative",
             "control_bindings": _valid_custom(),
+            "gripper_speed_mode": "Fast",
+            "wrist_roll_speed_mode": "Slow",
             "joint_movement_clamp": "Low",
             "joint_movement_clamp_custom_deg": 25.0,
             "end_effector_movement_clamp": "Medium",
@@ -1371,10 +1406,11 @@ class SupervisorPlumbingTests(unittest.TestCase):
                 options["control_scheme"], ["Standard", "Alternative", "Custom"]
             )
             self.assertEqual(len(options["control_binding_inputs"]), 6)
-            self.assertEqual(len(options["control_binding_actions"]), 8)
+            # E1 adds precision_toggle to the action ids.
+            self.assertEqual(len(options["control_binding_actions"]), 9)
             self.assertEqual(
                 options["control_binding_compatibility"]["trigger"],
-                ["none", "engage", "gripper_analog"],
+                ["none", "engage", "gripper_analog", "precision_toggle"],
             )
 
 

@@ -51,7 +51,9 @@ from .launcher_options import (
     JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG,
     TELEOP_SETTING_OPTIONS,
     SETTINGS_SCHEMA_VERSION,
+    normalize_gripper_speed_mode,
     normalize_natural_wrist_arc,
+    normalize_wrist_roll_speed_mode,
 )
 from .teleop_settings_contract import (
     is_valid_teleop_settings_payload,
@@ -76,11 +78,15 @@ _SESSION_TELEOP_FIELDS = frozenset({
     "control_bindings",
 })
 # Durable live controls: excluded from the per-session reset that clears the
-# workspace/trigger/smoothing/speed choices after each backend session.
+# workspace/trigger/smoothing choices after each backend session.  E1.1: the
+# two speed modes are durable like the arc/mapping preferences, so a normal
+# restart preserves the operator's selected speeds.
 _DURABLE_TELEOP_FIELDS = frozenset({
     "natural_wrist_arc",
     "control_scheme",
     "control_bindings",
+    "gripper_speed_mode",
+    "wrist_roll_speed_mode",
 })
 
 
@@ -88,13 +94,26 @@ def _teleop_field_value(settings, key):
     """Read one live teleop control tolerating settings without B7 attrs.
 
     Older settings-like objects (and test doubles) predate the B7 fields;
-    they behave exactly as before (Standard) instead of raising.
+    they behave exactly as before (Standard) instead of raising.  The E1
+    wrist roll speed field is likewise tolerant (missing key -> Normal).
     """
     if key == "control_scheme":
         return normalize_control_scheme(getattr(settings, "control_scheme", "Standard"))
     if key == "control_bindings":
         stored = normalize_control_bindings(getattr(settings, "control_bindings", None))
         return dict(stored) if stored is not None else standard_control_bindings()
+    if key == "wrist_roll_speed_mode":
+        # Normalized like every other E1 edge: a stored garbage value
+        # ("slow"/"TURBO"/"") can never propagate raw into the result-file
+        # merge or the runtime YAML writer (both read through here).
+        return normalize_wrist_roll_speed_mode(
+            getattr(settings, "wrist_roll_speed_mode", "Normal")
+        )
+    if key == "gripper_speed_mode":
+        # E1.1 symmetric hardening for the same reason.
+        return normalize_gripper_speed_mode(
+            getattr(settings, "gripper_speed_mode", "Normal")
+        )
     return getattr(settings, key)
 
 
@@ -476,6 +495,31 @@ class HeadlessBrowserSupervisor:
             candidate["control_bindings"] = (
                 dict(stored) if stored is not None else standard_control_bindings()
             )
+        # E1: older CLI result writers predate the wrist roll speed mode
+        # and omit it. A missing wrist mode falls back to the previous
+        # value (like the control scheme above); a present value
+        # normalizes conservatively to Slow/Normal/Fast.
+        if "wrist_roll_speed_mode" not in candidate:
+            fallback_settings = pending["previous"] if pending is not None else self._settings
+            candidate["wrist_roll_speed_mode"] = _teleop_field_value(
+                fallback_settings, "wrist_roll_speed_mode"
+            )
+        else:
+            candidate["wrist_roll_speed_mode"] = normalize_wrist_roll_speed_mode(
+                candidate["wrist_roll_speed_mode"]
+            )
+        # E1.1: symmetric gripper fallback for result files that omit the
+        # speed (very old writers). A missing gripper mode falls back to the
+        # previous value; a present value normalizes conservatively.
+        if "gripper_speed_mode" not in candidate:
+            fallback_settings = pending["previous"] if pending is not None else self._settings
+            candidate["gripper_speed_mode"] = normalize_gripper_speed_mode(
+                getattr(fallback_settings, "gripper_speed_mode", "Normal")
+            )
+        else:
+            candidate["gripper_speed_mode"] = normalize_gripper_speed_mode(
+                candidate["gripper_speed_mode"]
+            )
         # Tolerant read edge: a stale result value normalizes to Off/On.
         candidate["natural_wrist_arc"] = normalize_natural_wrist_arc(
             candidate["natural_wrist_arc"]
@@ -489,8 +533,8 @@ class HeadlessBrowserSupervisor:
             return
         try:
         # ``LauncherSettingsRepository.save`` intentionally strips the
-            # four session controls while retaining confirmed clamp values
-            # and the durable arc/control preferences.
+            # three session-only controls while retaining confirmed clamp
+            # values and the durable arc/control/speed preferences.
             if pending is None:
                 # A VR/Quest-applied change arrives with no desktop
                 # transaction in flight: persist the durable control mapping
@@ -1211,7 +1255,7 @@ class HeadlessBrowserSupervisor:
         return self._settings
 
     def _write_runtime_settings_file(self) -> None:
-        """Publish current-session teleop controls without durable config."""
+        """Publish live teleop controls (session choices plus durable speeds)."""
         path = self.recording_target.config_path.resolve().parent / "runtime_settings.yaml"
         self._runtime_settings_generation += 1
         # Canonical output only (Off/On):
@@ -1226,7 +1270,8 @@ class HeadlessBrowserSupervisor:
             f'workspace_scale: "{self._settings.workspace_scale}"\n'
             f'gripper_trigger_mode: "{self._settings.gripper_trigger_mode}"\n'
             f'motion_smoothing: "{self._settings.motion_smoothing}"\n'
-            f'gripper_speed_mode: "{self._settings.gripper_speed_mode}"\n'
+            f'gripper_speed_mode: "{_teleop_field_value(self._settings, "gripper_speed_mode")}"\n'
+            f'wrist_roll_speed_mode: "{_teleop_field_value(self._settings, "wrist_roll_speed_mode")}"\n'
             f'natural_wrist_arc: "{arc}"\n'
             f'control_scheme: "{_teleop_field_value(self._settings, "control_scheme")}"\n'
             f'control_bindings: {_control_bindings_yaml(_teleop_field_value(self._settings, "control_bindings"))}\n'

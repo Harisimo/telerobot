@@ -300,12 +300,15 @@ def b7_trigger_clutch(ctx):
     return {"ok": True}
 
 
-@scenario("b7_alternative_digital", fast=True, description="Alternative digital gripper + speed scale")
+@scenario("b7_alternative_digital", fast=True, description="Alternative stick-Y gripper + speed scale + face roll")
 def b7_alternative_digital(ctx):
+    """E1 Alternative: thumbstick Y drives the analog gripper (up = open,
+    down = close), A/B roll the wrist in opposite directions, thumbstick X
+    is free, and the gripper speed scale applies to the stick demand."""
     _require_bindings(ctx)
     stack = ctx.stack
     normal_step = None
-    for speed_mode in ("Normal", "Slow"):
+    for speed_mode in ("Normal", "Slow", "Fast"):
         ctx.pump(ctx.neutral(), pos=[0.0, 0.0, 0.0])
         accepted, changed, acked, _ = ctx.set_settings(
             control_scheme="Alternative", control_bindings=alternative_control_bindings(),
@@ -313,12 +316,13 @@ def b7_alternative_digital(ctx):
         ctx.check(accepted and acked, f"{speed_mode}: apply rejected")
         # Physical-regression gap (Quest 3 Alternative grip clutch): the
         # engage itself must report enabled AND move the arm, not just feed
-        # the digital-gripper steps below.
+        # the gripper/roll steps below.
         engage_out = ctx.engage(pos=[0.0, 0.0, 0.0])
         ctx.check(engage_out["outcome"] == "dispatched", f"{speed_mode}: engage frame must dispatch")
         ctx.check(engage_out["packet_enabled"] is True,
                   f"{speed_mode}: Alternative grip press must enable the packet")
-        pressed = {"grip": True, "trigger": 0.5, "buttonA": False, "buttonB": False, "joystickX": 0.0}
+        pressed = {"grip": True, "trigger": 0.5, "buttonA": False, "buttonB": False,
+                   "joystickX": 0.0, "joystickY": 0.0}
         pre_move = dict(stack.robot.log[-1])
         move_out = ctx.pump(pressed, pos=[0.02, 0.0, 0.0])
         ctx.check(move_out["outcome"] == "dispatched", f"{speed_mode}: engage move must dispatch")
@@ -328,40 +332,79 @@ def b7_alternative_digital(ctx):
                          f"{speed_mode}: Alternative grip engage + move must move the arm")
         ctx.pump(pressed, pos=[0.0, 0.0, 0.0])
 
+        def roll_delta(physical, settle=1, frames=4):
+            # Sustained holds: the first frame after an input change can
+            # carry a latch/IK transient, so one settle frame is discarded
+            # and direction is measured over the following steady frames
+            # (the same sustained methodology as the Standard roll check).
+            for _ in range(settle):
+                out = ctx.pump(physical, pos=[0.0, 0.0, 0.0])
+                ctx.check(out["outcome"] == "dispatched", "roll step must dispatch")
+            pre = dict(stack.robot.log[-1])
+            for _ in range(frames):
+                out = ctx.pump(physical, pos=[0.0, 0.0, 0.0])
+                ctx.check(out["outcome"] == "dispatched", "roll step must dispatch")
+            post = stack.robot.log[-1]
+            return float(post["wrist_roll.pos"]) - float(pre["wrist_roll.pos"])
+
+        left = roll_delta(dict(pressed, buttonB=True))
+        ctx.check(left > 0.01, "sustained B must roll the wrist left")
+        right = roll_delta(dict(pressed, buttonA=True))
+        ctx.check(right < -0.01, "sustained A must roll the wrist right")
+        # Cancel/hold frames inherit the prior slew's convergence tail, so
+        # they drain first; the measured window must then hold still.
+        both = roll_delta(dict(pressed, buttonA=True, buttonB=True), settle=4)
+        ctx.check(abs(both) < 0.01, "A+B must cancel roll")
+        neither = roll_delta(pressed, settle=4)
+        ctx.check(abs(neither) < 0.01, "released faces must not roll")
+
         def step(physical):
             pre = dict(stack.robot.log[-1])
             out = ctx.pump(physical, pos=[0.0, 0.0, 0.0])
-            ctx.check(out["outcome"] == "dispatched", "digital step must dispatch")
+            ctx.check(out["outcome"] == "dispatched", "stick step must dispatch")
             return stack.grip_delta(pre, stack.robot.log[-1])
 
-        close_delta = step({"grip": True, "trigger": 0.5, "buttonA": True, "buttonB": False, "joystickX": 0.0})
-        ctx.check(close_delta < -GRIP_ZERO_EPS, "A must close the gripper")
-        open_delta = step({"grip": True, "trigger": 0.5, "buttonA": False, "buttonB": True, "joystickX": 0.0})
-        ctx.check(open_delta > GRIP_ZERO_EPS, "B must open the gripper")
-        both = step({"grip": True, "trigger": 0.5, "buttonA": True, "buttonB": True, "joystickX": 0.0})
-        ctx.check(abs(both) < GRIP_ZERO_EPS, "A+B must be neutral")
-        none = step(pressed)
-        ctx.check(abs(none) < GRIP_ZERO_EPS, "digital release (both buttons off) must be neutral")
+        open_delta = step(dict(pressed, joystickY=-1.0))
+        ctx.check(open_delta > GRIP_ZERO_EPS, "stick up must open the gripper")
+        close_delta = step(dict(pressed, joystickY=1.0))
+        ctx.check(close_delta < -GRIP_ZERO_EPS, "stick down must close the gripper")
+        center = step(dict(pressed, joystickY=0.0))
+        ctx.check(abs(center) < GRIP_ZERO_EPS, "centered stick must be neutral")
+        expected_ratio = {"Normal": 1.0, "Slow": 0.5, "Fast": 1.5}[speed_mode]
         if speed_mode == "Normal":
-            normal_step = abs(close_delta)
+            normal_step = abs(open_delta)
         else:
-            ctx.check(abs(abs(close_delta) - normal_step * 0.25) < normal_step * 0.35,
-                      "Slow (0.25) must scale digital gripper velocity")
+            ctx.check(abs(abs(open_delta) - normal_step * expected_ratio) < normal_step * 0.35,
+                      f"{speed_mode} ({expected_ratio}) must scale stick gripper velocity")
     return {"ok": True}
 
 
-@scenario("b7_alternative_flip", fast=True, description="Alternative direction flips with trigger mode")
+@scenario("b7_alternative_flip", fast=True, description="Alternative stick gripper flips with trigger mode")
 def b7_alternative_flip(ctx):
+    """E1 Alternative: the stick-Y wire value is mode-independent (up still
+    synthesizes 1.0) while the backend gripper direction follows
+    gripper_trigger_mode."""
     _require_bindings(ctx)
     ctx.pump(ctx.neutral(), pos=[0.0, 0.0, 0.0])
     ctx.set_settings(control_scheme="Alternative", control_bindings=alternative_control_bindings(),
-                     gripper_trigger_mode="Press Trigger to Close")
+                     gripper_trigger_mode="Press Trigger to Open")
     ctx.engage(pos=[0.0, 0.0, 0.0])
-    ctx.pump({"grip": True, "trigger": 0.5, "buttonA": False, "buttonB": False, "joystickX": 0.0},
-             pos=[0.0, 0.0, 0.0])
-    ctx.pump({"grip": True, "trigger": 0.5, "buttonA": True, "buttonB": False, "joystickX": 0.0},
-             pos=[0.0, 0.0, 0.0])
-    ctx.check(ctx.stack.pump_log[-1]["packet_trigger"] == 1.0, "Close under Close-mode must synth 1.0")
+    up = {"grip": True, "trigger": 0.5, "buttonA": False, "buttonB": False,
+          "joystickX": 0.0, "joystickY": -1.0}
+    ctx.pump(up, pos=[0.0, 0.0, 0.0])
+    ctx.check(ctx.stack.pump_log[-1]["packet_trigger"] == 1.0, "Stick-up must synth 1.0 under Open")
+    pre = dict(ctx.stack.robot.log[-1])
+    ctx.pump(up, pos=[0.0, 0.0, 0.0])
+    ctx.check(ctx.stack.grip_delta(pre, ctx.stack.robot.log[-1]) > GRIP_ZERO_EPS,
+              "stick-up must open under Open-mode")
+    ctx.set_settings(control_scheme="Alternative", control_bindings=alternative_control_bindings(),
+                     gripper_trigger_mode="Press Trigger to Close")
+    ctx.pump(up, pos=[0.0, 0.0, 0.0])
+    ctx.check(ctx.stack.pump_log[-1]["packet_trigger"] == 1.0, "Stick-up still synths 1.0 under Close")
+    pre = dict(ctx.stack.robot.log[-1])
+    ctx.pump(up, pos=[0.0, 0.0, 0.0])
+    ctx.check(ctx.stack.grip_delta(pre, ctx.stack.robot.log[-1]) < -GRIP_ZERO_EPS,
+              "stick-up must close under Close-mode")
     return {"ok": True}
 
 
@@ -727,17 +770,26 @@ def b7_roll_settle_hold(ctx):
         last = dict(stack.robot.log[-1])
         return out, delta
 
-    def cold(joy=0.0):
-        return {"grip": False, "trigger": 0.5, "buttonA": False,
-                "buttonB": False, "joystickX": joy}
+    def cold(roll=None):
+        physical = {"grip": False, "trigger": 0.5, "buttonA": False,
+                    "buttonB": False, "joystickX": 0.0, "joystickY": 0.0}
+        # E1.4 Alternative swap: A (face_primary) rolls right, B rolls left,
+        # so the labels below drive the opposite buttons from before.
+        if roll == "left":
+            physical["buttonB"] = True
+        elif roll == "right":
+            physical["buttonA"] = True
+        return physical
 
     # Roll whip with simultaneous hand drift so the arm lags the swinging
     # wrist target (mirrors the soak excursion that preceded frame 82365).
+    # E1 Alternative rolls on the face buttons (thumbstick X is free), so
+    # the whip drives digital roll.
     hand = list(far)
-    for joy in [0.9] * 4 + [-0.9] * 2 + [0.9] * 2:
+    for roll in ["left"] * 4 + ["right"] * 2 + ["left"] * 2:
         hand[0] = round(hand[0] + 0.01, 4)
         hand[1] = round(hand[1] - 0.005, 4)
-        out, _ = drive(cold(joy), hand)
+        out, _ = drive(cold(roll), hand)
         ctx.check(not out["packet_enabled"],
                   "released grip must stay disengaged through the whip")
     # Center the stick: bounded servo convergence, no fresh engage.

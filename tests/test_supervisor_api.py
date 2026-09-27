@@ -674,6 +674,7 @@ class SupervisorAPITests(unittest.TestCase):
             "gripper_trigger_mode": "Press Trigger to Open",
             "motion_smoothing": "Smooth",
             "gripper_speed_mode": "Slow",
+            "wrist_roll_speed_mode": "Slow",
             "teleop_frequency": 30,
         }
         cases = (

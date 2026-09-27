@@ -13,9 +13,13 @@ from lerobot.robots.robot import Robot  # Unified Robot interface in v0.5+
 from telerobot.config import (
     ArmConfig,
     RobotConfig,
+    gripper_speed_scale_for_mode,
+    normalize_gripper_speed_mode,
     normalize_natural_wrist_arc,
+    normalize_wrist_roll_speed_mode,
     resolve_max_ee_step_m,
     resolve_max_relative_target,
+    wrist_roll_speed_scale_for_mode,
 )
 from telerobot.control_bindings import (
     effective_control_config,
@@ -163,8 +167,24 @@ class Controller(ABC):
             "Press Trigger to Open",
         )
         self._runtime_motion_smoothing = getattr(self.cfg.teleop, "motion_smoothing", "Balanced")
-        self._runtime_gripper_speed_scale = 1.0
+        # E1 universal speeds: the persisted modes resolve through the
+        # canonical tables; the scales are what the mapper consumes.
+        self._runtime_gripper_speed_mode = normalize_gripper_speed_mode(
+            getattr(self.cfg.teleop, "gripper_speed_mode", "Normal")
+        )
+        self._runtime_gripper_speed_scale = gripper_speed_scale_for_mode(
+            self._runtime_gripper_speed_mode
+        )
+        self._runtime_wrist_roll_speed_mode = normalize_wrist_roll_speed_mode(
+            getattr(self.cfg.teleop, "wrist_roll_speed_mode", "Normal")
+        )
+        self._runtime_wrist_roll_speed_scale = wrist_roll_speed_scale_for_mode(
+            self._runtime_wrist_roll_speed_mode
+        )
         self._runtime_natural_wrist_arc = False
+        # E1 last-observed session-global precision level per hand (wire
+        # truth for telemetry; the mapper owns motion application).
+        self._last_precision_by_side: dict[str, bool] = {}
         # B7 stored control mapping (a normalized draft; semantic invalidity
         # is allowed here).  The EFFECTIVE config is derived at apply time
         # and falls back to the Standard preset for invalid drafts.  The
@@ -420,6 +440,12 @@ class Controller(ABC):
             gripper_trigger_mode=self._runtime_gripper_trigger_mode,
             motion_smoothing=self._runtime_motion_smoothing,
             gripper_speed_scale=self._runtime_gripper_speed_scale,
+            # E1: tolerant read so hand-built probe controllers (which set
+            # the historical runtime attrs piecemeal) keep the D-equivalent
+            # default instead of raising inside the control loop.
+            wrist_roll_speed_scale=getattr(
+                self, "_runtime_wrist_roll_speed_scale", 1.0
+            ),
             natural_wrist_arc=self._runtime_natural_wrist_arc,
             ee_observer=lambda phase, action: self._observe_ee_target(
                 arm_name, phase, action, arm_cfg.end_effector_bounds
@@ -442,6 +468,9 @@ class Controller(ABC):
         gripper_trigger_mode: str | None = None,
         motion_smoothing: str | None = None,
         gripper_speed_scale: float | None = None,
+        gripper_speed_mode: str | None = None,
+        wrist_roll_speed_scale: float | None = None,
+        wrist_roll_speed_mode: str | None = None,
         natural_wrist_arc: bool | None = None,
         control_scheme: str | None = None,
         control_bindings: dict | None = None,
@@ -476,6 +505,28 @@ class Controller(ABC):
 
         if gripper_speed_scale is not None:
             self._runtime_gripper_speed_scale = float(gripper_speed_scale)
+
+        # E1 universal speeds: a provided mode is canonical (scale derived
+        # from the single table); a bare scale still applies directly for
+        # older callers. Both apply live with no latch reset.
+        if gripper_speed_mode is not None:
+            self._runtime_gripper_speed_mode = normalize_gripper_speed_mode(
+                gripper_speed_mode
+            )
+            self._runtime_gripper_speed_scale = gripper_speed_scale_for_mode(
+                self._runtime_gripper_speed_mode
+            )
+
+        if wrist_roll_speed_scale is not None:
+            self._runtime_wrist_roll_speed_scale = float(wrist_roll_speed_scale)
+
+        if wrist_roll_speed_mode is not None:
+            self._runtime_wrist_roll_speed_mode = normalize_wrist_roll_speed_mode(
+                wrist_roll_speed_mode
+            )
+            self._runtime_wrist_roll_speed_scale = wrist_roll_speed_scale_for_mode(
+                self._runtime_wrist_roll_speed_mode
+            )
 
         # A shelved reduced_wrist_orientation key and any abandoned
         # wrist-pivot keys are ignored, never applied.
@@ -550,6 +601,11 @@ class Controller(ABC):
                         gripper_trigger_mode=self._runtime_gripper_trigger_mode,
                         motion_smoothing=self._runtime_motion_smoothing,
                         gripper_speed_scale=self._runtime_gripper_speed_scale,
+                        # E1: tolerant read (see _build_processor) for
+                        # hand-built probe controllers.
+                        wrist_roll_speed_scale=getattr(
+                            self, "_runtime_wrist_roll_speed_scale", 1.0
+                        ),
                         # Natural-arc mode changes are a single
                         # controller transaction.  Defer the mapper-local reset
                         # so the one release below resets mapper, smoother, and
@@ -586,6 +642,9 @@ class Controller(ABC):
                 "_runtime_position_scale", "_runtime_rotation_scale",
                 "_runtime_gripper_trigger_mode", "_runtime_motion_smoothing",
                 "_runtime_gripper_speed_scale",
+                "_runtime_gripper_speed_mode",
+                "_runtime_wrist_roll_speed_scale",
+                "_runtime_wrist_roll_speed_mode",
                 "_runtime_natural_wrist_arc",
                 "_runtime_control_scheme",
                 "_runtime_control_bindings",
@@ -840,6 +899,13 @@ class Controller(ABC):
                     # continuity loss so the first post-rearm frame re-latches
                     # from the CURRENT robot/EE state.
                     step.reset()
+        # E1: a release is a backend precision reset to OFF (the mapper
+        # latch above is cleared; this record follows it). The next valid
+        # packet re-establishes the wire level.
+        try:
+            self._last_precision_by_side.clear()
+        except Exception:
+            pass
         self._clear_ee_clamp_diagnostics()
 
     @staticmethod
@@ -889,6 +955,11 @@ class Controller(ABC):
             return False
         if not 0.0 <= float(value["trigger"]) <= 1.0:
             return False
+        # E1 precision is an OPTIONAL session-global mode flag (missing in
+        # old captures/replay means OFF). A present non-bool is malformed
+        # under the same strict policy as every other field.
+        if "precision" in value and not isinstance(value["precision"], bool):
+            return False
         return True
 
     def _controller_observation(self, vr_obs, side: str):
@@ -900,6 +971,13 @@ class Controller(ABC):
         if not self._valid_controller_observation(packet):
             self.release_teleop_input()
             return None
+        # E1 wire truth for telemetry: the session-global level as observed
+        # on this side (missing means OFF). Motion application stays in the
+        # mapper, which reads the same packet field.
+        try:
+            self._last_precision_by_side[side] = packet.get("precision", False) is True
+        except Exception:
+            pass
         return copy.deepcopy(packet)
 
     def _controller_observations(self, vr_obs, sides):
@@ -909,7 +987,20 @@ class Controller(ABC):
         ):
             self.release_teleop_input()
             return None
+        for side in sides:
+            try:
+                packet = vr_obs[side]
+                self._last_precision_by_side[side] = packet.get("precision", False) is True
+            except Exception:
+                pass
         return {side: copy.deepcopy(vr_obs[side]) for side in sides}
+
+    def last_precision_by_side(self) -> dict[str, bool]:
+        """Return the last-observed precision level per hand (telemetry)."""
+        try:
+            return dict(self._last_precision_by_side)
+        except Exception:
+            return {}
 
 
     def _apply_base_button_control(

@@ -114,7 +114,7 @@ assert.equal(panel.jointClampMode, 'High', 'joint clamp defaults to High');
 assert.equal(panel.endEffectorClampMode, 'High', 'EE clamp defaults to High');
 assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: High',
   'joint button label shows the High default');
-assert.equal(panel.controlGroup.children.length, 14, 'seven settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the always-visible mapping nav row');
+assert.equal(panel.controlGroup.children.length, 15, 'eight settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the always-visible mapping nav row');
 assert.equal(panel.generalGroup.children.length, 6, 'connection, display, refresh, lock, and reset controls');
 assert.equal(panel.recordingGroup.children.length, 5, 'recording status, auto-return, and three dataset actions');
 assert.equal(panel.tabRecordingButton.getAttribute('vr-button').text, 'Recording');
@@ -201,8 +201,8 @@ assert.ok(!panel.controlRows.includes(panel.reducedWristOrientationButton),
 {
   const naturalPos = panel.naturalWristArcButton.getAttribute('position').split(' ').map(Number);
   assert.equal(naturalPos[0], 0, 'natural arc owns a full-width row at x=0');
-  assert.ok(Math.abs(naturalPos[1] - (0.090 - 4 * 0.070)) < 1e-9,
-    'natural arc sits in control slot 4 at the compact control cadence');
+  assert.ok(Math.abs(naturalPos[1] - (0.090 - 5 * 0.070)) < 1e-9,
+    'natural arc sits in control slot 5 at the compact control cadence');
   assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').width, 0.86 * 0.78,
     'natural arc uses the full button width');
 }
@@ -216,6 +216,7 @@ assert.ok(!panel.controlRows.includes(panel.reducedWristOrientationButton),
     ['trigger', panel.triggerModeButton, '#E91E63'],
     ['smoothing', panel.smoothingButton, '#2196F3'],
     ['grip speed', panel.gripSpeedButton, '#009688'],
+    ['wrist roll speed', panel.wristRollSpeedButton, '#00897B'],
     ['natural arc', panel.naturalWristArcButton, '#2E7D32'],
     ['joint clamp', panel.jointClampButton, '#546E7A'],
     ['EE clamp', panel.endEffectorClampButton, '#37474F'],
@@ -521,7 +522,7 @@ panel.jointClampMode = 'High';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
 for (const line of helpLines()) assert.equal(line.getAttribute('visible'), false);
-assert.equal(Number(panel.panel.getAttribute('height')), 0.955, 'no-Custom restores the control compact height');
+assert.equal(Number(panel.panel.getAttribute('height')), 1.15, 'no-Custom restores the control compact height');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
@@ -538,14 +539,14 @@ assert.ok(expandedH > 0.955, 'custom expand grows the fitted height');
 panel.jointClampMode = 'Off';
 panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
-assert.equal(Number(panel.panel.getAttribute('height')), 0.955, 'collapse restores the control compact height');
+assert.equal(Number(panel.panel.getAttribute('height')), 1.15, 'collapse restores the control compact height');
 {
   // The top edge stays pinned at topAnchor while the taller control tab
   // grows downward: x/z return exactly, y follows h/2 below the anchor.
   const parts = panel.panel.getAttribute('position').split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'after expand -> collapse x returns exactly');
   assert.equal(parts[2], -1.5, 'after expand -> collapse z returns exactly');
-  assert.ok(Math.abs(parts[1] + 0.955 / 2 - panel.topAnchor) < 1e-9,
+  assert.ok(Math.abs(parts[1] + 1.15 / 2 - panel.topAnchor) < 1e-9,
     'after expand -> collapse the top edge stays pinned');
 }
 console.log('B4 unified WebXR panel wiring check passed');

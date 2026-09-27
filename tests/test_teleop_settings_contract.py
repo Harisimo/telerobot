@@ -23,6 +23,7 @@ def _base_payload():
         "gripper_trigger_mode": "Press Trigger to Open",
         "motion_smoothing": "Balanced",
         "gripper_speed_mode": "Normal",
+        "wrist_roll_speed_mode": "Normal",
         "natural_wrist_arc": "Off",
         "teleop_frequency": 30,
     }
@@ -55,6 +56,7 @@ def _owner_accepts(payload):
         gripper_trigger_mode="Press Trigger to Open",
         motion_smoothing="Balanced",
         gripper_speed_mode="Normal",
+        wrist_roll_speed_mode="Normal",
         natural_wrist_arc="Off",
         teleop_frequency=30,
         joint_movement_clamp="Off",
@@ -122,10 +124,26 @@ class TeleopSettingsContractTests(unittest.TestCase):
                 self.assertEqual(_api_accepts(payload), (True, None))
                 self.assertEqual(_owner_accepts(payload), (True, None))
 
+    def test_speed_modes_round_trip_slow_normal_fast_at_all_edges(self):
+        # E1: Slow/Normal/Fast are contract-valid for both speed settings.
+        for gripper in ("Slow", "Normal", "Fast"):
+            for wrist in ("Slow", "Normal", "Fast"):
+                payload = {
+                    **_base_payload(),
+                    "gripper_speed_mode": gripper,
+                    "wrist_roll_speed_mode": wrist,
+                }
+                with self.subTest(gripper=gripper, wrist=wrist):
+                    self.assertTrue(is_valid_teleop_settings_payload(payload))
+                    self.assertEqual(_api_accepts(payload), (True, None))
+                    self.assertEqual(_owner_accepts(payload), (True, None))
+
     def test_invalid_unknown_and_out_of_range_values_are_rejected_by_both_edges(self):
         invalid = (
             {**_base_payload(), "unexpected": True},
             {**_base_payload(), "motion_smoothing": "Unsafe"},
+            {**_base_payload(), "gripper_speed_mode": "Turbo"},
+            {**_base_payload(), "wrist_roll_speed_mode": "Turbo"},
             {**_base_payload(), "natural_wrist_arc": "Unsafe"},
             {**_base_payload(), "teleop_frequency": 61},
             {**_base_payload(), "teleop_frequency": True},

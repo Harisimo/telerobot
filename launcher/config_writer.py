@@ -13,7 +13,9 @@ from .launcher_options import (
 
     SETTINGS_SCHEMA_VERSION,
     TELEOP_SETTING_DEFAULTS,
+    normalize_gripper_speed_mode,
     normalize_natural_wrist_arc,
+    normalize_wrist_roll_speed_mode,
 )
 
 
@@ -25,6 +27,7 @@ class LauncherConfigSnapshot:
     gripper_trigger_mode: str
     motion_smoothing: str
     gripper_speed_mode: str
+    wrist_roll_speed_mode: str
     natural_wrist_arc: str
     control_scheme: str
     control_bindings: dict
@@ -51,6 +54,14 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
     # canonicalizes, but a directly-built settings-like value carrying stale
     # input (True) must never reach config.yaml verbatim.
     arc = normalize_natural_wrist_arc(settings.natural_wrist_arc)
+    # E1.1 durable speeds: normalize tolerantly at this edge so a stale
+    # input can never reach config.yaml verbatim (unknown -> Normal).
+    gripper_speed = normalize_gripper_speed_mode(
+        getattr(settings, "gripper_speed_mode", "Normal")
+    )
+    wrist_speed = normalize_wrist_roll_speed_mode(
+        getattr(settings, "wrist_roll_speed_mode", "Normal")
+    )
     # Conservative control-mapping output: unknown schemes become Standard;
     # unusable bindings become the Standard preset.  A semantically invalid
     # Custom DRAFT is preserved verbatim (the effective fallback to Standard
@@ -67,7 +78,8 @@ def config_snapshot_from_settings(settings, detected_port, detected_cameras):
         precision=settings.workspace_scale,
         gripper_trigger_mode=settings.gripper_trigger_mode,
         motion_smoothing=settings.motion_smoothing,
-        gripper_speed_mode=settings.gripper_speed_mode,
+        gripper_speed_mode=gripper_speed,
+        wrist_roll_speed_mode=wrist_speed,
         natural_wrist_arc=arc,
         control_scheme=scheme,
         control_bindings=dict(stored_bindings),
@@ -262,7 +274,8 @@ teleop:
   workspace_scale: "{TELEOP_SETTING_DEFAULTS['workspace_scale']}"
   gripper_trigger_mode: "{TELEOP_SETTING_DEFAULTS['gripper_trigger_mode']}"
   motion_smoothing: "{TELEOP_SETTING_DEFAULTS['motion_smoothing']}"
-  gripper_speed_mode: "{TELEOP_SETTING_DEFAULTS['gripper_speed_mode']}"
+  gripper_speed_mode: "{config.gripper_speed_mode}"
+  wrist_roll_speed_mode: "{config.wrist_roll_speed_mode}"
   natural_wrist_arc: "{config.natural_wrist_arc}"
   control_scheme: "{config.control_scheme}"
   control_bindings: {yaml_control_bindings(config.control_bindings)}

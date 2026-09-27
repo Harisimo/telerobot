@@ -308,12 +308,13 @@ async function main() {
   panel.tabControlButton.emit('button-action');
   assert.equal(panel.activeTab, 'control');
   assert.ok(clickable(panel.controlSchemeButton), 'scheme is clickable on the Control tab');
-  // The scheme row owns slot 7 (the removed legacy row freed a slot) and the
-  // nav row packs one step below it.
-  assert.ok(Math.abs(yOf(panel.controlSchemeButton) - (0.090 - 7 * 0.070)) < 1e-9,
-    'scheme owns slot 7 right after the packed base rows');
-  assert.ok(Math.abs(panelHeight() - 0.955) < 1e-9,
-    'Control compact height is 0.955 with the nav row and no legacy row');
+  // The scheme row owns slot 8 (E1 adds the Wrist Roll Speed row to the
+  // packed base rows) and the nav row packs one step below it. The compact
+  // Control height also seats the E1 precision status line under the nav.
+  assert.ok(Math.abs(yOf(panel.controlSchemeButton) - (0.090 - 7 * 0.070 - 1 * 0.080)) < 1e-9,
+    'scheme owns slot 8 right after the packed base rows');
+  assert.ok(Math.abs(panelHeight() - 1.15) < 1e-9,
+    'Control compact height is 1.15 with the nav row, wrist row, and precision status');
   // ---- 1b. No Edit Mapping row: the nav row is the single mapping entry ----
   assert.equal(panel.editMappingButton, undefined, 'the old Custom-only Edit row is removed');
   assert.ok(!panel.controlRows.includes(undefined), 'no undefined entry joins the Control row set');
@@ -357,14 +358,15 @@ async function main() {
   assert.equal(schemeText(), 'Control Scheme: Alternative');
   assert.ok(clickable(panel.controlSchemeButton), 'authoritative state recovers the scheme row');
   assert.equal(panel.mappingOpen, false, 'Alternative does not open the sub-panel');
-  // Alternative has no gripper_analog: the Trigger row stays visible but
-  // disabled (greyed, non-interactive) while keeping its stored value.
+  // Alternative carries the analog gripper on thumbstick Y: the Trigger row
+  // stays visible and enabled (generic any-holder rule) while keeping its
+  // stored value.
   assert.equal(panel.triggerModeButton.getAttribute('visible'), true, 'Alternative keeps Trigger visible');
-  assert.equal(panel.triggerModeButton.components['vr-button'].data.disabled, true,
-    'Alternative disables Trigger (grey)');
-  assert.equal(panel.gripSpeedButton.getAttribute('visible'), true, 'Alternative keeps Grip Speed (open/close)');
+  assert.equal(panel.triggerModeButton.components['vr-button'].data.disabled, false,
+    'Alternative enables Trigger (stick-Y analog holder)');
+  assert.equal(panel.gripSpeedButton.getAttribute('visible'), true, 'Alternative keeps Grip Speed (stick-Y analog)');
   assert.equal(panel.gripperTriggerMode, 'Press Trigger to Open', 'excluded Trigger keeps its stored value');
-  assert.ok(!clickable(panel.triggerModeButton), 'disabled Trigger is not a raycast target');
+  assert.ok(clickable(panel.triggerModeButton), 'enabled Trigger is a raycast target');
 
   // ---- 2b. Alternative -> Custom: staged, confirmed, nothing auto-opens ----
   // Built inside the vm realm (cloneBindings runs in-context) so the
@@ -389,8 +391,8 @@ async function main() {
     'confirmed draft hydrates the displayed bindings');
   assert.ok(clickable(panel.controlSchemeButton), 'confirm recovers the scheme row (no modal owns it)');
   assert.ok(clickable(panel.mappingNavButton), 'the single nav row stays clickable under Custom');
-  assert.ok(Math.abs(panelHeight() - 0.955) < 1e-9,
-    'Custom compact height stays 0.955 with the visible-but-disabled Trigger + nav rows');
+  assert.ok(Math.abs(panelHeight() - 1.15) < 1e-9,
+    'Custom compact height stays 1.15 with the enabled Trigger + nav rows (stick-Y analog shows Grip Speed)');
 
   // ---- 2c. Nav opens without cycling schemes ----
   {
@@ -481,11 +483,11 @@ async function main() {
       `row ${index} is the ${input} input`);
   });
   assert.equal(mappingLabel('grip'), 'Grip — Clutch');
-  assert.equal(mappingLabel('trigger'), 'Trigger: None');
-  assert.equal(mappingLabel('face_primary'), 'A / X: Gripper Close');
-  assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Open');
-  assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: None');
-  assert.equal(mappingLabel('thumbstick_x'), 'Thumbstick Left / Right: Wrist Roll Analog');
+  assert.equal(mappingLabel('trigger'), 'Trigger: Precision Mode');
+  assert.equal(mappingLabel('face_primary'), 'A / X: Wrist Roll Right');
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Left');
+  assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Gripper Analog');
+  assert.equal(mappingLabel('thumbstick_x'), 'Thumbstick Left / Right: None');
   assert.deepEqual(Object.keys(panel._mappingDraft.bindings).sort(), [...expectedOrder].sort(),
     'the draft carries exactly the 6 keys');
   assert.deepEqual(panel._mappingDraft.bindings, alternativeSeed,
@@ -567,15 +569,17 @@ async function main() {
 
   // ---- 5. Row compat lists come straight from the production table ----
   // Grip/Trigger/faces carry engage as an ordinary action; the thumbstick
-  // axes carry only the analog actions (never engage, never digital).
+  // axes carry the analog actions plus precision (never engage, never
+  // digital gripper/roll).
   assert.deepEqual([...Bindings.COMPATIBILITY.grip],
-    ['none', 'engage', 'gripper_analog']);
+    ['none', 'engage', 'gripper_analog', 'precision_toggle']);
   assert.deepEqual([...Bindings.COMPATIBILITY.trigger],
-    ['none', 'engage', 'gripper_analog']);
+    ['none', 'engage', 'gripper_analog', 'precision_toggle']);
   assert.deepEqual([...Bindings.COMPATIBILITY.face_primary],
-    ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right']);
+    ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right',
+     'precision_toggle']);
   assert.deepEqual([...Bindings.COMPATIBILITY.thumbstick_y],
-    ['none', 'gripper_analog', 'wrist_roll_analog']);
+    ['none', 'gripper_analog', 'wrist_roll_analog', 'precision_toggle']);
   assert.deepEqual([...panel._compatibleActionsFor('grip')],
     [...Bindings.COMPATIBILITY.grip], 'rows cycle the full compat list');
   assert.deepEqual([...panel._compatibleActionsFor('thumbstick_x')],
@@ -587,8 +591,15 @@ async function main() {
   // rows byte-identical, zero sends, and no pending state. The walk passes
   // through two-Clutch (red block, Apply disabled) and zero-Clutch states,
   // gripper/roll warnings, and ends on a valid dirty draft.
-  // S0: grip=engage, trigger=none, fp=close, fs=open, ty=none, tx=roll_analog.
-  tapRowOnce('trigger', 'engage'); // S1: two Clutches (grip + trigger)
+  // S0: grip=engage, trigger=precision_toggle, fp=roll-right, fs=roll-left,
+  // ty=gripper_analog, tx=none.
+  tapRowOnce('trigger', 'none'); // S1a: precision -> none (single clutch on grip)
+  assert.equal(mappingLabel('trigger'), 'Trigger: None');
+  assert.equal(draftEngageCount(), 1, 'precision cleared, clutch stays on grip');
+  assert.equal(mappingNotice(), '', 'single analog holder never warns');
+  assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
+  assert.equal(applyDisabled(), false);
+  tapRowOnce('trigger', 'engage'); // S1b: two Clutches (grip + trigger)
   assert.equal(draftEngageCount(), 2, 'non-destructive tap keeps the previous holder');
   assert.equal(panel._mappingDraft.bindings.grip, 'engage', 'previous holder untouched');
   assert.equal(mappingLabel('grip'), 'Grip — Clutch', 'first holder keeps the suffix');
@@ -607,40 +618,64 @@ async function main() {
     assert.equal(panel.mappingOpen, true, 'invalid Apply stays in the editor');
     assert.equal(panel.controlMappingPending, null, 'invalid Apply enters no pending state');
   }
-  tapRowOnce('grip', 'gripper_analog'); // S2: clutch=trigger; gripper analog + button mix
+  tapRowOnce('grip', 'gripper_analog'); // S2: clutch=trigger; duplicate analog holders
   assert.equal(draftEngageCount(), 1, 'exactly one clutch again');
   assert.equal(mappingLabel('trigger'), 'Trigger — Clutch', 'suffix follows the single holder');
   assert.equal(mappingLabel('grip'), 'Grip: Gripper Analog');
-  assert.equal(mappingNotice(), 'Warning: Gripper has both analog and button controls');
+  assert.equal(mappingNotice(), 'Warning: Gripper Analog is mapped to multiple controls');
   assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
   assert.equal(mappingStatusColor(), '#FFE082', 'dirty-valid status is amber');
   assert.equal(applyDisabled(), false, 'Apply stays enabled alongside warnings');
   assert.ok(clickable(panel.mappingApplyButton), 'Apply stays a raycast target alongside warnings');
-  assertNoLegacyWording('gripper mix warning');
-  tapRowOnce('grip', 'none'); // S3: clutch=trigger, warnings clear
+  assertNoLegacyWording('gripper duplicate warning');
+  tapRowOnce('grip', 'precision_toggle'); // S3: precision cycles on the grip row
+  assert.equal(mappingLabel('grip'), 'Grip: Precision Mode');
+  assert.equal(draftEngageCount(), 1);
+  assert.equal(mappingNotice(), '', 'single analog holder never warns');
+  assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
+  assert.equal(applyDisabled(), false);
+  tapRowOnce('grip', 'none'); // S3b: warnings clear
   assert.equal(draftEngageCount(), 1);
   assert.equal(mappingNotice(), '', 'warnings clear when the mix is gone');
   assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
   assert.equal(applyDisabled(), false);
-  tapRowOnce('face_primary', 'wrist_roll_left'); // close -> left
-  assert.equal(mappingLabel('face_primary'), 'A / X: Wrist Roll Left');
+  tapRowOnce('face_secondary', 'wrist_roll_right'); // S4: left -> right (matches fp)
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Right');
   assert.equal(draftEngageCount(), 1, 'cycling another row keeps the clutch');
-  assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
+  assert.equal(mappingNotice(), 'Warning: Wrist Roll Right is mapped to multiple controls',
+    'matching digitals warn as duplicates');
   assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
+  assert.equal(applyDisabled(), false);
+  tapRowOnce('face_secondary', 'precision_toggle'); // S4b: right -> precision
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: Precision Mode');
+  assert.equal(mappingNotice(), '', 'single digital never warns');
+  tapRowOnce('face_secondary', 'none'); // S4c: back to none
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: None');
+  assert.equal(mappingNotice(), '');
+  assert.equal(draftEngageCount(), 1);
+  tapRowOnce('thumbstick_x', 'gripper_analog'); // S5: duplicate gripper holders (ty + tx)
+  assert.equal(mappingLabel('thumbstick_x'), 'Thumbstick Left / Right: Gripper Analog');
+  assert.equal(mappingNotice(), 'Warning: Gripper Analog is mapped to multiple controls');
+  assert.equal(draftEngageCount(), 1);
+  assert.equal(applyDisabled(), false);
+  tapRowOnce('thumbstick_x', 'wrist_roll_analog'); // S6: roll mix (analog tx + digitals)
+  assert.equal(mappingLabel('thumbstick_x'), 'Thumbstick Left / Right: Wrist Roll Analog');
+  assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
+  assert.equal(draftEngageCount(), 1);
   assert.equal(applyDisabled(), false, 'Apply stays enabled alongside the roll warning');
   assertNoLegacyWording('roll mix warning');
-  tapRowOnce('face_primary', 'wrist_roll_right'); // left -> right
-  assert.equal(mappingLabel('face_primary'), 'A / X: Wrist Roll Right');
+  tapRowOnce('thumbstick_x', 'precision_toggle'); // S7: precision cycles on the axis row
+  assert.equal(mappingLabel('thumbstick_x'), 'Thumbstick Left / Right: Precision Mode');
+  assert.equal(mappingNotice(), '');
   assert.equal(draftEngageCount(), 1);
-  assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
-  tapRowOnce('face_primary', 'none'); // right -> none
-  assert.equal(mappingLabel('face_primary'), 'A / X: None');
-  assert.equal(mappingNotice(), '', 'roll warning clears with the digital');
+  tapRowOnce('thumbstick_x', 'none'); // S8: back to the seed value
+  assert.equal(mappingLabel('thumbstick_x'), 'Thumbstick Left / Right: None');
+  assert.equal(mappingNotice(), '');
   assert.equal(draftEngageCount(), 1);
-  tapRowOnce('face_primary', 'engage'); // none -> engage: two Clutches (trigger + fp)
+  tapRowOnce('grip', 'engage'); // S9: clutch=grip; two Clutches (grip + trigger)
   assert.equal(draftEngageCount(), 2);
-  assert.equal(mappingLabel('trigger'), 'Trigger — Clutch', 'first holder keeps the suffix');
-  assert.equal(mappingLabel('face_primary'), 'A / X: Clutch');
+  assert.equal(mappingLabel('grip'), 'Grip — Clutch', 'first holder keeps the suffix');
+  assert.equal(mappingLabel('trigger'), 'Trigger: Clutch');
   assert.equal(mappingStatus(), 'Clutch is assigned to multiple controls');
   assert.equal(mappingStatusColor(), '#EF9A9A');
   assert.equal(applyDisabled(), true, 'Apply is disabled on the second two-Clutch state');
@@ -652,52 +687,21 @@ async function main() {
     assert.equal(panel.mappingOpen, true, 'second invalid Apply stays in the editor');
     assert.equal(panel.controlMappingPending, null);
   }
-  tapRowOnce('trigger', 'gripper_analog'); // S5: clutch=fp; gripper mix returns
+  tapRowOnce('trigger', 'gripper_analog'); // S10: clutch=grip; duplicate analog (trigger + ty)
   assert.equal(draftEngageCount(), 1);
-  assert.equal(mappingLabel('face_primary'), 'A / X — Clutch', 'suffix follows the single holder');
   assert.equal(mappingLabel('trigger'), 'Trigger: Gripper Analog');
-  assert.equal(mappingNotice(), 'Warning: Gripper has both analog and button controls');
+  assert.equal(mappingNotice(), 'Warning: Gripper Analog is mapped to multiple controls');
   assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
   assert.equal(applyDisabled(), false);
-  tapRowOnce('trigger', 'none'); // S6: clutch=fp, warnings clear
+  tapRowOnce('trigger', 'precision_toggle'); // S10b: single holder again
+  assert.equal(mappingLabel('trigger'), 'Trigger: Precision Mode');
+  assert.equal(mappingNotice(), '');
+  tapRowOnce('trigger', 'none'); // S10c: warnings clear
   assert.equal(mappingNotice(), '');
   assert.equal(draftEngageCount(), 1);
-  tapRowOnce('face_secondary', 'gripper_close'); // open -> close
-  assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Close');
-  assert.equal(draftEngageCount(), 1, 'still one clutch (face_primary)');
-  assert.equal(mappingNotice(), '', 'open+close alone never warns');
-  tapRowOnce('face_secondary', 'wrist_roll_left'); // close -> left
-  assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
-  assert.equal(draftEngageCount(), 1);
-  tapRowOnce('face_secondary', 'wrist_roll_right'); // left -> right
-  assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
-  assert.equal(draftEngageCount(), 1);
-  tapRowOnce('face_secondary', 'none'); // right -> none
-  assert.equal(mappingNotice(), '');
-  assert.equal(draftEngageCount(), 1);
-  tapRowOnce('face_secondary', 'engage'); // none -> engage: two Clutches (fp + fs)
-  assert.equal(draftEngageCount(), 2);
-  assert.equal(mappingLabel('face_primary'), 'A / X — Clutch');
-  assert.equal(mappingLabel('face_secondary'), 'B / Y: Clutch');
-  assert.equal(mappingStatus(), 'Clutch is assigned to multiple controls');
-  assert.equal(applyDisabled(), true, 'Apply is disabled on the third two-Clutch state');
-  assertNoLegacyWording('third two-Clutch block');
-  {
-    const sendsBefore = settingsSends.length;
-    panel.onMappingApplyAction();
-    assert.equal(settingsSends.length, sendsBefore, 'third invalid Apply sends nothing');
-    assert.equal(panel.mappingOpen, true);
-    assert.equal(panel.controlMappingPending, null);
-  }
-  tapRowOnce('face_primary', 'gripper_open'); // S8: clutch=fs only
-  assert.equal(draftEngageCount(), 1);
-  assert.equal(mappingLabel('face_primary'), 'A / X: Gripper Open');
-  assert.equal(mappingLabel('face_secondary'), 'B / Y — Clutch');
-  assert.equal(mappingNotice(), '', 'single digital never warns');
-  assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
-  tapRowOnce('face_secondary', 'gripper_open'); // S9: ZERO clutches + duplicate open
+  tapRowOnce('grip', 'gripper_analog'); // S11: ZERO clutches + duplicate analog
   assert.equal(draftEngageCount(), 0, 'holder cycled away: zero clutches');
-  assert.equal(mappingNotice(), 'Warning: Gripper Open is mapped to multiple controls',
+  assert.equal(mappingNotice(), 'Warning: Gripper Analog is mapped to multiple controls',
     'duplicate warning still shows while blocked');
   assert.equal(mappingStatus(), 'Choose one Clutch before applying');
   assert.equal(mappingStatusColor(), '#EF9A9A', 'zero-Clutch block is red');
@@ -710,18 +714,70 @@ async function main() {
     assert.equal(panel.mappingOpen, true, 'zero-Clutch Apply stays in the editor');
     assert.equal(panel.controlMappingPending, null);
   }
-  tapRowOnce('face_secondary', 'gripper_close'); // S10: still zero; open+close pair silent
+  tapRowOnce('grip', 'precision_toggle'); // S12: still zero; single holder
   assert.equal(draftEngageCount(), 0);
-  assert.equal(mappingNotice(), '', 'complementary Open+Close pair stays silent');
+  assert.equal(mappingLabel('grip'), 'Grip: Precision Mode');
+  assert.equal(mappingNotice(), '');
   assert.equal(mappingStatus(), 'Choose one Clutch before applying');
   assert.equal(applyDisabled(), true);
-  tapRowOnce('grip', 'engage'); // S11: clutch=grip; valid dirty draft, pairs silent
+  tapRowOnce('grip', 'none'); // S13: still zero
+  assert.equal(draftEngageCount(), 0);
+  assert.equal(mappingNotice(), '');
+  tapRowOnce('grip', 'engage'); // S14: clutch=grip; valid dirty draft
   assert.equal(draftEngageCount(), 1);
   assert.equal(mappingLabel('grip'), 'Grip — Clutch');
-  assert.equal(mappingNotice(), '', 'complementary pairs stay silent on the final draft');
+  assert.equal(mappingNotice(), '', 'valid repair clears warnings');
   assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
   assert.equal(applyDisabled(), false);
   assert.ok(clickable(panel.mappingApplyButton), 'repaired Apply is a raycast target again');
+  // Open+Close pair silence, from the repaired draft
+  // {grip:engage, trigger:none, fp:right, fs:none, ty:gripper_analog, tx:none}.
+  tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // analog gripper away; roll mix appears
+  assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
+  tapRowOnce('thumbstick_y', 'precision_toggle'); // no analog anywhere
+  assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Precision Mode');
+  assert.equal(mappingNotice(), '');
+  tapRowOnce('face_primary', 'precision_toggle'); // right -> precision (matches ty)
+  assert.equal(mappingLabel('face_primary'), 'A / X: Precision Mode');
+  assert.equal(draftEngageCount(), 1);
+  assert.equal(mappingNotice(), 'Warning: Precision Mode is mapped to multiple controls',
+    'duplicate precision warns like any duplicated action');
+  tapRowOnce('face_primary', 'none');
+  assert.equal(mappingLabel('face_primary'), 'A / X: None');
+  tapRowOnce('face_primary', 'engage'); // two Clutches (grip + fp)
+  assert.equal(draftEngageCount(), 2);
+  assert.equal(mappingStatus(), 'Clutch is assigned to multiple controls');
+  tapRowOnce('face_primary', 'gripper_open'); // clutch=grip; single digital
+  assert.equal(draftEngageCount(), 1);
+  assert.equal(mappingLabel('face_primary'), 'A / X: Gripper Open');
+  assert.equal(mappingNotice(), '', 'single digital never warns');
+  assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
+  tapRowOnce('face_secondary', 'engage'); // none -> engage: two Clutches (grip + fs)
+  assert.equal(draftEngageCount(), 2);
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: Clutch');
+  assert.equal(mappingStatus(), 'Clutch is assigned to multiple controls');
+  assert.equal(applyDisabled(), true, 'Apply is disabled on the third two-Clutch state');
+  assertNoLegacyWording('third two-Clutch block');
+  {
+    const sendsBefore = settingsSends.length;
+    panel.onMappingApplyAction();
+    assert.equal(settingsSends.length, sendsBefore, 'third invalid Apply sends nothing');
+    assert.equal(panel.mappingOpen, true);
+    assert.equal(panel.controlMappingPending, null);
+  }
+  tapRowOnce('face_secondary', 'gripper_open'); // duplicate open + clutch=grip
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Open');
+  assert.equal(draftEngageCount(), 1);
+  assert.equal(mappingNotice(), 'Warning: Gripper Open is mapped to multiple controls',
+    'duplicate open warns while valid');
+  assert.equal(applyDisabled(), false, 'duplicate warning does not block Apply');
+  tapRowOnce('face_secondary', 'gripper_close'); // open+close pair, no analog: silent
+  assert.equal(draftEngageCount(), 1);
+  assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Close');
+  assert.equal(mappingNotice(), '', 'complementary Open+Close pair stays silent');
+  assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
+  assert.equal(applyDisabled(), false);
+  assert.ok(clickable(panel.mappingApplyButton), 'final Apply is a raycast target');
   assert.ok(Bindings.validateBindings(panel._mappingDraft.bindings).valid,
     'walked draft validates');
   assertNoLegacyWording('walked draft');
@@ -734,13 +790,14 @@ async function main() {
   }
 
   // ---- 5e. Grip never offers Grip Open/Close (string/action sweep) ----
-  // The grip row cycles None -> Clutch -> Gripper Analog -> None only: the
-  // compat list carries analog (not open/close) and no user-facing grip
-  // row/label ever offers the removed digital gripper actions.
+  // The grip row cycles None -> Clutch -> Gripper Analog -> Precision Mode
+  // -> None: the compat list carries analog + precision (not open/close)
+  // and no user-facing grip row/label ever offers the removed digital
+  // gripper actions.
   {
     const gripOptions = [...panel._compatibleActionsFor('grip')];
-    assert.deepEqual(gripOptions, ['none', 'engage', 'gripper_analog'],
-      'grip row offers exactly None/Clutch/Gripper Analog');
+    assert.deepEqual(gripOptions, ['none', 'engage', 'gripper_analog', 'precision_toggle'],
+      'grip row offers exactly None/Clutch/Gripper Analog/Precision Mode');
     assert.ok(!gripOptions.includes('gripper_open'), 'grip never offers Gripper Open');
     assert.ok(!gripOptions.includes('gripper_close'), 'grip never offers Gripper Close');
     assert.equal(Bindings.isCompatible('grip', 'gripper_open'), false,
@@ -749,23 +806,31 @@ async function main() {
       'gripper_close rejected on grip');
     assert.equal(Bindings.isCompatible('grip', 'gripper_analog'), true,
       'gripper_analog accepted on grip');
+    assert.equal(Bindings.isCompatible('grip', 'precision_toggle'), true,
+      'precision_toggle accepted on grip');
     for (const label of [mappingLabel('grip'), mappingNotice(), mappingStatus()]) {
       assert.ok(!label.includes('Gripper Open'), `no Grip Open wording: ${label}`);
       assert.ok(!label.includes('Gripper Close'), `no Grip Close wording: ${label}`);
     }
   }
   // Axis rows can never take the clutch: a full cycle never shows engage and
-  // every step leaves all other rows byte-identical.
+  // every step leaves all other rows byte-identical. (The walked draft left
+  // ty on precision, so the cycle runs precision -> none -> analog ->
+  // roll -> precision.)
   {
     const sendsBefore = settingsSends.length;
+    tapRowOnce('thumbstick_y', 'none'); // precision_toggle -> none
+    assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: None');
+    assert.equal(mappingNotice(), '', 'open+close pair stays silent without analog');
     tapRowOnce('thumbstick_y', 'gripper_analog'); // none -> gripper_analog
     assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Gripper Analog');
     assert.equal(mappingNotice(), 'Warning: Gripper has both analog and button controls',
       'axis analog joins the gripper mix warning');
     tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // gripper_analog -> wrist_roll_analog
     assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Wrist Roll Analog');
-    tapRowOnce('thumbstick_y', 'none'); // wrist_roll_analog -> none (never engage)
-    assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: None');
+    assert.equal(mappingNotice(), '', 'no roll digitals present, so no roll warning');
+    tapRowOnce('thumbstick_y', 'precision_toggle'); // wrist_roll_analog -> precision (never engage)
+    assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Precision Mode');
     assert.equal(draftEngageCount(), 1, 'axis cycling never moves the clutch');
     assert.equal(mappingLabel('grip'), 'Grip — Clutch');
     assert.equal(mappingNotice(), '', 'axis warnings clear at the end of the cycle');
@@ -782,12 +847,12 @@ async function main() {
     'draft edits emit zero invalid-bindings warnings');
 
   // ---- 6. Gripper context rows derive from the EFFECTIVE applied map ----
-  // The Alternative effective map has no gripper_analog, so Trigger stays
-  // visible but disabled while Grip Speed stays — and the whole draft walk
-  // above changed neither.
-  assert.equal(panel.triggerModeButton.getAttribute('visible'), true, 'no-analog map keeps Trigger visible');
-  assert.equal(panel.triggerModeButton.components['vr-button'].data.disabled, true,
-    'no-analog map disables Trigger');
+  // The Alternative effective map carries gripper_analog on thumbstick Y,
+  // so Trigger stays visible and enabled while Grip Speed stays — and the
+  // whole draft walk above changed neither.
+  assert.equal(panel.triggerModeButton.getAttribute('visible'), true, 'analog map keeps Trigger visible');
+  assert.equal(panel.triggerModeButton.components['vr-button'].data.disabled, false,
+    'analog map enables Trigger');
   assert.equal(panel.gripSpeedButton.getAttribute('visible'), true, 'Alternative map keeps Grip Speed');
   assert.deepEqual(panel._effectiveControlBindings(), alternativeSeed,
     'effective applied map unchanged by draft edits');
@@ -819,41 +884,56 @@ async function main() {
     panel.updateControlControls();
     assert.deepEqual(panel._effectiveControlBindings(), alternativeSeed,
       'probe restores the applied map');
-    assert.equal(panel.triggerModeButton.components['vr-button'].data.disabled, true,
-      'restore re-disables Trigger for the no-analog map');
+    assert.equal(panel.triggerModeButton.components['vr-button'].data.disabled, false,
+      'restore re-enables Trigger for the analog map');
   }
 
   // ---- 7. Valid Apply sends exactly once; brief "Mapping applied" ----
-  // Rebuild the S11 result deterministically from the Alternative seed
-  // (open/close pair home on the faces, clutch home on grip), commit through
-  // the explicit Apply control: exactly ONE runtime_settings packet through
-  // the existing pending/ack/watchdog protocol. The authoritative echo then
-  // adopts the applied values and the closed status briefly reads
-  // "Mapping applied".
+  // Build a valid dirty draft deterministically from the Alternative seed
+  // and commit through the explicit Apply control: exactly ONE
+  // runtime_settings packet through the existing pending/ack/watchdog
+  // protocol. The authoritative echo then adopts the applied values and
+  // the closed status briefly reads "Mapping applied".
   {
     tap(panel.mappingNavButton);
     assert.equal(panel.mappingOpen, true, 'nav reopens for the Apply');
     assert.equal(mappingStatus(), 'No unsaved changes', 'reopen re-seeds pristine');
-    tapRowOnce('face_secondary', 'gripper_close'); // open -> close
-    tapRowOnce('face_primary', 'wrist_roll_left'); // close -> left: roll mix
-    assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
-    tapRowOnce('face_primary', 'wrist_roll_right'); // left -> right
-    tapRowOnce('face_primary', 'none'); // right -> none
-    assert.equal(mappingNotice(), '', 'roll warning clears with the digital');
-    tapRowOnce('face_primary', 'engage'); // none -> engage: two Clutches (grip + fp)
+    tapRowOnce('trigger', 'none'); // seed precision -> none (keeps later taps single-holder)
+    assert.equal(mappingLabel('trigger'), 'Trigger: None');
+    assert.equal(draftEngageCount(), 1, 'clutch stays on grip');
+    assert.equal(mappingNotice(), '', 'single analog holder never warns');
+    tapRowOnce('face_secondary', 'wrist_roll_right'); // seed roll-left -> roll-right (matches fp)
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Right');
+    assert.equal(mappingNotice(), 'Warning: Wrist Roll Right is mapped to multiple controls',
+      'matching seed digitals warn as duplicates');
+    tapRowOnce('face_secondary', 'precision_toggle'); // roll-right -> precision
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Precision Mode');
+    tapRowOnce('face_secondary', 'none');
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: None');
+    tapRowOnce('face_secondary', 'engage'); // none -> engage: two Clutches (grip + fs)
+    assert.equal(draftEngageCount(), 2, 'two clutches block');
     assert.equal(mappingStatus(), 'Clutch is assigned to multiple controls');
     assert.equal(applyDisabled(), true);
-    tapRowOnce('face_primary', 'gripper_open'); // engage -> open: repaired
-    assert.equal(mappingLabel('face_primary'), 'A / X: Gripper Open');
+    tapRowOnce('face_secondary', 'gripper_open'); // engage -> open: repaired
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Open');
     assert.equal(draftEngageCount(), 1, 'clutch home on grip again');
-    assert.equal(mappingNotice(), '', 'open/close pair stays silent');
+    assert.equal(mappingNotice(), 'Warning: Gripper has both analog and button controls',
+      'analog stick-Y plus digital open warns');
     tapRowOnce('grip', 'gripper_analog'); // engage -> analog: zero clutches
     assert.equal(mappingStatus(), 'Choose one Clutch before applying');
-    tapRowOnce('grip', 'none'); // analog -> none: still zero
+    tapRowOnce('grip', 'precision_toggle'); // analog -> precision: still zero
+    assert.equal(mappingLabel('grip'), 'Grip: Precision Mode');
+    assert.equal(mappingStatus(), 'Choose one Clutch before applying');
+    tapRowOnce('grip', 'none'); // precision -> none: still zero
     assert.equal(mappingStatus(), 'Choose one Clutch before applying');
     tapRowOnce('grip', 'engage'); // none -> engage: repaired
     assert.equal(mappingLabel('grip'), 'Grip — Clutch');
     assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
+    tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // analog gripper away; roll mix appears
+    assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Wrist Roll Analog');
+    assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
+    tapRowOnce('thumbstick_y', 'precision_toggle'); // no analog anywhere: quiet final draft
+    assert.equal(mappingLabel('thumbstick_y'), 'Thumbstick Up / Down: Precision Mode');
     assert.equal(mappingNotice(), '', 'final draft carries no warnings');
     assertNoLegacyWording('pre-Apply draft');
     const draftBefore = JSON.parse(JSON.stringify(panel._mappingDraft.bindings));
@@ -890,19 +970,25 @@ async function main() {
   assert.equal(clickable(panel.mappingBackButton), false, 'Back is not a target outside the modal');
 
   // ---- 7b. Back discards the draft and restores the applied display ----
-  // Applied S11: grip=engage, trigger=none, fp=open, fs=close, ty=none, tx=roll.
+  // Applied §7: grip=engage, trigger=none, fp=roll-right, fs=open,
+  // ty=precision, tx=none.
   {
     tap(panel.mappingNavButton);
     assert.equal(panel.mappingOpen, true, 'nav reopens the sub-page without sending');
     const sendsBefore = settingsSends.length;
-    tapRowOnce('face_primary', 'gripper_close'); // open -> close: duplicate close draft
-    assert.equal(mappingLabel('face_primary'), 'A / X: Gripper Close', 'draft label follows the tap');
+    tapRowOnce('face_secondary', 'gripper_close'); // open -> close
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Close', 'draft label follows the tap');
     assert.equal(mappingLabel('grip'), 'Grip — Clutch', 'non-destructive tap keeps the holder');
-    assert.equal(mappingNotice(), 'Warning: Gripper Close is mapped to multiple controls',
-      'duplicate close warns without blocking');
+    tapRowOnce('face_secondary', 'wrist_roll_left'); // close -> left: single digital, silent
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Left', 'draft label follows the tap');
+    assert.equal(mappingNotice(), '', 'single digital never warns against the opposite roll');
+    tapRowOnce('face_secondary', 'wrist_roll_right'); // left -> right: duplicate right draft
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Right', 'draft label follows the tap');
+    assert.equal(mappingNotice(), 'Warning: Wrist Roll Right is mapped to multiple controls',
+      'duplicate right warns without blocking');
     assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
     assert.equal(applyDisabled(), false, 'Apply stays enabled on a duplicate warning');
-    assertNoLegacyWording('duplicate close');
+    assertNoLegacyWording('duplicate right');
     tap(panel.mappingBackButton);
     assert.equal(panel.mappingOpen, false, 'Back closes');
     assert.equal(settingsSends.length, sendsBefore, 'Back sends nothing');
@@ -920,9 +1006,12 @@ async function main() {
   }
 
   // ---- 7c. Apply while a send is pending adds no second send ----
+  // (The §7 applied draft left ty on precision, so the cycle runs
+  // precision -> none -> analog.)
   {
     tap(panel.mappingNavButton);
     assert.equal(panel.mappingOpen, true);
+    tapRowOnce('thumbstick_y', 'none'); // precision -> none
     tapRowOnce('thumbstick_y', 'gripper_analog'); // none -> analog: dirty valid draft
     const staged = applyDraft(); // arms the pending send, closes the editor
     assert.ok(panel.controlMappingPending, 'Apply arms the pending send');
@@ -994,17 +1083,17 @@ async function main() {
     panel.onMappingBackAction();
   }
   {
-    // Roll mix + duplicate roll analog: single warning exact, combined
-    // warnings collapse to first + count.
+    // Roll mix + combined collapse, from the applied gripper-mix state
+    // {grip:engage, trigger:none, fp:roll-right, fs:open, ty:gripper_analog}.
     tap(panel.mappingNavButton);
     assert.equal(mappingStatus(), 'No unsaved changes', 'reopen is pristine despite the warning');
-    tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // analog -> roll: duplicate roll only
-    assert.equal(mappingNotice(), 'Warning: Wrist Roll Analog is mapped to multiple controls');
+    tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // analog gripper -> roll: roll mix only
+    assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
     assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
-    assert.equal(applyDisabled(), false, 'Apply stays enabled on a duplicate warning');
-    tapRowOnce('face_secondary', 'wrist_roll_left'); // close -> left: roll mix joins
+    assert.equal(applyDisabled(), false, 'Apply stays enabled on a warning');
+    tapRowOnce('thumbstick_x', 'gripper_analog'); // none -> analog: gripper mix joins
     assert.equal(mappingNotice(),
-      'Warning: Wrist Roll Analog is mapped to multiple controls (+1 more)',
+      'Warning: Gripper has both analog and button controls (+1 more)',
       'combined warnings collapse to first + count');
     assert.equal(mappingStatus(), 'Unsaved changes — Apply to save');
     assert.equal(applyDisabled(), false, 'Apply stays enabled on combined warnings');
@@ -1013,26 +1102,28 @@ async function main() {
     panel.onMappingBackAction();
   }
   {
-    // Complementary digital pairs alone never warn: open+close, left+right.
+    // Complementary digital pairs alone never warn (open+close is pinned
+    // by the 5w walk ending; left+right is pinned here).
     tap(panel.mappingNavButton);
-    tapRowOnce('thumbstick_x', 'none'); // roll -> none: roll analog clears
-    tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // analog -> roll
-    tapRowOnce('thumbstick_y', 'none'); // roll -> none: gripper mix clears
-    assert.equal(mappingNotice(), '', 'Open+Close pair alone stays silent');
-    assert.ok(Bindings.validateBindings(panel._mappingDraft.bindings).valid,
-      'complementary gripper pair validates');
-    assert.equal(applyDisabled(), false);
-    tapRowOnce('face_primary', 'gripper_close'); // open -> close
-    tapRowOnce('face_primary', 'wrist_roll_left'); // close -> left
-    tapRowOnce('face_secondary', 'wrist_roll_left'); // close -> left
-    tapRowOnce('face_secondary', 'wrist_roll_right'); // left -> right
-    assert.equal(panel._mappingDraft.bindings.face_primary, 'wrist_roll_left');
-    assert.equal(panel._mappingDraft.bindings.face_secondary, 'wrist_roll_right');
-    assert.equal(mappingNotice(), '', 'Roll Left + Roll Right alone stays silent');
+    tapRowOnce('thumbstick_y', 'wrist_roll_analog'); // gripper analog away; roll mix (fp=R)
+    assert.equal(mappingNotice(), 'Warning: Wrist Roll has both analog and button controls');
+    tapRowOnce('thumbstick_y', 'precision_toggle'); // quiet
+    assert.equal(mappingNotice(), '');
+    tapRowOnce('thumbstick_y', 'none'); // mix clears with the analog
+    assert.equal(mappingNotice(), '');
+    tapRowOnce('face_secondary', 'gripper_close'); // open -> close
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Gripper Close');
+    assert.equal(mappingNotice(), '', 'single digitals never warn');
+    tapRowOnce('face_secondary', 'wrist_roll_left'); // close -> left: complementary pair
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Left');
+    assert.equal(mappingNotice(), '', 'complementary Left+Right pair stays silent');
     assert.ok(Bindings.validateBindings(panel._mappingDraft.bindings).valid,
       'complementary roll pair validates');
     assert.equal(applyDisabled(), false);
-    assertNoLegacyWording('complementary roll pair');
+    tapRowOnce('face_secondary', 'wrist_roll_right'); // left -> right: duplicate right
+    assert.equal(mappingLabel('face_secondary'), 'B / Y: Wrist Roll Right');
+    assert.equal(mappingNotice(), 'Warning: Wrist Roll Right is mapped to multiple controls',
+      'duplicate right warns without blocking');
     panel.onMappingBackAction();
   }
 
@@ -1071,10 +1162,28 @@ async function main() {
   assert.equal(panel.gripSpeedButton.getAttribute('visible'), true, 'open/close keeps Grip Speed');
   assert.equal(panel.gripperTriggerMode, 'Press Trigger to Open', 'excluded rows keep stored values');
   assert.equal(panel.gripperSpeedMode, 'Normal');
-  // Excluded settings still send normally: the base fields ride every packet.
+  // E1.3 pre-hydration speed gate: runtime settings never hydrated here (no
+  // clamp keys arrived), so both speed keys are omitted — never clobbering
+  // stored speeds with defaults — while the base fields ride every packet.
   panel.sendCurrentRuntimeSettings();
   assert.equal(lastSend()[1], 'Press Trigger to Open', 'excluded Trigger mode still sends');
-  assert.equal(lastSend()[3], 'Normal', 'hidden Grip Speed still sends');
+  assert.equal(lastSend()[3], undefined, 'pre-hydration Grip Speed key omitted');
+  assert.equal(lastSend()[8], undefined, 'pre-hydration Wrist Roll Speed key omitted');
+  assert.ok(!JSON.stringify(lastSend()).includes('gripper_speed_mode'),
+    'pre-hydration packet carries no gripper speed key at all');
+  assert.ok(!JSON.stringify(lastSend()).includes('wrist_roll_speed_mode'),
+    'pre-hydration packet carries no wrist roll speed key at all');
+  // Hydrate runtime settings (clamp keys mark hydration); stored speeds
+  // ride normally from here on.
+  revision += 1;
+  panel.onRuntimeSettingsState({ detail: {
+    revision,
+    joint_movement_clamp: 'High',
+    end_effector_movement_clamp: 'High',
+  } });
+  panel.sendCurrentRuntimeSettings();
+  assert.equal(lastSend()[3], 'Normal', 'post-hydration Grip Speed sends');
+  assert.equal(lastSend()[8], 'Normal', 'post-hydration Wrist Roll Speed sends');
   // Reopen the editor through the nav row on the hydrated draft: labels
   // follow the stored map and no scheme changes hands.
   {
@@ -1179,6 +1288,59 @@ async function main() {
     assert.equal(settingsSends.length, sendsBefore + 1);
     assert.equal(settingsSends.at(-1)[6], undefined, 'pre-hydration send omits control_scheme');
     assert.equal(settingsSends.at(-1)[7], undefined, 'pre-hydration send omits control_bindings');
+    // E1.3 pre-hydration speed gate: stored Fast/Slow survive an unrelated
+    // pre-hydration send (both keys omitted); an intentional speed change
+    // transmits only its own key; hydration restores full values.
+    assert.equal(settingsSends.at(-1)[3], undefined, 'pre-hydration send omits gripper_speed_mode');
+    assert.equal(settingsSends.at(-1)[8], undefined, 'pre-hydration send omits wrist_roll_speed_mode');
+    assert.ok(!JSON.stringify(settingsSends.at(-1)).includes('gripper_speed_mode'),
+      'pre-hydration packet carries no gripper speed key at all');
+    fresh.gripperSpeedMode = 'Fast';
+    fresh.wristRollSpeedMode = 'Slow';
+    fresh.sendCurrentRuntimeSettings();
+    assert.equal(settingsSends.at(-1)[3], undefined, 'stored Fast still omitted pre-hydration');
+    assert.equal(settingsSends.at(-1)[8], undefined, 'stored Slow still omitted pre-hydration');
+    fresh.onGripSpeedButtonAction(); // Fast -> Slow: intentional change transmits
+    assert.equal(settingsSends.at(-1)[3], 'Slow', 'pre-hydration intentional Grip change transmits');
+    assert.equal(settingsSends.at(-1)[8], undefined, 'pre-hydration Wrist key still omitted');
+    assert.equal(fresh.gripperSpeedDirty, true, 'intentional Grip change arms its dirty flag');
+    assert.equal(fresh.wristRollSpeedDirty, false, 'untouched Wrist flag stays clean');
+    fresh.onWristRollSpeedButtonAction(); // Slow -> Normal: intentional change transmits
+    assert.equal(settingsSends.at(-1)[8], 'Normal', 'pre-hydration intentional Wrist change transmits');
+    assert.equal(settingsSends.at(-1)[3], 'Slow', 'dirty Grip key keeps transmitting');
+    // E1.3 offline guard (same shape as the Natural Arc button): a
+    // disconnected click mutates neither the effective selection nor the
+    // display, sends nothing, and queues nothing.
+    window.webSocketManager.isConnected = false;
+    try {
+      const gripBefore = fresh.gripperSpeedMode;
+      const wristBefore = fresh.wristRollSpeedMode;
+      const sendsBeforeOfflineSpeed = settingsSends.length;
+      const gripLabelBefore = fresh.gripSpeedButton.getAttribute('vr-button').text;
+      const wristLabelBefore = fresh.wristRollSpeedButton.getAttribute('vr-button').text;
+      fresh.onGripSpeedButtonAction();
+      fresh.onWristRollSpeedButtonAction();
+      assert.equal(fresh.gripperSpeedMode, gripBefore, 'offline Grip click changes no effective selection');
+      assert.equal(fresh.wristRollSpeedMode, wristBefore, 'offline Wrist click changes no effective selection');
+      assert.equal(fresh.gripSpeedButton.getAttribute('vr-button').text, gripLabelBefore,
+        'offline Grip click changes no displayed value');
+      assert.equal(fresh.wristRollSpeedButton.getAttribute('vr-button').text, wristLabelBefore,
+        'offline Wrist click changes no displayed value');
+      assert.equal(settingsSends.length, sendsBeforeOfflineSpeed, 'offline speed clicks send nothing');
+    } finally {
+      window.webSocketManager.isConnected = true;
+    }
+    // Reconnect hydration displays the authoritative speeds (effective
+    // selection and labels follow the state, not the ignored clicks).
+    fresh.onRuntimeSettingsState({ detail: {
+      revision: 7, gripper_speed_mode: 'Fast', wrist_roll_speed_mode: 'Slow',
+    } });
+    assert.equal(fresh.gripperSpeedMode, 'Fast', 'hydration adopts authoritative Grip speed');
+    assert.equal(fresh.wristRollSpeedMode, 'Slow', 'hydration adopts authoritative Wrist speed');
+    assert.equal(fresh.gripSpeedButton.getAttribute('vr-button').text, 'Grip Speed: Fast',
+      'hydration displays authoritative Grip speed');
+    assert.equal(fresh.wristRollSpeedButton.getAttribute('vr-button').text, 'Wrist Roll Speed: Slow',
+      'hydration displays authoritative Wrist speed');
     fresh.remove();
   }
 
@@ -1742,7 +1904,7 @@ async function main() {
     assert.ok(grownHeight > 1.24 - 1e-9, 'multi-line text grows the fitted panel');
     panel.onMappingBackAction();
     assert.equal(panel.mappingOpen, false);
-    assert.ok(Math.abs(panelHeight() - 0.955) < 1e-9, 'Control compact restored after the modal');
+    assert.ok(Math.abs(panelHeight() - 1.15) < 1e-9, 'Control compact restored after the modal');
   }
 
   // ---- 19. Single nav entry; scheme cycling never opens the editor ----

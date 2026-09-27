@@ -52,6 +52,7 @@ var ACTION_IDS = [
   'wrist_roll_analog',
   'wrist_roll_left',
   'wrist_roll_right',
+  'precision_toggle',
 ];
 
 // Canonical scheme names.
@@ -67,12 +68,12 @@ var SCHEMES = ['Standard', 'Alternative', 'Custom'];
 // added to either axis here with one tuple entry + label + synthesis,
 // without redesigning Custom mappings.
 var COMPATIBILITY = {
-  grip: ['none', 'engage', 'gripper_analog'],
-  trigger: ['none', 'engage', 'gripper_analog'],
-  face_primary: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
-  face_secondary: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right'],
-  thumbstick_y: ['none', 'gripper_analog', 'wrist_roll_analog'],
-  thumbstick_x: ['none', 'gripper_analog', 'wrist_roll_analog'],
+  grip: ['none', 'engage', 'gripper_analog', 'precision_toggle'],
+  trigger: ['none', 'engage', 'gripper_analog', 'precision_toggle'],
+  face_primary: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right', 'precision_toggle'],
+  face_secondary: ['none', 'engage', 'gripper_open', 'gripper_close', 'wrist_roll_left', 'wrist_roll_right', 'precision_toggle'],
+  thumbstick_y: ['none', 'gripper_analog', 'wrist_roll_analog', 'precision_toggle'],
+  thumbstick_x: ['none', 'gripper_analog', 'wrist_roll_analog', 'precision_toggle'],
 };
 
 // Analog actions: duplicate holders are LEGAL (resolved at runtime by
@@ -88,7 +89,7 @@ function standardBindings() {
   return {
     grip: 'engage',
     trigger: 'gripper_analog',
-    face_primary: 'none',
+    face_primary: 'precision_toggle',
     face_secondary: 'none',
     thumbstick_y: 'none',
     thumbstick_x: 'wrist_roll_analog',
@@ -98,11 +99,11 @@ function standardBindings() {
 function alternativeBindings() {
   return {
     grip: 'engage',
-    trigger: 'none',
-    face_primary: 'gripper_close',
-    face_secondary: 'gripper_open',
-    thumbstick_y: 'none',
-    thumbstick_x: 'wrist_roll_analog',
+    trigger: 'precision_toggle',
+    face_primary: 'wrist_roll_right',
+    face_secondary: 'wrist_roll_left',
+    thumbstick_y: 'gripper_analog',
+    thumbstick_x: 'none',
   };
 }
 
@@ -208,6 +209,49 @@ function _warnFallbackOnce(scheme, bindings, errors) {
 
 function _clearFallbackLogForTests() {
   _loggedFallbackSignatures = {};
+}
+
+// E1 session-global Precision Mode: ONE toggle shared by both hand
+// resolvers in this browser session. Toggling from either hand slows both
+// arms; the binding persists, the active state never does (page load starts
+// OFF, lifecycle boundaries reset to OFF, never persisted across restarts).
+var _precisionActive = false;
+var _precisionListeners = [];
+
+function isPrecisionActive() {
+  return _precisionActive === true;
+}
+
+function _setPrecisionActive(active) {
+  var next = active === true;
+  if (next === _precisionActive) return false;
+  _precisionActive = next;
+  for (var i = 0; i < _precisionListeners.length; i += 1) {
+    try {
+      _precisionListeners[i](_precisionActive);
+    } catch (_) { /* listener failures must never break sampling */ }
+  }
+  return true;
+}
+
+function _resetPrecisionState() {
+  _setPrecisionActive(false);
+}
+
+// Subscribe to session-global precision changes (UI status text).
+// Returns an unsubscribe function. Best-effort; never affects control.
+function onPrecisionChange(callback) {
+  if (typeof callback !== 'function') return function () {};
+  _precisionListeners.push(callback);
+  return function () {
+    var index = _precisionListeners.indexOf(callback);
+    if (index !== -1) _precisionListeners.splice(index, 1);
+  };
+}
+
+function _resetPrecisionForTests() {
+  _precisionListeners = [];
+  _resetPrecisionState();
 }
 
 /**
@@ -429,6 +473,76 @@ function createResolver() {
   var gripperArb = { owner: null, last: {}, digitalActive: false };
   var rollArb = { owner: null, last: {} };
 
+  // E1 precision-toggle edge state (per resolver; the ACTIVE level itself
+  // is the module-shared session-global above). The input starts un-rearmed
+  // and stays un-rearmed across effective mapping changes until it reads
+  // neutral once, so no mapping/preset change can synthesize a toggle.
+  var precisionPrevLevel = false;
+  var precisionNeedsNeutral = true;
+  var precisionLatch = { triggerHeld: false, stickHeld: false };
+  var precisionInhibited = false;
+  // E1.3 suspension inhibit (UI interaction / mapping-editor open): while
+  // set, precision-bound inputs track levels/latches normally but never
+  // toggle the session-global and never emit an edge. Set per sample by the
+  // component BEFORE sampling (see setPrecisionInhibited).
+
+  // Combined pressed level over all precision_toggle-bound inputs. Digital
+  // inputs use their pressed boolean; trigger analog reuses the engage
+  // hysteresis band (>= ON latches, <= OFF releases); stick analog uses the
+  // magnitude band over each bound axis (no direction special-case).
+  // Malformed analog input neutralizes (clears its latch, no press).
+  function _precisionLevel(physical, boundInputs) {
+    var level = false;
+    var stickMag = null;
+    var triggerBound = false;
+    var stickBound = false;
+    for (var i = 0; i < boundInputs.length; i += 1) {
+      var entry = boundInputs[i];
+      if (entry === 'grip' || entry === 'face_primary' || entry === 'face_secondary') {
+        if (_digitalActive(entry, physical)) level = true;
+      } else if (entry === 'trigger') {
+        triggerBound = true;
+        var trig = _sanitizeTrigger(physical.trigger);
+        if (trig === null) {
+          precisionLatch.triggerHeld = false;
+        } else if (trig >= ENGAGE_ON_THRESHOLD) {
+          precisionLatch.triggerHeld = true;
+        } else if (trig <= ENGAGE_OFF_THRESHOLD) {
+          precisionLatch.triggerHeld = false;
+        }
+      } else if (entry === 'thumbstick_x' || entry === 'thumbstick_y') {
+        stickBound = true;
+        var axis = entry === 'thumbstick_x'
+          ? _sanitizeAxis(physical.joystickX)
+          : _sanitizeAxis(physical.joystickY);
+        if (axis !== null) {
+          var mag = Math.abs(axis);
+          stickMag = stickMag === null ? mag : Math.max(stickMag, mag);
+        }
+      }
+    }
+    // Latches belong to the current binding: an unbound source holds
+    // nothing, and malformed input on every bound axis fails neutral.
+    if (!triggerBound) {
+      precisionLatch.triggerHeld = false;
+    } else if (precisionLatch.triggerHeld) {
+      level = true;
+    }
+    if (!stickBound) {
+      precisionLatch.stickHeld = false;
+    } else {
+      if (stickMag === null) {
+        precisionLatch.stickHeld = false;
+      } else if (stickMag >= ENGAGE_ON_THRESHOLD) {
+        precisionLatch.stickHeld = true;
+      } else if (stickMag <= ENGAGE_OFF_THRESHOLD) {
+        precisionLatch.stickHeld = false;
+      }
+      if (precisionLatch.stickHeld) level = true;
+    }
+    return level;
+  }
+
   function _clearAnalogArbitration() {
     gripperArb = { owner: null, last: {}, digitalActive: false };
     rollArb = { owner: null, last: {} };
@@ -609,6 +723,10 @@ function createResolver() {
       // Mapping change clears per-action arbitration (owner/last) for both
       // analog actions; the next sample re-establishes baselines neutrally.
       if (mappingChanged) _clearAnalogArbitration();
+      // E1: a mapping/preset change never toggles precision and never
+      // resets the session-global active state; the (possibly rebound)
+      // precision input must read neutral once before it can toggle again.
+      if (mappingChanged) precisionNeedsNeutral = true;
       return { changed: mappingChanged, forcedRelease: forcedRelease };
     },
 
@@ -793,6 +911,32 @@ function createResolver() {
         rollOut = 0;
       }
 
+      // E1 Precision Mode synthesis: edge-triggered on the combined
+      // precision_toggle level (false->true toggles the session-global
+      // mode; holding does nothing; neutral is required to re-arm). No
+      // frame-count timing. While un-rearmed (fresh resolver, mapping /
+      // preset change, lifecycle release) the level is tracked but never
+      // toggles, and the active state is left untouched.
+      var precisionToggled = false;
+      var precisionLevelNow = _precisionLevel(input, inputsForAction('precision_toggle'));
+      if (precisionInhibited) {
+        // E1.3 suspension inhibit: track the level/latches normally but
+        // never toggle the session-global and never emit an edge; force the
+        // neutral-rearm requirement so an input held through the suspension
+        // cannot toggle until it reads neutral once after resume. No edge
+        // is queued: the resume sample re-enters the rearm branch below.
+        precisionNeedsNeutral = true;
+        precisionPrevLevel = precisionLevelNow;
+      } else if (precisionNeedsNeutral) {
+        if (!precisionLevelNow) precisionNeedsNeutral = false;
+        precisionPrevLevel = precisionLevelNow;
+      } else if (precisionLevelNow && !precisionPrevLevel) {
+        if (_setPrecisionActive(!_precisionActive)) precisionToggled = true;
+        precisionPrevLevel = precisionLevelNow;
+      } else {
+        precisionPrevLevel = precisionLevelNow;
+      }
+
       // Engage state transitions LAST so a thrown synthesis above cannot
       // leave partially-mutated engage state behind. Exact edge semantics:
       // engage at >= 0.6, release at <= 0.4, fresh latch until the bound
@@ -822,17 +966,28 @@ function createResolver() {
         joystickX: rollOut,
         engageRising: engageRising,
         engageFalling: engageFalling,
+        precision: _precisionActive === true,
+        precisionToggled: precisionToggled,
       };
     },
 
-    forceRelease: function (/* reason */) {
-      if (!engaged) {
-        requireFreshEngage = true;
-        return false;
-      }
+    forceRelease: function (reason) {
+      var fell = engaged === true;
       engaged = false;
       requireFreshEngage = true;
-      return true;
+      // E1: lifecycle boundaries (connection loss, controller disconnect,
+      // rearm/neutral handshake, intentional disconnect) reset the
+      // session-global mode to OFF. Mapping-editor, UI-interaction, and
+      // missing-object3d suspensions only re-arm: the mode survives, the
+      // held input must read neutral once before it can toggle again.
+      // (missing-object3d is a pose/engage suspension, not a lifecycle
+      // boundary: the camera/object may return at any moment.)
+      var keepPrecision = reason === 'mapping-editor-open'
+        || reason === 'ui-button-interaction'
+        || reason === 'missing-object3d';
+      if (!keepPrecision) _resetPrecisionState();
+      precisionNeedsNeutral = true;
+      return fell;
     },
 
     getEngageInputId: function () {
@@ -841,6 +996,14 @@ function createResolver() {
 
     isFreshEngageRequired: function () {
       return requireFreshEngage === true;
+    },
+
+    // E1.3 suspension inhibit: while true, sample() tracks precision
+    // levels/latches but never toggles the session-global and never emits
+    // precisionToggled; the neutral-rearm requirement is forced so a held
+    // input cannot toggle until it reads neutral once after resume.
+    setPrecisionInhibited: function (inhibited) {
+      precisionInhibited = inhibited === true;
     },
 
     isTriggerEngage: function () {
@@ -886,6 +1049,10 @@ var TelerobotBindings = {
   resolveEffectiveConfig: resolveEffectiveConfig,
   createResolver: createResolver,
   createBindingResolver: createResolver,
+  isPrecisionActive: isPrecisionActive,
+  onPrecisionChange: onPrecisionChange,
+  resetPrecisionState: _resetPrecisionState,
+  _resetPrecisionForTests: _resetPrecisionForTests,
   _clearFallbackLogForTests: _clearFallbackLogForTests,
 };
 

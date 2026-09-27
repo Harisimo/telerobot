@@ -113,6 +113,10 @@ function applyCapabilities(manifest) {
     const label = byId(id).closest("label");
     if (label) label.hidden = !supportsCommand("launcher.toggles");
   }
+  // The manual file-capture row reuses the existing teleop.capture command;
+  // hide it as a unit where that command is unavailable.
+  const diagnosticsCaptureRow = byId("diagnostics-capture-row");
+  if (diagnosticsCaptureRow) diagnosticsCaptureRow.hidden = !supportsCommand("teleop.capture");
   const profileRow = byId("camera-profile-apply").closest(".camera-profile-row");
   if (profileRow) profileRow.hidden = !(supportsCommand("camera.profile") || supportsCommand("camera.profile.restart"));
   setCapabilityPanel("camera-scan", supportsCommand("camera.scan") && supportsCommand("camera.roles"));

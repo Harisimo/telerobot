@@ -134,9 +134,9 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
   values["teleop-wrist-roll-speed"] = desired.wrist_roll_speed_mode || "";
   values["teleop-natural-wrist-arc"] = desired.natural_wrist_arc || "Off";
-  values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "High";
+  values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "Medium";
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
-  values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "High";
+  values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "Medium";
   values["teleop-end-effector-custom-cm"] = (Number(desired.end_effector_movement_clamp_custom_cm) || 10) * 10;
   values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
   values["teleop-control-scheme"] = desired.control_scheme || "";
@@ -614,6 +614,35 @@ function renderTeleopPerformance(telemetry, serverStatus) {
   byId("quest-capture-status").textContent = running
     ? `Capturing…${captureProgress}`
     : (capture.last_path ? `Last capture: ${text(capture.last_path)}` : "Motion capture is stopped.");
+  renderDiagnosticCapture(capture, running, captureProgress, serverStatus);
+}
+// Startup Options manual capture row. Capability (Debug Mode) comes from the
+// already-snapshotted launcher toggles — no new snapshot field — while the
+// session state comes from the same fresh telemetry above, which resets on
+// session begin/end, so a reconnect can never show a phantom active capture.
+// Debug Mode alone never starts a file capture; only this action does.
+function renderDiagnosticCapture(capture, running, captureProgress, serverStatus) {
+  const start = byId("diagnostic-capture-start");
+  const stop = byId("diagnostic-capture-stop");
+  const statusNode = byId("diagnostic-capture-status");
+  if (!start || !stop || !statusNode) return;
+  const diagnosticsEnabled = state.launcherTogglesLastSnapshot
+    && state.launcherTogglesLastSnapshot.debug_logs === true;
+  const serverRunning = serverStatus === "running";
+  start.disabled = !serverRunning || running || !diagnosticsEnabled;
+  // Stopping is always safe: gate only on a live session, never on the
+  // capability flag (the flag cannot change mid-session anyway — toggles
+  // require a stopped server).
+  stop.disabled = !serverRunning || !running;
+  if (!diagnosticsEnabled) {
+    statusNode.textContent = "Diagnostics: disabled — enable Debug Mode to allow capture.";
+  } else if (running) {
+    statusNode.textContent = `Diagnostics: enabled · Capture: recording…${captureProgress}`;
+  } else if (capture.last_path) {
+    statusNode.textContent = `Diagnostics: enabled · Capture: stopped · Last capture: ${text(capture.last_path)}`;
+  } else {
+    statusNode.textContent = "Diagnostics: enabled · Capture: stopped";
+  }
 }
 function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
 function renderRecordingConfig(config, serverStatus, revision = state.revision) {
@@ -1173,5 +1202,6 @@ export {
   renderSnapshot, renderLogs, renderServerAction, renderLauncherToggles,
   serverIsStopped, renderCameraProfile, cameraRoleAssignments,
   cameraRoleAssignmentsValid, cameraAssignmentWaiting, renderCameraRoles,
-  renderCalibration, renderDatasetOptions, renderTeleop, syncClampCustomVisibility
+  renderCalibration, renderDatasetOptions, renderTeleop, syncClampCustomVisibility,
+  renderTeleopPerformance
 };

@@ -119,7 +119,7 @@ class ControllerMappingStructureTests(unittest.TestCase):
     def test_mapping_section_lives_inside_the_teleop_settings_stack(self):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         stack_start = html.index('<div class="settings-stack">')
-        stack_end = html.index("<p class=\"hint\">Joint and end-effector clamp references")
+        stack_end = html.index('<p class="hint">Joint clamp caps each send')
         stack = html[stack_start:stack_end]
         self.assertIn('<h3 class="wrist-section-heading">Custom Controller Mapping</h3>', stack)
         self.assertIn(

@@ -122,16 +122,18 @@ def normalize_natural_wrist_arc(value):
 # default-Off era: a stored "Off" there is the old default, not an intentional
 # user choice. Version 2 writers emit ``settings_schema: 2`` (config.yaml)
 # and ``runtime_settings_schema: 2`` (runtime_settings.yaml); readers migrate
-# only marker-less/older clamp "Off" values to "High". Mirrored as
+# only marker-less/older clamp "Off" values to "Medium". Mirrored as
 # RUNTIME_SETTINGS_SCHEMA_VERSION in src/telerobot/cli.py.
 SETTINGS_SCHEMA_VERSION = 2
 JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
-JOINT_MOVEMENT_CLAMP_DEFAULT = "High"
+# E2.3: fresh/missing/fallback default is Medium (was High).
+JOINT_MOVEMENT_CLAMP_DEFAULT = "Medium"
 JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG = 10.0
 JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG = 0.1
 JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG = 100.0
 END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
-END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT = "High"
+# E2.3: fresh/missing/fallback default is Medium (was High).
+END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT = "Medium"
 END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM = 10.0
 END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM = 0.1
 END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM = 100.0

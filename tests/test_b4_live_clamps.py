@@ -138,8 +138,8 @@ class LiveClampTests(unittest.TestCase):
         )
         self.assertEqual(controller.cfg.joint_movement_clamp, "Medium")
         self.assertEqual(controller.cfg.end_effector_movement_clamp, "Low")
-        self.assertEqual(controller.robot.config.max_relative_target["shoulder_pan"], 10.0)
-        self.assertAlmostEqual(step.max_ee_step_m, 0.005)
+        self.assertEqual(controller.robot.config.max_relative_target["shoulder_pan"], 12.5)
+        self.assertAlmostEqual(step.max_ee_step_m, 0.00625)
         self.assertTrue((step._last_pos == [0.1, 0.2, 0.3]).all())
 
     def test_invalid_joint_candidate_does_not_partially_mutate_ee_or_joint(self):
@@ -166,7 +166,7 @@ class LiveClampTests(unittest.TestCase):
         for side in ("left", "right"):
             target = getattr(controller.robot, f"{side}_arm").config.max_relative_target
             self.assertIsInstance(target, dict)
-            self.assertEqual(target["wrist_roll"], 20.0)
+            self.assertEqual(target["wrist_roll"], 25.0)
             self.assertTrue(math.isinf(controller.processors[side].steps[0].max_ee_step_m))
 
     def test_identical_update_is_noop(self):
@@ -314,7 +314,7 @@ class DesktopApplyResultTests(unittest.TestCase):
             supervisor.run_once()
             settings = supervisor._build_observation()["settings"]
             self.assertEqual(settings["revisions"]["teleop"]["status"], "rejected")
-            self.assertEqual(settings["applied"]["joint_movement_clamp"], "High")
+            self.assertEqual(settings["applied"]["joint_movement_clamp"], "Medium")
 
     def test_vr_result_cannot_ack_or_strand_desktop_transaction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -721,11 +721,11 @@ class DuplicateSuppressionAckTests(unittest.TestCase):
 
 
 class FreshJointDefaultTests(unittest.TestCase):
-    """Fresh machines default the joint clamp to High (EE already High).
+    """Fresh machines default the joint clamp to Medium (EE already Medium).
 
-    No persisted clamp anywhere: ``load_config`` falls back to High/High
+    No persisted clamp anywhere: ``load_config`` falls back to Medium/Medium
     and the CLI seeding shape (``cli.py`` ``set_runtime_settings_defaults``)
-    carries High/High to the server. An explicitly persisted clamp still
+    carries Medium/Medium to the server. An explicitly persisted clamp still
     overrides the default.
     """
 
@@ -759,17 +759,17 @@ class FreshJointDefaultTests(unittest.TestCase):
             "end_effector_movement_clamp_custom_cm": cfg.end_effector_movement_clamp_custom_cm,
         }
 
-    def test_fresh_config_defaults_to_high_high_and_seeds_it(self):
+    def test_fresh_config_defaults_to_medium_medium_and_seeds_it(self):
         cfg = self._load(self._config_text())
-        self.assertEqual(cfg.joint_movement_clamp, "High")
-        self.assertEqual(cfg.end_effector_movement_clamp, "High")
+        self.assertEqual(cfg.joint_movement_clamp, "Medium")
+        self.assertEqual(cfg.end_effector_movement_clamp, "Medium")
         seeded = self._seed_defaults(cfg)
-        self.assertEqual(seeded["joint_movement_clamp"], "High")
-        self.assertEqual(seeded["end_effector_movement_clamp"], "High")
+        self.assertEqual(seeded["joint_movement_clamp"], "Medium")
+        self.assertEqual(seeded["end_effector_movement_clamp"], "Medium")
         server = WebSocketServer(use_ssl=False)
         server.set_runtime_settings_defaults(seeded)
-        self.assertEqual(server.runtime_settings_defaults["joint_movement_clamp"], "High")
-        self.assertEqual(server.runtime_settings_defaults["end_effector_movement_clamp"], "High")
+        self.assertEqual(server.runtime_settings_defaults["joint_movement_clamp"], "Medium")
+        self.assertEqual(server.runtime_settings_defaults["end_effector_movement_clamp"], "Medium")
 
     def test_persisted_clamp_still_overrides_the_default(self):
         cfg = self._load(self._config_text('  joint_movement_clamp: "Medium"\n'))

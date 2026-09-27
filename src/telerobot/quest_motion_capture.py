@@ -165,7 +165,7 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
     """Build replay metadata from already-loaded runtime objects."""
     arms: dict[str, Any] = {}
     for name, arm in getattr(cfg, "arms", {}).items():
-        resolved_step = getattr(cfg, "resolved_max_ee_step_m", getattr(arm, "max_ee_step_m", 0.020))
+        resolved_step = getattr(cfg, "resolved_max_ee_step_m", getattr(arm, "max_ee_step_m", 0.0125))
         finite_step = float(resolved_step) if math.isfinite(float(resolved_step)) else None
         arms[name] = {
             "type": getattr(arm, "type", "so101"),
@@ -200,16 +200,20 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
         motor_names_by_arm = {name: list(motor_names) for name in arms}
     resolved_step = getattr(cfg, "resolved_max_ee_step_m", None)
     if resolved_step is None:
-        values = [getattr(arm, "max_ee_step_m", 0.020) for arm in getattr(cfg, "arms", {}).values()]
-        resolved_step = values[0] if values else 0.020
+        values = [getattr(arm, "max_ee_step_m", 0.0125) for arm in getattr(cfg, "arms", {}).values()]
+        resolved_step = values[0] if values else 0.0125
     resolved_step = float(resolved_step)
-    joint_mode = getattr(cfg, "joint_movement_clamp", "High")
+    joint_mode = getattr(cfg, "joint_movement_clamp", "Medium")
+    # Absolute per-send cap in degrees (frequency-independent); the resolved
+    # vendor dict is the authoritative envelope, this is the preset reference.
+    # E2.3 references are +25% (Low 6.25 / Medium 12.5 / High 25.0 deg).
     joint_reference = {
-        "Off": None, "Low": 5.0, "Medium": 10.0, "High": 20.0,
+        "Off": None, "Low": 6.25, "Medium": 12.5, "High": 25.0,
     }.get(joint_mode, float(getattr(cfg, "joint_movement_clamp_custom_deg", 10.0)))
-    ee_mode = getattr(cfg, "end_effector_movement_clamp", "High")
+    ee_mode = getattr(cfg, "end_effector_movement_clamp", "Medium")
+    # E2.3 references are +25% (Low 6.25 / Medium 12.5 / High 25.0 mm @30Hz).
     ee_reference = {
-        "Off": None, "Low": 5.0, "Medium": 10.0, "High": 20.0,
+        "Off": None, "Low": 6.25, "Medium": 12.5, "High": 25.0,
     }.get(ee_mode, float(getattr(cfg, "end_effector_movement_clamp_custom_cm", 10.0)) * 10.0)
     resolved_relative_target = _json_safe(getattr(cfg, "max_relative_target", None))
     return {
@@ -239,7 +243,7 @@ def capture_context(cfg: Any, controller: Any) -> dict[str, Any]:
         },
         "safety": {
             "joint_movement_clamp": joint_mode,
-            "joint_reference_deg_at_30hz": joint_reference,
+            "joint_reference_deg": joint_reference,
             "resolved_max_relative_target": resolved_relative_target,
             "max_relative_target": resolved_relative_target,
             "configured_hz": getattr(cfg, "fps", None),
@@ -486,6 +490,10 @@ def _validate_metadata(metadata: Any) -> Mapping[str, Any]:
             if safety.get(key) is not None:
                 _validate_finite_tree(safety[key], f"capture.safety.{key}")
         for key in (
+            "joint_reference_deg",
+            # Pre-fix captures named the joint reference after the old (wrong)
+            # 30 Hz scaling assumption; the stored value was and remains the
+            # absolute degree cap, so it stays readable under the legacy key.
             "joint_reference_deg_at_30hz",
             "end_effector_reference_mm_at_30hz",
             # Schema-v1 captures created before the mm correction remain
@@ -627,7 +635,7 @@ def replay_capture(path: str | Path, output: str | Path | None = None) -> Path:
                 if safety.get("resolved_max_ee_step_m") is None and safety
                 else float(safety["resolved_max_ee_step_m"])
                 if safety
-                else float(arm.get("max_ee_step_m", 0.20))
+                else float(arm.get("max_ee_step_m", 0.0125))
             ),
             gripper_speed_factor=float(arm.get("gripper_speed_factor", 20.0)),
             position_scale=float(teleop.get("position_scale", 1.0)),

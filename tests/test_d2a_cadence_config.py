@@ -56,16 +56,15 @@ class CadenceGripperLimitTests(unittest.TestCase):
         self.assertEqual(cfg60.arms["leader"].gripper_speed_factor, 10.0)
         self.assertAlmostEqual(cfg30.resolved_max_ee_step_m * 30, cfg60.resolved_max_ee_step_m * 60)
 
-    def test_lerobot_gripper_joint_cap_is_100_at_30_and_50_at_60(self):
-        for fps, expected in ((30, 100.0), (60, 50.0)):
+    def test_lerobot_gripper_joint_cap_is_absolute_at_30_and_60(self):
+        for fps in (30, 60):
             with patch("telerobot.config.SOFollower", side_effect=lambda config: SimpleNamespace(config=config)):
                 _robot, cfg = load_robot(self._config_path(fps=fps))
-            self.assertEqual(cfg.max_relative_target["gripper"], expected)
-            expected_arm_cap = 20.0 * 30.0 / fps
-            self.assertEqual(cfg.max_relative_target["shoulder_pan"], expected_arm_cap)
+            self.assertEqual(cfg.max_relative_target["gripper"], 100.0)
+            self.assertEqual(cfg.max_relative_target["shoulder_pan"], 25.0)
 
-    def test_runtime_clamp_update_uses_same_frequency_scaled_gripper_cap(self):
-        for fps, expected in ((30, 100.0), (60, 50.0)):
+    def test_runtime_clamp_update_uses_same_absolute_gripper_cap(self):
+        for fps in (30, 60):
             controller = _ClampProbe.__new__(_ClampProbe)
             arm_cfg = SimpleNamespace(use_degrees=True, max_ee_step_m=0.02)
             robot_config = SimpleNamespace(max_relative_target=None)
@@ -81,7 +80,8 @@ class CadenceGripperLimitTests(unittest.TestCase):
             )
             controller.robot = SimpleNamespace(config=robot_config)
             controller.update_runtime_clamps()
-            self.assertEqual(robot_config.max_relative_target["gripper"], expected)
+            self.assertEqual(robot_config.max_relative_target["gripper"], 100.0)
+            self.assertEqual(robot_config.max_relative_target["shoulder_pan"], 25.0)
 
 
 if __name__ == "__main__":

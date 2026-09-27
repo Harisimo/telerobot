@@ -10,7 +10,8 @@ Provenance marker design
 
 Migration rule (marker-gated, NOT value-only): when the saved schema is
 missing or < 2, only the two clamp mode keys map ``"Off"`` (or YAML-1.1
-``False``) to ``"High"``. Everything else — other settings, custom
+``False``) to ``"Medium"`` (E2.3 current default; the marker-less "Off"
+encodes the legacy implicit default). Everything else — other settings, custom
 magnitudes, missing-key defaults — is unchanged. The abandoned
 ``wrist_pivot_compensation`` key from legacy files is dropped gracefully
 (never active); it is kept in the fixtures below only as graceful-ignore
@@ -72,9 +73,9 @@ def _cfg():
             motion_smoothing="Balanced",
             gripper_speed_mode="Normal",
         ),
-        joint_movement_clamp="High",
+        joint_movement_clamp="Medium",
         joint_movement_clamp_custom_deg=10.0,
-        end_effector_movement_clamp="High",
+        end_effector_movement_clamp="Medium",
         end_effector_movement_clamp_custom_cm=10.0,
         arms={},
     )
@@ -84,18 +85,18 @@ def _marked(saved):
     return {"runtime_settings_schema": 2, **saved}
 
 
-# 1: fresh / no saved clamps -> High/High.
-def test_fresh_no_saved_clamps_is_high_high():
+# 1: fresh / no saved clamps -> Medium/Medium.
+def test_fresh_no_saved_clamps_is_medium_medium():
     effective, _ = resolve_startup_runtime_settings({}, _cfg())
-    assert effective["joint_movement_clamp"] == "High"
-    assert effective["end_effector_movement_clamp"] == "High"
+    assert effective["joint_movement_clamp"] == "Medium"
+    assert effective["end_effector_movement_clamp"] == "Medium"
 
 
-# 2: known legacy-default settings (no marker, Off/Off) migrate -> High/High.
-def test_legacy_runtime_off_off_migrates_to_high_high():
+# 2: known legacy-default settings (no marker, Off/Off) migrate -> Medium/Medium.
+def test_legacy_runtime_off_off_migrates_to_medium_medium():
     effective, _ = resolve_startup_runtime_settings(dict(LEGACY_RUNTIME_OFF), _cfg())
-    assert effective["joint_movement_clamp"] == "High"
-    assert effective["end_effector_movement_clamp"] == "High"
+    assert effective["joint_movement_clamp"] == "Medium"
+    assert effective["end_effector_movement_clamp"] == "Medium"
     # Customs and unrelated settings are untouched by the migration.
     assert effective["joint_movement_clamp_custom_deg"] == 10.0
     assert effective["end_effector_movement_clamp_custom_cm"] == 0.5
@@ -104,21 +105,21 @@ def test_legacy_runtime_off_off_migrates_to_high_high():
     assert effective["workspace_scale"] == "1:1 (Normal)"
 
 
-def test_legacy_yaml_false_spelling_migrates_to_high():
+def test_legacy_yaml_false_spelling_migrates_to_medium():
     saved = dict(LEGACY_RUNTIME_OFF)
     saved["joint_movement_clamp"] = False
     saved["end_effector_movement_clamp"] = False
     effective, _ = resolve_startup_runtime_settings(saved, _cfg())
-    assert effective["joint_movement_clamp"] == "High"
-    assert effective["end_effector_movement_clamp"] == "High"
+    assert effective["joint_movement_clamp"] == "Medium"
+    assert effective["end_effector_movement_clamp"] == "Medium"
 
 
-def test_legacy_config_off_off_migrates_to_high_high():
+def test_legacy_config_off_off_migrates_to_medium_medium():
     import copy
 
     settings = launcher_settings_from_document(copy.deepcopy(LEGACY_CONFIG_OFF))
-    assert settings.joint_movement_clamp == "High"
-    assert settings.end_effector_movement_clamp == "High"
+    assert settings.joint_movement_clamp == "Medium"
+    assert settings.end_effector_movement_clamp == "Medium"
     # Customs are preserved exactly; only the Off modes migrate.  The legacy
     # pivot entry in the fixture above is ignored at the launcher boundary:
     # no pivot attribute survives on the parsed settings and the key never
@@ -152,7 +153,7 @@ def test_migration_is_idempotent_and_readers_do_not_rewrite(tmp_path):
     before = path.read_bytes()
     first, _ = resolve_startup_runtime_settings(load_runtime_settings(path), _cfg())
     second, _ = resolve_startup_runtime_settings(load_runtime_settings(path), _cfg())
-    assert (first["joint_movement_clamp"], first["end_effector_movement_clamp"]) == ("High", "High")
+    assert (first["joint_movement_clamp"], first["end_effector_movement_clamp"]) == ("Medium", "Medium")
     assert second == first
     assert path.read_bytes() == before
 
@@ -360,8 +361,8 @@ def test_connect_and_reconnect_preserve_migrated_tuple():
     controller = FakeController()
     assert apply_runtime_settings_to_controller(controller, settings, phase="pre-connect")
     assert apply_runtime_settings_to_controller(controller, settings, phase="post-connect")
-    assert controller.clamps[0]["joint_movement_clamp"] == "High"
-    assert controller.clamps[0]["end_effector_movement_clamp"] == "High"
+    assert controller.clamps[0]["joint_movement_clamp"] == "Medium"
+    assert controller.clamps[0]["end_effector_movement_clamp"] == "Medium"
     assert controller.clamps[1] == controller.clamps[0]
     assert controller.runtime[1] == controller.runtime[0]
     # Reconnect resolves the same tuple again.
@@ -389,20 +390,20 @@ def test_partial_updates_preserve_clamps_and_never_resurrect_legacy_off():
         {"workspace_scale": "2:1 (Delicate)"}, dict(LEGACY_RUNTIME_OFF), cfg
     )
     effective_legacy, _ = resolve_startup_runtime_settings(merged_legacy, cfg)
-    assert effective_legacy["joint_movement_clamp"] == "High"
-    assert effective_legacy["end_effector_movement_clamp"] == "High"
+    assert effective_legacy["joint_movement_clamp"] == "Medium"
+    assert effective_legacy["end_effector_movement_clamp"] == "Medium"
     # A fresh packet clamp is current-session intent and always wins.
     merged_fresh = merge_runtime_settings_preserving_clamps(
         {"joint_movement_clamp": "Off"}, dict(LEGACY_RUNTIME_OFF), cfg
     )
     assert merged_fresh["joint_movement_clamp"] == "Off"
-    assert merged_fresh["end_effector_movement_clamp"] == "High"
+    assert merged_fresh["end_effector_movement_clamp"] == "Medium"
 
 
 def test_live_desktop_poll_helper_migrates_legacy_but_honors_marked_off():
     legacy_polled = apply_legacy_runtime_schema_migration(dict(LEGACY_RUNTIME_OFF))
-    assert legacy_polled["joint_movement_clamp"] == "High"
-    assert legacy_polled["end_effector_movement_clamp"] == "High"
+    assert legacy_polled["joint_movement_clamp"] == "Medium"
+    assert legacy_polled["end_effector_movement_clamp"] == "Medium"
     marked = _marked({"joint_movement_clamp": "Off", "end_effector_movement_clamp": "Medium"})
     polled = apply_legacy_runtime_schema_migration(marked)
     assert polled["joint_movement_clamp"] == "Off"
@@ -419,7 +420,7 @@ def test_dashboard_desired_and_effective_clamps_agree(tmp_path):
 
     class Repository:
         def __init__(self):
-            # Desired state after migrating the legacy config: High/High.
+            # Desired state after migrating the legacy config: Medium/Medium.
             migrated = launcher_settings_from_document(copy.deepcopy(LEGACY_CONFIG_OFF))
             self.value = migrated.updated(recording_enabled=False)
 
@@ -440,8 +441,8 @@ def test_dashboard_desired_and_effective_clamps_agree(tmp_path):
     effective, _ = resolve_startup_runtime_settings(
         load_runtime_settings(tmp_path / "runtime_settings.yaml"), _cfg()
     )
-    assert supervisor.settings.joint_movement_clamp == effective["joint_movement_clamp"] == "High"
-    assert supervisor.settings.end_effector_movement_clamp == effective["end_effector_movement_clamp"] == "High"
+    assert supervisor.settings.joint_movement_clamp == effective["joint_movement_clamp"] == "Medium"
+    assert supervisor.settings.end_effector_movement_clamp == effective["end_effector_movement_clamp"] == "Medium"
 
     recording = Mock()
     recording.as_dict.return_value = {}
@@ -468,8 +469,8 @@ def test_dashboard_desired_and_effective_clamps_agree(tmp_path):
     )
     desired = observation["settings"]["desired"]
     applied = observation["settings"]["applied"]
-    assert desired["joint_movement_clamp"] == applied["joint_movement_clamp"] == "High"
-    assert desired["end_effector_movement_clamp"] == applied["end_effector_movement_clamp"] == "High"
+    assert desired["joint_movement_clamp"] == applied["joint_movement_clamp"] == "Medium"
+    assert desired["end_effector_movement_clamp"] == applied["end_effector_movement_clamp"] == "Medium"
 
 
 # 14: Quest UI runtime-settings state agrees (server broadcast/merge).
@@ -479,8 +480,8 @@ def test_quest_server_state_agrees_with_migrated_clamps():
     settings, _ = resolve_startup_runtime_settings(dict(LEGACY_RUNTIME_OFF), _cfg())
     server = WebSocketServer(use_ssl=False)
     server.set_runtime_settings_defaults(settings)
-    assert server.runtime_settings_defaults["joint_movement_clamp"] == "High"
-    assert server.runtime_settings_defaults["end_effector_movement_clamp"] == "High"
+    assert server.runtime_settings_defaults["joint_movement_clamp"] == "Medium"
+    assert server.runtime_settings_defaults["end_effector_movement_clamp"] == "Medium"
 
     owner = object()
     server._observation_owner = owner

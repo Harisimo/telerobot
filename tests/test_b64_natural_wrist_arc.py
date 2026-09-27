@@ -1401,14 +1401,14 @@ def test_rejected_combined_apply_restores_natural_clamps_and_ack():
         joint_movement_clamp_custom_deg=10.0,
         end_effector_movement_clamp="High",
         end_effector_movement_clamp_custom_cm=10.0,
-        resolved_max_ee_step_m=0.02,
+        resolved_max_ee_step_m=0.025,  # E2.3: EE High = 25 mm @ 30 Hz
         max_relative_target=None,
-        arms={"right": SimpleNamespace(max_ee_step_m=0.02)},
+        arms={"right": SimpleNamespace(max_ee_step_m=0.025)},
     )
     probe.robot = SimpleNamespace(config=SimpleNamespace(max_relative_target=None))
     safety = EEBoundsAndSafety(
         end_effector_bounds={"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
-        max_ee_step_m=0.02,
+        max_ee_step_m=0.025,
         raise_on_jump=False,
     )
     safety._last_pos = np.array([0.1, 0.2, 0.3])
@@ -1462,7 +1462,7 @@ def test_rejected_combined_apply_restores_natural_clamps_and_ack():
     assert ee_step.natural_wrist_arc is True
     assert ee_step._natural_wrist_pivot_world is not None
     assert probe.cfg.joint_movement_clamp == "Medium"
-    assert safety.max_ee_step_m == 0.005
+    assert safety.max_ee_step_m == 0.00625  # E2.3: EE Low = 6.25 mm @ 30 Hz
     assert server.last_runtime_settings["natural_wrist_arc"] == "On"
 
     # Failed apply: the transport ack restores the displayed snapshot while
@@ -1482,7 +1482,7 @@ def test_rejected_combined_apply_restores_natural_clamps_and_ack():
     assert probe.cfg.end_effector_movement_clamp == "High"
     assert probe.cfg.end_effector_movement_clamp_custom_cm == 10.0
     assert probe.robot.config.max_relative_target is None
-    assert safety.max_ee_step_m == 0.02
+    assert safety.max_ee_step_m == 0.025  # E2.3: restored EE High = 25 mm @ 30 Hz
     np.testing.assert_allclose(safety._last_pos, [0.1, 0.2, 0.3])
     assert server.last_runtime_settings == baseline
     assert server.runtime_settings_defaults["natural_wrist_arc"] == "Off"

@@ -110,10 +110,10 @@ assert.equal(panel.contentWrapper.getAttribute('position'), '0 0 0',
 assert.equal(panel.activeTab, 'general');
 assert.equal(panel.controlGroup.getAttribute('visible'), false);
 assert.equal(panel.generalGroup.getAttribute('visible'), true);
-assert.equal(panel.jointClampMode, 'High', 'joint clamp defaults to High');
-assert.equal(panel.endEffectorClampMode, 'High', 'EE clamp defaults to High');
-assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: High',
-  'joint button label shows the High default');
+assert.equal(panel.jointClampMode, 'Medium', 'joint clamp defaults to Medium');
+assert.equal(panel.endEffectorClampMode, 'Medium', 'EE clamp defaults to Medium');
+assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: Medium',
+  'joint button label shows the Medium default');
 assert.equal(panel.controlGroup.children.length, 15, 'eight settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the always-visible mapping nav row');
 assert.equal(panel.generalGroup.children.length, 6, 'connection, display, refresh, lock, and reset controls');
 assert.equal(panel.recordingGroup.children.length, 5, 'recording status, auto-return, and three dataset actions');
@@ -132,7 +132,7 @@ assert.ok(Math.abs(Number(String(panel.tabControlButton.getAttribute('position')
   'tab strip reclaims the title band');
 
 // Before authoritative runtime state arrives, do not send the panel's
-// default HIGH clamps over persisted user values. Once hydrated, include the
+// default MEDIUM clamps over persisted user values. Once hydrated, include the
 // authoritative displayed tuple with general settings updates.
 const sendsBeforeHydration = sent.length;
 panel.sendCurrentRuntimeSettings();
@@ -493,16 +493,17 @@ assert.deepEqual([
   panel.jointCustomButton, panel.keypadButtonByLabel['Apply'], panel.keypadButtonByLabel['1'],
 ].map((button) => (button.listeners.get('button-action') || []).length), listenerSnapshot);
 
-// Shared Custom reference block: the exact three-line contract strings,
+// Shared Custom reference block: the exact three-line contract strings
+// (joints absolute max jump in degrees at any rate; EE per-tick @ 30 Hz),
 // visible while ANY Custom row shows on the Control tab, hidden otherwise.
 const helpLines = () => [panel.customHelpLine1, panel.customHelpLine2, panel.customHelpLine3];
 panel.tabControlButton.emit('button-action');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
-assert.equal(panel.customHelpLine1.getAttribute('value'), 'Custom values @ 30 Hz');
-assert.equal(panel.customHelpLine2.getAttribute('value'), 'Joints: deg/tick · EE: mm/tick');
-assert.equal(panel.customHelpLine3.getAttribute('value'), 'Low 5 · Medium 10 · High 20');
+assert.equal(panel.customHelpLine1.getAttribute('value'), 'Custom joint: deg max jump');
+assert.equal(panel.customHelpLine2.getAttribute('value'), 'Custom EE: mm/tick @ 30 Hz');
+assert.equal(panel.customHelpLine3.getAttribute('value'), 'Low 6.25 · Medium 12.5 · High 25');
 for (const line of helpLines()) {
   assert.equal(line.getAttribute('visible'), true);
   assert.equal(line.getAttribute('wrap-count'), '38', 'shared help keeps the pinned wrap-count');

@@ -33,10 +33,10 @@ def _action(pos, rot=(0.0, 0.0, 0.0, 1.0), enabled=True):
     }
 
 
-def test_missing_runtime_clamps_are_high_and_pivot_key_is_absent():
+def test_missing_runtime_clamps_are_medium_and_pivot_key_is_absent():
     settings, _ = resolve_startup_runtime_settings({}, _cfg())
-    assert settings["joint_movement_clamp"] == "High"
-    assert settings["end_effector_movement_clamp"] == "High"
+    assert settings["joint_movement_clamp"] == "Medium"
+    assert settings["end_effector_movement_clamp"] == "Medium"
     # The abandoned pivot key is never defaulted, never active.
     assert "wrist_pivot_compensation" not in settings
 

@@ -78,14 +78,14 @@ def test_ui_frequency_flows_through_config_and_scales_tick_rate_limits():
     robot_60, cfg_60 = loaded_configs[1]
     assert cfg_30.fps == 30
     assert cfg_60.fps == 60
-    assert cfg_30.arms["right"].max_ee_step_m == pytest.approx(0.020)
-    assert cfg_60.arms["right"].max_ee_step_m == pytest.approx(0.010)
+    assert cfg_30.arms["right"].max_ee_step_m == pytest.approx(0.0125)
+    assert cfg_60.arms["right"].max_ee_step_m == pytest.approx(0.00625)
     assert cfg_30.arms["right"].gripper_speed_factor == pytest.approx(20.0)
     assert cfg_60.arms["right"].gripper_speed_factor == pytest.approx(10.0)
-    assert cfg_30.max_relative_target["shoulder_pan"] == pytest.approx(20.0)
-    assert cfg_60.max_relative_target["shoulder_pan"] == pytest.approx(10.0)
+    assert cfg_30.max_relative_target["shoulder_pan"] == pytest.approx(12.5)
+    assert cfg_60.max_relative_target["shoulder_pan"] == pytest.approx(12.5)
     assert cfg_30.max_relative_target["gripper"] == pytest.approx(100.0)
-    assert cfg_60.max_relative_target["gripper"] == pytest.approx(50.0)
+    assert cfg_60.max_relative_target["gripper"] == pytest.approx(100.0)
     assert robot_30.max_relative_target == cfg_30.max_relative_target
     assert robot_60.max_relative_target == cfg_60.max_relative_target
 
@@ -143,26 +143,26 @@ def test_one_second_pose_rotation_thumb_roll_gripper_and_arc_parity():
         np.testing.assert_allclose(rotation_60, rotation_30, atol=1e-12, rtol=0)
 
 
-def test_configured_clamps_keep_the_same_per_second_motion_bound():
+def test_configured_ee_keeps_per_second_bound_while_joints_stay_absolute():
     from telerobot.config import resolve_max_ee_step_m, resolve_max_relative_target
 
-    # High references are 20 mm / 20 deg per tick at 30 Hz. At 60 Hz they
-    # become 10 mm / 10 deg per tick, keeping 600 mm/s and 600 deg/s bounds.
+    # EE references are 25 mm per tick at 30 Hz. At 60 Hz they become
+    # 12.5 mm per tick, keeping the 750 mm/s bound.
     ee_30 = resolve_max_ee_step_m("High", 10.0, 30)
     ee_60 = resolve_max_ee_step_m("High", 10.0, 60)
-    assert ee_30 == pytest.approx(0.020)
-    assert ee_60 == pytest.approx(0.010)
+    assert ee_30 == pytest.approx(0.025)
+    assert ee_60 == pytest.approx(0.0125)
     assert ee_30 * 30 == pytest.approx(ee_60 * 60)
 
+    # Joint caps are absolute per-send limits (vendor
+    # ensure_safe_goal_position takes no frequency argument), so High is
+    # 25 deg / gripper 100 at both rates.
     joint_30 = resolve_max_relative_target("High", 10.0, 30)
     joint_60 = resolve_max_relative_target("High", 10.0, 60)
     for motor in joint_30:
-        expected_30, expected_60 = (
-            (100.0, 50.0) if motor == "gripper" else (20.0, 10.0)
-        )
-        assert joint_30[motor] == pytest.approx(expected_30)
-        assert joint_60[motor] == pytest.approx(expected_60)
-        assert joint_30[motor] * 30 == pytest.approx(joint_60[motor] * 60)
+        expected = 100.0 if motor == "gripper" else 25.0
+        assert joint_30[motor] == pytest.approx(expected)
+        assert joint_60[motor] == pytest.approx(expected)
 
     assert (20.0 * 30) == pytest.approx(10.0 * 60)  # gripper velocity factor
 

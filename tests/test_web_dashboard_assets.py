@@ -970,3 +970,32 @@ class WebDashboardAssetTests(unittest.TestCase):
             r'renderPolicy\([^)]*desired\.inference_config',
         )
         self.assertIn("taskRow.hidden = !config.requires_task", script)
+
+    def test_e23_status_and_clamp_rows_wrap_without_hiding_or_overlap(self):
+        # E2.3 (Parts 5+6, layout/rendering only): long unbroken capture paths
+        # in .status-line/.hint and long Custom clamp labels must wrap in place
+        # instead of colliding with neighboring controls. Nothing is hidden or
+        # truncated: the exact rule pins overflow-wrap with no display,
+        # visibility, or text-overflow change, and the render harness in
+        # test_gh_diagnostic_capture_ui pins the full path text.
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(
+            ".status-line, .hint, .settings-stack label { overflow-wrap: anywhere; }",
+            styles,
+        )
+        self.assertIn(
+            ".settings-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; row-gap: 4px; }",
+            styles,
+        )
+        self.assertIn(
+            ".clamp-setting { display: grid; gap: 2px; align-content: start; min-width: 0; }",
+            styles,
+        )
+        self.assertIn(
+            "@media (max-width: 600px) { .settings-stack { grid-template-columns: 1fr; } }",
+            styles,
+        )
+        # The Custom width contract stays with the clamp lane (160px pin in
+        # test_b1_joint_clamp): the narrow-width squeeze is resolved by the
+        # single-column collapse above, not by widening.
+        self.assertIn(".clamp-custom-row { width: min(160px, 100%); }", styles)

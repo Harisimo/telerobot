@@ -40,6 +40,14 @@
         <label class="check"><input id="no-cameras-mode" type="checkbox" disabled> Start without cameras</label>
         <label class="check"><input id="debug-logs" type="checkbox" disabled> Debug Mode</label>
         <p id="launcher-toggles-status" class="status-line" role="status" aria-live="polite"></p>
+        <div id="diagnostics-capture-row" class="diagnostics-capture-row">
+          <div class="button-row">
+            <button id="diagnostic-capture-start" class="compact-button" type="button" disabled>Start Diagnostic Capture</button>
+            <button id="diagnostic-capture-stop" class="compact-button secondary-button" type="button" disabled>Stop Diagnostic Capture</button>
+          </div>
+          <p id="diagnostic-capture-status" class="status-line" role="status" aria-live="polite">Diagnostics: disabled — enable Debug Mode to allow capture.</p>
+          <p class="hint">Debug Mode enables diagnostics capability only. A file capture runs only while a Diagnostic Capture session is recording.</p>
+        </div>
         <div class="form-row camera-profile-row">
           <label>Camera Resolution
             <select id="camera-resolution" disabled></select>
@@ -65,7 +73,7 @@
           <label class="wrist-row">Natural Wrist Arc: <select id="teleop-natural-wrist-arc" disabled></select></label>
           <div class="clamp-setting">
             <label>Joint Movement Clamp: <select id="teleop-joint-movement-clamp" disabled></select></label>
-            <label id="teleop-joint-custom-row" class="clamp-custom-row" hidden>Custom Joint Step (deg/tick @ 30 Hz): <input id="teleop-joint-custom-deg" type="number" min="0.1" max="100" step="0.1" value="10" disabled></label>
+            <label id="teleop-joint-custom-row" class="clamp-custom-row" hidden>Custom Joint Step (deg max jump): <input id="teleop-joint-custom-deg" type="number" min="0.1" max="100" step="0.1" value="10" disabled></label>
           </div>
           <div class="clamp-setting">
             <label>End-Effector Movement Clamp: <select id="teleop-end-effector-movement-clamp" disabled></select></label>
@@ -99,7 +107,7 @@
             <div class="button-row"><button id="teleop-mapping-apply" class="compact-button" type="button" disabled>Apply Mapping</button></div>
           </div>
         </div>
-        <p class="hint">Joint and end-effector clamp references are normalized from 30 Hz: joints 5°/10°/20° and EE 5/10/20 mm per tick. Custom values use the same 30 Hz reference. Clamp changes apply live; frequency changes require a restart.</p>
+        <p class="hint">Joint clamp caps each send to an absolute max jump (Low 6.25°, Medium 12.5°, High 25°; gripper 100) at any control frequency. The end-effector clamp stays normalized per tick from its 30 Hz reference (6.25/12.5/25 mm per tick). Custom values follow the same rule per clamp. Clamp changes apply live; frequency changes require a restart.</p>
         <p id="teleop-status" class="status-line" role="status" aria-live="polite"></p>
         <section class="teleop-observability" aria-label="Teleop performance">
           <h3>Teleop Performance</h3>

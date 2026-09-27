@@ -32,7 +32,7 @@ def test_persisted_values_are_effective_before_connect():
         {
             # Post-migration explicit values carry the schema marker, so an
             # explicit Off is honored exactly (legacy marker-less Off would
-            # migrate to High; see test_b62_clamp_schema_migration.py).
+            # migrate to Medium; see test_b62_clamp_schema_migration.py).
             "runtime_settings_schema": 2,
             "workspace_scale": "2:1 (Delicate)",
             "gripper_trigger_mode": "Press Trigger to Close",
@@ -57,21 +57,22 @@ def test_missing_and_invalid_values_use_validated_config_fallbacks():
         _cfg(joint="High", ee="Medium"),
     )
     assert source == "persisted"
-    assert effective["joint_movement_clamp"] == "High"
-    # The mode itself was not persisted, so the runtime default remains HIGH;
-    # the invalid custom magnitude is independently sanitized.
-    assert effective["end_effector_movement_clamp"] == "High"
+    assert effective["joint_movement_clamp"] == "Medium"
+    # The mode itself was not persisted, so the runtime default remains
+    # MEDIUM (independent of the robot config); the invalid custom
+    # magnitude is independently sanitized.
+    assert effective["end_effector_movement_clamp"] == "Medium"
     assert effective["end_effector_movement_clamp_custom_cm"] == 10.0
 
 
-def test_missing_runtime_clamps_default_high_even_when_config_is_legacy_off():
+def test_missing_runtime_clamps_default_medium_even_when_config_is_legacy_off():
     effective, source = resolve_startup_runtime_settings(
         {"workspace_scale": "1:1 (Normal)"},
         _cfg(joint="Off", ee="Off"),
     )
     assert source == "persisted"
-    assert effective["joint_movement_clamp"] == "High"
-    assert effective["end_effector_movement_clamp"] == "High"
+    assert effective["joint_movement_clamp"] == "Medium"
+    assert effective["end_effector_movement_clamp"] == "Medium"
 
 
 @pytest.mark.parametrize("mode", ["Off", "Low", "Medium", "High"])

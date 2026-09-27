@@ -23,12 +23,16 @@ from lerobot.robots.bi_so_follower.bi_so_follower import BiSOFollower
 
 
 _JOINT_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
-_JOINT_MOVEMENT_CLAMP_DEFAULT = "High"
+# E2.3: fresh/missing/fallback default is Medium. Explicit persisted
+# selections (Low/High/Off/Custom, schema-2 marked) are always preserved;
+# only legacy marker-less Off migrates (to this current default).
+_JOINT_MOVEMENT_CLAMP_DEFAULT = "Medium"
 JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG = 10.0
 JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG = 0.1
 JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG = 100.0
 END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS = ("Off", "Low", "Medium", "High", "Custom")
-END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT = "High"
+# E2.3: fresh/missing/fallback default is Medium (see joint default above).
+END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT = "Medium"
 END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM = 10.0
 END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MIN_CM = 0.1
 END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_MAX_CM = 100.0
@@ -147,7 +151,7 @@ class ArmConfig:
     end_effector_bounds: dict[str, list[float]] = field(
         default_factory=lambda: {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}
     )
-    max_ee_step_m: float = 0.020
+    max_ee_step_m: float = 0.0125
     gripper_speed_factor: float = 20.0
     cameras: list[str] = field(default_factory=list)
 
@@ -205,7 +209,7 @@ class RobotConfig:
     joint_movement_clamp_custom_deg: float = JOINT_MOVEMENT_CLAMP_CUSTOM_DEFAULT_DEG
     end_effector_movement_clamp: str = END_EFFECTOR_MOVEMENT_CLAMP_DEFAULT
     end_effector_movement_clamp_custom_cm: float = END_EFFECTOR_MOVEMENT_CLAMP_CUSTOM_DEFAULT_CM
-    resolved_max_ee_step_m: float = 0.020
+    resolved_max_ee_step_m: float = 0.0125
     max_relative_target: dict[str, float] | None = None
     teleop: TeleopConfig = field(default_factory=TeleopConfig)
     dataset: DatasetConfig | None = None
@@ -220,15 +224,21 @@ def resolve_reference_per_tick(reference: float, fps: float) -> float:
 
 
 def resolve_max_ee_step_m(mode: str, custom_cm: float, fps: float = 30.0) -> float:
-    """Resolve the launch-time end-effector clamp to metres per control tick."""
+    """Resolve the launch-time end-effector clamp to metres per control tick.
+
+    E2.3 references are +25% over the previous table (Low 5.0 / Medium 10.0
+    / High 20.0 mm @ 30 Hz): Low 6.25 / Medium 12.5 / High 25.0 mm @ 30 Hz,
+    normalized per tick via ``resolve_reference_per_tick`` (so at 60 Hz the
+    per-tick steps are 3.125 / 6.25 / 12.5 mm). Custom stays verbatim.
+    """
     if mode == "Off":
         return math.inf
     elif mode == "Low":
-        reference_mm = 5.0
+        reference_mm = 6.25
     elif mode == "Medium":
-        reference_mm = 10.0
+        reference_mm = 12.5
     elif mode == "High":
-        reference_mm = 20.0
+        reference_mm = 25.0
     elif mode == "Custom":
         if (
             isinstance(custom_cm, bool)
@@ -248,15 +258,27 @@ def resolve_max_ee_step_m(mode: str, custom_cm: float, fps: float = 30.0) -> flo
 
 
 def resolve_max_relative_target(mode: str, custom_deg: float, fps: float) -> dict[str, float] | None:
-    """Resolve native SO follower joint limits from 30 Hz degree references."""
+    """Resolve native SO follower joint limits as absolute per-send caps.
+
+    The vendor ``ensure_safe_goal_position`` clamp bounds the instantaneous
+    desired-vs-measured jump (``sent = present + clip(goal - present, ±cap)``)
+    fresh on every ``send_action``; it takes no frequency argument, so these
+    caps are frequency-INDEPENDENT degrees (gripper: 0-100 units) that apply
+    unchanged at any control rate. ``fps`` is accepted and validated for
+    call-site compatibility only and never scales the returned limits.
+
+    E2.3 preset values are +25% over the previous table (Low 5.0 / Medium
+    10.0 / High 20.0 deg): Low 6.25 / Medium 12.5 / High 25.0 deg.
+    Custom stays verbatim (no 1.25 factor); Off disables the clamp.
+    """
     if mode == "Off":
         return None
     if mode == "Low":
-        reference_deg = 5.0
+        reference_deg = 6.25
     elif mode == "Medium":
-        reference_deg = 10.0
+        reference_deg = 12.5
     elif mode == "High":
-        reference_deg = 20.0
+        reference_deg = 25.0
     elif mode == "Custom":
         if (
             isinstance(custom_deg, bool)
@@ -264,14 +286,16 @@ def resolve_max_relative_target(mode: str, custom_deg: float, fps: float) -> dic
             or not math.isfinite(float(custom_deg))
             or not JOINT_MOVEMENT_CLAMP_CUSTOM_MIN_DEG <= float(custom_deg) <= JOINT_MOVEMENT_CLAMP_CUSTOM_MAX_DEG
         ):
-            raise ValueError("joint_movement_clamp_custom_deg must be between 0.1 and 100 degrees at 30 Hz")
+            raise ValueError("joint_movement_clamp_custom_deg must be between 0.1 and 100 degrees")
         reference_deg = float(custom_deg)
     else:
         raise ValueError(f"Unsupported joint_movement_clamp: {mode!r}")
-    arm_limit = resolve_reference_per_tick(reference_deg, fps)
-    gripper_limit = resolve_reference_per_tick(100.0, fps)
+    # Frequency-independent: validate fps for compatibility but never scale.
+    if not math.isfinite(float(fps)) or float(fps) <= 0:
+        raise ValueError("configured control frequency must be positive and finite")
+    arm_limit = float(reference_deg)
     return {
-        motor: (gripper_limit if motor == "gripper" else arm_limit)
+        motor: (100.0 if motor == "gripper" else arm_limit)
         for motor in _SO_FOLLOWER_MOTORS
     }
 

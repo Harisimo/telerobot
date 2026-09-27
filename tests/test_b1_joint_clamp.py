@@ -37,7 +37,7 @@ from launcher.runtime_telemetry import RuntimeTelemetry  # noqa: E402
 class SettingsAndPresentationTests(unittest.TestCase):
     def test_default_and_options_are_exact(self):
         self.assertEqual(JOINT_MOVEMENT_CLAMP_OPTIONS, ("Off", "Low", "Medium", "High", "Custom"))
-        self.assertEqual(LauncherSettings().joint_movement_clamp, "High")
+        self.assertEqual(LauncherSettings().joint_movement_clamp, "Medium")
 
     def test_warning_dump_is_statefully_hidden_without_orphans(self):
         compactor = NormalModeLogCompactor()
@@ -52,14 +52,21 @@ class SettingsAndPresentationTests(unittest.TestCase):
         displayed = [line for raw in lines for line in compactor.feed(raw)]
         self.assertEqual(displayed, ["WARNING:root:unrelated root warning {'keep': True}"])
 
-    def test_warning_dump_is_preserved_in_debug_mode(self):
+    def test_warning_dump_is_coalesced_in_debug_mode(self):
+        # E2.3 console cleanup: debug mode no longer passes the per-frame
+        # vendor pprint dump through.  Each complete logical record
+        # coalesces into one concise line; the dict body never leaks.
         compactor = NormalModeLogCompactor()
         lines = [
             "WARNING:root:Relative goal position magnitude had to be clamped to be safe.",
             "{'shoulder_pan': {'present_pos': 1.0, 'goal_pos': 2.0}}",
         ]
-        displayed = [line for raw in lines for line in compactor.feed(raw, debug_enabled=True)]
-        self.assertEqual(displayed, lines)
+        displayed = [line for raw in lines for line in compactor.feed(raw, debug_enabled=True, now_monotonic=1000.0)]
+        self.assertEqual(len(displayed), 1)
+        self.assertTrue(displayed[0].startswith("⚠️ Joint clamp active | "))
+        self.assertIn("shoulder_pan", displayed[0])
+        self.assertNotIn("present_pos", displayed[0])
+        self.assertNotIn("goal_pos", displayed[0])
 
     def test_clamp_count_increments_once_per_header_and_resets_per_session(self):
         telemetry = RuntimeTelemetry()
@@ -79,7 +86,9 @@ class SettingsAndPresentationTests(unittest.TestCase):
         self.assertIn("JOINT_MOVEMENT_CLAMP_OPTIONS", snapshot)
         html = (ROOT / "launcher" / "web_dashboard" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Joint Movement Clamp", html)
-        self.assertIn("references are normalized from 30 Hz", html)
+        self.assertIn("absolute max jump", html)
+        self.assertIn("normalized per tick from its 30 Hz reference", html)
+        self.assertNotIn("deg/tick @ 30 Hz", html)
         self.assertNotIn("Gripper Clamp", html)
         app = (ROOT / "launcher" / "web_dashboard" / "app.js").read_text(encoding="utf-8")
         view = (ROOT / "launcher" / "web_dashboard" / "dashboard_view.js").read_text(encoding="utf-8")
@@ -120,8 +129,8 @@ class SettingsAndPresentationTests(unittest.TestCase):
                 {"version": 1, "settings": values}
             )
             self.assertIsNotNone(settings, sorted(keys))
-            self.assertEqual(settings.joint_movement_clamp, "High")
-            self.assertEqual(settings.end_effector_movement_clamp, "High")
+            self.assertEqual(settings.joint_movement_clamp, "Medium")
+            self.assertEqual(settings.end_effector_movement_clamp, "Medium")
 
         custom = dict(base)
         custom.update(
@@ -175,7 +184,7 @@ class SettingsAndPresentationTests(unittest.TestCase):
             last_error=None,
         )
         desired = observation["settings"]["desired"]
-        self.assertEqual(desired["joint_movement_clamp"], "High")
+        self.assertEqual(desired["joint_movement_clamp"], "Medium")
         self.assertEqual(desired["teleop_options"]["joint_movement_clamp"], ["Off", "Low", "Medium", "High", "Custom"])
 
     def test_clamp_change_is_accepted_stopped_and_rejected_running(self):
@@ -258,7 +267,7 @@ class PersistenceTests(unittest.TestCase):
             repository.save(LauncherSettings(joint_movement_clamp="Medium"), detected_port="dummy")
             self.assertEqual(repository.load().joint_movement_clamp, "Medium")
             path.write_text("robot:\n  fps: 30\ncameras: {}\narms:\n  right:\n    port: dummy\n", encoding="utf-8")
-            self.assertEqual(repository.load().joint_movement_clamp, "High")
+            self.assertEqual(repository.load().joint_movement_clamp, "Medium")
 
     def test_linux_state_and_backend_config_round_trip(self):
         from launcher.linux_settings_repository import LinuxLauncherSettingsRepository
@@ -296,7 +305,7 @@ class PersistenceTests(unittest.TestCase):
                 yaml.safe_dump({"version": 1, "settings": legacy}, sort_keys=False),
                 encoding="utf-8",
             )
-            self.assertEqual(repository.load().joint_movement_clamp, "High")
+            self.assertEqual(repository.load().joint_movement_clamp, "Medium")
 
             legacy["joint_movement_clamp"] = "Unsafe"
             state.write_text(
@@ -360,14 +369,14 @@ class InstalledLeRobotTests(unittest.TestCase):
             self.assertIsNone(dual.config.left_arm_config.max_relative_target)
             self.assertIsNone(dual.config.right_arm_config.max_relative_target)
 
-    def test_medium_uses_configured_fps_and_exact_native_dict(self):
+    def test_medium_is_frequency_independent_with_exact_native_dict(self):
         from telerobot.config import load_robot
 
         expected_names = {
             "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"
         }
         with tempfile.TemporaryDirectory() as directory:
-            for fps, arm_limit in ((30, 10.0), (50, 6.0)):
+            for fps in (30, 50, 60):
                 path = Path(directory) / f"{fps}.yaml"
                 path.write_text(self._config_text(fps=fps, clamp="Medium"), encoding="utf-8")
                 robot, cfg = load_robot(path)
@@ -376,7 +385,7 @@ class InstalledLeRobotTests(unittest.TestCase):
                 self.assertEqual(limits["gripper"], 100.0)
                 for name in expected_names - {"gripper"}:
                     self.assertIs(type(limits[name]), float)
-                    self.assertEqual(limits[name], arm_limit)
+                    self.assertEqual(limits[name], 12.5)
                 self.assertEqual(cfg.fps, fps)
 
     def test_medium_rejects_non_degree_arm_configs(self):
@@ -422,19 +431,19 @@ class InstalledLeRobotTests(unittest.TestCase):
         self.assertEqual(returned, action)
 
         medium_config = SOFollowerRobotConfig(
-            port="dummy", cameras={}, max_relative_target={name: (100.0 if name == "gripper" else 10.0) for name in motors}
+            port="dummy", cameras={}, max_relative_target={name: (100.0 if name == "gripper" else 12.5) for name in motors}
         )
         medium_robot = SOFollower.__new__(SOFollower)
         medium_robot.config = medium_config
         medium_robot.cameras = {}
         medium_robot.bus = FakeBus(motors)
-        medium_action = {f"{name}.pos": (100.0 if name == "gripper" else 20.0) for name in motors}
+        medium_action = {f"{name}.pos": (100.0 if name == "gripper" else 25.0) for name in motors}
         with self.assertLogs(level="WARNING") as warning_logs:
             sent = medium_robot.send_action(medium_action)
         self.assertEqual(medium_robot.bus.reads, 1)
         self.assertEqual(len(medium_robot.bus.writes), 1)
         self.assertEqual(sent["gripper.pos"], 100.0)
-        self.assertEqual(sent["shoulder_pan.pos"], 10.0)
+        self.assertEqual(sent["shoulder_pan.pos"], 12.5)
         self.assertIn(
             "Relative goal position magnitude had to be clamped to be safe.",
             "\n".join(warning_logs.output),
@@ -510,7 +519,7 @@ class DashboardClampWiringTests(unittest.TestCase):
     def test_clamp_render_uses_persisted_value(self):
         view = self._read("dashboard_view.js")
         self.assertIn('["teleop-joint-movement-clamp", "joint_movement_clamp"]', view)
-        self.assertIn('desired.joint_movement_clamp || "High"', view)
+        self.assertIn('desired.joint_movement_clamp || "Medium"', view)
 
     def test_custom_clamp_rows_are_hidden_by_default_and_compact(self):
         import re

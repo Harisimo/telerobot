@@ -42,8 +42,8 @@ AFRAME.registerComponent('websocket-panel', {
     this.gripperSpeedDirty = false;
     this.wristRollSpeedDirty = false;
     this.naturalWristArc = 'Off';
-    this.jointClampMode = 'High';
-    this.endEffectorClampMode = 'High';
+    this.jointClampMode = 'Medium';
+    this.endEffectorClampMode = 'Medium';
     this.jointClampModes = ['Off', 'Low', 'Medium', 'High', 'Custom'];
     this.endEffectorClampModes = ['Off', 'Low', 'Medium', 'High', 'Custom'];
     this.jointCustomDeg = 10;
@@ -506,8 +506,8 @@ AFRAME.registerComponent('websocket-panel', {
     // E1 universal wrist roll speed (same 3-way cycle style as grip speed).
     this.wristRollSpeedButton = controlButton('Wrist Roll Speed: Normal', 0, this.onWristRollSpeedButtonAction, '#00897B');
     this.naturalWristArcButton = controlButton('Natural Arc: Off', 0, this.onNaturalWristArcButtonAction, '#2E7D32');
-    this.jointClampButton = controlButton('Joint: High', 0, this.onJointClampButtonAction, '#546E7A');
-    this.endEffectorClampButton = controlButton('EE: High', 0, this.onEndEffectorClampButtonAction, '#37474F');
+    this.jointClampButton = controlButton('Joint: Medium', 0, this.onJointClampButtonAction, '#546E7A');
+    this.endEffectorClampButton = controlButton('EE: Medium', 0, this.onEndEffectorClampButtonAction, '#37474F');
     this.jointCustomButton = controlButton('Joint Custom: 10 degrees', 0, this.onJointCustomButtonAction, '#607D8B');
     this.endEffectorCustomButton = controlButton('EE Custom: 100 mm', 0, this.onEndEffectorCustomButtonAction, '#607D8B');
     // B7 Phase D: full-width Control Scheme row (same style as the Natural
@@ -520,7 +520,7 @@ AFRAME.registerComponent('websocket-panel', {
     // sub-page's back row discards an unapplied draft with the same
     // semantics as Back. The Control Scheme row keeps cycling schemes.
     this.mappingNavButton = controlButton('Custom Controller Mapping  >', 0, this.onMappingNavAction, '#37474F');
-    // ONE shared per-tick reference block (three lines). It is shown while
+    // ONE shared Custom reference block (three lines). It is shown while
     // ANY Custom row is visible on the Control tab and hidden otherwise,
     // so joint-only, EE-only, and both-Custom share the same seat.
     const helpText = (value) => {
@@ -531,22 +531,24 @@ AFRAME.registerComponent('websocket-panel', {
       item.setAttribute('width', this.layout.textWidth);
       // Typography: text width is 0.7912 (panel width 0.86 * 0.92) and an
       // a-text glyph cell is width/wrapCount. The longest line
-      // ('Joints: deg/tick · EE: mm/tick', 30 chars) fits its block on
-      // ONE line with margin: 30/38 * 0.7912 ~= 0.625 <= 0.7912. All lines
+      // ('Low 6.25 · Medium 12.5 · High 25', 32 chars) fits its block on
+      // ONE line with margin: 32/38 * 0.7912 ~= 0.666 <= 0.7912. All lines
       // share the same cell (0.7912/38 ~= 0.0208 per char, 0.7912/38.5 ~=
-      // 0.0206 rendered), so nothing wraps or clips the '°'/'mm'.
+      // 0.0206 rendered), so nothing wraps or clips the 'mm'/'Hz'.
       item.setAttribute('wrap-count', '38');
       item.setAttribute('color', '#b0bec5');
       item.setAttribute('visible', false);
       this.controlGroup.appendChild(item);
       return item;
     };
-    // Shared block: rate header, per-tick units, preset values. All required
-    // content and 30 Hz semantics are preserved in three lines (21/30/27
-    // chars, each <= 38 and each block <= 0.7912).
-    this.customHelpLine1 = helpText('Custom values @ 30 Hz');
-    this.customHelpLine2 = helpText('Joints: deg/tick · EE: mm/tick');
-    this.customHelpLine3 = helpText('Low 5 · Medium 10 · High 20');
+    // Shared block: joint absolute-cap semantics, EE per-tick units, preset
+    // values. Joints are absolute max jumps in degrees at any control rate;
+    // only the EE clamp stays normalized per tick from its 30 Hz reference.
+    // All required content is preserved in three lines (26/26/32 chars,
+    // each <= 38 and each block <= 0.7912).
+    this.customHelpLine1 = helpText('Custom joint: deg max jump');
+    this.customHelpLine2 = helpText('Custom EE: mm/tick @ 30 Hz');
+    this.customHelpLine3 = helpText('Low 6.25 · Medium 12.5 · High 25');
 
     const generalButton = (textValue, y, callback, color = '#455A64', disabled = false) => {
       const button = this._makeButton(textValue, 0, y, callback, color, disabled, this.layout.buttonWidth);
@@ -967,6 +969,9 @@ AFRAME.registerComponent('websocket-panel', {
     this.d1bSaveResultText.setAttribute('value', message);
     const color = state === 'success' ? '#A5D6A7' : state === 'error' ? '#FF8A80' : '#CFD8DC';
     this.d1bSaveResultText.setAttribute('color', color);
+    // A result arriving while the trace modal is open changes the wrapped
+    // line count, so re-seat the d1b rows (layout only, no text change).
+    if (this.d1bOpen) this._layoutContent();
   },
 
   onControlTabAction: function() { this._setActiveTab('control'); },
@@ -1020,16 +1025,40 @@ AFRAME.registerComponent('websocket-panel', {
       // E1 precision status lives on the tab layer, not in any group:
       // hide it explicitly under every modal.
       this.precisionStatusText?.setAttribute('visible', false);
-      this.d1bGroup.setAttribute('visible', true);      this.d1bTitleText?.setAttribute('position', '0 0.26 0.018');
+      this.d1bGroup.setAttribute('visible', true);
+      this.d1bTitleText?.setAttribute('position', '0 0.26 0.018');
       this.d1bStatusText?.setAttribute('position', '0 0.17 0.018');
-      this.d1bSaveResultText?.setAttribute('position', '0 0.105 0.018');
-      this.d1bHelpText?.setAttribute('position', '0 0.07 0.018');
-      this.d1bStartButton?.setAttribute('position', '0 0.035 0.015');
-      this.d1bStopButton?.setAttribute('position', '0 -0.045 0.015');
-      this.d1bSavePcButton?.setAttribute('position', '0 -0.125 0.015');
-      this.d1bDownloadButton?.setAttribute('position', '0 -0.205 0.015');
-      this.d1bBackButton?.setAttribute('position', '0 -0.285 0.015');
-      this._fitPanelToContent(-0.285 - this.layout.buttonHeight / 2 - this.layout.bottomPadding);
+      // Dynamic Teleop Trace seating (mirrors the mapping-modal line
+      // reservation below): saveResult and help both wrap at wrap-count 42,
+      // so each reserves ceil(len/42) lines at the shared 0.040 line pitch.
+      // Help sits a text gap below the saveResult block bottom and Start sits
+      // a comfortable gap below the help block bottom; the four lower buttons
+      // keep their 0.080 cadence below Start and _fitPanelToContent grows the
+      // panel. The text gap (0.055) covers two 0.02 text halves plus margin so
+      // wrapped blocks always clear each other; the button gap (0.080) mirrors
+      // the mapping modal. Wrap-count and copy are untouched.
+      const d1bWrapCount = 42;
+      const d1bLineH = 0.040;
+      const d1bTextGap = 0.055;
+      const d1bButtonGap = 0.080;
+      const d1bTextLines = (value) => {
+        const text = String(value == null ? '' : value);
+        if (!text) return 0;
+        return Math.max(1, Math.ceil(text.length / d1bWrapCount));
+      };
+      const d1bSaveLines = d1bTextLines(this.d1bSaveResultText?.getAttribute('value'));
+      const d1bHelpLines = Math.max(1, d1bTextLines(this.d1bHelpText?.getAttribute('value')));
+      const d1bSaveY = 0.105;
+      const d1bHelpY = d1bSaveY - (d1bSaveLines > 1 ? (d1bSaveLines - 1) * d1bLineH : 0) - d1bTextGap;
+      const d1bStartY = d1bHelpY - (d1bHelpLines - 1) * d1bLineH - d1bButtonGap;
+      this.d1bSaveResultText?.setAttribute('position', `0 ${d1bSaveY} 0.018`);
+      this.d1bHelpText?.setAttribute('position', `0 ${d1bHelpY} 0.018`);
+      this.d1bStartButton?.setAttribute('position', `0 ${d1bStartY} 0.015`);
+      this.d1bStopButton?.setAttribute('position', `0 ${d1bStartY - 0.080} 0.015`);
+      this.d1bSavePcButton?.setAttribute('position', `0 ${d1bStartY - 0.160} 0.015`);
+      this.d1bDownloadButton?.setAttribute('position', `0 ${d1bStartY - 0.240} 0.015`);
+      this.d1bBackButton?.setAttribute('position', `0 ${d1bStartY - 0.320} 0.015`);
+      this._fitPanelToContent(d1bStartY - 0.320 - this.layout.buttonHeight / 2 - this.layout.bottomPadding);
       return;
     }
     if (this.keypadOpen && this.keypadGroup) {
@@ -1198,7 +1227,7 @@ AFRAME.registerComponent('websocket-panel', {
     });
     const lastY = rows.length ? rowY(rows.length - 1) : this.layout.firstRowY;
     let bottom = lastY - this.layout.bottomPadding;
-    // ONE shared per-tick reference block seated after the last Control
+    // ONE shared Custom reference block seated after the last Control
     // row. It takes no space when no Custom row is shown, and the Custom
     // buttons themselves keep their exact packed positions. The seat is the
     // same whether one or both Custom rows show (no per-source stacking):

@@ -82,7 +82,7 @@ _TELEOP_SEMANTICS = {
     "Wrist Roll Speed": ("wrist_roll_speed_mode", "Fast", "Normal"),
     "Natural Wrist Arc": ("natural_wrist_arc", "On", "Off"),
     "Joint Movement Clamp": ("joint_movement_clamp", "Medium", "Off"),
-    "Custom Joint Step (deg/tick @ 30 Hz)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
+    "Custom Joint Step (deg max jump)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
     "End-Effector Movement Clamp": ("end_effector_movement_clamp", "Low", "High"),
     # The UI deliberately displays mm while preserving the cm payload key.
     "Custom End-Effector Step (mm/tick @ 30 Hz)": ("end_effector_movement_clamp_custom_cm", "75", "100"),

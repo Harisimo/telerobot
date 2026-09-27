@@ -40,6 +40,7 @@ from telerobot.logger import (  # noqa: E402
     TIMING_INTERVAL,
     LoopTimingWindow,
     maybe_log_loop_timing,
+    reset_metrics_emit_state,
 )
 
 
@@ -51,6 +52,11 @@ _POSITIONAL_ARGS = {
     "t_camera",
     "camera_stats",
 }
+
+# Metrics-line emission is wall-clock throttled process-wide (~5 s) with
+# no-samples repeats suppressed, so metrics-asserting tests isolate their
+# emission state instead of sharing it across cases.  ``now_monotonic``
+# flows through ``_emit`` as an ordinary keyword-only logger argument.
 
 
 def _emit(logger, **overrides):
@@ -270,8 +276,10 @@ class RecordingTimingLineTests(unittest.TestCase):
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
     def test_recording_keeps_existing_line_and_emits_coalesced_capture_metrics(self):
         logger = Mock()
+        reset_metrics_emit_state()
         _emit(
             logger,
+            now_monotonic=1000.0,
             recording=True,
             teleop_metrics={
                 "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
@@ -297,8 +305,10 @@ class RecordingTimingLineTests(unittest.TestCase):
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "1"})
     def test_recording_metrics_remain_available_in_debug_logs(self):
         logger = Mock()
+        reset_metrics_emit_state()
         _emit(
             logger,
+            now_monotonic=1000.0,
             recording=True,
             teleop_metrics={
                 "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,

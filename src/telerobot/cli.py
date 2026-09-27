@@ -192,6 +192,122 @@ def _camera_delivery_stats_from_readers(camera_readers):
     return stats or None
 
 
+def _runtime_controls_signature(
+    *,
+    workspace_scale,
+    gripper_trigger_mode,
+    motion_smoothing,
+    gripper_speed_mode,
+    wrist_roll_speed_mode,
+    settings,
+):
+    """Hashable signature for one runtime-controls emission.
+
+    Covers the displayed values plus the clamp modes/customs so a
+    clamp-only change is distinguishable from an exact repeat.  Never
+    raises: unparseable bindings fall back to an empty key.
+    """
+    try:
+        raw_bindings = (settings or {}).get("control_bindings") if isinstance(settings, dict) else None
+        bindings = normalize_control_bindings(raw_bindings)
+        bindings_key = (
+            json.dumps(bindings, sort_keys=True)
+            if bindings is not None
+            else json.dumps(standard_control_bindings(), sort_keys=True)
+        )
+    except Exception:
+        bindings_key = ""
+    if isinstance(settings, dict):
+        get = settings.get
+    else:
+        get = lambda _key, _default=None: _default  # noqa: E731
+    try:
+        scheme = normalize_control_scheme(get("control_scheme", "Standard"))
+    except Exception:
+        scheme = "Standard"
+    return (
+        workspace_scale,
+        gripper_trigger_mode,
+        motion_smoothing,
+        gripper_speed_mode,
+        wrist_roll_speed_mode,
+        get("natural_wrist_arc", "Off"),
+        scheme,
+        bindings_key,
+        get("joint_movement_clamp"),
+        get("joint_movement_clamp_custom_deg"),
+        get("end_effector_movement_clamp"),
+        get("end_effector_movement_clamp_custom_cm"),
+    )
+
+
+def _format_runtime_clamp_suffix(settings, cfg=None):
+    """Concise clamp state for the runtime-controls lines.
+
+    Clamp-only changes previously re-logged an identical-looking line;
+    including the clamp state keeps those emissions distinguishable.
+    Never raises; unknown values render as ``?``.
+    """
+    try:
+        if isinstance(settings, dict):
+            joint = settings.get("joint_movement_clamp", None)
+            joint_custom = settings.get("joint_movement_clamp_custom_deg", None)
+            ee = settings.get("end_effector_movement_clamp", None)
+            ee_custom = settings.get("end_effector_movement_clamp_custom_cm", None)
+        else:
+            joint = joint_custom = ee = ee_custom = None
+        if joint is None and cfg is not None:
+            joint = getattr(cfg, "joint_movement_clamp", "?")
+        if joint_custom is None and cfg is not None:
+            joint_custom = getattr(cfg, "joint_movement_clamp_custom_deg", None)
+        if ee is None and cfg is not None:
+            ee = getattr(cfg, "end_effector_movement_clamp", "?")
+        if ee_custom is None and cfg is not None:
+            ee_custom = getattr(cfg, "end_effector_movement_clamp_custom_cm", None)
+        joint_text = str(joint) if joint is not None else "?"
+        ee_text = str(ee) if ee is not None else "?"
+        if joint == "Custom" and isinstance(joint_custom, (int, float)):
+            joint_text = f"{joint_text}({joint_custom}deg)"
+        if ee == "Custom" and isinstance(ee_custom, (int, float)):
+            ee_text = f"{ee_text}({ee_custom}cm)"
+        return f", joint_clamp={joint_text}, ee_clamp={ee_text}"
+    except Exception:
+        return ", joint_clamp=?, ee_clamp=?"
+
+
+# E2.3 console cleanup: last emitted runtime-controls signatures per
+# channel.  An exact repeat is suppressed; any real change logs once.
+_last_desktop_runtime_controls_signature = None
+_last_vr_runtime_controls_signature = None
+
+
+def reset_runtime_controls_log_state():
+    """Reset the runtime-controls dedup state (test hook)."""
+    global _last_desktop_runtime_controls_signature
+    global _last_vr_runtime_controls_signature
+    _last_desktop_runtime_controls_signature = None
+    _last_vr_runtime_controls_signature = None
+
+
+def _should_emit_runtime_controls(channel, signature):
+    """Dedup predicate for the runtime-controls lines (test seam).
+
+    Returns True once per distinct signature; exact repeats return False.
+    Failures/warnings never route through here.
+    """
+    global _last_desktop_runtime_controls_signature
+    global _last_vr_runtime_controls_signature
+    if channel == "vr":
+        if signature == _last_vr_runtime_controls_signature:
+            return False
+        _last_vr_runtime_controls_signature = signature
+        return True
+    if signature == _last_desktop_runtime_controls_signature:
+        return False
+    _last_desktop_runtime_controls_signature = signature
+    return True
+
+
 def _fetch_controller_input(
     teleop_device, controller, controller_input_active, logger
 ):
@@ -454,7 +570,7 @@ _RUNTIME_CLAMP_KEYS = (
 # the old default rather than an intentional choice. Mirrors
 # SETTINGS_SCHEMA_VERSION in launcher/launcher_options.py; writers emit
 # ``runtime_settings_schema: 2`` and readers migrate only marker-less/older
-# clamp "Off" values to "High".
+# clamp "Off" values to "Medium" (E2.3 current default; was "High").
 RUNTIME_SETTINGS_SCHEMA_VERSION = 2
 _LEGACY_CLAMP_MODE_KEYS = ("joint_movement_clamp", "end_effector_movement_clamp")
 
@@ -477,12 +593,15 @@ def _is_legacy_runtime_settings(saved: object) -> bool:
 
 
 def apply_legacy_runtime_schema_migration(settings: dict) -> dict:
-    """Map legacy default-Off clamp modes to High without mutating input.
+    """Map legacy default-Off clamp modes to Medium without mutating input.
 
     Marker-gated (NOT value-only): only documents whose
     ``runtime_settings_schema`` is missing or < 2 are migrated, and only the
     two clamp mode keys with value "Off" (or YAML-1.1 ``False``). Marked
     (>= 2) explicit Off/Low/Medium/High/Custom values pass through exactly.
+    E2.3: the migration target is the current default "Medium" (was "High")
+    because the marker-less "Off" encodes "legacy implicit default", which
+    now resolves to the new default.
     """
     if not isinstance(settings, dict):
         return {}
@@ -494,7 +613,7 @@ def apply_legacy_runtime_schema_migration(settings: dict) -> dict:
         if value is False:
             value = "Off"
         if value == "Off":
-            migrated[key] = "High"
+            migrated[key] = "Medium"
     return migrated
 
 
@@ -533,14 +652,15 @@ def runtime_settings_defaults_from_config(cfg) -> dict:
         ),
         # Runtime clamp defaults are intentionally independent of the robot
         # config.  The generated config may contain a legacy ``Off`` value,
-        # but an absent runtime-settings key must fail safe to HIGH.  A value
+        # but an absent runtime-settings key must fail safe to MEDIUM (E2.3
+        # current default; was HIGH).  A value
         # explicitly persisted in runtime_settings.yaml is merged below and
         # remains authoritative (including an explicit Off).
-        "joint_movement_clamp": "High",
+        "joint_movement_clamp": "Medium",
         "joint_movement_clamp_custom_deg": getattr(
             cfg, "joint_movement_clamp_custom_deg", 10.0
         ),
-        "end_effector_movement_clamp": "High",
+        "end_effector_movement_clamp": "Medium",
         "end_effector_movement_clamp_custom_cm": getattr(
             cfg, "end_effector_movement_clamp_custom_cm", 10.0
         ),
@@ -564,8 +684,9 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
     source = "persisted" if saved else "defaults"
     # Marker-gated legacy migration: a missing/older runtime_settings_schema
     # means a stored "Off" is the legacy default, not an explicit user
-    # choice, so only those two clamp keys map "Off" -> "High". Marked
-    # (>= 2) explicit Off values are honored exactly below.
+    # choice, so only those two clamp keys map "Off" -> "Medium" (E2.3
+    # current default). Marked (>= 2) explicit Off values are honored
+    # exactly below.
     legacy_schema = _is_legacy_runtime_settings(saved)
 
     for key, options in _RUNTIME_SETTING_OPTIONS.items():
@@ -575,7 +696,7 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
         }:
             value = "Off"
         if legacy_schema and key in _LEGACY_CLAMP_MODE_KEYS and value == "Off":
-            value = "High"
+            value = "Medium"
         if value in options:
             effective[key] = value
 
@@ -619,7 +740,7 @@ def resolve_startup_runtime_settings(saved: dict, cfg) -> tuple[dict, str]:
                 effective[mode_key] = (
                     defaults[mode_key]
                     if defaults[mode_key] != "Custom"
-                    else "High"
+                    else "Medium"
                 )
 
     # A non-degree arm cannot accept a non-Off joint clamp. load_robot has the
@@ -669,7 +790,7 @@ def merge_runtime_settings_preserving_clamps(
                     and key in _LEGACY_CLAMP_MODE_KEYS
                     and value == "Off"
                 ):
-                    value = "High"
+                    value = "Medium"
                 merged[key] = value
             else:
                 merged[key] = defaults[key]
@@ -770,6 +891,55 @@ def apply_runtime_settings_to_controller(controller, settings: dict, *, phase: s
         ),
     )
     return bool(clamp_changed or runtime_changed)
+
+
+def runtime_settings_delta(settings: dict, baseline: dict) -> dict:
+    """Return the top-level fields where ``settings`` differs from ``baseline``.
+
+    Used for debug logging only: when a connect-boundary apply actually
+    changes controller state, the log names just the changed fields instead
+    of dumping the whole settings dict.  Non-dict inputs yield ``{}``.
+    """
+    if not isinstance(settings, dict) or not isinstance(baseline, dict):
+        return {}
+    return {
+        key: settings[key]
+        for key in settings
+        if key not in baseline or baseline[key] != settings[key]
+    }
+
+
+def log_runtime_settings_applied(
+    logger,
+    *,
+    phase: str,
+    source: str,
+    changed: bool,
+    settings: dict,
+    baseline: dict,
+) -> None:
+    """Emit one debug line for a connect-boundary runtime-settings apply.
+
+    Unchanged applies log a concise ``changed=False`` line with no dict;
+    changed applies log only the changed fields (delta vs ``baseline``),
+    never the whole dict.  The startup ``loaded`` summary remains the one
+    place that records the full tuple.  Applying behavior is untouched.
+    """
+    if not changed:
+        logger.debug(
+            "runtime settings applied phase=%s source=%s changed=%s",
+            phase,
+            source,
+            changed,
+        )
+        return
+    logger.debug(
+        "runtime settings applied phase=%s source=%s changed=%s delta=%s",
+        phase,
+        source,
+        changed,
+        runtime_settings_delta(settings, baseline),
+    )
 
 
 def write_runtime_settings_result(
@@ -1000,11 +1170,13 @@ def main():
             controller, startup_runtime_settings, phase="pre-connect"
         )
         if debug_logs:
-            logger.debug(
-                "runtime settings applied phase=pre-connect source=%s changed=%s values=%s",
-                startup_runtime_source,
-                startup_runtime_changed,
-                startup_runtime_settings,
+            log_runtime_settings_applied(
+                logger,
+                phase="pre-connect",
+                source=startup_runtime_source,
+                changed=startup_runtime_changed,
+                settings=startup_runtime_settings,
+                baseline=runtime_settings_defaults_from_config(cfg),
             )
         if hasattr(teleop_device, "set_runtime_settings_defaults"):
             teleop_device.set_runtime_settings_defaults(startup_runtime_settings)
@@ -1095,11 +1267,13 @@ def main():
                     controller, startup_runtime_settings, phase="post-connect"
                 )
                 if debug_logs:
-                    logger.debug(
-                        "runtime settings applied phase=post-connect source=%s changed=%s values=%s",
-                        startup_runtime_source,
-                        connected_runtime_changed,
-                        startup_runtime_settings,
+                    log_runtime_settings_applied(
+                        logger,
+                        phase="post-connect",
+                        source=startup_runtime_source,
+                        changed=connected_runtime_changed,
+                        settings=startup_runtime_settings,
+                        baseline=runtime_settings_defaults_from_config(cfg),
                     )
                 connect_completed = True
             finally:
@@ -1638,10 +1812,19 @@ def main():
                         if callable(publish_state):
                             publish_state(increment_revision=True)
                     if runtime_changed or clamp_changed:
-                        log_message(
-                            logger,
-                            f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}, wrist_roll_speed={wrist_roll_speed_mode}",
+                        desktop_controls_signature = _runtime_controls_signature(
+                            workspace_scale=workspace_scale,
+                            gripper_trigger_mode=gripper_trigger_mode,
+                            motion_smoothing=motion_smoothing,
+                            gripper_speed_mode=gripper_speed_mode,
+                            wrist_roll_speed_mode=wrist_roll_speed_mode,
+                            settings=runtime_settings,
                         )
+                        if _should_emit_runtime_controls("desktop", desktop_controls_signature):
+                            log_message(
+                                logger,
+                                f"⚙️ Runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode}, wrist_roll_speed={wrist_roll_speed_mode}{_format_runtime_clamp_suffix(runtime_settings, cfg)}",
+                            )
 
             # Apply runtime settings sent from the VR/web UI.
             vr_runtime_settings = getattr(teleop_device, "last_runtime_settings", None)
@@ -1844,10 +2027,19 @@ def main():
                             if not ack_succeeded:
                                 apply_succeeded = False
                     if apply_succeeded and (runtime_changed or clamp_changed):
-                        log_message(
-                            logger,
-                            f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode or '(unchanged)'}, wrist_roll_speed={wrist_roll_speed_mode or '(unchanged)'}",
+                        vr_controls_signature = _runtime_controls_signature(
+                            workspace_scale=workspace_scale,
+                            gripper_trigger_mode=gripper_trigger_mode,
+                            motion_smoothing=motion_smoothing,
+                            gripper_speed_mode=gripper_speed_mode,
+                            wrist_roll_speed_mode=wrist_roll_speed_mode,
+                            settings=runtime_for_apply,
                         )
+                        if _should_emit_runtime_controls("vr", vr_controls_signature):
+                            log_message(
+                                logger,
+                                f"⚙️ VR runtime controls updated: {workspace_scale}, {gripper_trigger_mode}, smoothing={motion_smoothing}, gripper_speed={gripper_speed_mode or '(unchanged)'}, wrist_roll_speed={wrist_roll_speed_mode or '(unchanged)'}{_format_runtime_clamp_suffix(runtime_for_apply, cfg)}",
+                            )
 
                     # Keep runtime_settings.yaml in sync so launcher/server state agrees.
                     try:
@@ -1930,13 +2122,13 @@ def main():
                                 or standard_control_bindings()
                             ),
                             "joint_movement_clamp": runtime_for_apply.get(
-                                "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "High")
+                                "joint_movement_clamp", getattr(cfg, "joint_movement_clamp", "Medium")
                             ),
                             "joint_movement_clamp_custom_deg": runtime_for_apply.get(
                                 "joint_movement_clamp_custom_deg", getattr(cfg, "joint_movement_clamp_custom_deg", 10.0)
                             ),
                             "end_effector_movement_clamp": runtime_for_apply.get(
-                                "end_effector_movement_clamp", getattr(cfg, "end_effector_movement_clamp", "High")
+                                "end_effector_movement_clamp", getattr(cfg, "end_effector_movement_clamp", "Medium")
                             ),
                             "end_effector_movement_clamp_custom_cm": runtime_for_apply.get(
                                 "end_effector_movement_clamp_custom_cm", getattr(cfg, "end_effector_movement_clamp_custom_cm", 10.0)

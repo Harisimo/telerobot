@@ -521,13 +521,14 @@ for (const row of panel.controlRows) {
   assertInsidePanel(row, 0.066 / 2, bothCustomHeight, 'both-Custom Control row');
 }
 // The shared Custom reference block uses the exact three-line contract
-// strings, sits inside the fitted panel, and appears while ANY Custom row
+// strings (joints absolute max jump in degrees at any rate; EE per-tick
+// @ 30 Hz), sits inside the fitted panel, and appears while ANY Custom row
 // is visible. Each line fits its 0.7912 block on one line at wrap-count
-// 38: the longest line ('Joints: deg/tick · EE: mm/tick', 30 chars) spans
-// 30/38 * 0.7912 ~= 0.625 of the block.
-assert.equal(panel.customHelpLine1.getAttribute('value'), 'Custom values @ 30 Hz');
-assert.equal(panel.customHelpLine2.getAttribute('value'), 'Joints: deg/tick · EE: mm/tick');
-assert.equal(panel.customHelpLine3.getAttribute('value'), 'Low 5 · Medium 10 · High 20');
+// 38: the longest line ('Low 6.25 · Medium 12.5 · High 25', 32 chars) spans
+// 32/38 * 0.7912 ~= 0.666 of the block.
+assert.equal(panel.customHelpLine1.getAttribute('value'), 'Custom joint: deg max jump');
+assert.equal(panel.customHelpLine2.getAttribute('value'), 'Custom EE: mm/tick @ 30 Hz');
+assert.equal(panel.customHelpLine3.getAttribute('value'), 'Low 6.25 · Medium 12.5 · High 25');
 for (const help of [panel.customHelpLine1, panel.customHelpLine2, panel.customHelpLine3]) {
   assert.equal(help.getAttribute('visible'), true);
   assert.equal(help.getAttribute('wrap-count'), '38',
@@ -543,7 +544,7 @@ for (const help of [panel.customHelpLine1, panel.customHelpLine2, panel.customHe
   // check its 0.02 core stays inside while the top-anchor pins the position.
   assertInsidePanel(help, 0.02, bothCustomHeight, 'Custom help line');
   // Render-level check: char 0.7912/38.5 = 0.0206 m; the longest line
-  // (30 chars) spans 30*0.7912/38.5 = 0.6166 of its 0.7912 block.
+  // (32 chars) spans 32*0.7912/38.5 = 0.6576 of its 0.7912 block.
   assertReadableText(help, 0.7912, 38, String(help.getAttribute('value')).length,
     `help '${help.getAttribute('value')}'`, 0.019);
 }
@@ -1065,5 +1066,88 @@ for (const row of [...panel.controlRows, ...panel.generalRows]) {
   clock += 400;
   delete mgr.beginUiButtonInteraction;
   delete mgr.endUiButtonInteraction;
+}
+// E2.3 d1b overlap: with a non-empty two-line saveResult and the long
+// three-line help, every Teleop Trace row stays inside the grown panel with
+// no overlaps. Wrap-count 42 and all copy are untouched; only seats move.
+{
+  const savedConfig = window.telerobotConfig;
+  const savedD1bApi = window.__telerobotD1B;
+  window.telerobotConfig = { d1bDiagnosticsEnabled: true };
+  window.__telerobotD1B = { active: false, count: () => 4 };
+  const d1bRoot = new Element('a-entity');
+  const d1bPanel = Object.assign(Object.create(definition), {
+    el: d1bRoot,
+    data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
+  });
+  definition.init.call(d1bPanel);
+  assert.ok(d1bPanel.d1bGroup, 'd1b modal exists when the diagnostics flag is on');
+  const d1bHelpValue = String(d1bPanel.d1bHelpText.getAttribute('value'));
+  assert.ok(d1bHelpValue.length > 84 && d1bHelpValue.length <= 126,
+    'd1b help copy spans three wrapped lines at wrap-count 42 (kept, never hidden)');
+  assert.equal(d1bPanel.d1bHelpText.getAttribute('wrap-count'), '42',
+    'd1b help keeps wrap-count 42');
+  assert.equal(d1bPanel.d1bSaveResultText.getAttribute('wrap-count'), '42',
+    'd1b saveResult keeps wrap-count 42');
+  // Two wrapped lines at wrap-count 42: 43..84 chars.
+  const d1bLongSave = 'Save failed · PC write error: disk quota exceeded here!';
+  assert.ok(d1bLongSave.length > 42 && d1bLongSave.length <= 84,
+    'd1b saveResult fixture spans exactly two wrapped lines');
+  d1bPanel.d1bOpen = true;
+  d1bPanel._setD1bSaveResult(d1bLongSave, 'error'); // re-seats while open
+  d1bPanel._layoutContent();
+  const d1bY = (entity) => Number(entity.getAttribute('position').split(' ')[1]);
+  const d1bHeight = Number(d1bPanel.panel.getAttribute('height'));
+  const d1bPosY = Number(d1bPanel.panel.getAttribute('position').split(' ')[1]);
+  const d1bWrapY = Number(d1bPanel.contentWrapper.getAttribute('position').split(' ')[1]);
+  const d1bInside = (entity, halfHeight, label) => {
+    const worldY = d1bPosY + d1bWrapY + d1bY(entity);
+    assert.ok(worldY - halfHeight >= (d1bPanel.topAnchor - d1bHeight) - 1e-9
+      && worldY + halfHeight <= d1bPanel.topAnchor + 1e-9,
+      `d1b ${label} remains inside the grown panel`);
+  };
+  // Seats reserve ceil(len/42) lines at the 0.040 pitch: the saveResult top
+  // seat is fixed, help clears the two-line save block, Start clears the
+  // three-line help block (0.105 / 0.01 / -0.15).
+  const d1bSaveY = d1bY(d1bPanel.d1bSaveResultText);
+  const d1bHelpY = d1bY(d1bPanel.d1bHelpText);
+  const d1bStartY = d1bY(d1bPanel.d1bStartButton);
+  assert.ok(Math.abs(d1bSaveY - 0.105) < 1e-9, 'd1b saveResult keeps its top seat');
+  assert.ok(Math.abs(d1bHelpY - 0.01) < 1e-9, 'd1b help sits below the two-line saveResult block');
+  assert.ok(Math.abs(d1bStartY - -0.15) < 1e-9, 'd1b Start sits below the three-line help block');
+  for (const [button, dy] of [[d1bPanel.d1bStopButton, 0.080],
+      [d1bPanel.d1bSavePcButton, 0.160], [d1bPanel.d1bDownloadButton, 0.240],
+      [d1bPanel.d1bBackButton, 0.320]]) {
+    assert.ok(Math.abs(d1bStartY - d1bY(button) - dy) < 1e-9,
+      'd1b lower buttons keep their 0.080 cadence below Start');
+  }
+  assert.ok(d1bHeight > 0.84, 'd1b panel grows beyond the compact footprint');
+  assert.ok(Math.abs(d1bPosY + d1bHeight / 2 - d1bPanel.topAnchor) < 1e-9,
+    'd1b fit stays top-anchored');
+  for (const text of [d1bPanel.d1bTitleText, d1bPanel.d1bStatusText,
+      d1bPanel.d1bSaveResultText, d1bPanel.d1bHelpText]) {
+    d1bInside(text, 0.02, `text '${String(text.getAttribute('value')).slice(0, 24)}'`);
+  }
+  for (const button of [d1bPanel.d1bStartButton, d1bPanel.d1bStopButton,
+      d1bPanel.d1bSavePcButton, d1bPanel.d1bDownloadButton, d1bPanel.d1bBackButton]) {
+    d1bInside(button, 0.066 / 2, `button '${button.getAttribute('vr-button').text}'`);
+  }
+  // Never-overlap down the column (text half 0.02, button half 0.033):
+  // help top clears the two-line save block bottom, Start top clears the
+  // three-line help bottom, and buttons keep 0.080 > 0.066 cadence.
+  assert.ok(d1bHelpY + 0.02 + 0.005 <= (d1bSaveY - (2 - 1) * 0.040) - 0.02,
+    'd1b help clears the saveResult block');
+  assert.ok(d1bStartY + 0.066 / 2 + 0.005 <= (d1bHelpY - (3 - 1) * 0.040) - 0.02,
+    'd1b Start clears the help block');
+  // An empty saveResult collapses its reservation: help returns near its
+  // short-state seat and every row stays inside the panel.
+  d1bPanel._setD1bSaveResult('', 'info');
+  assert.ok(Math.abs(d1bY(d1bPanel.d1bHelpText) - 0.05) < 1e-9,
+    'd1b help returns to its short-state seat when saveResult is empty');
+  assert.equal(d1bPanel.d1bSaveResultText.getAttribute('value'), '',
+    'd1b saveResult text itself is untouched by the re-seat');
+  d1bPanel.remove();
+  window.telerobotConfig = savedConfig;
+  window.__telerobotD1B = savedD1bApi;
 }
 console.log('B4 WebXR panel raycast/layout behavior passed');

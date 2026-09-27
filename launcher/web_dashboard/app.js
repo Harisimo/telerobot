@@ -1016,15 +1016,19 @@ async function applyMappingDraft() {
   await saveTeleop();
 }
 async function requestQuestCapture(enabled) {
-  const statusNode = byId("quest-capture-status");
-  statusNode.textContent = enabled ? "Starting motion capture…" : "Stopping motion capture…";
+  // One shared file-capture action: the Teleop Performance buttons and the
+  // Startup Options Diagnostic Capture buttons post the same command and
+  // share the same transitional text. Authoritative state for both rows
+  // arrives via the snapshot render (renderTeleopPerformance).
+  const statusNodes = [byId("quest-capture-status"), byId("diagnostic-capture-status")].filter(Boolean);
+  for (const node of statusNodes) node.textContent = enabled ? "Starting motion capture…" : "Stopping motion capture…";
   try {
     await postCommand("/api/v1/teleop/capture", { enabled }, () => state.serverStatus === "running");
-    statusNode.textContent = enabled ? "Motion capture requested." : "Motion capture stop requested.";
+    for (const node of statusNodes) node.textContent = enabled ? "Motion capture requested." : "Motion capture stop requested.";
     window.clearTimeout(state.timer);
     state.timer = window.setTimeout(refresh, 150);
   } catch (error) {
-    statusNode.textContent = `Motion capture rejected: ${error.message}`;
+    for (const node of statusNodes) node.textContent = `Motion capture rejected: ${error.message}`;
   }
 }
 const RECORDING_IDS = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
@@ -1937,7 +1941,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "quest-capture-start", "quest-capture-stop", "diagnostic-capture-start", "diagnostic-capture-stop", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -1951,6 +1955,8 @@ byId("server-action").addEventListener("click", () => {
 byId("server-reset-pose").addEventListener("click", resetServerPose);
 byId("quest-capture-start").addEventListener("click", () => { void requestQuestCapture(true); });
 byId("quest-capture-stop").addEventListener("click", () => { void requestQuestCapture(false); });
+byId("diagnostic-capture-start").addEventListener("click", () => { void requestQuestCapture(true); });
+byId("diagnostic-capture-stop").addEventListener("click", () => { void requestQuestCapture(false); });
 byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
 byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
 byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));

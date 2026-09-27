@@ -5,6 +5,51 @@ from collections import deque
 
 TIMING_INTERVAL = 100  # Log detailed timing every N loops
 
+# Wall-clock throttle for the coalesced ``⏱ Teleop metrics`` health line.
+# The ``⏱ Loop`` / ``⏱ Recording loop`` cadence lines keep their existing
+# every-100-loops semantics (recording lines are durable history); only the
+# metrics line is time-gated so an active 60 Hz loop emits roughly every 5 s
+# instead of every ~1.7 s.
+METRICS_EMIT_INTERVAL_S = 5.0
+
+# Emission state for the metrics line.  ``_last_metrics_emit_monotonic`` is
+# the last wall-clock emission of a *valid* (has-samples) metrics line;
+# ``_metrics_unavailable_emitted`` records whether the single
+# state-transition line for the current no-samples streak was already
+# emitted.  Both are reset by ``reset_metrics_emit_state`` (test hook) and
+# whenever a valid line is emitted.
+_last_metrics_emit_monotonic: float | None = None
+_metrics_unavailable_emitted = False
+
+def reset_metrics_emit_state() -> None:
+    """Reset the metrics-line emission state (test hook).
+
+    Production never calls this; it exists so deterministic tests can
+    isolate throttle/transition assertions from process-wide state.
+    """
+    global _last_metrics_emit_monotonic, _metrics_unavailable_emitted
+    _last_metrics_emit_monotonic = None
+    _metrics_unavailable_emitted = False
+
+
+def teleop_metrics_have_samples(metrics: dict | None) -> bool:
+    """Return True when a metrics dict carries meaningful control samples.
+
+    A window with no completed-control samples reports ``actual_hz`` None
+    (rendered ``actual=unavailable``) with ``control=0/0``.  Such windows
+    occur pre-teleop and post-stop; they carry no information beyond the
+    state transition itself.
+    """
+    if not isinstance(metrics, dict):
+        return False
+    if metrics.get("actual_hz") is not None:
+        return True
+    for key in ("control_completed", "cycle_count"):
+        value = metrics.get(key)
+        if isinstance(value, int) and value > 0:
+            return True
+    return False
+
 
 def get_logger() -> logging.Logger:
     logger = logging.getLogger("telerobot.cli")
@@ -332,10 +377,39 @@ def _log_teleop_metrics(
     capture_samples: int,
     capture_duration_s: float | None,
     ee_clamp_events: int | None = None,
+    now_monotonic: float | None = None,
 ) -> None:
-    """Emit one coalesced metrics line for both idle and recording windows."""
+    """Emit one coalesced metrics line for both idle and recording windows.
+
+    Emission rules (console/log UX cleanup):
+
+    * No samples (``actual=unavailable`` / ``control=0/0``): emit at most
+      one state-transition line per no-samples streak, then suppress
+      repeats until meaningful metrics return.  The transition line keeps
+      the standard prefix/shape so ``launcher/runtime_telemetry.py``
+      parsing is unaffected.
+    * Valid metrics: emit at most once per ``METRICS_EMIT_INTERVAL_S``
+      wall-clock seconds (default 5 s), not on every 100-loop cadence
+      tick.  ``now_monotonic`` injects the clock deterministically for
+      tests; production defaults to ``time.monotonic()``.
+    * Errors/warnings are never gated here; lifecycle lines are untouched.
+    """
     if not metrics:
         return
+    global _last_metrics_emit_monotonic, _metrics_unavailable_emitted
+    now = now_monotonic if now_monotonic is not None else time.monotonic()
+    if not teleop_metrics_have_samples(metrics):
+        if _metrics_unavailable_emitted:
+            return
+        _metrics_unavailable_emitted = True
+    else:
+        _metrics_unavailable_emitted = False
+        if (
+            _last_metrics_emit_monotonic is not None
+            and (now - _last_metrics_emit_monotonic) < METRICS_EMIT_INTERVAL_S
+        ):
+            return
+        _last_metrics_emit_monotonic = now
 
     def fmt(name: str, suffix: str = "") -> str:
         value = metrics.get(name)
@@ -394,6 +468,7 @@ def maybe_log_loop_timing(
     capture_samples: int = 0,
     capture_duration_s: float | None = None,
     ee_clamp_events: int | None = None,
+    now_monotonic: float | None = None,
 ) -> None:
     if loop_count % TIMING_INTERVAL != 0:
         return
@@ -451,6 +526,9 @@ def maybe_log_loop_timing(
         # Keep emitting the machine-readable line.  The supervisor consumes
         # it before applying normal-log presentation filtering, so the
         # desktop performance panel remains live without terminal spam.
+        # The metrics line itself is wall-clock throttled (~5 s) with
+        # no-samples repeats suppressed; the recording line above stays
+        # durable at every 100-loop tick.
         _log_teleop_metrics(
             logger,
             teleop_metrics,
@@ -458,7 +536,12 @@ def maybe_log_loop_timing(
             capture_samples=capture_samples,
             capture_duration_s=capture_duration_s,
             ee_clamp_events=ee_clamp_events,
+            now_monotonic=now_monotonic,
         )
+        # E2.3A: the only console summary for EE rate-limit events is the
+        # launcher vendor-record coalescer (``launcher/log_filters.py``);
+        # the metrics line above keeps ``ee_clamp_events=N`` and no second
+        # passive notice is emitted here.
         return
 
     parts = []
@@ -499,6 +582,9 @@ def maybe_log_loop_timing(
     # RuntimeTelemetry consumes this line before the supervisor's normal-log
     # filter.  Technical/debug mode therefore keeps the detailed dump while
     # normal presentation can hide it without losing live dashboard state.
+    # The metrics line itself is wall-clock throttled (~5 s) with
+    # no-samples repeats suppressed; the idle line above keeps its
+    # 100-loop cadence.
     _log_teleop_metrics(
         logger,
         teleop_metrics,
@@ -506,4 +592,7 @@ def maybe_log_loop_timing(
         capture_samples=capture_samples,
         capture_duration_s=capture_duration_s,
         ee_clamp_events=ee_clamp_events,
+        now_monotonic=now_monotonic,
     )
+    # E2.3A: no passive EE notice here either (see the recording branch
+    # above); the launcher coalescer is the single console summary source.

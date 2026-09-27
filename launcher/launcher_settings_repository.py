@@ -157,14 +157,15 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
 
     # Marker-gated legacy migration: a missing/older settings_schema means a
     # stored "Off" is the legacy default, not an explicit user choice, so
-    # only those two clamp keys map "Off" -> "High". Marked (>= 2) explicit
-    # Off values are honored exactly. All other fields pass through unchanged.
+    # only those two clamp keys map "Off" -> "Medium" (E2.3 current default).
+    # Marked (>= 2) explicit Off values are honored exactly. All other
+    # fields pass through unchanged.
     legacy_schema = launcher_settings_schema_version(document) < SETTINGS_SCHEMA_VERSION
     joint_movement_clamp = robot.get("joint_movement_clamp")
     if joint_movement_clamp is False:
         joint_movement_clamp = "Off"
     if legacy_schema and joint_movement_clamp == "Off":
-        joint_movement_clamp = "High"
+        joint_movement_clamp = "Medium"
     if joint_movement_clamp in JOINT_MOVEMENT_CLAMP_OPTIONS:
         changes["joint_movement_clamp"] = joint_movement_clamp
     custom_deg = robot.get("joint_movement_clamp_custom_deg")
@@ -182,7 +183,7 @@ def launcher_settings_from_document(document: object) -> LauncherSettings:
     if end_effector_movement_clamp is False:
         end_effector_movement_clamp = "Off"
     if legacy_schema and end_effector_movement_clamp == "Off":
-        end_effector_movement_clamp = "High"
+        end_effector_movement_clamp = "Medium"
     if end_effector_movement_clamp in END_EFFECTOR_MOVEMENT_CLAMP_OPTIONS:
         changes["end_effector_movement_clamp"] = end_effector_movement_clamp
     custom_cm = robot.get("end_effector_movement_clamp_custom_cm")

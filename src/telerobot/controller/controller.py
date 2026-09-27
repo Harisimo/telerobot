@@ -815,9 +815,10 @@ class Controller(ABC):
             raise ValueError(
                 "joint_movement_clamp requires use_degrees: true for every arm"
             )
-        # Resolve the complete candidate first.  These functions enforce the
-        # existing modes/ranges and frequency normalization without changing
-        # any active processor or robot state.
+        # Resolve the complete candidate first.  The joint clamp resolves to
+        # absolute per-send degree caps (frequency-independent); only the EE
+        # step keeps its per-tick frequency normalization.  Nothing here
+        # changes any active processor or robot state.
         new_relative_target = resolve_max_relative_target(
             joint_mode, joint_custom, float(cfg.fps)
         )

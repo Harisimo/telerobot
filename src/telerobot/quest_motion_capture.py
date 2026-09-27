@@ -112,6 +112,35 @@ def action_clamp_summary(
     return bool(changed), changed
 
 
+def joint_clamp_delta(requested: Any, sent: Any) -> dict[str, float] | None:
+    """Per-motor sent-minus-requested deltas over the numeric intersection.
+
+    Diagnostic-only companion to :func:`action_clamp_summary`: both actions
+    are already-fetched locals, so this performs zero robot/bus reads and
+    changes nothing. Returns None unless both sides are mappings; keys
+    present on both sides with finite numeric values map to
+    ``float(sent) - float(requested)`` (non-finite/non-numeric entries are
+    filtered per key). An empty intersection yields an empty dict.
+    """
+    if not isinstance(requested, Mapping) or not isinstance(sent, Mapping):
+        return None
+    deltas: dict[str, float] = {}
+    for key in requested:
+        if key not in sent:
+            continue
+        try:
+            left = float(requested[key])
+            right = float(sent[key])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(left) or not math.isfinite(right):
+            continue
+        delta = right - left
+        if math.isfinite(delta):
+            deltas[str(key)] = delta
+    return deltas
+
+
 def _commit_identity() -> str:
     """Return an explicit build identity without shelling out in the loop."""
     configured = os.getenv("TELEROBOT_COMMIT_SHA")

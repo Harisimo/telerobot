@@ -51,6 +51,7 @@ from telerobot.quest_motion_capture import (
     QuestMotionCapture,
     action_clamp_summary,
     capture_context,
+    joint_clamp_delta,
     robot_state_observation,
 )
 from telerobot.quest_motion_capture import replay_capture
@@ -2670,6 +2671,53 @@ def main():
                                     if hasattr(controller, "arm_name")
                                     else ("left", "right")
                                 )
+                                # E2.1 per-tick discrimination fields
+                                # (diagnostic-only, capture-active ticks
+                                # only). Every source below is an in-scope
+                                # local or a passive copy — zero robot/bus
+                                # reads — so capture-off behavior is
+                                # bit-identical (this whole block is skipped
+                                # when capture is inactive).
+                                joint_clamp_delta_tick = joint_clamp_delta(
+                                    action, sent_action
+                                )
+                                joint_clamp_limit_tick = None
+                                try:
+                                    live_limits = getattr(
+                                        cfg, "max_relative_target", None
+                                    )
+                                    if isinstance(live_limits, dict) and live_limits:
+                                        joint_clamp_limit_tick = {
+                                            str(motor): float(limit)
+                                            for motor, limit in live_limits.items()
+                                        }
+                                except Exception:
+                                    joint_clamp_limit_tick = None
+                                configured_fps_tick = None
+                                try:
+                                    configured_fps_tick = float(
+                                        getattr(cfg, "fps", None)
+                                    )
+                                except Exception:
+                                    configured_fps_tick = None
+                                tick_perf_ns = time.perf_counter_ns()
+                                present_pos_reuse_tick = None
+                                try:
+                                    if isinstance(present_pos_reuse, dict):
+                                        if ("left" in present_pos_reuse
+                                                or "right" in present_pos_reuse):
+                                            present_pos_reuse_tick = {
+                                                side: dict(present_pos_reuse.get(side))
+                                                if isinstance(
+                                                    present_pos_reuse.get(side), dict)
+                                                else None
+                                                for side in ("left", "right")
+                                            }
+                                        else:
+                                            present_pos_reuse_tick = dict(
+                                                present_pos_reuse)
+                                except Exception:
+                                    present_pos_reuse_tick = None
                                 for side in capture_sides:
                                     packet = vr_obs.get(side) if isinstance(vr_obs, dict) else None
                                     if isinstance(packet, dict):
@@ -2687,6 +2735,11 @@ def main():
                                                 "sent_action": sent_action,
                                                 "clamped": clamped,
                                                 "clamped_joints": clamped_joints,
+                                                "joint_clamp_delta": joint_clamp_delta_tick,
+                                                "joint_clamp_limit_tick": joint_clamp_limit_tick,
+                                                "configured_fps": configured_fps_tick,
+                                                "tick_perf_ns": tick_perf_ns,
+                                                "present_pos_reuse": present_pos_reuse_tick,
                                                 "ee_clamped": ee_info.get("ee_clamped"),
                                                 "ee_target_before": ee_info.get("target_before"),
                                                 "ee_target_after": ee_info.get("target_after"),

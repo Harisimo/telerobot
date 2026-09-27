@@ -19,6 +19,7 @@ if HAS_LEROBOT:
     from telerobot.quest_motion_capture import (
         _validate_sample,
         action_clamp_summary,
+        joint_clamp_delta,
     )
 
 
@@ -36,6 +37,44 @@ class CaptureActionTests(unittest.TestCase):
             action_clamp_summary(requested, sent),
             (True, ["shoulder_pan.pos"]),
         )
+
+    def test_joint_clamp_delta_numeric_intersection(self):
+        requested = {"a.pos": 20.0, "b.pos": 3.0, "c.pos": 1.0}
+        sent = {"a.pos": 10.0, "b.pos": 3.0}
+        self.assertEqual(
+            joint_clamp_delta(requested, sent),
+            {"a.pos": -10.0, "b.pos": 0.0},
+        )
+
+    def test_joint_clamp_delta_null_safe(self):
+        self.assertIsNone(joint_clamp_delta(None, None))
+        self.assertIsNone(joint_clamp_delta(None, {"a.pos": 1.0}))
+        self.assertIsNone(joint_clamp_delta({"a.pos": 1.0}, None))
+        self.assertIsNone(joint_clamp_delta({"a.pos": 1.0}, "not-an-action"))
+        self.assertIsNone(joint_clamp_delta(["a.pos"], {"a.pos": 1.0}))
+
+    def test_joint_clamp_delta_filters_non_finite(self):
+        requested = {
+            "a.pos": 1.0,
+            "b.pos": float("inf"),
+            "c.pos": "bogus",
+            "d.pos": None,
+            "e.pos": {"nested": 1.0},
+            "f.pos": float("nan"),
+        }
+        sent = {
+            "a.pos": 2.0,
+            "b.pos": 1.0,
+            "c.pos": 1.0,
+            "d.pos": 1.0,
+            "e.pos": 1.0,
+            "f.pos": 1.0,
+        }
+        self.assertEqual(joint_clamp_delta(requested, sent), {"a.pos": 1.0})
+
+    def test_joint_clamp_delta_empty_intersection_is_empty_dict(self):
+        self.assertEqual(joint_clamp_delta({"a.pos": 1.0}, {"b.pos": 1.0}), {})
+        self.assertEqual(joint_clamp_delta({}, {}), {})
 
     def test_missing_or_nonmapping_sent_action_is_not_reported_unchanged(self):
         requested = {"shoulder_pan.pos": 20.0, "gripper.pos": 3.0}
@@ -159,13 +198,26 @@ class CaptureActionTests(unittest.TestCase):
             "sent_action": {"joint": 0.1},
             "clamped": True,
             "clamped_joints": ["joint"],
+            "joint_clamp_delta": {"joint": -0.1},
+            "joint_clamp_limit_tick": {"joint": 10.0},
+            "configured_fps": 30.0,
+            "tick_perf_ns": 123456789,
+            "present_pos_reuse": {
+                "present_pos_reused": True,
+                "reuse_age_ms": 5.0,
+                "reuse_fallback_reason": None,
+            },
             "timing_s": {},
         }
         self.assertEqual(_validate_sample(sample, 0), sample)
         self.assertEqual(json.loads(json.dumps(sample)), sample)
 
         sample["sent_action"] = None
+        sample["joint_clamp_delta"] = None
+        sample["joint_clamp_limit_tick"] = None
+        sample["present_pos_reuse"] = None
         self.assertEqual(_validate_sample(sample, 0), sample)
+        self.assertEqual(json.loads(json.dumps(sample)), sample)
 
     def test_capture_disabled_does_not_write_phase2_data(self):
         from telerobot.quest_motion_capture import QuestMotionCapture

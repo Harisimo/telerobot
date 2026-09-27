@@ -585,8 +585,7 @@ class MirrorPrecisionSemanticsTests(unittest.TestCase):
         self.assertTrue(retoggle["precisionToggled"])
         self.assertTrue(retoggle["precision"])
 
-    def test_missing_object3d_preserves_precision_and_requires_neutral(self):
-        # E1.3: missing-object3d is a pose/engage suspension, not a
+    def test_missing_object3d_preserves_precision_and_requires_neutral(self):        # E1.3: missing-object3d is a pose/engage suspension, not a
         # lifecycle boundary: Precision stays ON, the held input cannot
         # toggle until neutral, and the next edge toggles exactly once.
         mirror = BrowserResolverMirror("Standard", None)
@@ -602,6 +601,48 @@ class MirrorPrecisionSemanticsTests(unittest.TestCase):
         retoggle = mirror.sample(dict(self._neutral(), buttonA=True))
         self.assertTrue(retoggle["precisionToggled"])
         self.assertFalse(retoggle["precision"])
+
+    def test_consumed_trigger_is_released_for_precision_only(self):
+        # E1.5: a UI-consumed trigger press never toggles and never changes
+        # state; the other precision-bound input still toggles while the
+        # trigger is consumed; the held trigger cannot edge after the consume
+        # ends until neutral; the next deliberate press toggles exactly once.
+        bindings = {"grip": "engage", "trigger": "precision_toggle",
+                    "face_primary": "precision_toggle",
+                    "face_secondary": "none",
+                    "thumbstick_y": "none", "thumbstick_x": "none"}
+        mirror = BrowserResolverMirror("Custom", bindings)
+        mirror.sample(self._neutral())
+        consumed = mirror.sample(dict(
+            self._neutral(), trigger=0.7, triggerUiConsumed=True))
+        self.assertFalse(consumed["precisionToggled"])
+        self.assertFalse(consumed["precision"])
+        consumed_held = mirror.sample(dict(
+            self._neutral(), trigger=0.7, triggerUiConsumed=True))
+        self.assertFalse(consumed_held["precisionToggled"])
+        self.assertFalse(is_precision_active())
+        face_edge = mirror.sample(dict(
+            self._neutral(), buttonA=True, trigger=0.7,
+            triggerUiConsumed=True))
+        self.assertTrue(face_edge["precisionToggled"])
+        self.assertTrue(face_edge["precision"])
+        held_after = mirror.sample(dict(self._neutral(), trigger=0.7))
+        self.assertFalse(held_after["precisionToggled"])
+        self.assertTrue(held_after["precision"])
+        mirror.sample(self._neutral())
+        fresh = mirror.sample(dict(self._neutral(), trigger=0.7))
+        self.assertTrue(fresh["precisionToggled"])
+        self.assertFalse(fresh["precision"])
+
+    def test_non_true_consume_flag_acts_unconsumed(self):
+        # Only triggerUiConsumed === True consumes; absent and non-true
+        # values sample the trigger normally.
+        mirror = BrowserResolverMirror("Alternative", None)
+        mirror.sample(self._neutral())
+        loose = mirror.sample(dict(self._neutral(), trigger=0.7,
+                                   triggerUiConsumed=1))
+        self.assertTrue(loose["precisionToggled"])
+        self.assertTrue(loose["precision"])
 
     def test_simultaneous_two_hand_edges_toggle_twice_net_off(self):
         # Documented behavior: the resolvers share no frame clock, so each

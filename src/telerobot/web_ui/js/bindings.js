@@ -480,11 +480,18 @@ function createResolver() {
   var precisionPrevLevel = false;
   var precisionNeedsNeutral = true;
   var precisionLatch = { triggerHeld: false, stickHeld: false };
+  var precisionTriggerUiRearm = false;
   var precisionInhibited = false;
   // E1.3 suspension inhibit (UI interaction / mapping-editor open): while
   // set, precision-bound inputs track levels/latches normally but never
   // toggle the session-global and never emit an edge. Set per sample by the
   // component BEFORE sampling (see setPrecisionInhibited).
+  // E1.5 UI-consumed trigger rearm: while the trigger is bound to
+  // precision_toggle and the component reports the press UI-consumed
+  // (physical.triggerUiConsumed === true), the trigger counts as released
+  // for precision and arms this trigger-only neutral gate, which clears
+  // solely on a valid read at/below the OFF threshold. Other
+  // precision-bound inputs are unaffected (no global needsNeutral).
 
   // Combined pressed level over all precision_toggle-bound inputs. Digital
   // inputs use their pressed boolean; trigger analog reuses the engage
@@ -503,12 +510,23 @@ function createResolver() {
       } else if (entry === 'trigger') {
         triggerBound = true;
         var trig = _sanitizeTrigger(physical.trigger);
+        var triggerConsumed = physical.triggerUiConsumed === true;
         if (trig === null) {
+          precisionLatch.triggerHeld = false;
+        } else if (trig <= ENGAGE_OFF_THRESHOLD) {
+          precisionLatch.triggerHeld = false;
+          precisionTriggerUiRearm = false;
+        } else if (triggerConsumed) {
+          // E1.5: a UI-consumed press counts as released for precision
+          // (never an edge) and arms the trigger-only rearm gate, which a
+          // later valid neutral read clears (branch above).
+          precisionLatch.triggerHeld = false;
+          precisionTriggerUiRearm = true;
+        } else if (precisionTriggerUiRearm) {
+          // Held through a UI-consumed press: still re-arming, no edge.
           precisionLatch.triggerHeld = false;
         } else if (trig >= ENGAGE_ON_THRESHOLD) {
           precisionLatch.triggerHeld = true;
-        } else if (trig <= ENGAGE_OFF_THRESHOLD) {
-          precisionLatch.triggerHeld = false;
         }
       } else if (entry === 'thumbstick_x' || entry === 'thumbstick_y') {
         stickBound = true;
@@ -525,6 +543,7 @@ function createResolver() {
     // nothing, and malformed input on every bound axis fails neutral.
     if (!triggerBound) {
       precisionLatch.triggerHeld = false;
+      precisionTriggerUiRearm = false;
     } else if (precisionLatch.triggerHeld) {
       level = true;
     }

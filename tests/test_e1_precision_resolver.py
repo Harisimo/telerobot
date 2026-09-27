@@ -18,6 +18,8 @@ scenarios and asserts the documented edge/rearm/session semantics:
   is a pose/engage suspension, not a lifecycle boundary);
 * suspension inhibit (setPrecisionInhibited): no toggle/edge/state change
   while set; held-through input rearms on neutral; next crossing toggles once;
+* UI-consumed trigger (triggerUiConsumed): released-for-precision-only with a
+  trigger-only rearm gate; other precision inputs unaffected; strict === true;
 * Standard binds face_primary to precision_toggle; Alternative binds the
   trigger to precision_toggle (edge/rearm) with A/B on roll; Custom accepts
   precision_toggle on digital and analog inputs.
@@ -172,6 +174,50 @@ Bindings._resetPrecisionForTests();
     released.precisionToggled === false
     && retoggle.precisionToggled === true && retoggle.precision === true
     && Bindings.isPrecisionActive() === true);
+}
+
+// --- E1.5 UI-consumed trigger: counts as released for precision only
+// (per-input rearm latch); other precision-bound inputs toggle normally
+// while it is consumed; held-through never edges; neutral rearms; the next
+// deliberate press toggles exactly once ---
+Bindings._resetPrecisionForTests();
+{
+  const bindings = { grip: 'engage', trigger: 'precision_toggle',
+    face_primary: 'precision_toggle', face_secondary: 'none',
+    thumbstick_y: 'none', thumbstick_x: 'none' };
+  const r = Bindings.createResolver();
+  r.setConfig({ scheme: 'Custom', bindings: bindings });
+  r.sample(neutral());
+  const consumed = r.sample(Object.assign(neutral(), { trigger: 0.7, triggerUiConsumed: true }));
+  const consumedHeld = r.sample(Object.assign(neutral(), { trigger: 0.7, triggerUiConsumed: true }));
+  check('consumed_trigger_no_toggle_no_edge',
+    consumed.precisionToggled === false && consumed.precision === false
+    && consumedHeld.precisionToggled === false && consumedHeld.precision === false
+    && Bindings.isPrecisionActive() === false);
+  const faceEdge = r.sample(Object.assign(neutral(), { buttonA: true, trigger: 0.7, triggerUiConsumed: true }));
+  check('other_input_toggles_while_consumed',
+    faceEdge.precisionToggled === true && faceEdge.precision === true
+    && Bindings.isPrecisionActive() === true);
+  const heldAfter = r.sample(Object.assign(neutral(), { trigger: 0.7 }));
+  check('held_after_consume_end_no_edge',
+    heldAfter.precisionToggled === false && heldAfter.precision === true);
+  r.sample(neutral());
+  const fresh = r.sample(Object.assign(neutral(), { trigger: 0.7 }));
+  check('consume_release_rearm_fresh_single_toggle',
+    fresh.precisionToggled === true && fresh.precision === false
+    && Bindings.isPrecisionActive() === false);
+}
+
+// --- E1.5 consume flag is strict: only === true consumes (absent and
+// non-true values behave unconsumed) ---
+Bindings._resetPrecisionForTests();
+{
+  const r = Bindings.createResolver();
+  r.setConfig({ scheme: 'Alternative' });
+  r.sample(neutral());
+  const loose = r.sample(Object.assign(neutral(), { trigger: 0.7, triggerUiConsumed: 1 }));
+  check('non_true_consume_flag_acts_unconsumed',
+    loose.precisionToggled === true && loose.precision === true);
 }
 
 // --- E1.3 missing-object3d keeps Precision (pose/engage suspension, not a
@@ -355,7 +401,7 @@ class PrecisionResolverJsTests(unittest.TestCase):
             if not entry.get("pass")
         }
         self.assertEqual(
-            len(self.results), 30, f"harness check count changed: {self.results}"
+            len(self.results), 35, f"harness check count changed: {self.results}"
         )
         self.assertEqual(failed, {}, f"JS precision checks failed: {failed}")
 

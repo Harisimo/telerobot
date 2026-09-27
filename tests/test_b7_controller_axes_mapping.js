@@ -232,6 +232,26 @@ function resetPrecisionCaps() {
   hapticCalls.length = 0;
   precisionEvents.length = 0;
 }
+// E1.5 UI-hover fakes (production shape): a press-accepting vr-button the
+// hand's ray intersects, and a draggable panel with a grabbable config.
+function uiButtonTarget(handInst, { hovered = true, disabled = false } = {}) {
+  return {
+    classList: { contains: (name) => name === 'clickable' },
+    components: {
+      'vr-button': {
+        isHovered: hovered,
+        hoveringController: hovered ? handInst.el : null,
+        data: { disabled },
+      },
+    },
+  };
+}
+function grabPanelTarget(startButtons = 'startButtons: triggerdown; endButtons: triggerup') {
+  return {
+    classList: { contains: (name) => name === 'draggable' },
+    getAttribute: (name) => (name === 'grabbable' ? startButtons : null),
+  };
+}
 // Fallback-log counter: only the bindings invalid-map warning counts.
 const origWarn = console.warn;
 let fallbackWarns = 0;
@@ -257,7 +277,11 @@ function makeInstance(hand) {
       getWorldPosition(t) { return t.copy(this.position); },
       getWorldQuaternion(t) { return t.copy(this.quaternion); },
     },
-    components: {},
+    components: {
+      // E1.5 production shape: the hand raycaster (watches
+      // .draggable/.clickable); scenarios set intersectedEls per case.
+      raycaster: { intersectedEls: [] },
+    },
     getAttribute: () => undefined,
     addEventListener: (name, callback) => {
       const callbacks = listeners.get(name) || [];
@@ -2287,14 +2311,197 @@ async function main() {
   manager.setMappingEditorActive(false); // safe no-op (already closed)
   console.log('ok 24b - Standard A/X precision inhibited while the mapping editor is open');
 
-  console.log('B7 controller-axes mapping: all 24 scenarios passed '
+  console.log('ok 24b - Standard A/X precision inhibited while the mapping editor is open');
+
+  // ================= Scenario 25: E1.5 UI-consumed trigger press =================
+  // Production order (the E1.5 race): the ray hovers a UI button BEFORE the
+  // press, and the triggerchanged sample runs BEFORE vr-button's later
+  // listener marks the interaction active. The predicate classifies the
+  // press from the live ray, so nothing toggles — and nothing fires when
+  // the interaction activates a tick later either.
+  sendSettingsState({
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+  });
+  tickBoth();
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  setPose(right, P0R, yQuat(0));
+  right.el.components.raycaster.intersectedEls = [uiButtonTarget(right)];
+  assert.equal(stored('right').precision, false, 's25: precondition precision OFF');
+  // 25a: hover + fresh press => consumed => no toggle/haptic/event/state change.
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25a: UI-consumed press toggles nothing');
+  assert.equal(hapticCalls.length, 0, 's25a: no haptic cue');
+  assert.equal(precisionEvents.length, 0, 's25a: no precision event');
+  assert.equal(TelerobotBindings.isPrecisionActive(), false, 's25a: global unchanged');
+  // The later UI listener now marks the interaction active: still nothing.
+  manager.beginUiButtonInteraction(right.el.components.raycaster.intersectedEls[0]);
+  tickBoth();
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25a: late interaction activation fires no delayed toggle');
+  assert.equal(hapticCalls.length, 0, 's25a: still no haptic');
+  assert.equal(precisionEvents.length, 0, 's25a: still no event');
+  // 25b: held through interaction end => still nothing (per-input rearm gate).
+  manager.endUiButtonInteraction(right.el.components.raycaster.intersectedEls[0]);
+  tickBoth();
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25b: held-through-end toggles nothing');
+  assert.equal(hapticCalls.length, 0, 's25b: still no haptic');
+  assert.equal(precisionEvents.length, 0, 's25b: still no event');
+  // 25c: release to neutral, clear hover, fresh pull => exactly one toggle + cue.
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's25c: fresh no-hover pull toggles ON exactly once');
+  assert.equal(hapticCalls.length, 1, 's25c: exactly one cue');
+  assert.equal(precisionEvents.length, 1, 's25c: exactly one event');
+  triggerOn(right, 0);
+  tickBoth();
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25c: cleanup toggles OFF');
+  triggerOn(right, 0);
+  tickBoth();
+  releaseAll();
+  console.log('ok 25a-c - UI-consumed Alternative press never toggles; fresh pull toggles once');
+  // 25d: panel grab press => same suppression (draggable + triggerdown).
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  const grabTarget = grabPanelTarget();
+  right.el.components.raycaster.intersectedEls = [grabTarget];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25d: grab press toggles nothing');
+  assert.equal(hapticCalls.length, 0, 's25d: no haptic cue');
+  assert.equal(precisionEvents.length, 0, 's25d: no precision event');
+  manager.beginUiGrabInteraction(grabTarget);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25d: late grab activation fires nothing');
+  manager.endUiGrabInteraction(grabTarget);
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's25d: fresh pull after grab toggles ON');
+  triggerOn(right, 0);
+  tickBoth();
+  releaseAll();
+  console.log('ok 25d - panel grab press suppresses like a button press');
+  // 25e: locked panel (grabbable startButtons none) does NOT consume: a
+  // fresh press toggles (no over-inhibition).
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  right.el.components.raycaster.intersectedEls = [grabPanelTarget('startButtons: none; endButtons: none')];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's25e: locked-panel press still toggles');
+  assert.equal(hapticCalls.length, 1, 's25e: cue fires on the real edge');
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  releaseAll();
+  console.log('ok 25e - locked panel does not consume the press');
+  // 25f: Standard A/X isolation — trigger held consumed on a hovered button
+  // while A toggles normally (per-input, not global).
+  sendSettingsState({ ...ARC_BASE, control_scheme: 'Standard' });
+  tickBoth();
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  right.el.components.raycaster.intersectedEls = [uiButtonTarget(right)];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25f: consumed trigger alone toggles nothing');
+  aDown(right);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's25f: A toggles while the trigger is consumed');
+  assert.equal(hapticCalls.length, 1, 's25f: exactly one cue for the A edge');
+  assert.equal(precisionEvents.length, 1, 's25f: exactly one event for the A edge');
+  aUp(right);
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  releaseAll();
+  console.log('ok 25f - Standard A/X unaffected by a consumed trigger press');
+  // 25g: Custom trigger->precision binding gets the same suppression.
+  sendSettingsState({
+    ...ARC_BASE,
+    control_scheme: 'Custom',
+    control_bindings: {
+      grip: 'engage', trigger: 'precision_toggle', face_primary: 'none',
+      face_secondary: 'none', thumbstick_y: 'none', thumbstick_x: 'none',
+    },
+  });
+  tickBoth();
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  right.el.components.raycaster.intersectedEls = [uiButtonTarget(right)];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, false, 's25g: Custom consumed press toggles nothing');
+  assert.equal(hapticCalls.length, 0, 's25g: no haptic cue');
+  assert.equal(precisionEvents.length, 0, 's25g: no precision event');
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  triggerOn(right, 0.9);
+  tickBoth();
+  assert.equal(stored('right').precision, true, 's25g: fresh Custom pull toggles ON');
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  releaseAll();
+  console.log('ok 25g - Custom trigger-bound precision suppresses identically');
+  // 25h: hover-registry fallback (no raycaster data, e.g. older harnesses).
+  TelerobotBindings._resetPrecisionForTests();
+  releaseAll();
+  tickBoth();
+  resetPrecisionCaps();
+  sendSettingsState({
+    ...ARC_BASE, control_scheme: 'Alternative', gripper_trigger_mode: 'Press Trigger to Open',
+  });
+  tickBoth();
+  const savedRaycaster = right.el.components.raycaster;
+  delete right.el.components.raycaster;
+  const fallbackTarget = uiButtonTarget(right);
+  right.el.sceneEl.querySelectorAll = () => [fallbackTarget];
+  try {
+    triggerOn(right, 0.9);
+    tickBoth();
+    assert.equal(stored('right').precision, false, 's25h: hover-registry press toggles nothing');
+    assert.equal(hapticCalls.length, 0, 's25h: no haptic cue');
+    assert.equal(precisionEvents.length, 0, 's25h: no precision event');
+  } finally {
+    right.el.components.raycaster = savedRaycaster;
+    delete right.el.sceneEl.querySelectorAll;
+  }
+  triggerOn(right, 0);
+  tickBoth();
+  right.el.components.raycaster.intersectedEls = [];
+  releaseAll();
+  console.log('ok 25h - hover-registry fallback suppresses without raycaster data');
+
+  console.log('B7 controller-axes mapping: all 25 scenarios passed '
     + '(Alternative, clutch-custom, mapping-change x2, continuity, editor-precedence, '
     + 'fallback warn-once, UI precedence, unknown-scheme, no-base-behavior, ui-click-clutch, '
     + 'disconnect-clears-ui-latch, stale-input-reset, object3d-loss-release, panel-drag-suppression, '
     + 'nonstandard-ui-suppression, grip-release-debounce, tick-sample-engage-race, '
     + 'grip-never-suppressed, poll-lease-ghosts-vs-held, config-change-clears-stranded, '
     + 'config-change-keeps-genuine-pin, sibling-lease, mapping-editor-suspension, '
-    + 'precision-inhibit-ui-editor)');
+    + 'precision-inhibit-ui-editor, ui-consumed-trigger)');
 }
 
 main().then(

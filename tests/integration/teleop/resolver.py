@@ -109,6 +109,9 @@ class BrowserResolverMirror:
         self.precision_prev_level = False
         self.precision_needs_neutral = True
         self.precision_latch = {"trigger_held": False, "stick_held": False}
+        # E1.5 UI-consumed trigger rearm (mirrors bindings.js): armed while
+        # a UI-consumed press is held, cleared by a valid neutral read.
+        self.precision_trigger_ui_rearm = False
         # E1.3 suspension inhibit (UI interaction / mapping-editor open):
         # while set, levels/latches track normally but the session-global
         # never toggles and no edge is emitted.
@@ -249,12 +252,23 @@ class BrowserResolverMirror:
             elif entry == "trigger":
                 trigger_bound = True
                 trig = self._sanitize_trigger(physical.get("trigger"))
+                trigger_consumed = physical.get("triggerUiConsumed") is True
                 if trig is None:
+                    self.precision_latch["trigger_held"] = False
+                elif trig <= ENGAGE_OFF:
+                    self.precision_latch["trigger_held"] = False
+                    self.precision_trigger_ui_rearm = False
+                elif trigger_consumed:
+                    # E1.5: a UI-consumed press counts as released for
+                    # precision (never an edge) and arms the trigger-only
+                    # rearm gate, cleared by a later valid neutral read.
+                    self.precision_latch["trigger_held"] = False
+                    self.precision_trigger_ui_rearm = True
+                elif self.precision_trigger_ui_rearm:
+                    # Held through a UI-consumed press: still re-arming.
                     self.precision_latch["trigger_held"] = False
                 elif trig >= ENGAGE_ON:
                     self.precision_latch["trigger_held"] = True
-                elif trig <= ENGAGE_OFF:
-                    self.precision_latch["trigger_held"] = False
             elif entry in ("thumbstick_x", "thumbstick_y"):
                 stick_bound = True
                 axis = self._sanitize_axis(
@@ -265,6 +279,7 @@ class BrowserResolverMirror:
                     stick_mag = mag if stick_mag is None else max(stick_mag, mag)
         if not trigger_bound:
             self.precision_latch["trigger_held"] = False
+            self.precision_trigger_ui_rearm = False
         elif self.precision_latch["trigger_held"]:
             level = True
         if not stick_bound:

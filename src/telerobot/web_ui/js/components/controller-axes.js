@@ -528,6 +528,11 @@ AFRAME.registerComponent('controller-axes', {
         buttonB: !!this.buttonB,
         joystickX: this.joystickX,
         joystickY: this.joystickY,
+        // E1.5: per-hand UI-consumed press classification (see
+        // _handTriggerUiIntent). Read fresh on every sample path so the
+        // press that opens a UI interaction is already classified before
+        // the precision edge detector runs.
+        triggerUiConsumed: this._handTriggerUiIntent(),
       });
     } catch (_) {
       // Never reuse a stale resolved output on the exception path: fall
@@ -699,6 +704,96 @@ AFRAME.registerComponent('controller-axes', {
       if (other && other !== this && typeof other.triggerValue === 'number'
         && other.triggerValue > 0.1) return true;
     } catch (_) { /* sibling read is best-effort */ }
+    return false;
+  },
+
+  // E1.5: per-hand trigger-UI intent. True only while THIS hand's trigger
+  // is pressed past the UI press threshold (> 0.5, the same threshold
+  // vr-button uses) AND its ray currently intersects a UI target that would
+  // consume the press. Evaluated synchronously BEFORE resolver.sample() so
+  // a UI-consumed press is classified before any precision edge can form —
+  // no delays, no frame counts. The resolver treats a consumed trigger as
+  // released for precision only, with a per-input rearm latch (see
+  // bindings.js); engage, gripper, roll, and all other precision inputs
+  // are untouched by this field.
+  _handTriggerUiIntent: function() {
+    if (!(this.triggerValue > 0.5)) return false;
+    let rayTargets = null;
+    try {
+      const raycaster = this.el && this.el.components
+        && this.el.components.raycaster;
+      rayTargets = (raycaster && raycaster.intersectedEls) || null;
+    } catch (_) { rayTargets = null; }
+    if (rayTargets && typeof rayTargets.length === 'number') {
+      // Production truth: the hand raycaster watches .draggable/.clickable,
+      // so its intersections are exactly the UI targets under this hand.
+      for (let i = 0; i < rayTargets.length; i += 1) {
+        try {
+          if (this._uiTargetConsumesTrigger(rayTargets[i])) return true;
+        } catch (_) { /* per-target read is best-effort */ }
+      }
+      return false;
+    }
+    // Fallback (no raycaster data, e.g. older harnesses): the vr-button
+    // hover registry, which tracks the same press-accepting state.
+    try {
+      const scene = this.el && this.el.sceneEl;
+      if (scene && typeof scene.querySelectorAll === 'function') {
+        const buttons = scene.querySelectorAll('.clickable');
+        for (let i = 0; i < (buttons ? buttons.length : 0); i += 1) {
+          const target = buttons[i];
+          const comp = target && target.components
+            && target.components['vr-button'];
+          if (comp && comp.isHovered === true && comp.hoveringController === this.el
+            && (!comp.data || comp.data.disabled !== true)) {
+            return true;
+          }
+        }
+      }
+    } catch (_) { /* hover registry read is best-effort */ }
+    return false;
+  },
+
+  // Whether one ray-intersected UI target would consume this hand's trigger
+  // press: a press-accepting vr-button (mirrors vr-button's own press gate
+  // minus the live value, which the caller already checked: enabled and
+  // hovered by this hand; disarmed/post-fire states clear hover, so they
+  // naturally read false), or a draggable panel whose grabbable config
+  // accepts triggerdown.
+  _uiTargetConsumesTrigger: function(target) {
+    if (!target) return false;
+    const classList = target.classList;
+    const has = (name) => !!(classList && typeof classList.contains === 'function'
+      && classList.contains(name));
+    if (has('clickable')) {
+      const comp = target.components && target.components['vr-button'];
+      if (comp && comp.isHovered === true && comp.hoveringController === this.el
+        && (!comp.data || comp.data.disabled !== true)) {
+        return true;
+      }
+    }
+    if (has('draggable')) {
+      return this._grabAcceptsTriggerDown(target);
+    }
+    return false;
+  },
+
+  // A panel drag consumes the press only when its grabbable config accepts
+  // triggerdown. Panel lock rewrites the config to startButtons: none, so
+  // the lock is respected through the config itself (no parallel check).
+  _grabAcceptsTriggerDown: function(target) {
+    try {
+      if (!target || typeof target.getAttribute !== 'function') return false;
+      const grabbable = target.getAttribute('grabbable');
+      if (typeof grabbable === 'string') {
+        return grabbable.indexOf('triggerdown') !== -1;
+      }
+      if (grabbable && typeof grabbable === 'object') {
+        const start = grabbable.startButtons;
+        if (typeof start === 'string') return start.indexOf('triggerdown') !== -1;
+        if (Array.isArray(start)) return start.indexOf('triggerdown') !== -1;
+      }
+    } catch (_) { /* grabbable read is best-effort */ }
     return false;
   },
 

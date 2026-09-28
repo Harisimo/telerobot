@@ -30,6 +30,7 @@ try:
         PRECISION_MULTIPLIER,
         EEBoundsAndSafety,
         EEReferenceAndDelta,
+        EEReferenceRotation,
         MapVRActionToRobotAction,
     )
 except Exception:  # pragma: no cover - exercised by minimal hosts
@@ -37,6 +38,7 @@ except Exception:  # pragma: no cover - exercised by minimal hosts
     PRECISION_MULTIPLIER = None
     EEBoundsAndSafety = None
     EEReferenceAndDelta = None
+    EEReferenceRotation = None
     MapVRActionToRobotAction = None
 
 try:
@@ -74,10 +76,22 @@ def _targets(out):
 
 
 def _make_pair(smoothing):
-    """Config A (Normal + Precision ON path) and Config B (2:1 + OFF)."""
-    mapper_a = MapVRActionToRobotAction(motion_smoothing=smoothing)
+    """Config A (Normal + Precision ON path) and Config B (2:1 + OFF).
+
+    Both mappers carry a stub identity EE reference: isolated mappers
+    without pipeline wiring hold orientation, so rotation equivalence
+    needs the latched reference the EE stage would publish.
+    """
+    holder_a = EEReferenceRotation()
+    holder_a.rotation = np.eye(3)
+    holder_b = EEReferenceRotation()
+    holder_b.rotation = np.eye(3)
+    mapper_a = MapVRActionToRobotAction(
+        motion_smoothing=smoothing, ee_reference=holder_a
+    )
     mapper_b = MapVRActionToRobotAction(
-        motion_smoothing=smoothing, position_scale=0.5, rotation_scale=0.5
+        motion_smoothing=smoothing, position_scale=0.5, rotation_scale=0.5,
+        ee_reference=holder_b,
     )
     return mapper_a, mapper_b
 

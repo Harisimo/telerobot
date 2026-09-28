@@ -36,6 +36,7 @@ try:
         PRECISION_MULTIPLIER,
         EEBoundsAndSafety,
         EEReferenceAndDelta,
+        EEReferenceRotation,
         MapVRActionToRobotAction,
     )
 except Exception:  # pragma: no cover - exercised by minimal hosts
@@ -43,6 +44,7 @@ except Exception:  # pragma: no cover - exercised by minimal hosts
     PRECISION_MULTIPLIER = None
     EEBoundsAndSafety = None
     EEReferenceAndDelta = None
+    EEReferenceRotation = None
     MapVRActionToRobotAction = None
 
 try:
@@ -81,6 +83,10 @@ def _quat_y(theta):
     return [0.0, math.sin(theta / 2.0), 0.0, math.cos(theta / 2.0)]
 
 
+def _quat_x(theta):
+    return [math.sin(theta / 2.0), 0.0, 0.0, math.cos(theta / 2.0)]
+
+
 def _quat_z(theta):
     return [0.0, 0.0, math.sin(theta / 2.0), math.cos(theta / 2.0)]
 
@@ -90,6 +96,19 @@ def _targets(out):
         "target_x", "target_y", "target_z",
         "target_wx", "target_wy", "target_wz",
     ))
+
+
+def _wired_mapper(**kwargs):
+    """Mapper with a stub identity EE reference (F5 spatial-world wiring).
+
+    Isolated mappers without pipeline wiring hold orientation (zero bulk
+    rotation); rotation assertions must provide the latched reference the
+    EE stage would publish. Identity is set up front: the latch frame
+    emits a zero delta regardless of the reference.
+    """
+    holder = EEReferenceRotation()
+    holder.rotation = np.eye(3)
+    return MapVRActionToRobotAction(ee_reference=holder, **kwargs)
 
 
 @unittest.skipUnless(
@@ -143,8 +162,8 @@ class PrecisionOffIdenticalTests(unittest.TestCase):
 class PrecisionScalingTests(unittest.TestCase):
     def _run_pair(self, frames_off, frames_on):
         assert len(frames_off) == len(frames_on)
-        mapper_off = MapVRActionToRobotAction(motion_smoothing="Off")
-        mapper_on = MapVRActionToRobotAction(motion_smoothing="Off")
+        mapper_off = _wired_mapper(motion_smoothing="Off")
+        mapper_on = _wired_mapper(motion_smoothing="Off")
         times = [10.0 + 0.1 * index for index in range(len(frames_off))]
         with patch.object(vr_processor_module.time, "time", side_effect=list(times)):
             outs_off = [mapper_off.action(dict(frame)) for frame in frames_off]
@@ -165,9 +184,11 @@ class PrecisionScalingTests(unittest.TestCase):
             self.assertAlmostEqual(on_value, 0.5 * off_value, places=12)
 
     def test_rotation_is_halved(self):
+        # Source z maps to robot -x under the spatial-world path (at identity
+        # EE reference), keeping the wx non-zero/halving assertion meaningful.
         off, on = self._run_pair(
-            [_action(), _action(rot=_quat_y(0.2))],
-            [_action(precision=True), _action(rot=_quat_y(0.2), precision=True)],
+            [_action(), _action(rot=_quat_z(0.2))],
+            [_action(precision=True), _action(rot=_quat_z(0.2), precision=True)],
         )
         self.assertNotEqual(_targets(off[1])[3], 0.0)
         for off_value, on_value in zip(_targets(off[1])[3:], _targets(on[1])[3:]):
@@ -399,17 +420,19 @@ class PrecisionNaturalArcTests(unittest.TestCase):
         np.testing.assert_allclose(arc_on, 0.5 * arc_off, atol=1e-9)
 
     def test_small_rotation_arc_output_is_approximately_halved(self):
-        # Rotation about z swings the pivot offset (which lies along x),
-        # so the arc produces genuine rotation-induced translation.
-        mapper_off = MapVRActionToRobotAction(motion_smoothing="Off")
-        mapper_on = MapVRActionToRobotAction(motion_smoothing="Off")
+        # Rotation about source x maps to robot -y under the permanent
+        # spatial-world path (at identity EE reference), which swings the
+        # pivot offset (which lies along x), so the arc produces genuine
+        # rotation-induced translation.
+        mapper_off = _wired_mapper(motion_smoothing="Off")
+        mapper_on = _wired_mapper(motion_smoothing="Off")
         with patch.object(vr_processor_module.time, "time", side_effect=[10.0, 10.1]):
             mapper_off.action(_action())
-            off = mapper_off.action(_action(rot=_quat_z(0.1)))
+            off = mapper_off.action(_action(rot=_quat_x(0.1)))
         with patch.object(vr_processor_module.time, "time", side_effect=[10.0, 10.1]):
             mapper_on.action(_action(precision=True))
             on = mapper_on.action(
-                _action(rot=_quat_z(0.1), precision=True))
+                _action(rot=_quat_x(0.1), precision=True))
         reference = np.array([0.14, 0.0, 0.0])
         arc_off = self._run_arc(_targets(off)) - reference
         arc_on = self._run_arc(_targets(on)) - reference
@@ -721,13 +744,13 @@ class MidLatchSpeedChangeTests(unittest.TestCase):
         ):
             mapper.action(_action(pos=(0.0, 0.0, 0.0), trigger=1.0))
             before = mapper.action(_action(pos=(0.02, 0.0, -0.04), trigger=1.0))
-            ref_before = (mapper._pos_reference, mapper._rotvec_reference)
+            ref_before = (mapper._pos_reference, mapper._quat_reference)
             changed = mapper.update_runtime_settings(
                 gripper_speed_scale=0.25, wrist_roll_speed_scale=1.5
             )
             self.assertTrue(changed)
             self.assertEqual(mapper._pos_reference, ref_before[0])
-            self.assertEqual(mapper._rotvec_reference, ref_before[1])
+            self.assertEqual(mapper._quat_reference, ref_before[1])
             after = mapper.action(_action(pos=(0.02, 0.0, -0.04), trigger=1.0))
             # Translation/rotation targets are bit-identical at the same
             # pose: speeds only affect gripper velocity and future roll

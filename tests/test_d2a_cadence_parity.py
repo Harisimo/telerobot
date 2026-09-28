@@ -20,13 +20,16 @@ if str(SRC) not in sys.path:
 def _scripted_controls(hz: int):
     """Run the same one-second linear pose/rotation and constant roll input."""
     from scipy.spatial.transform import Rotation as SciPyRotation
-    from telerobot.controller.vr_processor import MapVRActionToRobotAction
+    from telerobot.controller.vr_processor import EEReferenceRotation, MapVRActionToRobotAction
 
+    holder = EEReferenceRotation()
+    holder.rotation = np.eye(3)
     mapper = MapVRActionToRobotAction(
         motion_smoothing="Off",
         position_scale=1.0,
         rotation_scale=1.0,
         gripper_trigger_mode="Press Trigger to Open",
+        ee_reference=holder,
     )
     times = [tick / hz for tick in range(hz + 1)]
     outputs = []
@@ -101,11 +104,11 @@ def test_one_second_pose_rotation_thumb_roll_gripper_and_arc_parity():
     ee_keys = ("target_x", "target_y", "target_z", "target_wx", "target_wy", "target_wz")
     ee_30 = np.array([result_30[key] for key in ee_keys], dtype=float)
     ee_60 = np.array([result_60[key] for key in ee_keys], dtype=float)
-    np.testing.assert_allclose(ee_30, (-0.005, -0.02, -0.01, 0.08, -0.12, 0.33), atol=1e-12, rtol=0)
+    np.testing.assert_allclose(ee_30, (-0.005, -0.02, -0.01, -0.16, -0.12, 0.41), atol=1e-12, rtol=0)
     np.testing.assert_allclose(ee_60, ee_30, atol=1e-12, rtol=0)
     assert result_30["gripper_vel"] == pytest.approx(result_60["gripper_vel"], abs=0.0)
     assert result_30["gripper_vel"] == pytest.approx(0.6)
-    assert ee_30[5] == pytest.approx(-0.16 + 0.7 * 0.7)
+    assert ee_30[5] == pytest.approx(-0.08 + 0.7 * 0.7)
 
     rotation_30 = SciPyRotation.from_rotvec(ee_30[3:]).as_matrix()
     rotation_60 = SciPyRotation.from_rotvec(ee_60[3:]).as_matrix()

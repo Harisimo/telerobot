@@ -39,6 +39,9 @@ from lerobot.utils.rotation import Rotation
 from telerobot.controller.smoothing.motion_smoother import MotionSmoother
 from telerobot.controller.teleop_math import (
     natural_wrist_arc_position,
+    quaternion_conjugate,
+    quaternion_multiply,
+    quaternion_to_rotation_vector,
     shared_wrist_pivot,
 )
 from telerobot.logger import get_logger
@@ -70,6 +73,29 @@ PRECISION_MULTIPLIER = 0.5
 
 
 @dataclass
+class EEReferenceRotation:
+    """Shared latched EE reference rotation (mapper <- EE reference stage).
+
+    WHY this exists: the controller orientation delta is world/spatial, while
+    LeRobot's EE reference stage applies a reference-local delta
+    (``R_desired = R_ee_ref @ Rodrigues(target_w)``). The mapper must therefore
+    conjugate its world-frame delta through the latched EE reference rotation
+    ``R`` before emitting ``target_w``. The EE stage publishes its already
+    latched ``reference_ee_pose[:3, :3]`` here after the base step latches, so
+    the mapper reads exactly the reference the downstream stage uses. No new
+    robot reads: this only forwards an already-latched pose.
+    """
+
+    rotation: np.ndarray | None = None
+
+
+def _rotvec_to_quat_xyzw(rotvec: np.ndarray) -> tuple[float, float, float, float]:
+    """Exponential map: rotation vector (rad) -> ``[x, y, z, w]`` quaternion."""
+    quat = Rotation.from_rotvec(np.asarray(rotvec, dtype=float)).as_quat()
+    return (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+
+
+@dataclass
 class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
     """LeRobot EE reference stage with the optional Natural Wrist Arc target.
 
@@ -92,6 +118,37 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
         init=False,
         repr=False,
     )
+    # Shared holder the mapper reads for the spatial-world orientation path.
+    # Wired once by build_vr_to_arm_processor (constructor injection); the
+    # stage publishes its latched reference rotation here after every base
+    # step so the mapper sees the same reference the delta is applied to.
+    ee_reference: EEReferenceRotation | None = field(default=None, repr=False)
+
+    def publish_ee_reference(self) -> None:
+        """Publish the latched EE reference rotation to the shared holder.
+
+        Called after the base step has run (which is where the latch
+        happens), on every return path. A missing/unusable reference is
+        published as None; the mapper then holds orientation (zero delta).
+        """
+        holder = self.ee_reference
+        if holder is None:
+            return
+        reference = getattr(self, "reference_ee_pose", None)
+        if reference is None:
+            holder.rotation = None
+            return
+        matrix = np.asarray(reference, dtype=float)
+        if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
+            holder.rotation = None
+            return
+        holder.rotation = np.asarray(matrix[:3, :3], dtype=float)
+
+    def _action_and_publish(self, action):
+        """Run the base EE reference step, publish the latched reference, return."""
+        result = super().action(action)
+        self.publish_ee_reference()
+        return result
 
     @staticmethod
     def _transition_observation(step):
@@ -225,13 +282,13 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
                     }
                 except (TypeError, ValueError, KeyError, OverflowError):
                     self._d1b_gain_diagnostic = {}
-            return super().action(action)
+            return self._action_and_publish(action)
 
         observation = self._transition_observation(self)
         if not isinstance(observation, Mapping):
             # Preserve the base processor's error behavior when observations
             # are unavailable rather than manufacturing a target from stale FK.
-            return super().action(action)
+            return self._action_and_publish(action)
         # The natural-arc rewrite below must never mutate the caller's dict
         # in place: fallback passes this original straight to the base step.
         original_action = action
@@ -338,9 +395,9 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
             # failing every remaining frame of this engagement.
             self._natural_wrist_pivot_world = None
             self._natural_pivot_to_tcp_local = None
-            return super().action(original_action)
+            return self._action_and_publish(original_action)
 
-        return super().action(action)
+        return self._action_and_publish(action)
 
     def reset(self):
         super().reset()
@@ -375,13 +432,21 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     # emitted, even if the next packet arrives with enabled=True.
     _pending_latch: bool = field(default=True, init=False, repr=False)
     _pos_reference: tuple[float, float, float] | None = field(default=None, init=False, repr=False)
-    _rotvec_reference: tuple[float, float, float] | None = field(default=None, init=False, repr=False)
+    # Raw wire-quaternion latch ([x, y, z, w]) for the spatial-world
+    # orientation path. Latched at the rising edge, cleared on release and
+    # reset; the latch frame emits an exactly-zero delta.
+    _quat_reference: tuple[float, float, float, float] | None = field(default=None, init=False, repr=False)
 
     position_scale: float = 1.0
     rotation_scale: float = 1.0
     gripper_trigger_mode: str = "Press Trigger to Open"
     motion_smoothing: str = "Balanced"
     gripper_speed_scale: float = 1.0
+    # Shared latched EE reference rotation, wired once by
+    # build_vr_to_arm_processor (constructor injection). The mapper reads the
+    # rotation through ee_reference_rotation(); when it is unavailable the
+    # mapper holds orientation (zero delta).
+    ee_reference: EEReferenceRotation | None = field(default=None, repr=False)
     _motion_smoother: MotionSmoother = field(default_factory=MotionSmoother, init=False, repr=False)
 
     # Thumbstick-controlled wrist roll.
@@ -406,11 +471,33 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         self._enabled_prev = False
         self._pending_latch = True
         self._pos_reference = None
-        self._rotvec_reference = None
+        self._quat_reference = None
         self._wrist_roll_offset = 0.0
         self._last_roll_time = None
         self._precision_active = False
         self._motion_smoother.reset()
+
+    def __post_init__(self) -> None:
+        # Permanent startup audit: exactly one line naming the orientation path.
+        get_logger().info("orientation mapping: spatial-world")
+
+    def ee_reference_rotation(self) -> np.ndarray | None:
+        """Return the latched EE reference rotation, or None when unavailable.
+
+        The shared holder is published by the EE reference stage after it
+        latches; isolated mapper instances without pipeline wiring read None
+        here and hold orientation (see the single guard in action()).
+        """
+        holder = self.ee_reference
+        if holder is None:
+            return None
+        rotation = holder.rotation
+        if rotation is None:
+            return None
+        matrix = np.asarray(rotation, dtype=float)
+        if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+            return None
+        return matrix
 
     def _deadzone(self, value: float, threshold: float = 0.15) -> float:
         return 0.0 if abs(value) < threshold else value
@@ -536,6 +623,10 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         if pos is None or rot is None:
             raise ValueError("pos and rot must be present in action")
 
+        # Raw wire quaternion ([x, y, z, w]) for the spatial-world orientation
+        # reference. Captured before `rot` is converted below.
+        raw_quat = (float(rot[0]), float(rot[1]), float(rot[2]), float(rot[3]))
+
         # The backend consumes the grab-relative delta only.
         positional_source = pos
 
@@ -543,15 +634,6 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             -float(positional_source[2]),
             -float(positional_source[0]),
             float(positional_source[1]),
-        )
-
-        # Exact B6.2 componentwise baseline (no mode-dependent mapping math).
-        rot = Rotation.from_quat(rot)
-        rotvec = rot.as_rotvec()
-        mapped_rotvec = (
-            -float(rotvec[1]),
-            -float(rotvec[0]),
-            -float(rotvec[2]),
         )
 
         now = time.time()
@@ -574,10 +656,10 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self._pending_latch
                 or not self._enabled_prev
                 or self._pos_reference is None
-                or self._rotvec_reference is None
+                or self._quat_reference is None
             ):
                 self._pos_reference = mapped_pos
-                self._rotvec_reference = mapped_rotvec
+                self._quat_reference = raw_quat
                 self._wrist_roll_offset = 0.0
                 self._last_roll_time = now
                 self._motion_smoother.reset()
@@ -599,9 +681,23 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                     mapped - (mapped - ref) * ratio
                     for mapped, ref in zip(mapped_pos, self._pos_reference)
                 )
-                self._rotvec_reference = tuple(
-                    mapped - (mapped - ref) * ratio
-                    for mapped, ref in zip(mapped_rotvec, self._rotvec_reference)
+                # Rebase the stored reference quaternion so the pre-scale
+                # world delta scales by `ratio` (w_new * ratio == w_old):
+                # q_ref_new = inv(Exp(ratio * w_world)) * q_cur.
+                w_old_world = quaternion_to_rotation_vector(
+                    quaternion_multiply(
+                        raw_quat,
+                        quaternion_conjugate(self._quat_reference),
+                    )
+                )
+                step_back = _rotvec_to_quat_xyzw(
+                    np.asarray(w_old_world, dtype=float) * ratio
+                )
+                self._quat_reference = tuple(
+                    float(v)
+                    for v in quaternion_multiply(
+                        quaternion_conjugate(step_back), raw_quat
+                    )
                 )
                 self._precision_active = precision
 
@@ -621,9 +717,39 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             target_y = (mapped_pos[1] - self._pos_reference[1]) * effective_position_scale
             target_z = (mapped_pos[2] - self._pos_reference[2]) * effective_position_scale
 
-            target_wx = (mapped_rotvec[0] - self._rotvec_reference[0]) * effective_rotation_scale
-            target_wy = (mapped_rotvec[1] - self._rotvec_reference[1]) * effective_rotation_scale
-            target_wz = (mapped_rotvec[2] - self._rotvec_reference[2]) * effective_rotation_scale
+            # Spatial-world orientation: q_w = q_cur * inv(q_ref); the world
+            # delta is remapped (M_pos) and conjugated into the reference-local
+            # slot the EE stage applies (R_desired = R @ Rodrigues(target_w)).
+            # Scale application, wrist roll, and smoothing below are unchanged.
+            w_world = quaternion_to_rotation_vector(
+                quaternion_multiply(
+                    raw_quat, quaternion_conjugate(self._quat_reference)
+                )
+            )
+            w_mapped = np.array(
+                (-float(w_world[2]), -float(w_world[0]), float(w_world[1])),
+                dtype=float,
+            )
+            ee_rotation = self.ee_reference_rotation()
+            if ee_rotation is None:
+                # EE reference unavailable while engaged: only possible when
+                # the mapper is driven without pipeline wiring (isolated unit
+                # tests). Hold orientation (zero delta); never feed raw
+                # world-frame motion into the reference-local slot.
+                target_wx = 0.0
+                target_wy = 0.0
+                target_wz = 0.0
+            else:
+                w_bulk = (
+                    Rotation.from_matrix(
+                        ee_rotation.T
+                        @ Rotation.from_rotvec(w_mapped).as_matrix()
+                        @ ee_rotation
+                    ).as_rotvec()
+                )
+                target_wx = float(w_bulk[0]) * effective_rotation_scale
+                target_wy = float(w_bulk[1]) * effective_rotation_scale
+                target_wz = float(w_bulk[2]) * effective_rotation_scale
 
             # Thumbstick X now controls wrist/gripper roll.
             # Use time-based accumulation so the speed is stable even if loop FPS changes.
@@ -645,7 +771,7 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         else:
             # When not sculpting, clear pose latch and wrist roll accumulation.
             self._pos_reference = None
-            self._rotvec_reference = None
+            self._quat_reference = None
             self._wrist_roll_offset = 0.0
             self._last_roll_time = None
             # Track the wire level while disengaged so no stale rebase can
@@ -782,6 +908,10 @@ def build_vr_to_arm_processor(
     _ignored.pop("wrist_pivot_offset", None)
     _ignored.pop("wrist_pivot_hand", None)
     _ignored.pop("wrist_pivot_compensation", None)
+    # Shared latched EE reference rotation for the spatial-world orientation
+    # path, wired once here via constructor injection (the steps list below
+    # keeps its original inline construction style; no back-pointer wiring).
+    ee_reference = EEReferenceRotation()
     pipeline = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
         steps=[
             MapVRActionToRobotAction(
@@ -791,6 +921,7 @@ def build_vr_to_arm_processor(
                 motion_smoothing=motion_smoothing,
                 gripper_speed_scale=gripper_speed_scale,
                 wrist_roll_speed_scale=wrist_roll_speed_scale,
+                ee_reference=ee_reference,
             ),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,
@@ -798,6 +929,7 @@ def build_vr_to_arm_processor(
                 motor_names=motor_names,
                 use_latched_reference=True,
                 natural_wrist_arc=natural_wrist_arc,
+                ee_reference=ee_reference,
             ),
             EEBoundsAndSafety(
                 end_effector_bounds=end_effector_bounds,

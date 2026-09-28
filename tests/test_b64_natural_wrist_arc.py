@@ -905,11 +905,10 @@ def test_smoothing_and_reset_lifecycle_clears_and_relatched_is_still():
     mapper.reset_input_state()
     step.reset()
     assert mapper._pos_reference is None
-    assert mapper._rotvec_reference is None
-    # NOTE: MapVRActionToRobotAction tracks its orientation latch as
-    # _rotvec_reference only (no _quaternion_reference exists in base or
-    # worktree); the rotvec assertion above already covers the cleared
-    # orientation latch.
+    assert mapper._quat_reference is None
+    # NOTE: MapVRActionToRobotAction tracks its orientation latch as the raw
+    # wire quaternion _quat_reference (spatial-world path); the assertion
+    # above already covers the cleared orientation latch.
     assert step.reference_ee_pose is None
     assert step._natural_wrist_pivot_world is None
     assert step._natural_pivot_to_tcp_local is None
@@ -1193,14 +1192,14 @@ def test_natural_arc_end_to_end_pipeline_frame():
         }
 
     identity = (0.0, 0.0, 0.0, 1.0)
-    # 90 degrees about source z: a genuine rotation command through the mapper.
-    quarter_z = (0.0, 0.0, 2**-0.5, 2**-0.5)
+    # 90 degrees about source x: a genuine rotation command through the mapper.
+    quarter_x = (2**-0.5, 0.0, 0.0, 2**-0.5)
     observation = {"shoulder_pan.pos": 0.0, "gripper.pos": 50.0}
 
     on_kin, on_pipe = _build(True)
     off_kin, off_pipe = _build(False)
     latch = _vr_action((0.1, 0.2, 0.3), identity)
-    rotated = _vr_action((0.1, 0.2, 0.3), quarter_z)
+    rotated = _vr_action((0.1, 0.2, 0.3), quarter_x)
     for vr_action in (latch, rotated):
         on_out = on_pipe((dict(vr_action), dict(observation)))
         off_out = off_pipe((dict(vr_action), dict(observation)))
@@ -1229,7 +1228,7 @@ def test_natural_arc_end_to_end_pipeline_frame():
 
     # Huge translation: box-clip keeps the IK target in bounds and the
     # per-tick step clamp rate-limits it from the previous commanded target.
-    jumped = _vr_action((0.1, 0.2, 10.3), quarter_z)
+    jumped = _vr_action((0.1, 0.2, 10.3), quarter_x)
     jumped_out = on_pipe((jumped, dict(observation)))
     assert "shoulder_pan.pos" in jumped_out
     limited = on_kin.seen_targets[2][:3, 3]
@@ -1939,7 +1938,7 @@ def test_continuity_loss_after_setting_change_releases_once_and_reengages_cleanl
     assert probe._controller_observation({"right": None}, "right") is None
     assert releases == [True]
     assert mapper._pos_reference is None
-    assert mapper._rotvec_reference is None
+    assert mapper._quat_reference is None
     assert ee_step._natural_wrist_pivot_world is None
     assert ee_step._natural_pivot_to_tcp_local is None
     assert ee_step.reference_ee_pose is None

@@ -593,7 +593,7 @@ class MapperInputSafetyTests(unittest.TestCase):
         mapper = MapVRActionToRobotAction()
         mapper._enabled_prev = True
         mapper._pos_reference = (1.0, 2.0, 3.0)
-        mapper._rotvec_reference = (4.0, 5.0, 6.0)
+        mapper._quat_reference = (0.0, 0.0, 0.0, 1.0)
         mapper._wrist_roll_offset = 0.75
         mapper._last_roll_time = 20.0
         mapper.action(self.action(enabled=True, joystick_x=0.8))
@@ -602,7 +602,7 @@ class MapperInputSafetyTests(unittest.TestCase):
 
         self.assertFalse(mapper._enabled_prev)
         self.assertIsNone(mapper._pos_reference)
-        self.assertIsNone(mapper._rotvec_reference)
+        self.assertIsNone(mapper._quat_reference)
         self.assertEqual(mapper._wrist_roll_offset, 0.0)
         self.assertIsNone(mapper._last_roll_time)
         self.assertEqual(len(mapper._motion_smoother.filters), 6)

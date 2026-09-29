@@ -48,6 +48,29 @@ from telerobot.controller.teleop_math import (
 from telerobot.logger import get_logger
 
 
+# F8.1 narrowed containment seam: only the two justified per-tick numerical
+# failure origins are contained by the controller (a corrupt joint read
+# reaching the EE-reference numerics, or the placo IK solver).  The marker
+# below is raised ONLY around those two sub-calls; every other stage's
+# RuntimeError/ValueError/TypeError propagates exactly as pre-F8.
+class KinematicsNumericalFailure(Exception):
+    """Marker for a proven per-tick kinematics numerical failure.
+
+    ``stage`` is ``"ee_reference"`` (LeRobot numerical reference/quaternion
+    path inside ``EEReferenceAndDelta.super().action``) or ``"ik"`` (the
+    placo solver invocation inside the IK step); ``original`` is the
+    underlying ``RuntimeError``/``ValueError``.  The controller contains
+    only this marker, so unrelated programming errors from mapper/smoothing,
+    Natural Arc, safety, or gripper stages can never be converted into the
+    safe-hold path.
+    """
+
+    def __init__(self, stage: str, original: BaseException):
+        self.stage = stage
+        self.original = original
+        super().__init__(f"[{stage}] {original!r}")
+
+
 # Runtime failure classes for which a single natural-arc frame degrades to
 # the legacy fixed-TCP path (malformed FK/observation numerics, missing
 # observation keys, transient solver glitches).  Genuinely unexpected
@@ -146,8 +169,19 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
         holder.rotation = np.asarray(matrix[:3, :3], dtype=float)
 
     def _action_and_publish(self, action):
-        """Run the base EE reference step, publish the latched reference, return."""
-        result = super().action(action)
+        """Run the base EE reference step, publish the latched reference, return.
+
+        F8.1: only this ``super().action`` delegation (the LeRobot numerical
+        reference/quaternion path, where a corrupt joint read surfaces as
+        the ``Rotation.from_matrix`` ValueError from
+        ``lerobot/utils/rotation.py``) is guarded.  The Natural Arc code,
+        frame lookups, and fallback logic in ``action()`` stay outside the
+        guard and keep their pre-F8 propagation behavior.
+        """
+        try:
+            result = super().action(action)
+        except (RuntimeError, ValueError) as exc:
+            raise KinematicsNumericalFailure("ee_reference", exc) from exc
         self.publish_ee_reference()
         return result
 
@@ -958,6 +992,26 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         return features
 
 
+@dataclass
+class ContainedInverseKinematicsEEToJoints(InverseKinematicsEEToJoints):
+    """IK step that marks proven numerical solver failures for containment.
+
+    F8.1: wraps ONLY the ``super().action`` invocation (missing-key checks,
+    observation handling, and the placo ``solver.solve`` call inside
+    LeRobot's implementation) and converts ``(RuntimeError, ValueError)``
+    into ``KinematicsNumericalFailure("ik", ...)``.  Subclassing is safe
+    here because the LeRobot base is a plain (non-frozen) dataclass with no
+    extra ``__init__``/registry side effects, so ``reset()``,
+    ``transform_features()``, and field defaults are inherited unchanged.
+    """
+
+    def action(self, action):
+        try:
+            return super().action(action)
+        except (RuntimeError, ValueError) as exc:
+            raise KinematicsNumericalFailure("ik", exc) from exc
+
+
 def build_vr_to_arm_processor(
     motor_names: list[str],
     kinematics_solver: RobotKinematics,
@@ -1047,7 +1101,7 @@ def build_vr_to_arm_processor(
             GripperVelocityToJoint(
                 speed_factor=gripper_speed_factor,
             ),
-            InverseKinematicsEEToJoints(
+            ContainedInverseKinematicsEEToJoints(
                 kinematics=kinematics_solver,
                 motor_names=motor_names,
                 initial_guess_current_joints=True,

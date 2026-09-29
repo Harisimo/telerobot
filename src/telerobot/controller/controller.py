@@ -29,10 +29,12 @@ from telerobot.control_bindings import (
 )
 from telerobot.controller.vr_processor import (
     EEBoundsAndSafety,
+    KinematicsNumericalFailure,
     MapVRActionToRobotAction,
     build_vr_to_arm_processor,
 )
 from telerobot.controller.kinematics import build_kinematics
+from telerobot.logger import get_logger
 from telerobot.lerobot_present_pos_reuse import (
     PRESENT_POS_REUSE_MAX_AGE_MS,
     extract_present_pos,
@@ -201,6 +203,16 @@ class Controller(ABC):
         # teleop cycle.  Diagnostic capture reads this value without issuing
         # any additional robot I/O.
         self._last_sent_action = None
+        # F8 IK fail-safe hold: containment counters for per-tick pipeline
+        # failures (a corrupt joint read reaching the EE-reference/IK
+        # stages).  Updated only on the failure/success paths below; never
+        # touched by reset()/release_teleop_input().
+        self._ik_failure_total = 0
+        self._ik_failure_consecutive = 0
+        self._ik_failure_active = False
+        self._ik_failure_suppressed = 0
+        self._ik_failure_window_start = None
+        self._last_ik_failure = None
         # D4C same-tick Present_Position reuse outcome of the last teleop
         # cycle. Single-arm: {"reused", "age_ms", "fallback_reason"}; Bi:
         # {"left": {...}, "right": {...}}. Replaced only after a send.
@@ -420,6 +432,200 @@ class Controller(ABC):
             getattr(self, "_pending_haptic_events", {}).setdefault(hand or "all", {})["joint"] = event
             return True
         return self._publish_haptic_event(event, key=f"joint_clamp:{hand or 'all'}")
+
+    # F8 IK fail-safe hold: at most one containment warning per window
+    # while failures persist, so a 60 Hz fault cannot spam the log.
+    _IK_FAILURE_WARN_WINDOW_S = 5.0
+    _IK_FAILURE_MAX_MESSAGE_CHARS = 300
+
+    @staticmethod
+    def _finite_action(action) -> bool:
+        """True when every value of a candidate hold action is finite."""
+        try:
+            items = list(action.items())
+        except AttributeError:
+            return False
+        if not items:
+            return False
+        for key, value in items:
+            if not isinstance(key, str):
+                return False
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            try:
+                if not math.isfinite(float(value)):
+                    return False
+            except (TypeError, ValueError, OverflowError):
+                return False
+        return True
+
+    def _ik_failure_hold_action(self, obs, side=None):
+        """Build a fail-safe hold action after a per-tick pipeline failure.
+
+        Source (a): a copy of ``_last_sent_action`` (per-side ``f"{side}_"``
+        slice for Bi), else source (b): the finite joint ``.pos`` values of
+        the same-tick ``obs`` (already fetched; zero extra reads).  Returns
+        ``(action, source)`` with source ``"hold-last"``/``"measured-hold"``,
+        or ``(None, None)`` when neither source is finite (fail closed: the
+        caller must skip the send).  Never fabricates zeros; never includes
+        non-finite values.  Legacy Bi per-arm buses use bare ``{motor}.pos``
+        keys shared by both arms, so the accumulated ``_last_sent_action``
+        cannot be attributed per-side there and the same-tick per-arm read
+        is the only safe source.
+        """
+        prefix = f"{side}_" if side is not None else None
+        last = getattr(self, "_last_sent_action", None)
+        last_slice = {}
+        if isinstance(last, Mapping):
+            try:
+                if prefix is not None:
+                    last_slice = {
+                        key: value
+                        for key, value in last.items()
+                        if isinstance(key, str) and key.startswith(prefix)
+                    }
+                else:
+                    last_slice = {
+                        key: value for key, value in last.items() if isinstance(key, str)
+                    }
+            except Exception:
+                last_slice = {}
+        if last_slice and self._finite_action(last_slice):
+            return dict(last_slice), "hold-last"
+        if isinstance(obs, Mapping):
+            if last_slice:
+                expected = list(last_slice)
+            elif prefix is not None:
+                try:
+                    expected = [
+                        key
+                        for key in obs
+                        if isinstance(key, str)
+                        and key.startswith(prefix)
+                        and key.endswith(".pos")
+                    ]
+                except Exception:
+                    expected = []
+                if not expected:
+                    expected = [
+                        key
+                        for key in obs
+                        if isinstance(key, str)
+                        and key.endswith(".pos")
+                        and not key.startswith("left_")
+                        and not key.startswith("right_")
+                    ]
+            else:
+                try:
+                    expected = [
+                        key for key in obs if isinstance(key, str) and key.endswith(".pos")
+                    ]
+                except Exception:
+                    expected = []
+            hold = {}
+            try:
+                for key in expected:
+                    value = obs[key]
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        return None, None
+                    number = float(value)
+                    if not math.isfinite(number):
+                        return None, None
+                    hold[key] = number
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None, None
+            if hold and self._finite_action(hold):
+                return hold, "measured-hold"
+        return None, None
+
+    def _report_ik_failure(self, side, exc, hold_source) -> None:
+        """Count a contained pipeline failure and log it with a rate limit."""
+        total = int(getattr(self, "_ik_failure_total", 0) or 0) + 1
+        self._ik_failure_total = total
+        self._ik_failure_consecutive = int(getattr(self, "_ik_failure_consecutive", 0) or 0) + 1
+        self._ik_failure_active = True
+        # F8.1: the contained failure is always the KinematicsNumericalFailure
+        # marker, so the record names the ORIGINAL numerical error class
+        # (keeps the pre-F8.1 "RuntimeError"/"ValueError" contract) while the
+        # message carries the marker stage ("ik"/"ee_reference").
+        original = getattr(exc, "original", exc)
+        error_name = type(original).__name__
+        message = str(exc)[: self._IK_FAILURE_MAX_MESSAGE_CHARS].replace("\r", " ").replace("\n", " ")
+        self._last_ik_failure = {
+            "side": side,
+            "error": error_name,
+            "message": message,
+            "hold": hold_source,
+        }
+        now = time.monotonic()
+        window_start = getattr(self, "_ik_failure_window_start", None)
+        if window_start is None or (now - window_start) >= self._IK_FAILURE_WARN_WINDOW_S:
+            suppressed = int(getattr(self, "_ik_failure_suppressed", 0) or 0)
+            self._ik_failure_window_start = now
+            self._ik_failure_suppressed = 0
+            suffix = f" suppressed={suppressed}" if suppressed else ""
+            hold_text = hold_source if hold_source is not None else "none(send skipped)"
+            try:
+                get_logger().warning(
+                    "IK pipeline failure contained "
+                    "(side=%s error=%s hold=%s failures=%d%s): %s",
+                    side,
+                    error_name,
+                    hold_text,
+                    total,
+                    suffix,
+                    message,
+                )
+            except Exception:
+                pass
+        else:
+            self._ik_failure_suppressed = int(getattr(self, "_ik_failure_suppressed", 0) or 0) + 1
+
+    def _note_ik_pipeline_success(self) -> None:
+        """Log recovery once after contained failures stop."""
+        if getattr(self, "_ik_failure_active", False):
+            self._ik_failure_active = False
+            consecutive = int(getattr(self, "_ik_failure_consecutive", 0) or 0)
+            self._ik_failure_consecutive = 0
+            try:
+                get_logger().info(
+                    "IK pipeline recovered after %d contained failure(s); resuming normal commands.",
+                    consecutive,
+                )
+            except Exception:
+                pass
+
+    def ik_failure_count(self) -> int:
+        """Return the cumulative count of contained per-tick IK failures."""
+        try:
+            return int(self._ik_failure_total)
+        except (AttributeError, TypeError, ValueError):
+            return 0
+
+    def last_ik_failure(self):
+        """Return the last contained failure (side/error/message/hold)."""
+        try:
+            record = self._last_ik_failure
+        except AttributeError:
+            return None
+        return dict(record) if isinstance(record, dict) else None
+
+    def _discard_haptic_cycle(self, side=None) -> None:
+        """Drop failed-tick pending haptic events without publishing them.
+
+        A side drops only that side's entries, so a healthy Bi side keeps
+        its same-tick feedback and the salvaged tick still flushes
+        normally.  A full discard deactivates the cycle and is used when
+        the tick returns early and never reaches ``_flush_haptic_cycle``.
+        """
+        if side is None:
+            self._pending_haptic_events = {}
+            self._haptic_cycle_active = False
+        else:
+            try:
+                getattr(self, "_pending_haptic_events", {}).pop(side, None)
+            except Exception:
+                pass
 
     def _build_processor(self, motor_names: list[str], arm_cfg: ArmConfig, arm_name: str):
         """Create a kinematics solver and VR-to-arm processor pipeline."""
@@ -1176,7 +1382,31 @@ class SingleController(Controller):
         obs = self.robot.get_observation()
         read_finished = time.perf_counter_ns()
         processor_started = read_finished
-        joint_action = self.processor((controller_obs, obs))
+        pipeline_ok = True
+        try:
+            joint_action = self.processor((controller_obs, obs))
+        except KinematicsNumericalFailure as exc:
+            # F8/F8.1 fail-safe hold: only the narrowed kinematics marker is
+            # contained -- a corrupt robot joint read surfacing either as the
+            # EE-reference numerical ValueError (stage "ee_reference") or as
+            # the placo IK solver RuntimeError/ValueError (stage "ik").  Any
+            # other RuntimeError/ValueError/TypeError (mapper, smoother,
+            # Natural Arc outside its fallback guard, safety, gripper)
+            # propagates exactly as pre-F8.  Mapper latches, smoother, refs
+            # and cadence are left intact (no re-latch, no reset, no
+            # release_teleop_input); only the failed tick's pending haptic
+            # events are dropped.
+            pipeline_ok = False
+            joint_action, hold_source = self._ik_failure_hold_action(obs)
+            self._discard_haptic_cycle(self.arm_name)
+            self._report_ik_failure(self.arm_name, exc, hold_source)
+            if joint_action is None:
+                # Fail closed: no finite hold source (first tick and the
+                # same-tick read is non-finite too).  Return None, which
+                # callers already treat as a no-action tick (same as a
+                # rejected controller packet); the loop stays alive.
+                self._discard_haptic_cycle()
+                return None
         processor_finished = time.perf_counter_ns()
         if getattr(self, "_d1b_diagnostics_enabled", False):
             stage_state = getattr(self.processor, "_d1b_stage_state", None)
@@ -1199,6 +1429,8 @@ class SingleController(Controller):
             joint_action, self._last_sent_action, hand=self.arm_name
         )
         self._flush_haptic_cycle()
+        if pipeline_ok:
+            self._note_ik_pipeline_success()
         send_finished = time.perf_counter_ns()
         self._last_teleop_timing_ns = (
             read_finished - read_started,
@@ -1424,6 +1656,7 @@ class BiController(Controller):
         if getattr(self, "_d1b_diagnostics_enabled", False):
             self._last_d1b_processor_timings_ns = {}
 
+        tick_pipeline_ok = True
         for side in ("right", "left"):
             controller_obs = controller_observations[side]
 
@@ -1443,8 +1676,31 @@ class BiController(Controller):
                 combined_obs.update(obs)
 
             side_processor_started = time.perf_counter_ns()
-            joint_action = self.processors[side]((controller_obs, obs))
-            if getattr(self, "_d1b_diagnostics_enabled", False):
+            side_pipeline_ok = True
+            try:
+                joint_action = self.processors[side]((controller_obs, obs))
+            except KinematicsNumericalFailure as exc:
+                # F8/F8.1 fail-safe hold (same narrowed boundary as Single):
+                # contain only the kinematics marker.  The healthy side keeps
+                # its freshly computed action; the failed side gets a hold
+                # slice (last-sent ``f"{side}_"`` slice, else the same-tick
+                # obs side slice).  No re-latch/reset.
+                side_pipeline_ok = False
+                tick_pipeline_ok = False
+                joint_action, hold_source = self._ik_failure_hold_action(obs, side=side)
+                self._discard_haptic_cycle(side)
+                self._report_ik_failure(side, exc, hold_source)
+                if joint_action is None:
+                    # Fail closed.  Unified: skip the whole combined send
+                    # (a unified send_action cannot command one arm only,
+                    # and any send would carry non-finite/fabricated
+                    # values).  Legacy: an earlier healthy side may already
+                    # have been sent inside the loop (cannot be undone);
+                    # the failed side is left unsent and None keeps the
+                    # caller from recording a partial combined action.
+                    self._discard_haptic_cycle()
+                    return None
+            if side_pipeline_ok and getattr(self, "_d1b_diagnostics_enabled", False):
                 state = getattr(self.processors[side], "_d1b_stage_state", None)
                 side_times = dict(state.get("timings_ns", {})) if isinstance(state, dict) else {}
                 side_times["processor_total"] = max(0, time.perf_counter_ns() - side_processor_started)
@@ -1514,6 +1770,8 @@ class BiController(Controller):
             else None
         )
         self._flush_haptic_cycle()
+        if tick_pipeline_ok:
+            self._note_ik_pipeline_success()
         return combined_obs, combined_action
 
     def _d4c_bi_send(self, combined_action, full_obs, read_finished_ns, send_started_ns):

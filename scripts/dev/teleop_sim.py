@@ -251,6 +251,7 @@ DEFAULT_ARM_TYPE = "so100"
 SCENARIO_NAMES = (
     "pure-translation", "basis-rotations", "nod", "yaw", "roll",
     "sweep-left", "sweep-right", "relatch", "precision", "fixtures",
+    "stale-input",
 )
 
 
@@ -337,11 +338,13 @@ def _synthetic_deltas():
 # Frame = dict(pos, quat, enabled, precision, joystickX, trigger).
 # ---------------------------------------------------------------------------
 
-def _frame(pos, quat, enabled=True, precision=False, joystickX=0.0, trigger=0.5):
+def _frame(pos, quat, enabled=True, precision=False, joystickX=0.0, trigger=0.5,
+           stale=False):
     return {"pos": [float(v) for v in pos],
             "quat": [float(v) for v in quat],
             "enabled": bool(enabled), "precision": bool(precision),
-            "joystickX": float(joystickX), "trigger": float(trigger)}
+            "joystickX": float(joystickX), "trigger": float(trigger),
+            "stale": bool(stale)}
 
 
 def build_scenario(name, incidental_deg=5.0):
@@ -455,6 +458,31 @@ def build_scenario(name, incidental_deg=5.0):
                             "q_ref": Q_FIX_REF, "ee_ref": "F4",
                             "frames": [_frame(P, Q_FIX_REF)],
                             "provenance": FIXTURES["D"]["provenance"]})
+    elif name == "stale-input":
+        # F6 control-loop freshness gate: a fresh nonzero roll/gripper
+        # command, then repeated re-consumes of the SAME retained frame
+        # routed through the production
+        # ``sanitize_stale_controller_observation`` helper (exactly like
+        # cli.py gates on ``input_metadata["fresh"] is False``), then a
+        # fresh recovery frame. Stale frames carry the identical command
+        # values -- that is the point: the loop re-consumes the retained
+        # frame -- and only the ``stale`` flag routes them through the
+        # sanitizer. Two fresh frames open the engagement (latch + one
+        # nonzero increment step) so the console shows fresh increments
+        # vs zero stale increments. This models the control-loop gate,
+        # NOT a network: no drops, duplication, delay, or timeout model.
+        q_ref = IDENTITY_QUAT
+        frames = [
+            _frame(P, q_ref, joystickX=0.8, trigger=1.0),
+            _frame(P, q_ref, joystickX=0.8, trigger=1.0),
+        ]
+        frames += [_frame(P, q_ref, joystickX=0.8, trigger=1.0, stale=True)
+                   for _ in range(6)]
+        frames.append(_frame((P[0] + 0.02, P[1], P[2]), q_ref,
+                             joystickX=0.0, trigger=0.5))
+        engagements.append({"label": "stale-input/hold-then-recover",
+                            "q_ref": q_ref, "ee_ref": "F4", "frames": frames,
+                            "freshness_gate": True})
     else:
         raise SystemExit(f"ERROR: unknown scenario {name!r}. "
                          f"Choose from: {', '.join(SCENARIO_NAMES)}")
@@ -478,11 +506,32 @@ class SyntheticClock:
 
 
 def _packet_from_frame(frame):
+    # The ``stale`` flag is routing metadata for the freshness gate below,
+    # never a wire field: the packet carries the raw retained command.
     return {"enabled": frame["enabled"],
             "pos": list(frame["pos"]), "rot": list(frame["quat"]),
             "joystickX": frame["joystickX"], "trigger": frame["trigger"],
             "buttonA": False, "buttonB": False,
             "precision": frame["precision"]}
+
+
+def _apply_freshness_gate(vr_module, packet):
+    """Route a retained-frame re-consume through the production sanitizer.
+
+    This is the SAME helper cli.py applies when ``input_metadata["fresh"]
+    is False`` (``sanitize_stale_controller_observation``), fed with a
+    two-sided retained frame. Fresh frames pass through untouched.
+    """
+    sanitize = getattr(vr_module, "sanitize_stale_controller_observation", None)
+    if sanitize is None:
+        raise SystemExit(
+            "ERROR: the production stale-input helper "
+            "(sanitize_stale_controller_observation) is not importable. "
+            + WSL_VENV_HINT
+        )
+    retained = {"sequence": 7, "action": "none",
+                "left": dict(packet), "right": dict(packet)}
+    return dict(sanitize(retained)["right"])
 
 
 def run_mapping(engagements, smoothing="Off"):
@@ -503,7 +552,11 @@ def run_mapping(engagements, smoothing="Off"):
             prev_enabled = False
             for i, frame in enumerate(eng["frames"]):
                 clock.tick()
-                out = mapper.action(_packet_from_frame(frame))
+                pkt = _packet_from_frame(frame)
+                stale = bool(frame.get("stale", False))
+                if stale:
+                    pkt = _apply_freshness_gate(vr_module, pkt)
+                out = mapper.action(pkt)
                 latched = bool(frame["enabled"] and not prev_enabled)
                 if frame["enabled"]:
                     if latched:
@@ -526,6 +579,7 @@ def run_mapping(engagements, smoothing="Off"):
                 rows.append({
                     "frame": i, "t": clock.t, "enabled": frame["enabled"],
                     "latched": latched,
+                    **({"stale": stale} if eng.get("freshness_gate") else {}),
                     "controller_delta_world": w_world,
                     "target_x": float(out["target_x"]),
                     "target_y": float(out["target_y"]),
@@ -539,7 +593,9 @@ def run_mapping(engagements, smoothing="Off"):
             results.append({"label": eng["label"], "ee_ref": eng["ee_ref"],
                             "frames": rows,
                             **({"provenance": eng["provenance"]}
-                               if "provenance" in eng else {})})
+                               if "provenance" in eng else {}),
+                            **({"freshness_gate": True}
+                               if eng.get("freshness_gate") else {})})
     return results
 
 
@@ -586,6 +642,8 @@ def run_ik(engagements, smoothing="Off"):
                 clock.tick()
                 seen.clear()
                 pkt = _packet_from_frame(frame)
+                if frame.get("stale", False):
+                    pkt = _apply_freshness_gate(vr_module, pkt)
                 out = pipeline((pkt, dict(seed)))
                 q_sol = [float(out.get(m + ".pos", seed[m + ".pos"]))
                          for m in MOTORS_6]
@@ -680,6 +738,29 @@ def summarize_mapping(results):
                 f"    final f{last['frame']}: target_xyz="
                 f"{_fmt_vec((last['target_x'], last['target_y'], last['target_z']))} "
                 f"target_w={_fmt_vec((last['target_wx'], last['target_wy'], last['target_wz']))}rad")
+    return "\n".join(lines)
+
+
+def summarize_stale_input(results):
+    """Per-frame freshness report for the F6 stale-input scenario.
+
+    Shows fresh increments vs zero stale increments: every stale row must
+    repeat the frozen ``target_wz``/``gripper_vel`` while absolute targets
+    hold, and the recovery row resumes fresh behavior.
+    """
+    lines = []
+    for eng in results:
+        rows = eng["frames"]
+        lines.append(f"  [{eng['label']}] frames={len(rows)} "
+                     f"ee_ref={eng['ee_ref']} (control-loop freshness gate, "
+                     f"not a network model)")
+        for r in rows:
+            tag = "stale" if r.get("stale") else "fresh"
+            lines.append(
+                f"    f{r['frame']} {tag}: "
+                f"gripper_vel={float(r['gripper_vel']):+.4f} "
+                f"target_wz={float(r['target_wz']):+.6f}rad "
+                f"target_xyz={_fmt_vec((r['target_x'], r['target_y'], r['target_z']))}")
     return "\n".join(lines)
 
 
@@ -1082,6 +1163,10 @@ def run_scenario_mode(args):
     mapping = run_mapping(engagements, smoothing=smoothing)
     print("-- mapping (REAL MapVRActionToRobotAction + EEReferenceRotation) --")
     print(summarize_mapping(mapping))
+    if args.scenario == "stale-input":
+        print("-- freshness gate (SAME sanitize_stale_controller_observation "
+              "as cli.py) --")
+        print(summarize_stale_input(mapping))
     ik_results = ik_meta = None
     if args.with_ik:
         ik_results, ik_meta = run_ik(engagements, smoothing=smoothing)

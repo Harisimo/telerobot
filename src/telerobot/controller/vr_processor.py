@@ -410,6 +410,55 @@ class EEReferenceAndDelta(_LeRobotEEReferenceAndDelta):
         self._natural_relatch_required = False
 
 
+# F6 stale-input safety: neutral points of the velocity/incremental wire
+# inputs. The frontend resolver synthesizes EVERY gripper motion command
+# (analog holders on grip/trigger/sticks, digital open/close on faces) into
+# the wire ``trigger`` field (0.5 = hold-neutral, zero velocity) and EVERY
+# wrist-roll command (analog holders, digital left/right on faces) into the
+# wire ``joystickX`` field (0 = no roll rate). Zeroing exactly these two
+# fields on stale ticks therefore freezes all incremental motion under every
+# binding scheme while leaving the absolute inputs (pos/rot/enabled/
+# precision) untouched.
+STALE_INPUT_TRIGGER_NEUTRAL = 0.5
+STALE_INPUT_JOYSTICK_NEUTRAL = 0.0
+
+
+def sanitize_stale_controller_observation(vr_obs):
+    """Return a control-only copy of a retained frame with stale hold applied.
+
+    On ticks where the teleop loop re-consumes an already-consumed frame
+    (``input_metadata["fresh"] is False``), the retained absolute inputs
+    (Cartesian pose, orientation, ``enabled`` clutch, precision) must keep
+    holding exactly as today, but the velocity/incremental inputs must not
+    integrate again: the copy pins ``joystickX`` to 0 (wrist roll stops
+    accumulating, and a stale roll can no longer hold ``control_enabled``
+    true via the ``enabled or roll`` path) and ``trigger`` to 0.5 neutral
+    (gripper velocity commands zero). The caller's frame is never mutated,
+    so the raw diagnostic capture, Teleop Trace, and telemetry snapshots
+    taken from the retained frame stay byte-identical.
+
+    Only keys already present on a side packet are overwritten: a packet
+    missing ``joystickX``/``trigger`` stays malformed so controller
+    validation still releases exactly as before. Non-mapping keys
+    (``sequence``, ``action``, ``pos``/``rot``/``enabled``/``precision``,
+    buttons) pass through by reference-safe copy unchanged.
+    """
+    if not isinstance(vr_obs, Mapping):
+        return vr_obs
+    sanitized = dict(vr_obs)
+    for side in ("left", "right"):
+        packet = sanitized.get(side)
+        if not isinstance(packet, Mapping):
+            continue
+        packet = dict(packet)
+        if "joystickX" in packet:
+            packet["joystickX"] = STALE_INPUT_JOYSTICK_NEUTRAL
+        if "trigger" in packet:
+            packet["trigger"] = STALE_INPUT_TRIGGER_NEUTRAL
+        sanitized[side] = packet
+    return sanitized
+
+
 @ProcessorStepRegistry.register("map_vr_action_to_robot_action")
 @dataclass
 class MapVRActionToRobotAction(RobotActionProcessorStep):

@@ -537,3 +537,66 @@ def test_replay_approximation_and_residual_schema_stable(tmp_path):
         "q_sol_deg", "desired_ee_pos_m", "desired_ee_rot", "fk_pos_m",
         "fk_rot", "pos_err_mm", "ori_err_deg", "ee_clamped", "ee_clamp_m",
     } <= set(ik_results[0]["frames"][0])
+
+
+# ---------------------------------------------------------------------------
+# (k) F6 stale-input scenario: the SAME production sanitizer cli.py uses.
+# ---------------------------------------------------------------------------
+
+
+def test_stale_input_scenario_uses_production_sanitizer():
+    """The freshness gate IS the production helper cli.py calls (no copy)."""
+    vr_module, _, _ = teleop_sim.require_mapper()
+    assert (
+        vr_module.sanitize_stale_controller_observation
+        is vr_processor_module.sanitize_stale_controller_observation
+    )
+    packet = teleop_sim._packet_from_frame(
+        teleop_sim.build_scenario("stale-input")[0]["frames"][0]
+    )
+    gated = teleop_sim._apply_freshness_gate(vr_module, dict(packet))
+    direct = dict(
+        vr_processor_module.sanitize_stale_controller_observation(
+            {"sequence": 7, "action": "none",
+             "left": dict(packet), "right": dict(packet)}
+        )["right"]
+    )
+    assert gated == direct
+    assert gated["joystickX"] == pytest.approx(0.0)
+    assert gated["trigger"] == pytest.approx(0.5)
+
+
+def test_stale_input_scenario_fresh_increments_zero_stale_recovery():
+    """Deterministic: fresh step nonzero, stale ticks zero, recovery clean."""
+    engagements = teleop_sim.build_scenario("stale-input")
+    assert len(engagements) == 1
+    assert engagements[0].get("freshness_gate") is True
+    first = teleop_sim.run_mapping(engagements)
+    second = teleop_sim.run_mapping(teleop_sim.build_scenario("stale-input"))
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+    rows = first[0]["frames"]
+    assert len(rows) == 9
+    assert [bool(r.get("stale")) for r in rows] == (
+        [False, False] + [True] * 6 + [False]
+    )
+    # Fresh increment step at the 1/60 s synthetic clock: the latch frame
+    # (f0) emits zero roll, f1 steps exactly 0.8 * 0.7 * DT with +1.0 grip.
+    expected_step = 0.8 * 0.7 * teleop_sim.DT
+    assert rows[0]["gripper_vel"] == pytest.approx(1.0)
+    assert rows[0]["target_wz"] == pytest.approx(0.0)
+    assert rows[1]["gripper_vel"] == pytest.approx(1.0)
+    assert rows[1]["target_wz"] == pytest.approx(expected_step)
+    # Stale ticks: zero gripper velocity and a frozen roll offset every tick.
+    stale = rows[2:8]
+    for row in stale:
+        assert row["gripper_vel"] == pytest.approx(0.0)
+        assert row["target_wz"] == pytest.approx(expected_step)
+        assert (row["target_x"], row["target_y"], row["target_z"]) == pytest.approx(
+            (rows[1]["target_x"], rows[1]["target_y"], rows[1]["target_z"])
+        )
+    # Recovery: fresh again, neutral grip, moved pose -> new targets.
+    recovery = rows[8]
+    assert recovery["gripper_vel"] == pytest.approx(0.0)
+    assert math.hypot(
+        recovery["target_x"], recovery["target_y"], recovery["target_z"]
+    ) > 1e-9

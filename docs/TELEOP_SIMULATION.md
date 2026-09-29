@@ -88,6 +88,7 @@ scheduling jitter.
 | `sweep-left` / `sweep-right` | F/G | Elbow-centered synthetic sweeps: lateral arc + ±30° yaw ramp with configurable incidental roll (`--incidental-deg`, default 5°). Illustrative geometry; the real W sweep cases are in `fixtures` |
 | `relatch` | H | Clutch sequence: engage -> move -> release (controller moves while released) -> re-engage; both latch frames emit exactly zero |
 | `precision` | H | Identical motion with precision OFF/ON: axis unchanged, magnitude scales by exactly 0.5 |
+| `stale-input` | F6 | Control-loop freshness gate: fresh nonzero roll/gripper command, then repeated re-consumes of the SAME retained frame through the production `sanitize_stale_controller_observation` helper (exactly like `cli.py` gates on `input_metadata["fresh"] is False`), then fresh recovery; console shows fresh increments vs zero stale increments |
 | `fixtures` | real W | Physically-accepted capture cases through the production mapper (see below) |
 
 Example:
@@ -227,14 +228,17 @@ tool design (accepted review).
    is instantaneous per-frame trigger mapping
    (`(trigger * 2) - 1` scaled), not an integrated channel; it is
    reported per frame but has no `dt` dependence.
-4. **Explicit non-goal: NO packet-loss / stale-input / timeout model.**
-   The tool feeds every packet/frame sequentially with no drops, no
-   duplication, no delay, and no watchdog. It therefore cannot reproduce
-   or catch stale-input integration (the F-N1 class of issue: what the
-   controller commands when inputs go stale or time out). If a
-   packet-loss model is ever added, its drop/duplication/delay/timeout
-   semantics will be documented here at that time; until then, assume
-   this failure class is out of scope for the simulator.
+4. **Scope note: the tool models the control-loop freshness gate, NOT a
+   network.** The `stale-input` scenario feeds retained-frame re-consumes
+   through the production `sanitize_stale_controller_observation` helper
+   (`telerobot.controller.vr_processor`), the exact function `cli.py`
+   applies when `input_metadata["fresh"] is False` — so it validates what
+   the controller *commands* on stale ticks (incremental channels frozen,
+   absolute targets held). It is still NOT a network emulator: there are
+   no drops, no duplication, no delay, and no 0.3 s timeout/re-arm model
+   in this tool. The F-N1 timeout path (expiry, loss transition, neutral
+   re-arm) is pinned by `tests/test_f6_stale_input_hold.py` against the
+   real `WebSocketServer`, not by this simulator.
 5. **No hardware physics — physical hardware remains final acceptance.**
    Strengthening the warning above: there are no servo dynamics, no
    backlash, no latency beyond the synthetic-clock note, no collision
@@ -284,6 +288,11 @@ Replay mode: `{"tool", "schema_version", "mode": "replay", "capture",
 "frames": "omitted (pass --full to include all rows)" | [...]}`.
 Replay omits per-frame arrays by default (a full W session is ~6k rows);
 `--full` includes them (`frames`, plus `ik_frames` with `--with-ik`).
+
+`stale-input` rows additionally carry `"stale": bool` per frame and
+`"freshness_gate": true` per engagement; all other scenarios emit exactly
+the keys above (no schema bump: the added keys are confined to the new
+scenario).
 
 ## Visualization
 

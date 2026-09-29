@@ -32,6 +32,7 @@ from telerobot.control_bindings import (
     standard_control_bindings,
 )
 from telerobot.controller import build_controller
+from telerobot.controller.vr_processor import sanitize_stale_controller_observation
 from telerobot.dataset import (
     setup_dataset,
     end_active_episode,
@@ -2417,7 +2418,21 @@ def main():
                         control_attempted = True
                         try:
                             with robot_action_lock:
-                                result = controller.process_vr_observation(vr_obs)
+                                # F6 stale-input safety: a re-consumed frame
+                                # (fresh is False) keeps holding its absolute
+                                # inputs, but the control copy must not
+                                # re-integrate velocity/incremental inputs.
+                                # The sanitizer copies, so the retained vr_obs
+                                # above (raw capture, telemetry) is untouched.
+                                control_obs = vr_obs
+                                if (
+                                    isinstance(input_metadata, dict)
+                                    and input_metadata.get("fresh") is False
+                                ):
+                                    control_obs = sanitize_stale_controller_observation(
+                                        vr_obs
+                                    )
+                                result = controller.process_vr_observation(control_obs)
                         except (ConnectionError, TimeoutError) as error:
                             robot_io_failures += 1
                             if robot_io_failures == 1:

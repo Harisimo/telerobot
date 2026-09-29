@@ -10,6 +10,7 @@ world/reference frame.
 
 from __future__ import annotations
 
+import math
 from typing import Sequence
 
 import numpy as np
@@ -137,6 +138,62 @@ def relative_rotation_vector(
     """Return the principal rotvec of :func:`relative_quaternion`, in radians."""
 
     return quaternion_to_rotation_vector(relative_quaternion(reference_xyzw, current_xyzw))
+
+
+def unwrap_rotation_vector(
+    principal: Sequence[float], previous: Sequence[float] | None = None
+) -> np.ndarray:
+    """Return the rotvec equivalent to ``principal`` nearest ``previous``.
+
+    ``principal`` is a principal rotation vector (|w| <= pi, as returned by
+    :func:`quaternion_to_rotation_vector`); the return value represents the
+    same rotation but on the continuous (winding-aware) branch closest to
+    ``previous`` (the tracked value from the preceding tick), so its
+    magnitude may exceed pi after full turns or precision-scale rebases.
+
+    Branch selection: candidates ``w + 2*pi*k*axis`` (``axis`` the unit
+    direction of ``principal``) for ``k`` around
+    ``round(((previous - w) . axis) / 2*pi)`` are compared by Euclidean
+    distance to ``previous`` and the nearest wins; ties keep the central
+    (``k_star``) candidate, which deterministically prefers the continuation
+    branch near exactly 180 degrees and is immune to principal-axis sign
+    flips (the flipped axis just selects the compensating ``k``).  When
+    ``|principal|`` is ~0 the axis is undefined, so the previous tracked
+    direction is used instead (nearest ``2*pi*k`` multiple along it); when
+    both are ~0 the principal value itself is returned.  ``previous=None``
+    (no tracked value yet) returns the principal value unchanged.
+    """
+
+    w = np.asarray(principal, dtype=float)
+    if w.shape != (3,) or not np.all(np.isfinite(w)):
+        raise ValueError("principal must be a finite 3-vector")
+    if previous is None:
+        return w.copy()
+    prev = np.asarray(previous, dtype=float)
+    if prev.shape != (3,) or not np.all(np.isfinite(prev)):
+        raise ValueError("previous must be a finite 3-vector or None")
+    two_pi = 2.0 * math.pi
+    norm_w = float(np.linalg.norm(w))
+    if norm_w <= 1e-12:
+        norm_prev = float(np.linalg.norm(prev))
+        if norm_prev <= 1e-12:
+            return w.copy()
+        axis = prev / norm_prev
+        k = int(round(norm_prev / two_pi))
+        return (two_pi * float(k)) * axis
+    axis = w / norm_w
+    shift = float(np.dot(prev - w, axis))
+    k_star = int(round(shift / two_pi))
+    best: np.ndarray | None = None
+    best_distance: float | None = None
+    for k in (k_star, k_star - 1, k_star + 1):
+        candidate = w + (two_pi * float(k)) * axis
+        distance = float(np.linalg.norm(candidate - prev))
+        if best is None or (best_distance is not None and distance < best_distance):
+            best = candidate
+            best_distance = distance
+    assert best is not None
+    return best
 
 
 def map_source_rotation_vector_to_backend(rotation_vector_rad: Sequence[float]) -> np.ndarray:

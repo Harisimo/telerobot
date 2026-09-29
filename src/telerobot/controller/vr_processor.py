@@ -43,6 +43,7 @@ from telerobot.controller.teleop_math import (
     quaternion_multiply,
     quaternion_to_rotation_vector,
     shared_wrist_pivot,
+    unwrap_rotation_vector,
 )
 from telerobot.logger import get_logger
 
@@ -514,6 +515,15 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
     # to OFF by reset_input_state (release/new session); the per-packet flag
     # is the browser-side source of truth afterwards.
     _precision_active: bool = field(default=False, init=False, repr=False)
+    # F7 winding-aware orientation tracking for the precision-toggle rebase.
+    # ``_unwrapped_world_rotvec`` is the continuous world-frame delta (may
+    # exceed pi after winding or a ratio-scaled rebase); it is advanced every
+    # engaged tick but only feeds the emitted target while
+    # ``_orientation_rebase_active`` is set (first ratio!=1 transition until
+    # latch/release/reset), so the ordinary no-toggle path stays
+    # bit-identical.
+    _unwrapped_world_rotvec: np.ndarray | None = field(default=None, init=False, repr=False)
+    _orientation_rebase_active: bool = field(default=False, init=False, repr=False)
 
     def reset_input_state(self) -> None:
         """Forget controller latches without rebuilding the robot pipeline."""
@@ -524,6 +534,8 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
         self._wrist_roll_offset = 0.0
         self._last_roll_time = None
         self._precision_active = False
+        self._unwrapped_world_rotvec = None
+        self._orientation_rebase_active = False
         self._motion_smoother.reset()
 
     def __post_init__(self) -> None:
@@ -713,6 +725,11 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 self._last_roll_time = now
                 self._motion_smoother.reset()
                 self._pending_latch = False
+                # Fresh anchor: the latch frame emits an exactly-zero delta,
+                # so the continuous track restarts at zero with the principal
+                # (roundtrip) emission path.
+                self._unwrapped_world_rotvec = np.zeros(3, dtype=float)
+                self._orientation_rebase_active = False
                 # A pending latch re-anchors at the current hand pose, so a
                 # precision change on this frame needs no rebase: the fresh
                 # references already emit a zero target under the new scale.
@@ -732,12 +749,20 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 )
                 # Rebase the stored reference quaternion so the pre-scale
                 # world delta scales by `ratio` (w_new * ratio == w_old):
-                # q_ref_new = inv(Exp(ratio * w_world)) * q_cur.
-                w_old_world = quaternion_to_rotation_vector(
+                # q_ref_new = inv(Exp(ratio * w_world)) * q_cur. F7: `w_world`
+                # here is the winding-aware tracked delta (exact for ANY
+                # angle, including >90 degrees where the principal Log folds),
+                # not the principal fold, so `u_new = ratio * u_old` keeps
+                # the emitted rotation exactly continuous; the track is set
+                # to the scaled value for this same tick's emission below.
+                w_principal_old = quaternion_to_rotation_vector(
                     quaternion_multiply(
                         raw_quat,
                         quaternion_conjugate(self._quat_reference),
                     )
+                )
+                w_old_world = unwrap_rotation_vector(
+                    w_principal_old, self._unwrapped_world_rotvec
                 )
                 step_back = _rotvec_to_quat_xyzw(
                     np.asarray(w_old_world, dtype=float) * ratio
@@ -748,6 +773,10 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                         quaternion_conjugate(step_back), raw_quat
                     )
                 )
+                self._unwrapped_world_rotvec = (
+                    np.asarray(w_old_world, dtype=float) * ratio
+                )
+                self._orientation_rebase_active = True
                 self._precision_active = precision
 
             # E1.4: Precision composes through the SAME scale path/semantics
@@ -775,8 +804,19 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                     raw_quat, quaternion_conjugate(self._quat_reference)
                 )
             )
+            # F7: advance the winding-aware track every engaged tick. This
+            # has no output effect while no rebase is active (the principal
+            # value is still emitted below); it only records the continuous
+            # branch so a later toggle rebase can scale it exactly.
+            self._unwrapped_world_rotvec = unwrap_rotation_vector(
+                w_world, self._unwrapped_world_rotvec
+            )
+            if self._orientation_rebase_active:
+                w_use = self._unwrapped_world_rotvec
+            else:
+                w_use = w_world
             w_mapped = np.array(
-                (-float(w_world[2]), -float(w_world[0]), float(w_world[1])),
+                (-float(w_use[2]), -float(w_use[0]), float(w_use[1])),
                 dtype=float,
             )
             ee_rotation = self.ee_reference_rotation()
@@ -789,13 +829,28 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
                 target_wy = 0.0
                 target_wz = 0.0
             else:
-                w_bulk = (
-                    Rotation.from_matrix(
-                        ee_rotation.T
-                        @ Rotation.from_rotvec(w_mapped).as_matrix()
-                        @ ee_rotation
-                    ).as_rotvec()
-                )
+                if self._orientation_rebase_active and (
+                    float(np.linalg.norm(self._unwrapped_world_rotvec))
+                    >= math.pi - 1e-9
+                ):
+                    # F7: linear adjoint w_bulk = R_ee^T @ w_mapped. The
+                    # Exp->matrix->as_rotvec roundtrip below re-takes the
+                    # principal Log and folds winding, which would destroy
+                    # the u_new = ratio*u_old continuity for |u| >= pi; the
+                    # adjoint keeps the emission chain linear in the
+                    # continuous track. Below pi the roundtrip is kept for
+                    # bit-identical values. (The 1e-9 guard keeps exactly-pi
+                    # tracks, e.g. a doubled 90-degree hold, on the linear
+                    # path where the principal Log tie-break is ambiguous.)
+                    w_bulk = np.asarray(ee_rotation.T @ w_mapped, dtype=float)
+                else:
+                    w_bulk = (
+                        Rotation.from_matrix(
+                            ee_rotation.T
+                            @ Rotation.from_rotvec(w_mapped).as_matrix()
+                            @ ee_rotation
+                        ).as_rotvec()
+                    )
                 target_wx = float(w_bulk[0]) * effective_rotation_scale
                 target_wy = float(w_bulk[1]) * effective_rotation_scale
                 target_wz = float(w_bulk[2]) * effective_rotation_scale
@@ -823,6 +878,8 @@ class MapVRActionToRobotAction(RobotActionProcessorStep):
             self._quat_reference = None
             self._wrist_roll_offset = 0.0
             self._last_roll_time = None
+            self._unwrapped_world_rotvec = None
+            self._orientation_rebase_active = False
             # Track the wire level while disengaged so no stale rebase can
             # arm; the next latch re-anchors under the then-current scale.
             self._precision_active = precision

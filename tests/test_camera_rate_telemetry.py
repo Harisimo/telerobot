@@ -386,6 +386,15 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
     """The real logger output must satisfy the real launcher filters."""
 
     def _messages(self):
+        """Return the (silent) idle emission and the durable recording line.
+
+        The idle (non-recording) branch emits no cadence line anymore: the
+        former ``⏱ Loop`` line duplicated rate information that stays
+        available via the recording line, Teleop Performance, the trace,
+        and the stop summary.  Only the transition metrics call below can
+        still emit there (and only on validity transitions carrying
+        information, so with no ``teleop_metrics`` here it stays silent).
+        """
         logger = Mock()
         with patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"}):
             maybe_log_loop_timing(
@@ -398,7 +407,7 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
                 {"right_wrist": {"reader_fps": 16.7}},
                 avg_period_s=1 / 30.0,
             )
-            idle = logger.info.call_args.args[0]
+            self.assertEqual(logger.info.call_count, 0)
             maybe_log_loop_timing(
                 logger,
                 200,
@@ -415,20 +424,26 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
                 },
             )
             recording = logger.info.call_args.args[0]
-        return idle, recording
+        return None, recording
 
-    def test_idle_coalesces_and_recording_line_with_four_segments_is_retained(self):
+    def test_idle_is_silent_and_recording_line_with_four_segments_is_retained(self):
         idle, recording = self._messages()
-        self.assertIn("cameras: right_wrist 16.7 FPS", idle)
-        self.assertTrue(is_live_telemetry_line(idle))
+        self.assertIsNone(idle)
+        self.assertIn("Camera delivery: right_wrist 29.9 FPS", recording)
+        self.assertIn("Bridge transport: right_wrist 29.9 FPS", recording)
+        self.assertIn("Dataset sampling: right_wrist 30.0 FPS", recording)
+        self.assertIn("Cameras: right_wrist 16.7 FPS", recording)
         self.assertFalse(is_live_telemetry_line(recording))
         self.assertFalse(should_hide_log_line(recording, debug_enabled=False))
-        self.assertFalse(should_hide_log_line(idle, debug_enabled=False))
+        self.assertFalse(should_hide_log_line(recording, debug_enabled=True))
 
     def test_dashboard_client_regex_parity_for_the_new_lines(self):
         # The shipped client classifier is deliberately unchanged; prove its
-        # existing pattern still accepts the new idle line and rejects the
-        # new recording line exactly like the server recognizer does.
+        # existing pattern still accepts the historical idle line (older
+        # backends still coalesce) and rejects the recording line exactly
+        # like the server recognizer does.  The backend no longer emits the
+        # idle line, so the live-emission half of the parity is covered by
+        # ``test_idle_is_silent_and_recording_line_with_four_segments_is_retained``.
         script = (
             PROJECT_ROOT / "launcher" / "web_dashboard" / "dashboard_view.js"
         ).read_text(encoding="utf-8")
@@ -437,9 +452,14 @@ class EmittedLineFilterIntegrationTests(unittest.TestCase):
         )
         self.assertIsNotNone(match, "dashboard client classifier moved")
         client_pattern = re.compile(match.group(1), re.IGNORECASE)
-        idle, recording = self._messages()
-        self.assertTrue(client_pattern.match(idle))
+        _idle, recording = self._messages()
+        historical_idle = (
+            "⏱ Loop 4499 | visual changes: overhead 16.7 FPS | robot: 16.8 Hz"
+        )
+        self.assertTrue(client_pattern.match(historical_idle))
+        self.assertTrue(is_live_telemetry_line(historical_idle))
         self.assertIsNone(client_pattern.match(recording))
+        self.assertFalse(is_live_telemetry_line(recording))
 
 
 if __name__ == "__main__":

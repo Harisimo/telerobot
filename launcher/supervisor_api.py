@@ -41,6 +41,12 @@ from .qr_code import QRCodeUnavailable, render_qr_svg
 DEFAULT_LOG_LIMIT = 100
 MAX_LOG_LIMIT = 200
 MAX_COMMAND_BODY_BYTES = 8192
+# Server-side D1B trace downloads ride the same loopback API. Files are
+# tens of MB (bounded ring dumps), so the endpoint streams in chunks with
+# an explicit cap instead of buffering whole files in memory.
+TRACE_FILE_MAX_BYTES = 256 * 1024 * 1024
+TRACE_FILE_CHUNK_BYTES = 65536
+MAX_TRACE_FILE_NAME_LENGTH = 128
 MAX_COMMAND_VALIDITY_SECONDS = 30
 MAX_FUTURE_SKEW_SECONDS = 0
 MAX_REPLAY_ENTRIES = 256
@@ -187,6 +193,7 @@ class SupervisorAPIServer:
         command_dispatch: Callable[[str, dict], Mapping] | None = None,
         camera_preview_provider: Callable[[str], bytes | None] | None = None,
         calibration_export_provider: Callable[[], Mapping | None] | None = None,
+        trace_file_provider: Callable[[str], Path | None] | None = None,
         clock: Callable[[], datetime] | None = None,
         asset_dir: str | Path | None = None,
         secure_cookie: bool = False,
@@ -210,6 +217,7 @@ class SupervisorAPIServer:
         self._command_dispatch = command_dispatch
         self._camera_preview_provider = camera_preview_provider
         self._calibration_export_provider = calibration_export_provider
+        self._trace_file_provider = trace_file_provider
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._asset_dir = (
             Path(asset_dir)
@@ -403,6 +411,21 @@ class SupervisorAPIServer:
                         )
                     else:
                         self._bytes(200, body, "image/jpeg")
+                elif parsed.path == "/api/v1/teleop/trace/file":
+                    self._authenticate()
+                    name = self._parse_trace_file_query(parsed.query)
+                    resolved = None
+                    if api._trace_file_provider is not None:
+                        try:
+                            resolved = api._trace_file_provider(name)
+                        except Exception:
+                            resolved = None
+                    if resolved is None:
+                        self._json_error(
+                            404, "trace_file_not_found", "Teleop trace file not found"
+                        )
+                    else:
+                        self._trace_file(resolved, name)
                 elif parsed.path in DASHBOARD_ASSET_ROUTES:
                     self._require_no_query(parsed.query)
                     self._asset(parsed.path)
@@ -567,6 +590,62 @@ class SupervisorAPIServer:
                         "invalid_limit", f"limit must be between 1 and {MAX_LOG_LIMIT}"
                     )
                 return after, limit
+
+            @staticmethod
+            def _parse_trace_file_query(query):
+                values = parse_qs(query, keep_blank_values=True)
+                if set(values) != {"name"}:
+                    raise _RequestError("invalid_query", "Unknown query parameter")
+                items = values.get("name", [])
+                if len(items) != 1:
+                    raise _RequestError("invalid_query", "Duplicate query parameter")
+                name = items[0]
+                if (
+                    not isinstance(name, str)
+                    or not 1 <= len(name) <= MAX_TRACE_FILE_NAME_LENGTH
+                ):
+                    raise _RequestError("invalid_query", "Trace file name is invalid")
+                return name
+
+            def _trace_file(self, path, name):
+                try:
+                    resolved = Path(path)
+                    if not resolved.is_file():
+                        raise _RequestError(
+                            "trace_file_not_found", "Teleop trace file not found"
+                        )
+                    size = resolved.stat().st_size
+                except _RequestError:
+                    raise
+                except (OSError, ValueError):
+                    raise _RequestError(
+                        "trace_file_not_found", "Teleop trace file not found"
+                    )
+                if size > TRACE_FILE_MAX_BYTES:
+                    raise _RequestError(
+                        "trace_file_too_large",
+                        "Teleop trace file exceeds the download limit",
+                        status=413,
+                    )
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(name).name)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header(
+                    "Content-Disposition", f'attachment; filename="{safe_name}"'
+                )
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                try:
+                    with resolved.open("rb") as handle:
+                        while True:
+                            chunk = handle.read(TRACE_FILE_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except (ConnectionError, BrokenPipeError, OSError):
+                    pass
 
             def _asset(self, request_path):
                 path = api._asset_dir / DASHBOARD_ASSET_ROUTES[request_path]
@@ -796,6 +875,16 @@ class SupervisorAPIServer:
                 raise _RequestError(
                     "invalid_payload",
                     "Quest capture payload must contain a boolean enabled field",
+                )
+        elif action == "teleop.trace":
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"action"}
+                or payload["action"] not in {"start", "stop", "save"}
+            ):
+                raise _RequestError(
+                    "invalid_payload",
+                    "Teleop trace payload must contain an action of start, stop, or save",
                 )
         elif action == "recording.config":
             if (

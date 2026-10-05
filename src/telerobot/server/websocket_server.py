@@ -164,6 +164,7 @@ class WebSocketServer:
         action_lock=None,
         local_only=False,
         monotonic_clock=None,
+        quest_capture_command_path=None,
     ):
         self.connected = False
         self.last_observation = None
@@ -202,6 +203,15 @@ class WebSocketServer:
         self._intentional_disconnects = set()
         self._observation_clock = monotonic_clock or time.monotonic
         self._d1b_diagnostics_enabled = os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1"
+        # Narrow Diagnostic Capture relay target: the EXISTING one-shot
+        # command file the CLI poller already consumes. No new endpoint, no
+        # new file, no new recorder, no new schema. Defaults to the repo
+        # root file; the CLI passes its config-adjacent path explicitly.
+        if quest_capture_command_path is None:
+            quest_capture_command_path = (
+                Path(__file__).resolve().parents[3] / ".quest_motion_capture_command.json"
+            )
+        self._quest_capture_command_path = Path(quest_capture_command_path)
         self._d1b_diagnostic_ring = DiagnosticRing() if self._d1b_diagnostics_enabled else None
         self.last_runtime_settings = None
         self.runtime_settings_revision = 0
@@ -673,6 +683,8 @@ class WebSocketServer:
                 # The first packet accepted after reset closes the grace
                 # window; any later silence is a genuine controller timeout.
                 self._reset_suppression_until = None
+                # Background D1B collection: memory-only append whenever the
+                # ring exists, independent of the explicit desktop session.
                 if self._d1b_diagnostic_ring is not None:
                     accepted_perf_ns = time.perf_counter_ns()
                     try:
@@ -760,6 +772,16 @@ class WebSocketServer:
         ring = self._d1b_diagnostic_ring
         return ring.snapshot() if ring is not None else []
 
+    def get_d1b_diagnostic_count(self):
+        """Return the receive-ring length without copying records."""
+        ring = self._d1b_diagnostic_ring
+        if ring is None:
+            return 0
+        try:
+            return len(ring)
+        except Exception:
+            return 0
+
     def _release_controller_input(self, websocket, *, intentional=False):
         with self._observation_lock:
             # A socket that never claimed ownership may still have staged
@@ -822,6 +844,71 @@ class WebSocketServer:
             "t2_perf_ns": receive_perf_ns,
             "t3_perf_ns": t3_perf_ns,
         }
+
+    def publish_teleop_telemetry(self, telemetry) -> bool:
+        """Broadcast server-computed teleop telemetry to the current owner.
+
+        The payload reuses the already-computed ``teleop_metrics`` window
+        (same fields the desktop log line uses: target/actual/work,
+        jitter_p95, overruns ``2/100`` form via overruns+cycle_count, quest
+        age, ik/robot_read/robot_send/command_path) plus the capture status
+        from the single ``QuestMotionCapture`` instance. Emission is owned
+        by the teleop loop at its <=1 Hz metrics cadence; this method only
+        forwards. Fail closed: returns False and sends nothing while
+        Debug/diagnostics is off or no owner exists. No second timing
+        computation happens here or in JS.
+        """
+        if not self._d1b_diagnostics_enabled:
+            return False
+        if not isinstance(telemetry, Mapping):
+            return False
+        with self._observation_lock:
+            websocket = self._observation_owner
+        if websocket is None:
+            return False
+        message = {"type": "teleop_telemetry", **dict(telemetry)}
+        loop = self._loop
+        send = getattr(websocket, "send", None)
+        if loop is not None and loop.is_running() and callable(send):
+            asyncio.run_coroutine_threadsafe(send(json.dumps(message, allow_nan=False)), loop)
+            return True
+        return False
+
+    def _write_quest_capture_command(self, enabled: bool) -> bool:
+        """Atomically write the EXISTING capture command file.
+
+        Mirrors the supervisor writer semantics exactly (tmp sibling +
+        atomic replace, ``{enabled, requested_at}``); the existing CLI
+        poller consumes it and drives the single ``QuestMotionCapture``.
+        """
+        command = {"enabled": bool(enabled), "requested_at": time.time()}
+        temporary = self._quest_capture_command_path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps(command), encoding="utf-8")
+            temporary.replace(self._quest_capture_command_path)
+        except OSError:
+            return False
+        return True
+
+    def _accept_teleop_capture(self, data, websocket) -> bool:
+        """Validate a narrow Diagnostic Capture relay request.
+
+        Fail closed: rejects (False) when Debug/diagnostics is off, when
+        ``enabled`` is not exactly a bool, or when another page owns the
+        live session (same owner gating as runtime_settings). Debug Mode
+        never auto-starts capture; capture defaults OFF; Stop drives the
+        existing recorder off via the existing poller.
+        """
+        if not self._d1b_diagnostics_enabled:
+            return False
+        if not isinstance(data, Mapping):
+            return False
+        if "enabled" not in data or not isinstance(data.get("enabled"), bool):
+            return False
+        with self._observation_lock:
+            if self._observation_owner is not None and self._observation_owner is not websocket:
+                return False
+        return self._write_quest_capture_command(bool(data.get("enabled")))
 
     def publish_runtime_settings_state(self, *, increment_revision: bool = False) -> None:
         """Broadcast authoritative runtime clamps to the current owner."""
@@ -1859,6 +1946,20 @@ class WebSocketServer:
                     )
                     continue
 
+                # Diagnostic Capture relay from the Testing tab. Narrow
+                # teleop_capture {enabled: bool} handled next to
+                # runtime_settings: validates bool + owner/debug gating,
+                # then atomically writes the EXISTING command file. Never
+                # auto-starts; fail closed when debug/diagnostics is off.
+                if isinstance(data, dict) and data.get("type") == "teleop_capture":
+                    accepted = self._accept_teleop_capture(data, websocket)
+                    await websocket.send(json.dumps({
+                        "type": "teleop_capture_ack",
+                        "accepted": bool(accepted),
+                        "enabled": data.get("enabled") if accepted else None,
+                    }))
+                    continue
+
                 # Runtime settings messages come from the VR/web UI.
                 # They are handled separately from controller pose frames.
                 if isinstance(data, dict) and data.get("type") == "runtime_settings":
@@ -2023,7 +2124,8 @@ class WebSocketServer:
                 return
             self._ready_event.clear()
             self._startup_error = None
-            print("🚀 Starting websocket server thread...")
+            # No start/ready echoes here: the single user-facing milestone
+            # is the listen URL printed by the server thread once bound.
             self._thread = threading.Thread(target=self._run_server_thread, daemon=True)
             thread = self._thread
             thread.start()
@@ -2040,8 +2142,8 @@ class WebSocketServer:
                 self._thread = None if not thread.is_alive() else thread
                 raise RuntimeError("WebSocket server failed to start") from error
             self.connected = True
-        protocol = "wss" if self.ssl_context else "ws"
-        print(f"✅ WebSocket server is ready and running in background ({protocol}://)")
+        # No second success echo here: the listen URL printed by the server
+        # thread (once bound) is the single success milestone.
 
     async def disconnect(self, timeout: float = 5.0):
         self.clear_controller_input()
@@ -2075,6 +2177,7 @@ def setup_websocket_server(
     action_secret=None,
     action_lock=None,
     local_only=False,
+    quest_capture_command_path=None,
 ) -> WebSocketServer:
     teleop_device = WebSocketServer(
         cert_file=cert_file,
@@ -2084,6 +2187,7 @@ def setup_websocket_server(
         action_secret=action_secret,
         action_lock=action_lock,
         local_only=local_only,
+        quest_capture_command_path=quest_capture_command_path,
     )
     teleop_device.connect()
     return teleop_device

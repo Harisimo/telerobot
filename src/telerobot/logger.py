@@ -1,35 +1,48 @@
 import logging
+import math
 import os
 import time
 from collections import deque
 
 TIMING_INTERVAL = 100  # Log detailed timing every N loops
 
-# Wall-clock throttle for the coalesced ``⏱ Teleop metrics`` health line.
-# The ``⏱ Loop`` / ``⏱ Recording loop`` cadence lines keep their existing
-# every-100-loops semantics (recording lines are durable history); only the
-# metrics line is time-gated so an active 60 Hz loop emits roughly every 5 s
-# instead of every ~1.7 s.
-METRICS_EMIT_INTERVAL_S = 5.0
+# Debounce between consecutive ``⏱ Teleop metrics`` transition lines.
+# The metrics line is strictly transition-triggered (first valid sample,
+# then only on valid<->unavailable crossings that carry information),
+# so steady operation is silent.  Invalid windows emit only while they
+# carry active capture progress (``capture_active``/``capture_samples``),
+# which keeps the dashboard capture slice live without terminal spam.
+# The debounce only bounds flapping: when validity oscillates faster than
+# this (e.g. every ~1.7-3.3 s 100-loop tick), intermediate crossings are
+# dropped while the latest state is still tracked, so a sustained new
+# state always emits within ~one debounce of settling.
+# Chosen as ~5 s to match the existing launcher clamp-summary cadence
+# (``JOINT_CLAMP_SUMMARY_INTERVAL_S``); it is a display bound only and
+# never gates Teleop Trace, saved traces, Diagnostic Capture, telemetry
+# state, or the WebXR push, which all keep full data.
+METRICS_TRANSITION_DEBOUNCE_S = 5.0
 
-# Emission state for the metrics line.  ``_last_metrics_emit_monotonic`` is
-# the last wall-clock emission of a *valid* (has-samples) metrics line;
-# ``_metrics_unavailable_emitted`` records whether the single
-# state-transition line for the current no-samples streak was already
-# emitted.  Both are reset by ``reset_metrics_emit_state`` (test hook) and
-# whenever a valid line is emitted.
-_last_metrics_emit_monotonic: float | None = None
-_metrics_unavailable_emitted = False
+# Emission state for the metrics line.  ``_metrics_prev_has_samples`` is
+# the validity of the last observed window (None before the first window;
+# suppressed initial/terminal invalid windows still record False here so
+# the next valid window emits as a transition).  ``_last_transition_monotonic`` is the wall clock of the last
+# emitted transition line, used only for the anti-flap debounce above.
+# Both are reset by ``reset_metrics_emit_state`` (test hook).
+_metrics_prev_has_samples: bool | None = None
+_last_transition_monotonic: float | None = None
+
 
 def reset_metrics_emit_state() -> None:
-    """Reset the metrics-line emission state (test hook).
+    """Reset the metrics-line transition state (test hook).
 
     Production never calls this; it exists so deterministic tests can
-    isolate throttle/transition assertions from process-wide state.
+    isolate transition/debounce assertions from process-wide state.
+    After a reset the next valid window emits once (as does a
+    capture-carrying invalid window); plain invalid windows stay silent.
     """
-    global _last_metrics_emit_monotonic, _metrics_unavailable_emitted
-    _last_metrics_emit_monotonic = None
-    _metrics_unavailable_emitted = False
+    global _metrics_prev_has_samples, _last_transition_monotonic
+    _metrics_prev_has_samples = None
+    _last_transition_monotonic = None
 
 
 def teleop_metrics_have_samples(metrics: dict | None) -> bool:
@@ -379,37 +392,56 @@ def _log_teleop_metrics(
     ee_clamp_events: int | None = None,
     now_monotonic: float | None = None,
 ) -> None:
-    """Emit one coalesced metrics line for both idle and recording windows.
+    """Emit one metrics line per validity-state transition only.
 
-    Emission rules (console/log UX cleanup):
+    Emission rules (operator terminal-telemetry policy):
 
-    * No samples (``actual=unavailable`` / ``control=0/0``): emit at most
-      one state-transition line per no-samples streak, then suppress
-      repeats until meaningful metrics return.  The transition line keeps
-      the standard prefix/shape so ``launcher/runtime_telemetry.py``
-      parsing is unaffected.
-    * Valid metrics: emit at most once per ``METRICS_EMIT_INTERVAL_S``
-      wall-clock seconds (default 5 s), not on every 100-loop cadence
-      tick.  ``now_monotonic`` injects the clock deterministically for
-      tests; production defaults to ``time.monotonic()``.
+    * The first observed VALID window emits once, as does each
+      valid<->unavailable crossing that carries information (first valid
+      sample, unavailable->valid, and valid->unavailable with active
+      capture progress), in the existing format (including the
+      ``capture_active/samples/duration`` and ``ee_clamp_events`` fields
+      so ``launcher/runtime_telemetry.py`` parsing is unaffected).
+    * Initial (previous state None) and terminal invalid windows emit
+      nothing: with no control samples and no capture progress they carry
+      no information beyond the transition itself.  The one exception is
+      an invalid window that carries active capture progress
+      (``capture_active`` set or ``capture_samples`` > 0): it still emits
+      per the transition rules below, because ``RuntimeTelemetry`` updates
+      the dashboard capture slice from it.
+    * Steady valid or steady unavailable windows emit nothing: there is
+      no periodic steady-state line.
+    * A short ``METRICS_TRANSITION_DEBOUNCE_S`` debounce drops
+      transitions that flap faster than the interval (state is still
+      tracked, so the settled state emits once it persists).
+    * Suppressed invalid windows still track state but never touch the
+      debounce clock, so the next valid sample always emits promptly.
+    * ``now_monotonic`` injects the clock deterministically for tests;
+      production defaults to ``time.monotonic()``.
     * Errors/warnings are never gated here; lifecycle lines are untouched.
     """
     if not metrics:
         return
-    global _last_metrics_emit_monotonic, _metrics_unavailable_emitted
+    global _metrics_prev_has_samples, _last_transition_monotonic
     now = now_monotonic if now_monotonic is not None else time.monotonic()
-    if not teleop_metrics_have_samples(metrics):
-        if _metrics_unavailable_emitted:
-            return
-        _metrics_unavailable_emitted = True
-    else:
-        _metrics_unavailable_emitted = False
-        if (
-            _last_metrics_emit_monotonic is not None
-            and (now - _last_metrics_emit_monotonic) < METRICS_EMIT_INTERVAL_S
-        ):
-            return
-        _last_metrics_emit_monotonic = now
+    has_samples = teleop_metrics_have_samples(metrics)
+    try:
+        capture_sample_count = int(capture_samples)
+    except (TypeError, ValueError):
+        capture_sample_count = 0
+    carries_capture_progress = bool(capture_active) or capture_sample_count > 0
+    if not has_samples and not carries_capture_progress:
+        _metrics_prev_has_samples = False
+        return
+    if _metrics_prev_has_samples is not None and has_samples == _metrics_prev_has_samples:
+        return
+    _metrics_prev_has_samples = has_samples
+    if (
+        _last_transition_monotonic is not None
+        and (now - _last_transition_monotonic) < METRICS_TRANSITION_DEBOUNCE_S
+    ):
+        return
+    _last_transition_monotonic = now
 
     def fmt(name: str, suffix: str = "") -> str:
         value = metrics.get(name)
@@ -444,6 +476,46 @@ def _log_teleop_metrics(
     )
 
 
+def format_teleop_summary(metrics: dict | None) -> str | None:
+    """Format the one-line teleop-stop summary from the last valid sample.
+
+    Display-only: the ``Teleop summary | ...`` prefix deliberately does
+    not match the ``⏱ Teleop metrics`` parse regex in
+    ``launcher/runtime_telemetry.py``, so the parser ignores it by design.
+    One-decimal values; ``overruns`` is the raw count; ``quest_age`` is
+    the last-sample receive age; fields without data are omitted.
+    Returns None when there is no valid sample to summarize.
+    """
+    if not teleop_metrics_have_samples(metrics):
+        return None
+    assert isinstance(metrics, dict)
+    parts: list[str] = []
+
+    def field(name: str, label: str, suffix: str) -> None:
+        value = metrics.get(name)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        ):
+            parts.append(f"{label}={float(value):.1f}{suffix}")
+
+    field("actual_hz", "actual", "Hz")
+    field("work_ms", "work", "ms")
+    field("jitter_p95_ms", "jitter_p95", "ms")
+    overruns = metrics.get("overruns")
+    if isinstance(overruns, int) and not isinstance(overruns, bool):
+        parts.append(f"overruns={overruns}")
+    field("quest_receive_age_ms", "quest_age", "ms")
+    field("ik_ms", "ik", "ms")
+    field("robot_read_ms", "read", "ms")
+    field("robot_send_ms", "send", "ms")
+    field("command_path_ms", "command_path", "ms")
+    if not parts:
+        return None
+    return "Teleop summary | " + " | ".join(parts)
+
+
 def maybe_log_loop_timing(
     logger: logging.Logger,
     loop_count: int,
@@ -473,7 +545,6 @@ def maybe_log_loop_timing(
     if loop_count % TIMING_INTERVAL != 0:
         return
 
-    debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
     if recording:
         # Recording keeps the same 1-per-100-loops cadence but replaces the
         # coalesced status line with a retained, fully attributed line: the
@@ -523,11 +594,11 @@ def maybe_log_loop_timing(
                 + ", ".join(f"{name} {fps:.1f} FPS" for name, fps in visual_rates)
             )
         logger.info(f"⏱ Recording loop {loop_count} | " + " | ".join(parts))
-        # Keep emitting the machine-readable line.  The supervisor consumes
-        # it before applying normal-log presentation filtering, so the
-        # desktop performance panel remains live without terminal spam.
-        # The metrics line itself is wall-clock throttled (~5 s) with
-        # no-samples repeats suppressed; the recording line above stays
+        # Keep emitting the machine-readable line on validity transitions
+        # only.  The supervisor consumes it before applying normal-log
+        # presentation filtering, so the desktop performance panel stays
+        # correct without terminal spam.  Steady valid or steady
+        # unavailable windows emit nothing; the recording line above stays
         # durable at every 100-loop tick.
         _log_teleop_metrics(
             logger,
@@ -544,47 +615,16 @@ def maybe_log_loop_timing(
         # passive notice is emitted here.
         return
 
-    parts = []
-
-    if debug_logs:
-        total = time.perf_counter() - t0
-        if t_control is not None:
-            parts.append(f"control+IK: {(t_control - t0) * 1000:.1f}ms")
-        if t_rerun is not None and t_control is not None:
-            parts.append(f"rerun: {(t_rerun - t_control) * 1000:.1f}ms")
-
-        if t_dataset is not None:
-            dataset_start = t_rerun or t_control or t0
-            parts.append(f"recording: {(t_dataset - dataset_start) * 1000:.1f}ms")
-
-        camera_start = t_dataset or t_rerun or t_control or t0
-        parts.append(f"frame update: {(t_camera - camera_start) * 1000:.1f}ms")
-
-    # This segment is explicitly the rate of distinct pixel content, never a
-    # camera delivery/source rate: an unmoving scene legitimately reads low.
-    summaries = [
-        f"{name} {fps:.1f} FPS"
-        for name, fps in _camera_content_rates(camera_stats, manual_camera_names)
-    ]
-    if summaries:
-        parts.append("cameras: " + ", ".join(summaries))
-
-    if debug_logs:
-        parts.append(f"total: {total * 1000:.1f}ms")
-
-    if avg_period_s:
-        # Real loop cadence: the window average of start-to-start periods,
-        # replacing the old work-rate ``loop fps:`` suffix (1/time-since-t0
-        # measured before the final sleep is not the loop rate).
-        parts.append(f"robot: {1.0 / avg_period_s:.1f} Hz")
-    logger.info(f"⏱ Loop {loop_count} | " + " | ".join(parts))
+    # The idle (non-recording) branch emits no cadence line: the former
+    # ``⏱ Loop`` line duplicated rate information that stays available via
+    # the recording line, Teleop Performance, the trace, and the stop
+    # summary.  The transition metrics call below is the only emission here.
 
     # RuntimeTelemetry consumes this line before the supervisor's normal-log
     # filter.  Technical/debug mode therefore keeps the detailed dump while
-    # normal presentation can hide it without losing live dashboard state.
-    # The metrics line itself is wall-clock throttled (~5 s) with
-    # no-samples repeats suppressed; the idle line above keeps its
-    # 100-loop cadence.
+    # normal presentation can hide it without losing dashboard state.
+    # The metrics line itself emits on validity transitions only; there is
+    # no idle cadence line anymore.
     _log_teleop_metrics(
         logger,
         teleop_metrics,

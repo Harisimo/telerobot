@@ -195,7 +195,7 @@ def _serialize_d1b_capture(body: bytes) -> str:
         or len(payload["records"]) > D1B_UPLOAD_MAX_RECORDS
         or any(not isinstance(record, dict) for record in payload["records"])
     ):
-        raise ValueError("expected a D1B browser capture with a records list")
+        raise ValueError("expected a teleop browser capture with a records list")
     if "d3" in payload:
         _validate_d1b_d3_section(payload["d3"])
     return json.dumps(payload, allow_nan=False, separators=(",", ":"))
@@ -467,7 +467,7 @@ class WebXRServer:
             serialized = await asyncio.to_thread(_serialize_d1b_capture, bytes(body))
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             return web.json_response(
-                {"ok": False, "error": f"Invalid D1 capture: {str(exc)[:160]}"},
+                {"ok": False, "error": f"Invalid teleop capture: {str(exc)[:160]}"},
                 status=400,
             )
 
@@ -742,12 +742,13 @@ def setup_webxr_server(robot, logger, dataset_configured: bool = False,
     if inference_only:
         log_message(logger, "🔒 Inference-only backend: remote WebXR access disabled")
     elif use_https:
-        log_message(logger, "🔒 HTTPS WebXR server started")
+        # Protocol/startup details stay debug/internal; the ready milestone
+        # below is the single user-facing success line (no duplicate
+        # "started" + "ready" + "access address" echoes of the same URL).
+        logger.debug("🔒 HTTPS WebXR server started")
         log_message(logger, f"🌐 WebXR ready: https://{local_ip}:8765")
-        log_message(logger, f"🌐 Access address: https://{local_ip}:8765")
     else:
-        log_message(logger, "🎥 HTTP WebXR server started")
+        logger.debug("🎥 HTTP WebXR server started")
         log_message(logger, f"🌐 WebXR ready: http://{local_ip}:8765")
-        log_message(logger, f"🌐 Access address: http://{local_ip}:8765")
 
     return camera_server

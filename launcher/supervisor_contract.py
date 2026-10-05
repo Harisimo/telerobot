@@ -14,6 +14,7 @@ ACTION_ENDPOINTS = {
     "/api/v1/launcher/toggles": "launcher.toggles",
     "/api/v1/teleop/settings": "teleop.settings",
     "/api/v1/teleop/capture": "teleop.capture",
+    "/api/v1/teleop/trace": "teleop.trace",
     "/api/v1/recording/config": "recording.config",
     "/api/v1/datasets/select": "dataset.select",
     "/api/v1/datasets/import-path": "dataset.import_path",
@@ -53,7 +54,7 @@ ALL_COMMANDS = frozenset(normalized_command(action) for action in ACTION_ENDPOIN
 HEADLESS_CORE_COMMANDS = frozenset({
     "server.start", "server.stop", "camera.scan", "camera.roles",
     "camera.assignment.cancel", "camera.profile", "launcher.toggles",
-    "teleop.settings", "teleop.capture", "recording.config",
+    "teleop.settings", "teleop.capture", "teleop.trace", "recording.config",
 })
 PART_2_COMMANDS = frozenset({
     "dataset.select", "dataset.import_path", "validation.deep.start",

@@ -136,7 +136,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
         reader.get_frame_id.assert_not_called()
 
     @patch("telerobot.logger.time.perf_counter", return_value=10.0)
-    def test_live_telemetry_reports_only_distinct_visual_rate(self, _clock):
+    def test_recording_line_reports_only_distinct_visual_rate(self, _clock):
         logger = Mock()
         maybe_log_loop_timing(
             logger,
@@ -146,12 +146,16 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
             None,
             9.95,
             {"right_wrist": {"reader_fps": 44.5}},
+            recording=True,
+            avg_period_s=1 / 30.0,
         )
 
         message = logger.info.call_args.args[0]
-        # Truthful relabel: the idle segment measures pixel-content change,
-        # not camera delivery, and is named accordingly.
-        self.assertIn("visual changes: right_wrist 44.5 FPS", message)
+        # Truthful relabel: the recording visual segment measures
+        # pixel-content change, not camera delivery, and is named
+        # accordingly.  (The idle ``⏱ Loop`` line that used to carry this
+        # segment is gone; the recording line is its durable home.)
+        self.assertIn("Cameras: right_wrist 44.5 FPS", message)
         self.assertNotIn("camera source", message)
         self.assertNotIn("camera:", message)
         self.assertNotIn("ingress", message)
@@ -160,7 +164,7 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
 
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "1"})
     @patch("telerobot.logger.time.perf_counter", return_value=10.0)
-    def test_live_telemetry_breaks_out_recording_hot_path(self, _clock):
+    def test_recording_line_breaks_out_recording_hot_path(self, _clock):
         logger = Mock()
         maybe_log_loop_timing(
             logger,
@@ -169,12 +173,23 @@ class RecordingEpisodeSafetyTests(unittest.TestCase):
             9.92,
             9.93,
             9.98,
+            recording=True,
+            avg_period_s=1 / 30.0,
+            avg_work_s=0.005,
+            avg_control_s=0.0012,
+            avg_record_s=0.003,
+            avg_camera_s=0.0021,
             t_dataset=9.96,
         )
 
         message = logger.info.call_args.args[0]
-        self.assertIn("recording: 30.0ms", message)
-        self.assertIn("frame update: 20.0ms", message)
+        # The recording line keeps the fully attributed hot-path breakout
+        # without any debug gating: per-stage segments, not one blended
+        # number.  (The legacy idle debug breakdown is gone with the idle
+        # ``⏱ Loop`` line.)
+        self.assertIn("robot/control 1.2 ms", message)
+        self.assertIn("recording 3.0 ms", message)
+        self.assertIn("camera/WebXR 2.1 ms", message)
 
     def test_native_mjpeg_reader_does_not_copy_a_duplicate_frame(self):
         reader = object.__new__(_NativeMjpegReader)

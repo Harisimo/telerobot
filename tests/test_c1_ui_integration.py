@@ -42,18 +42,8 @@ def _copy_dashboard(destination: Path, *, app_source: str | None = None) -> None
 def _teleop_controls_from_html() -> list[dict[str, str]]:
     html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
     controls: list[dict[str, str]] = []
-    for label_match in re.finditer(r"<label\b[^>]*>(.*?)</label>", html, flags=re.IGNORECASE | re.DOTALL):
-        label_body = label_match.group(1)
-        match = re.search(r"<(select|input)\b[^>]*>", label_body, flags=re.IGNORECASE)
-        if match is None:
-            continue
-        tag = match.group(1).lower()
-        attributes = dict(re.findall(r'([:\w-]+)\s*=\s*"([^"]*)"', match.group(0)))
-        control_id = attributes.get("id", "")
-        if not control_id.startswith("teleop-"):
-            continue
-        visible_label = re.sub(r"<[^>]+>", "", label_body)
-        visible_label = re.sub(r"\s+", " ", visible_label).strip().rstrip(":")
+
+    def _append_control(control_id: str, tag: str, control_type: str, visible_label: str) -> None:
         semantics = _TELEOP_SEMANTICS.get(visible_label)
         if semantics is None:
             raise AssertionError(f"Undocumented teleop label in index.html: {visible_label!r}")
@@ -62,12 +52,41 @@ def _teleop_controls_from_html() -> list[dict[str, str]]:
             {
                 "id": control_id,
                 "tag": tag,
-                "type": attributes.get("type", "select-one" if tag == "select" else "text"),
+                "type": control_type,
                 "payload_key": payload_key,
                 "requested_value": requested_value,
                 "initial_value": initial_value,
             }
         )
+
+    for label_match in re.finditer(r"<label\b[^>]*>(.*?)</label>", html, flags=re.IGNORECASE | re.DOTALL):
+        label_body = label_match.group(1)
+        # Every teleop control is a select/input inside a real <label> (the
+        # shared clamp select and the scheme select included). Custom clamp
+        # editors remain real <label> rows; the save path is shared.
+        match = re.search(r"<(select|input)\b[^>]*>", label_body, flags=re.IGNORECASE)
+        if match is None:
+            continue
+        tag = match.group(1).lower()
+        attributes = dict(re.findall(r'([:\w-]+)\s*=\s*"([^"]*)"', match.group(0)))
+        control_id = attributes.get("id", "")
+        if not control_id.startswith("teleop-"):
+            continue
+        if any(item["id"] == control_id for item in controls):
+            raise AssertionError(f"Duplicate teleop control discovery: {control_id!r}")
+        visible_label = re.sub(r"<[^>]+>", "", label_body)
+        visible_label = re.sub(r"\s+", " ", visible_label).strip().rstrip(":")
+        _append_control(control_id, tag, attributes.get("type", "select-one" if tag == "select" else "text"), visible_label)
+    # Binding rows are div/span rows carrying <select> (never in a <label>),
+    # so they stay out of this per-control contract (they submit as the
+    # single control_bindings object on the Custom-only editor sub-page).
+    # No teleop <button> may hide inside a <label> either: the mapping
+    # entry control lives outside the labels.
+    for label_match in re.finditer(r"<label\b[^>]*>(.*?)</label>", html, flags=re.IGNORECASE | re.DOTALL):
+        for button_match in re.finditer(r"<button\b[^>]*>", label_match.group(1), flags=re.IGNORECASE):
+            attributes = dict(re.findall(r'([:\w-]+)\s*=\s*"([^"]*)"', button_match.group(0)))
+            if attributes.get("id", "").startswith("teleop-"):
+                raise AssertionError(f"Teleop button {attributes.get('id')} is wrapped in a <label>")
     return controls
 
 
@@ -81,21 +100,28 @@ _TELEOP_SEMANTICS = {
     "Gripper Speed": ("gripper_speed_mode", "Slow", "Normal"),
     "Wrist Roll Speed": ("wrist_roll_speed_mode", "Fast", "Normal"),
     "Natural Wrist Arc": ("natural_wrist_arc", "On", "Off"),
-    "Joint Movement Clamp": ("joint_movement_clamp", "Medium", "Off"),
+    # One shared Movement Clamps select writes the same token to BOTH backend
+    # fields. The per-control contract below can only name one payload key, so
+    # this entry carries the joint key with Off -> Low as the exercised
+    # change; the M1 harness changes the select (never a click) and asserts
+    # BOTH fields equal that token while Mixed never posts.
+    "Movement Clamps": ("joint_movement_clamp", "Low", "Off"),
     "Custom Joint Step (deg max jump)": ("joint_movement_clamp_custom_deg", "12.5", "10"),
-    "End-Effector Movement Clamp": ("end_effector_movement_clamp", "Low", "High"),
+    # The EE clamp no longer has its own mode control; only its custom editor
+    # remains here.
     # The UI deliberately displays mm while preserving the cm payload key.
     "Custom End-Effector Step (mm/tick @ 30 Hz)": ("end_effector_movement_clamp_custom_cm", "75", "100"),
     "Target Robot Control Frequency (Hz)": ("teleop_frequency", "45", "30"),
-    # B7 draft contract: the Control Scheme select lives on the mapping
-    # sub-page and never auto-saves; it only rides the explicit Apply payload
-    # together with the six Custom binding selects (intentionally NOT labels:
-    # they submit as the single control_bindings object, which this
-    # per-control payload contract cannot express).
-    # See tests/test_b7_control_mapping_dashboard.py. The M1 harness below
-    # proves the draft scoping (a scheme change posts nothing) instead of a
-    # per-control payload.
-    "Control Scheme": ("control_scheme", "Custom", "Standard"),
+    # B7 select contract: the single main-page Control Scheme control is a
+    # select (Standard->Alternative->Custom per the server list) that posts
+    # exactly once per change through the shared auto-save path with
+    # control_scheme=next plus the six control_bindings keys. The six Custom
+    # binding selects live on the Custom-only editor sub-page and are
+    # intentionally NOT labels: they submit as the single control_bindings
+    # object, which this per-control payload contract cannot express.
+    # See tests/test_b7_control_mapping_dashboard.py. One change from the
+    # seeded Standard posts Alternative.
+    "Control Scheme": ("control_scheme", "Alternative", "Standard"),
 }
 
 
@@ -138,10 +164,20 @@ globalThis.window = {
   addEventListener() {}, confirm: () => true, open: () => null,
   clearTimeout() {}, setTimeout() { return 0; },
 };
+const CLAMP_ORDER = ["Off", "Low", "Medium", "High", "Custom"];
+const SCHEME_ORDER = ["Standard", "Alternative", "Custom"];
 for (const item of controls) {
   const el = byId(item.id);
   el.tagName = item.tag.toUpperCase(); el.type = item.type; el.value = item.initial_value;
-  if (el.tagName === "SELECT") el.options = [{value: "Off"}, {value: "Low"}, {value: "Medium"}, {value: "High"}, {value: "Custom"}];
+  // Offer the requested/initial tokens on every select (the shared clamp
+  // select offers the canonical clamp order; the scheme select offers the
+  // server scheme order; every other row offers its two exercised tokens).
+  if (el.tagName === "SELECT") {
+    const offered = item.id === "teleop-movement-clamps" ? CLAMP_ORDER
+      : item.id === "teleop-control-scheme" ? SCHEME_ORDER
+      : [item.initial_value, item.requested_value];
+    el.options = offered.map((value) => ({ value }));
+  }
 }
 globalThis.fetch = async (url, options = {}) => {
   if ((options.method || "GET").toUpperCase() === "POST") {
@@ -151,15 +187,39 @@ globalThis.fetch = async (url, options = {}) => {
   throw new Error("poll intentionally offline in this DOM harness");
 };
 const { guard } = await import("./edit_guard.js");
+const core = await import("./dashboard_core.js");
 await import("./app.js");
+// The shared selects read their canonical orders from the snapshot option
+// lists (no dashboard-side enum): seed the server-advertised orders plus
+// the preset maps the scheme select stages per change.
+core.state.serverStatus = "idle";
+// Leave core.state.revision at its initial value: each guard confirmation
+// below uses a strictly increasing local revision, which must stay newer
+// than the submit revision or the pending edit never confirms.
+core.state.teleopOptions = {
+  joint_movement_clamp: [...CLAMP_ORDER],
+  end_effector_movement_clamp: [...CLAMP_ORDER],
+  control_scheme: [...SCHEME_ORDER],
+  control_scheme_presets: {
+    Standard: { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
+    Alternative: { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
+  },
+};
+core.state.appliedMapping = { scheme: "Standard", bindings: { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" } };
+for (const item of controls) byId(item.id).disabled = false;
 const fail = (message) => { console.log(`M1 FAIL ${message}`); process.exit(1); };
 const valuesById = () => Object.fromEntries(controls.map((item) => [item.id, byId(item.id).type === "number" ? Number(byId(item.id).value) : byId(item.id).value]));
 let revision = 0;
-// The Control Scheme select is draft-scoped (mapping sub-page, explicit
-// Apply only) and must never auto-save; every other label control posts.
-const autoControls = controls.filter((item) => item.payload_key !== "control_scheme");
+// Every discovered control auto-saves through the shared select/input
+// change path (the clamp and scheme selects included: one change stages
+// exactly one update and posts once). The six Custom binding selects are
+// draft-scoped on the editor sub-page and are not discovered here (they
+// submit as one control_bindings object).
+const autoControls = controls;
 const schemeControl = controls.find((item) => item.payload_key === "control_scheme");
-if (!schemeControl) fail("control_scheme missing from discovered controls");
+if (!schemeControl || schemeControl.tag !== "select") fail("control_scheme select missing from discovered controls");
+const clampControl = controls.find((item) => item.payload_key === "joint_movement_clamp");
+if (!clampControl || clampControl.tag !== "select") fail("joint_movement_clamp select missing from discovered controls");
 for (const item of autoControls) {
   const payloadKey = item.payload_key;
   const requestedValue = item.requested_value;
@@ -175,9 +235,34 @@ for (const item of autoControls) {
     ? (payloadKey === "end_effector_movement_clamp_custom_cm" ? Number(requestedValue) / 10 : Number(requestedValue))
     : requestedValue;
   if (envelope.payload?.[payloadKey] !== expectedValue) fail(`${item.id} wrong payload ${JSON.stringify(envelope.payload)}`);
+  // The shared clamp select writes the same token to BOTH backend fields;
+  // the display-only Mixed token never posts.
+  if (payloadKey === "joint_movement_clamp") {
+    if (envelope.payload?.end_effector_movement_clamp !== requestedValue) fail(`${item.id} wrong EE payload ${JSON.stringify(envelope.payload)}`);
+    if (JSON.stringify(envelope.payload).includes("Mixed")) fail(`${item.id} posted Mixed ${JSON.stringify(envelope.payload)}`);
+  }
   // Simulate the authoritative owner snapshot after the admitted command.
   const confirmation = valuesById();
+  if (payloadKey === "control_scheme") {
+    // The staged scheme save also owns the six binding selects (preset
+    // bindings ride the same POST): confirm them against the staged
+    // preset so the guard settles the whole group.
+    const postedKeys = Object.keys(envelope.payload?.control_bindings || {}).sort();
+    const expectedKeys = ["face_primary", "face_secondary", "grip", "thumbstick_x", "thumbstick_y", "trigger"].sort();
+    if (JSON.stringify(postedKeys) !== JSON.stringify(expectedKeys)) fail(`${item.id} wrong bindings keys ${JSON.stringify(postedKeys)}`);
+    const preset = core.state.teleopOptions.control_scheme_presets[requestedValue];
+    for (const input of expectedKeys) confirmation[`teleop-binding-${input}`] = preset[input];
+  }
   const result = guard.confirmPendingGroup(confirmation, ++revision);
+  if (payloadKey === "control_scheme") {
+    // Emulate the snapshot poll adopting the confirmed send, exactly like
+    // renderControlMapping copies settings into state.appliedMapping: later
+    // plain saves submit the adopted scheme, matching the select DOM.
+    // (Re-derived here: the preset above is scoped to the confirmation
+    // block, so look it up again from the staged scheme token.)
+    const adopted = core.state.teleopOptions.control_scheme_presets[requestedValue];
+    core.state.appliedMapping = { scheme: requestedValue, bindings: { ...adopted } };
+  }
   if (!result.confirmed) fail(`${item.id} did not confirm its pending edit`);
   for (const other of controls) if (guard.phaseOf(byId(other.id)) !== "clean") fail(`${other.id} remained ${guard.phaseOf(byId(other.id))}`);
   for (const other of controls) byId(other.id).disabled = false;
@@ -204,16 +289,17 @@ for (const token of ["On", "Off"]) {
   for (const other of controls) if (guard.phaseOf(byId(other.id)) !== "clean") fail(`${other.id} remained ${guard.phaseOf(byId(other.id))}`);
   for (const other of controls) byId(other.id).disabled = false;
 }
-// B7 draft scoping proof, placed after every guard phase check: changing the
-// scheme outside an open draft posts nothing; the mapping only leaves the
-// dashboard through Apply. (The dispatch marks the scheme dirty in the edit
-// guard, so it must not run before the clean-phase assertions above.)
+// B7 draft scoping proof, placed after every guard phase check: changing a
+// Custom binding select outside an open draft posts nothing; the mapping
+// only leaves the dashboard through the scheme select or Apply. (The scheme
+// select posts through the change path proven in the loop above; the
+// removed editor select must never come back as a silent auto-save.)
 {
-  const el = byId(schemeControl.id); const before = posts.length;
-  el.value = schemeControl.requested_value;
+  const el = byId("teleop-binding-grip"); el.tagName = "SELECT"; const before = posts.length;
+  el.value = "none";
   el.dispatchEvent({type: "change", target: el, isTrusted: true});
   for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
-  if (posts.length !== before) fail(`control_scheme auto-saved its draft (${posts.length - before} POSTs)`);
+  if (posts.length !== before) fail(`binding draft auto-saved outside the editor (${posts.length - before} POSTs)`);
 }
 console.log(`M1 PASS discovered=${controls.length} posts=${posts.length} guard=clean arc-round-trip=ok draft-scope=ok`);
 '''
@@ -235,25 +321,30 @@ class DashboardWiringIntegrationTests(unittest.TestCase):
             _copy_dashboard(directory)
             completed = self._run_m1(directory)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        # 11 auto-save loop posts + arc On + arc Off; the draft-scoped
-        # scheme change posts nothing. (E1 adds the wrist-roll-speed
-        # control: discovered=12 posts=13.)
-        self.assertIn("M1 PASS discovered=12 posts=13 guard=clean", completed.stdout)
+        # 11 auto-save loop posts (the shared clamp select change counts
+        # once for both fields; the scheme select change counts once for
+        # scheme plus the six bindings keys) + arc On + arc Off; the
+        # draft-scoped binding change posts nothing. (E1 adds the
+        # wrist-roll-speed control; the shared clamp select merges two mode
+        # controls into one: discovered=11 posts=13.)
+        self.assertIn("M1 PASS discovered=11 posts=13 guard=clean", completed.stdout)
 
     def test_m1_fault_injection_missing_listener_fails(self):
         if _node() is None:
             self.skipTest("node is not available")
         original = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         target_id = next(item["id"] for item in _teleop_controls_from_html() if item["payload_key"] == "joint_movement_clamp")
-        # Fault-inject a missing branch in the delegated listener. This keeps
-        # the test tied to the actual production event path rather than to a
-        # duplicated listener-shaped string in the source. Clamp fields ride
-        # the auto-save branch, so the injected hole targets that gate.
-        marker = 'if (!TELEOP_AUTO_IDS.includes(target.id)) return;'
-        self.assertIn(marker, original)
+        # Fault-inject a missing branch in the real event path. The shared
+        # clamp select auto-saves through its TELEOP_AUTO_IDS registration
+        # in the delegated change gate, so the injected hole detaches that
+        # registration and the change posts nothing. This keeps the test
+        # tied to the actual production event path rather than to a
+        # duplicated listener-shaped string in the source.
+        marker = '"teleop-movement-clamps", '
+        self.assertIn(marker, original.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0])
         faulty = original.replace(
             marker,
-            f'if (!TELEOP_AUTO_IDS.includes(target.id) || target.id === "{target_id}") return;',
+            "",
             1,
         )
         self.assertNotEqual(original, faulty)

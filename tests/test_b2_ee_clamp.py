@@ -96,10 +96,25 @@ class B2SettingsTests(unittest.TestCase):
     def test_ui_listener_payload_and_scope_contract(self):
         app = (ROOT / "launcher" / "web_dashboard" / "app.js").read_text(encoding="utf-8")
         view = (ROOT / "launcher" / "web_dashboard" / "dashboard_view.js").read_text(encoding="utf-8")
-        self.assertIn("teleop-end-effector-movement-clamp", app)
-        self.assertIn("end_effector_movement_clamp: values[\"teleop-end-effector-movement-clamp\"]", app)
+        # One shared Movement Clamps select writes the same token to BOTH
+        # backend fields; the EE-specific mm/10 conversion is unchanged.
+        # A Mixed (or missing) display posts the tracked per-field pair, so
+        # the display-only Mixed token never reaches the payload.
+        self.assertIn("teleop-movement-clamps", app)
+        self.assertIn('<select id="teleop-movement-clamps"', (ROOT / "launcher" / "web_dashboard" / "index.html").read_text(encoding="utf-8"))
+        self.assertIn('end_effector_movement_clamp: values["teleop-movement-clamps"]', app)
+        self.assertIn('joint_movement_clamp: values["teleop-movement-clamps"]', app)
+        self.assertIn('values["teleop-movement-clamps-ee"]', app)
+        self.assertIn('=== "Mixed"', app)
         self.assertIn("end_effector_movement_clamp_custom_cm", app)
-        self.assertIn("key === \"end_effector_movement_clamp\"", view)
+        self.assertIn("renderClampSelect(sharedSelect, options.joint_movement_clamp", view)
+        self.assertIn("options.end_effector_movement_clamp", view)
+        self.assertIn("sharedClampDisplay", view)
+        self.assertIn("function syncClampMixedOption(select, display)", view)
+        self.assertIn('if (target.id === "teleop-movement-clamps") {', app)
+        self.assertIn("function onClampSelectChange()", app)
+        self.assertNotIn("cycleSharedClamp", app)
+        self.assertIn('Number(values["teleop-end-effector-custom-cm"]) / 10', app)
         runtime = (ROOT / "launcher" / "headless_browser_supervisor.py").read_text(encoding="utf-8")
         runtime_writer = runtime.split("def _write_runtime_settings_file", 1)[1].split("def _reset_session_teleop_settings", 1)[0]
         self.assertIn("end_effector_movement_clamp", runtime_writer)
@@ -294,7 +309,7 @@ class B2ProductionTests(unittest.TestCase):
                 "EEReferenceAndDelta",
                 "EEBoundsAndSafety",
                 "GripperVelocityToJoint",
-                "InverseKinematicsEEToJoints",
+                "ContainedInverseKinematicsEEToJoints",
             ],
         )
         self.assertEqual(len(pipeline.before_step_hooks), 1)

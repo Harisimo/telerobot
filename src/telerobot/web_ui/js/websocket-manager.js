@@ -295,6 +295,19 @@ class WebSocketManager {
               window.dispatchEvent(new CustomEvent('telerobot-runtime-settings-ack', { detail: message }));
               return;
             }
+            if (message && message.type === 'teleop_telemetry') {
+              // Server-computed teleop performance + capture status for the
+              // Testing tab. Display-only: the panel caches the last valid
+              // sample and never computes timing itself.
+              window.dispatchEvent(new CustomEvent('telerobot-teleop-telemetry', { detail: message }));
+              return;
+            }
+            if (message && message.type === 'teleop_capture_ack') {
+              // Narrow capture-relay acknowledgement (display/diagnostics
+              // only; Testing-tab truth flows through teleop_telemetry).
+              window.dispatchEvent(new CustomEvent('telerobot-teleop-capture-ack', { detail: message }));
+              return;
+            }
             if (message && message.type === 'controller_rearm_required') {
               // Policy takeover/release can force a re-arm while this socket
               // remains open. Preserve the current sequence namespace; only a
@@ -1052,6 +1065,28 @@ class WebSocketManager {
       return true;
     } catch (error) {
       console.error('❌ Failed to send runtime settings:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Request one Diagnostic Capture transition on the existing backend
+   * recorder. Narrow relay: {type:'teleop_capture', enabled:bool}. The
+   * backend validates (bool + owner + Debug/diagnostics gating) and
+   * atomically writes the EXISTING .quest_motion_capture_command.json; the
+   * existing CLI poller starts/stops the single QuestMotionCapture.
+   * Debug Mode never auto-starts capture; capture defaults OFF.
+   */
+  sendTeleopCapture(enabled) {
+    if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      console.warn('⚠️ Cannot send capture request: WebSocket not connected');
+      return false;
+    }
+    try {
+      this.socket.send(JSON.stringify({ type: 'teleop_capture', enabled: enabled === true }));
+      return true;
+    } catch (error) {
+      console.error('❌ Failed to send capture request:', error);
       return false;
     }
   }

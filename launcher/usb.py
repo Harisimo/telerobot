@@ -326,7 +326,10 @@ def attach_usbipd_device_to_wsl(app, busid, label, attempts=3):
         attach_text = ((attach_res.stdout or "") + "\n" + (attach_res.stderr or "")).strip()
 
         if attach_res.returncode == 0 or "already attached" in attach_text.lower():
-            app.log_to_terminal(f"✨ Successfully attached {label} BUSID {busid} to WSL!\n")
+            # Success is silent here by design: the caller logs the single
+            # user-facing milestone once the device is fully usable (for the
+            # arm, after the WSL serial port is known).  The detail still
+            # travels in the return value for failure paths and debugging.
             return True, attach_text
 
         if attempt < attempts:

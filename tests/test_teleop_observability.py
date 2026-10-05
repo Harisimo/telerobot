@@ -217,6 +217,198 @@ class RuntimeTelemetryTests(unittest.TestCase):
         self.assertEqual(capture["samples"], 8)
 
 
+class LastValidTeleopMetricsTests(unittest.TestCase):
+    """Last-valid retention in ``launcher/runtime_telemetry.py``.
+
+    The backend keeps the last VALID teleop sample per session so a
+    completed session keeps presenting its last valid values instead of a
+    trailing all-``unavailable`` snapshot.  These tests drive the module's
+    real ``consume``/``begin_session``/``end_session`` paths, not copies.
+    """
+
+    VALID_LINE = (
+        "⏱ Teleop metrics | target=30.0Hz | actual=29.8Hz | work=4.2ms "
+        "| jitter_p95=1.1ms | overruns=2/100 | receive_age=3.0ms "
+        "| ik=0.7ms | read=1.0ms | send=0.4ms | command_path=2.5ms "
+        "| control=100/100 | duplicate_or_stale=3 | skipped=1 | no_fresh=4 "
+        "| capture_active=0"
+    )
+    # A trailing all-``unavailable`` snapshot: every measurement is
+    # ``unavailable`` while the ``...=0`` counters still parse as ints.
+    # Counter-only keys must not count as a valid control sample.
+    UNAVAILABLE_LINE = (
+        "⏱ Teleop metrics | target=unavailable | actual=unavailable "
+        "| work=unavailable | jitter_p95=unavailable | overruns=unavailable "
+        "| receive_age=unavailable | ik=unavailable | read=unavailable "
+        "| send=unavailable | command_path=unavailable | control=0/0 "
+        "| duplicate_or_stale=0 | skipped=0 | no_fresh=0 | capture_active=0"
+    )
+
+    def test_valid_sample_is_recorded_as_last_valid(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=False)
+        telemetry.consume(self.VALID_LINE)
+        self.assertAlmostEqual(telemetry.teleop_metrics["actual"], 29.8)
+        self.assertAlmostEqual(
+            telemetry.last_valid_teleop_metrics["actual"], 29.8
+        )
+        self.assertAlmostEqual(telemetry.last_valid_teleop_metrics["work"], 4.2)
+
+    def test_trailing_unavailable_snapshot_does_not_erase_last_valid(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=False)
+        telemetry.consume(self.VALID_LINE)
+        telemetry.consume(self.UNAVAILABLE_LINE)
+        # The live snapshot follows the trailing line...
+        self.assertIsNone(telemetry.teleop_metrics["actual"])
+        self.assertIsNone(telemetry.teleop_metrics["work"])
+        # ...while the last valid sample is retained.
+        self.assertAlmostEqual(
+            telemetry.last_valid_teleop_metrics["actual"], 29.8
+        )
+        self.assertAlmostEqual(
+            telemetry.last_valid_teleop_metrics["work"], 4.2
+        )
+
+    def test_end_session_backfills_last_session_when_trailing_is_invalid(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=False)
+        telemetry.consume(self.VALID_LINE)
+        telemetry.consume(self.UNAVAILABLE_LINE)
+        telemetry.end_session()
+        last = telemetry.as_dict()["last_session"]
+        self.assertIsNotNone(last)
+        self.assertAlmostEqual(last["teleop_metrics"]["actual"], 29.8)
+        self.assertAlmostEqual(last["teleop_metrics"]["work"], 4.2)
+        self.assertFalse(telemetry.session_active)
+        # The idle snapshot serves no stale live metrics afterwards.
+        self.assertIsNone(telemetry.teleop_metrics)
+
+    def test_end_session_without_trailing_snapshot_keeps_current(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=False)
+        telemetry.consume(self.VALID_LINE)
+        telemetry.end_session()
+        last = telemetry.as_dict()["last_session"]
+        self.assertAlmostEqual(last["teleop_metrics"]["actual"], 29.8)
+
+    def test_begin_session_clears_per_session_state(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=False)
+        telemetry.consume(self.VALID_LINE)
+        telemetry.begin_session(recording_enabled=True)
+        self.assertIsNone(telemetry.teleop_metrics)
+        self.assertIsNone(telemetry.last_valid_teleop_metrics)
+        # A fresh session that ends without samples backfills nothing.
+        telemetry.end_session()
+        last = telemetry.as_dict()["last_session"]
+        self.assertIsNone(last["teleop_metrics"])
+
+    def test_never_valid_session_stays_none_and_unavailable(self):
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=False)
+        telemetry.consume(self.UNAVAILABLE_LINE)
+        self.assertIsNone(telemetry.last_valid_teleop_metrics)
+        telemetry.end_session()
+        self.assertIsNone(telemetry.last_valid_teleop_metrics)
+        last = telemetry.as_dict()["last_session"]
+        self.assertIsNone(last["teleop_metrics"]["actual"])
+        self.assertIsNone(last["teleop_metrics"]["work"])
+
+    def test_logger_produced_transition_line_preserves_last_valid(self):
+        """A realistic capture-carrying trailing transition keeps last-valid.
+
+        The real ``⏱ Teleop metrics`` no-samples line echoes the scheduler
+        constant (``target=30.0Hz``) alongside ``actual=unavailable``.  A
+        plain initial/terminal invalid window emits nothing at all now, so
+        the trailing line that still carries information is the
+        valid->unavailable crossing with active capture progress
+        (``capture_active``/``capture_samples``): consuming such a line
+        through the real logger -> ``consume`` -> ``end_session`` path must
+        neither overwrite the retained last valid sample nor defeat the
+        completed-session backfill.
+        """
+        from telerobot.logger import (  # noqa: E402
+            maybe_log_loop_timing,
+            reset_metrics_emit_state,
+        )
+
+        reset_metrics_emit_state()
+        try:
+            logger = Mock()
+            valid = {
+                "target_hz": 30.0, "actual_hz": 29.8, "work_ms": 4.2,
+                "jitter_p95_ms": 1.1, "overruns": 2, "cycle_count": 100,
+                "control_completed": 100, "control_attempts": 100,
+                "control_failures": 0, "quest_receive_age_ms": 3.0,
+                "ik_ms": 0.7, "robot_read_ms": 1.0, "robot_send_ms": 0.4,
+                "command_path_ms": 2.5, "input_stats": {},
+            }
+            empty = {
+                "target_hz": 30.0, "actual_hz": None, "work_ms": None,
+                "jitter_p95_ms": None, "overruns": 0, "cycle_count": 0,
+                "control_completed": 0, "control_attempts": 0,
+                "control_failures": 0, "quest_receive_age_ms": None,
+                "ik_ms": None, "robot_read_ms": None, "robot_send_ms": None,
+                "command_path_ms": None, "input_stats": {},
+            }
+            with patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"}):
+                maybe_log_loop_timing(
+                    logger, 100, 10.0, None, None, 10.001, None,
+                    teleop_metrics=valid, now_monotonic=900.0,
+                )
+                self.assertEqual(logger.info.call_count, 1)
+                # A terminal invalid window without capture progress is
+                # suppressed: it carries no information beyond the
+                # transition itself.
+                maybe_log_loop_timing(
+                    logger, 200, 10.0, None, None, 10.001, None,
+                    teleop_metrics=empty, now_monotonic=910.0,
+                )
+                self.assertEqual(logger.info.call_count, 1)
+        finally:
+            reset_metrics_emit_state()
+
+        reset_metrics_emit_state()
+        try:
+            logger = Mock()
+            with patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"}):
+                maybe_log_loop_timing(
+                    logger, 100, 10.0, None, None, 10.001, None,
+                    teleop_metrics=valid, now_monotonic=900.0,
+                )
+                # The valid->unavailable crossing that carries active
+                # capture progress still emits: RuntimeTelemetry updates
+                # the dashboard capture slice from it.
+                maybe_log_loop_timing(
+                    logger, 200, 10.0, None, None, 10.001, None,
+                    teleop_metrics=empty,
+                    capture_active=True,
+                    capture_samples=8,
+                    capture_duration_s=1.5,
+                    now_monotonic=910.0,
+                )
+                self.assertEqual(logger.info.call_count, 2)
+            line = logger.info.call_args_list[-1].args[0]
+            self.assertIn("target=30.0Hz", line)
+            self.assertIn("actual=unavailable", line)
+            self.assertIn("capture_active=1", line)
+            telemetry = RuntimeTelemetry()
+            telemetry.begin_session(recording_enabled=False)
+            telemetry.consume(self.VALID_LINE)
+            telemetry.consume(line)
+            self.assertIsNone(telemetry.teleop_metrics["actual"])
+            self.assertAlmostEqual(
+                telemetry.last_valid_teleop_metrics["actual"], 29.8
+            )
+            telemetry.end_session()
+            last = telemetry.as_dict()["last_session"]
+            self.assertAlmostEqual(last["teleop_metrics"]["actual"], 29.8)
+            self.assertAlmostEqual(last["teleop_metrics"]["work"], 4.2)
+        finally:
+            reset_metrics_emit_state()
+
+
 class InputAgeTests(unittest.TestCase):
     def test_receive_age_uses_one_server_monotonic_clock_and_counts_stale(self):
         clock = FakeClock()
@@ -547,11 +739,19 @@ class CaptureReplayTests(unittest.TestCase):
     def test_dashboard_capture_controls_use_authoritative_endpoint(self):
         html = (PROJECT_ROOT / "launcher" / "web_dashboard" / "index.html").read_text(encoding="utf-8")
         app = (PROJECT_ROOT / "launcher" / "web_dashboard" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('id="quest-capture-start"', html)
-        self.assertIn('id="quest-capture-stop"', html)
+        # The single Diagnostic Capture pair on the Testing tab is the only
+        # desktop capture control; every quest-capture id is gone.
+        self.assertIn('id="diagnostic-capture-start"', html)
+        self.assertIn('id="diagnostic-capture-stop"', html)
+        self.assertIn('id="diagnostic-capture-status"', html)
+        self.assertNotIn("quest-capture-", html)
         self.assertIn('/api/v1/teleop/capture', app)
+        self.assertEqual(app.count("/api/v1/teleop/capture"), 1)
         view = (PROJECT_ROOT / "launcher" / "web_dashboard" / "dashboard_view.js").read_text(encoding="utf-8")
-        self.assertIn('`Capturing…${captureProgress}`', view)
+        # The merged status template carries the session state on one row.
+        self.assertIn("Diagnostics: enabled · Capture: recording", view)
+        self.assertIn("Diagnostics: enabled · Capture: stopped", view)
+        self.assertIn("Last capture:", view)
 
 
 if __name__ == "__main__":

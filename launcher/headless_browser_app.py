@@ -32,6 +32,7 @@ class HeadlessBrowserApplication:
         authentication_required: bool = True,
         camera_preview_provider: Callable[[str], bytes | None] | None = None,
         calibration_export_provider: Callable[[], Mapping | None] | None = None,
+        trace_file_provider: Callable[[str], object] | None = None,
         request_activity: Callable[[], None] | None = None,
         startup_status_provider: Callable[[], Mapping] | None = None,
         join_timeout: float = 5.0,
@@ -44,6 +45,8 @@ class HeadlessBrowserApplication:
             camera_preview_provider
         ):
             raise TypeError("camera_preview_provider must be callable")
+        if trace_file_provider is not None and not callable(trace_file_provider):
+            raise TypeError("trace_file_provider must be callable")
         self.supervisor = supervisor
         self._join_timeout = float(join_timeout)
         self._lock = threading.RLock()
@@ -66,6 +69,7 @@ class HeadlessBrowserApplication:
             command_dispatch=supervisor.dispatch_command,
             camera_preview_provider=camera_preview_provider,
             calibration_export_provider=calibration_export_provider,
+            trace_file_provider=trace_file_provider,
             request_activity=request_activity,
             startup_status_provider=startup_status_provider,
             secure_cookie=secure_cookie,

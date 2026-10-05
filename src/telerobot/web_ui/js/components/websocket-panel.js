@@ -154,8 +154,16 @@ AFRAME.registerComponent('websocket-panel', {
     };
     this.d1bDiagnosticsEnabled = !!(window.telerobotConfig && window.telerobotConfig.d1bDiagnosticsEnabled === true);
     this.d1bOpen = false;
+    this.testingOpen = false;
     this.d1bCaptureRecording = false;
     this.d1bLastUiPollMs = 0;
+    // Testing-tab live telemetry (server push, no JS timing computation).
+    // The last VALID sample is cached so the tab can render a "Last session
+    // (completed)" label after active goes false; "unavailable" only shows
+    // when no valid sample ever arrived.
+    this.teleopTelemetry = null;
+    this.teleopTelemetryHasSample = false;
+    this._onTeleopTelemetryEvent = null;
     
     // Bind methods
     this.onConnectButtonAction = this.onConnectButtonAction.bind(this);
@@ -170,8 +178,7 @@ AFRAME.registerComponent('websocket-panel', {
     this.onMappingBackAction = this.onMappingBackAction.bind(this);
     this.onMappingNavAction = this.onMappingNavAction.bind(this);
     this.onNaturalWristArcButtonAction = this.onNaturalWristArcButtonAction.bind(this);
-    this.onJointClampButtonAction = this.onJointClampButtonAction.bind(this);
-    this.onEndEffectorClampButtonAction = this.onEndEffectorClampButtonAction.bind(this);
+    this.onMovementClampsButtonAction = this.onMovementClampsButtonAction.bind(this);
     this.onJointCustomButtonAction = this.onJointCustomButtonAction.bind(this);
     this.onEndEffectorCustomButtonAction = this.onEndEffectorCustomButtonAction.bind(this);
     this.onKeypadApply = this.onKeypadApply.bind(this);
@@ -184,8 +191,10 @@ AFRAME.registerComponent('websocket-panel', {
     this.onConnectionChange = this.onConnectionChange.bind(this);
     this.onRuntimeSettingsState = this.onRuntimeSettingsState.bind(this);
     this.onRuntimeSettingsAck = this.onRuntimeSettingsAck.bind(this);
-    this.onD1bOpenAction = this.onD1bOpenAction.bind(this);
-    this.onD1bBackAction = this.onD1bBackAction.bind(this);
+    this.onTestingTabAction = this.onTestingTabAction.bind(this);
+    this.onTestingCaptureStartAction = this.onTestingCaptureStartAction.bind(this);
+    this.onTestingCaptureStopAction = this.onTestingCaptureStopAction.bind(this);
+    this.onTeleopTelemetry = this.onTeleopTelemetry.bind(this);
     this.onD1bStartAction = this.onD1bStartAction.bind(this);
     this.onD1bStopAction = this.onD1bStopAction.bind(this);
     this.onD1bDownloadAction = this.onD1bDownloadAction.bind(this);
@@ -224,6 +233,9 @@ AFRAME.registerComponent('websocket-panel', {
     }
     window.addEventListener('telerobot-runtime-settings', this.onRuntimeSettingsState);
     window.addEventListener('telerobot-runtime-settings-ack', this.onRuntimeSettingsAck);
+    // Live teleop telemetry from the backend (server-computed only).
+    this._onTeleopTelemetryEvent = (event) => this.onTeleopTelemetry(event);
+    window.addEventListener('telerobot-teleop-telemetry', this._onTeleopTelemetryEvent);
     window.addEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.addEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     // E1 precision status: reflect the shared resolver level (display
@@ -480,12 +492,30 @@ AFRAME.registerComponent('websocket-panel', {
     // 'Recording' 9 chars -> block 9*0.2494/9.5 = 0.2363 <= 0.2494 text width).
     // The wrap travels in the creation data so it is set synchronously with
     // the text entity (see vr-button textWrapCount).
-    this.tabControlButton = this._makeButton('Control', -width * 0.33, this.layout.tabsY, this.onControlTabAction, '#3949AB', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
-    this.tabGeneralButton = this._makeButton('General', 0, this.layout.tabsY, this.onGeneralTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
-    this.tabRecordingButton = this._makeButton('Recording', width * 0.33, this.layout.tabsY, this.onRecordingTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
-    this.contentWrapper.appendChild(this.tabControlButton);
-    this.contentWrapper.appendChild(this.tabGeneralButton);
-    this.contentWrapper.appendChild(this.tabRecordingButton);
+    // Four-tab layout when Debug diagnostics are on (Control | General |
+    // Recording | Testing); three tabs otherwise. The 4-tab strip narrows
+    // each tab (width*0.225 at width*[-0.375,-0.125,0.125,0.375]) so all four
+    // labels stay readable with non-overlapping hit regions. Testing is a
+    // peer tab: never auto-selected, default stays general.
+    if (this.d1bDiagnosticsEnabled) {
+      this.layout.tabWidth = width * 0.225;
+      this.layout.tabTextWidth = width * 0.21;
+      this.tabControlButton = this._makeButton('Control', -width * 0.375, this.layout.tabsY, this.onControlTabAction, '#3949AB', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.tabGeneralButton = this._makeButton('General', -width * 0.125, this.layout.tabsY, this.onGeneralTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.tabRecordingButton = this._makeButton('Recording', width * 0.125, this.layout.tabsY, this.onRecordingTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.tabTestingButton = this._makeButton('Testing', width * 0.375, this.layout.tabsY, this.onTestingTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.contentWrapper.appendChild(this.tabControlButton);
+      this.contentWrapper.appendChild(this.tabGeneralButton);
+      this.contentWrapper.appendChild(this.tabRecordingButton);
+      this.contentWrapper.appendChild(this.tabTestingButton);
+    } else {
+      this.tabControlButton = this._makeButton('Control', -width * 0.33, this.layout.tabsY, this.onControlTabAction, '#3949AB', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.tabGeneralButton = this._makeButton('General', 0, this.layout.tabsY, this.onGeneralTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.tabRecordingButton = this._makeButton('Recording', width * 0.33, this.layout.tabsY, this.onRecordingTabAction, '#455A64', false, this.layout.tabWidth, this.layout.tabTextWidth, 9);
+      this.contentWrapper.appendChild(this.tabControlButton);
+      this.contentWrapper.appendChild(this.tabGeneralButton);
+      this.contentWrapper.appendChild(this.tabRecordingButton);
+    }
 
     this.controlGroup = document.createElement('a-entity');
     this.generalGroup = document.createElement('a-entity');
@@ -493,6 +523,10 @@ AFRAME.registerComponent('websocket-panel', {
     this.contentWrapper.appendChild(this.controlGroup);
     this.contentWrapper.appendChild(this.generalGroup);
     this.contentWrapper.appendChild(this.recordingGroup);
+    if (this.d1bDiagnosticsEnabled) {
+      this.testingGroup = document.createElement('a-entity');
+      this.contentWrapper.appendChild(this.testingGroup);
+    }
 
     const controlButton = (textValue, y, callback, color = '#455A64') => {
       const button = this._makeButton(textValue, 0, y, callback, color, false, this.layout.buttonWidth);
@@ -506,8 +540,11 @@ AFRAME.registerComponent('websocket-panel', {
     // E1 universal wrist roll speed (same 3-way cycle style as grip speed).
     this.wristRollSpeedButton = controlButton('Wrist Roll Speed: Normal', 0, this.onWristRollSpeedButtonAction, '#00897B');
     this.naturalWristArcButton = controlButton('Natural Arc: Off', 0, this.onNaturalWristArcButtonAction, '#2E7D32');
-    this.jointClampButton = controlButton('Joint: Medium', 0, this.onJointClampButtonAction, '#546E7A');
-    this.endEffectorClampButton = controlButton('EE: Medium', 0, this.onEndEffectorClampButtonAction, '#37474F');
+    // ONE shared Movement Clamps cycle control (canonical order Off, Low,
+    // Medium, High, Custom). A shared press sets BOTH jointClampMode and
+    // endEffectorClampMode to the same token and sends one runtime_settings
+    // payload with both fields. joint!=EE renders as display-only Mixed.
+    this.movementClampsButton = controlButton('Movement Clamps: Medium', 0, this.onMovementClampsButtonAction, '#546E7A');
     this.jointCustomButton = controlButton('Joint Custom: 10 degrees', 0, this.onJointCustomButtonAction, '#607D8B');
     this.endEffectorCustomButton = controlButton('EE Custom: 100 mm', 0, this.onEndEffectorCustomButtonAction, '#607D8B');
     // B7 Phase D: full-width Control Scheme row (same style as the Natural
@@ -568,9 +605,8 @@ AFRAME.registerComponent('websocket-panel', {
     this.cameraRefreshButton = generalButton('Refresh Cameras', -0.14, this.onCameraRefresh);
     this.lockButton = generalButton('Panels: Locked', -0.25, this.onLockButtonAction, '#795548');
     this.resetButton = generalButton('Reset: Hold Right Stick', -0.36, this.onResetButtonAction, '#FF9800', true);
-    if (this.d1bDiagnosticsEnabled) {
-      this.d1bEntryButton = generalButton('Teleop Trace', -0.58, this.onD1bOpenAction, '#00838F');
-    }
+    // Testing is a top-level tab while Debug diagnostics are on: there is no
+    // General-page Testing entry button and no modal navigation.
 
     this.recordingStatusText = text('not recording', 0, 0.11, {
       width: width * 0.92, color: '#FFD54F'
@@ -600,7 +636,7 @@ AFRAME.registerComponent('websocket-panel', {
       this.gripSpeedButton,
       this.wristRollSpeedButton,
       this.naturalWristArcButton,
-      this.jointClampButton, this.endEffectorClampButton,
+      this.movementClampsButton,
       this.jointCustomButton, this.endEffectorCustomButton,
       this.controlSchemeButton, this.mappingNavButton
     ];
@@ -608,54 +644,111 @@ AFRAME.registerComponent('websocket-panel', {
       this.connectButton, this.cameraVisibilityButton, this.terminalVisibilityButton,
       this.cameraRefreshButton, this.lockButton, this.resetButton
     ];
-    if (this.d1bEntryButton) this.generalRows.push(this.d1bEntryButton);
     this.recordingRows = [this.recordButton, this.discardButton, this.finalizeButton];
 
+    // Testing tab content (Debug-gated peer tab, NOT a modal): the EXISTING
+    // browser-local trace controls embedded directly (Teleop Trace), live
+    // Teleop Performance values from the backend telemetry push, and the
+    // Diagnostic Capture pair driving the existing recorder via a narrow
+    // teleop_capture relay. Positions are seated by the testing branch of
+    // _layoutContent.
     if (this.d1bDiagnosticsEnabled) {
-      this.d1bGroup = document.createElement('a-entity');
-      this.d1bGroup.setAttribute('visible', false);
-      this.contentWrapper.appendChild(this.d1bGroup);
-      this.d1bTitleText = document.createElement('a-text');
-      this.d1bTitleText.setAttribute('value', 'Teleop Trace');
-      this.d1bTitleText.setAttribute('align', 'center');
-      this.d1bTitleText.setAttribute('position', '0 0.25 0.018');
-      this.d1bTitleText.setAttribute('width', this.layout.textWidth);
-      this.d1bTitleText.setAttribute('color', '#4DD0E1');
-      this.d1bGroup.appendChild(this.d1bTitleText);
-      this.d1bStatusText = document.createElement('a-text');
-      this.d1bStatusText.setAttribute('value', 'Stopped · 0 records');
-      this.d1bStatusText.setAttribute('align', 'center');
-      this.d1bStatusText.setAttribute('position', '0 0.16 0.018');
-      this.d1bStatusText.setAttribute('width', this.layout.textWidth);
-      this.d1bStatusText.setAttribute('color', '#CFD8DC');
-      this.d1bGroup.appendChild(this.d1bStatusText);
-      this.d1bSaveResultText = document.createElement('a-text');
-      this.d1bSaveResultText.setAttribute('value', '');
-      this.d1bSaveResultText.setAttribute('align', 'center');
-      this.d1bSaveResultText.setAttribute('position', '0 0.105 0.018');
-      this.d1bSaveResultText.setAttribute('width', this.layout.textWidth);
-      this.d1bSaveResultText.setAttribute('color', '#CFD8DC');
-      this.d1bSaveResultText.setAttribute('wrap-count', '42');
-      this.d1bGroup.appendChild(this.d1bSaveResultText);
-      this.d1bHelpText = document.createElement('a-text');
-      this.d1bHelpText.setAttribute('value', 'Records detailed teleoperation timing, input cadence, safety, and robot I/O diagnostics for troubleshooting.');
-      this.d1bHelpText.setAttribute('align', 'center');
-      this.d1bHelpText.setAttribute('position', '0 0.07 0.018');
-      this.d1bHelpText.setAttribute('width', this.layout.textWidth);
-      this.d1bHelpText.setAttribute('color', '#CFD8DC');
-      this.d1bHelpText.setAttribute('wrap-count', '42');
-      this.d1bGroup.appendChild(this.d1bHelpText);
-      const d1bButton = (label, callback, color) => {
+      this.testingGroup.setAttribute('visible', false);
+      const testingText = (value, color = '#CFD8DC', wrapCount = 42) => {
+        const item = document.createElement('a-text');
+        item.setAttribute('value', value);
+        item.setAttribute('align', 'center');
+        item.setAttribute('position', '0 0 0.018');
+        item.setAttribute('width', this.layout.textWidth);
+        item.setAttribute('color', color);
+        item.setAttribute('wrap-count', String(wrapCount));
+        this.testingGroup.appendChild(item);
+        return item;
+      };
+      // Compact two-column metric rows: label left at x=-0.30, value right
+      // at x=+0.30, each 0.28 wide so the nominal label right edge (-0.02)
+      // clears the nominal value left edge (+0.02) by 0.04 m; the layout
+      // gate guarantees a 0.03 m minimum (see test_b4_webxr_panel.js), leaving
+      // 0.01 m of tolerance for renderer rounding. Wrap-count 20
+      // keeps the longest token ('unavailable', 11 chars: 11*0.28/20.5 =
+      // 0.15 <= 0.28) on one line. Non-interactive text only.
+      this.testingPerfMetricWidth = 0.28;
+      this.testingPerfMetricWrap = 20;
+      this.testingPerfMetricPitch = 0.032;
+      this.testingPerfMetricHalf = 0.012;
+      const testingMetricText = (value, align, x) => {
+        const item = document.createElement('a-text');
+        item.setAttribute('value', value);
+        item.setAttribute('align', align);
+        item.setAttribute('position', `${x} 0 0.018`);
+        item.setAttribute('width', this.testingPerfMetricWidth);
+        item.setAttribute('wrap-count', String(this.testingPerfMetricWrap));
+        item.setAttribute('color', '#CFD8DC');
+        this.testingGroup.appendChild(item);
+        return item;
+      };
+      const testingButton = (label, callback, color) => {
         const button = this._makeButton(label, 0, 0, callback, color, false, this.layout.buttonWidth);
-        this.d1bGroup.appendChild(button);
+        this.testingGroup.appendChild(button);
         return button;
       };
-      this.d1bStartButton = d1bButton('Start Trace', this.onD1bStartAction, '#2E7D32');
-      this.d1bStopButton = d1bButton('Stop Trace', this.onD1bStopAction, '#8D6E63');
-      this.d1bSavePcButton = d1bButton('Save Trace to PC', this.onD1bSavePcAction, '#1565C0');
-      this.d1bDownloadButton = d1bButton('Download Trace', this.onD1bDownloadAction, '#455A64');
-      this.d1bBackButton = d1bButton('Back to General', this.onD1bBackAction, '#455A64');
+      this.testingTitleText = testingText('Testing', '#4DD0E1', 42);
+      // Thin non-interactive divider between the tab strip and the Testing
+      // title (same pattern as the mapping sub-panel): tabs bottom 0.192,
+      // divider 0.172, title 0.135.
+      this.testingDivider = document.createElement('a-box');
+      this.testingDivider.setAttribute('width', width * 0.9);
+      this.testingDivider.setAttribute('height', '0.008');
+      this.testingDivider.setAttribute('depth', '0.004');
+      this.testingDivider.setAttribute('color', '#37474F');
+      this.testingGroup.appendChild(this.testingDivider);
+      // Section 1: Teleop Trace (embedded browser-local trace controls).
+      this.d1bTitleText = testingText('Teleop Trace');
+      this.d1bStatusText = testingText('Stopped · 0 records');
+      this.d1bSaveResultText = testingText('', '#CFD8DC', 42);
+      this.d1bStartButton = testingButton('Start Trace', this.onD1bStartAction, '#2E7D32');
+      this.d1bStopButton = testingButton('Stop Trace', this.onD1bStopAction, '#8D6E63');
+      this.d1bSavePcButton = testingButton('Save Trace to PC', this.onD1bSavePcAction, '#1565C0');
+      this.d1bDownloadButton = testingButton('Download Trace', this.onD1bDownloadAction, '#455A64');
+      this.d1bHelpText = testingText('Records detailed teleoperation timing, input cadence, safety, and robot I/O diagnostics for troubleshooting.', '#CFD8DC', 42);
+      // Section 2: Teleop Performance (live backend values, no JS timing).
+      // Compact two-column rows, one metric per row: status line above the
+      // rows, then 9 label/value pairs sharing the 0.032 pitch.
+      this.testingPerfLabel = testingText('Teleop Performance');
+      this.testingPerfStatusText = testingText('unavailable', '#CFD8DC', 42);
+      this.testingPerfMetricKeys = [
+        'actual', 'work', 'jitter', 'overruns', 'quest_age',
+        'ik', 'robot_read', 'robot_send', 'command_path'
+      ];
+      this.testingPerfMetricLabels = {
+        actual: 'Actual', work: 'Work', jitter: 'Jitter p95',
+        overruns: 'Overruns', quest_age: 'Quest age', ik: 'IK',
+        robot_read: 'Robot read', robot_send: 'Robot send',
+        command_path: 'Command path'
+      };
+      this.testingPerfRowLabels = {};
+      this.testingPerfRowValues = {};
+      for (const key of this.testingPerfMetricKeys) {
+        this.testingPerfRowLabels[key] = testingMetricText(this.testingPerfMetricLabels[key], 'left', -0.30);
+        this.testingPerfRowValues[key] = testingMetricText('unavailable', 'right', 0.30);
+      }
+      // Section 3: Diagnostic Capture (existing backend recorder relay).
+      this.testingCaptureLabel = testingText('Diagnostic Capture');
+      this.testingCaptureStatusText = testingText('Stopped', '#CFD8DC', 42);
+      // Last-capture line shows the DIRECTORY BASENAME ONLY (never the full
+      // absolute path in-headset; the full path stays in desktop/log/
+      // metadata untouched).
+      this.testingCaptureNameText = testingText('', '#CFD8DC', 42);
+      this.testingCaptureStartButton = testingButton('Start Capture', this.onTestingCaptureStartAction, '#2E7D32');
+      this.testingCaptureStopButton = testingButton('Stop Capture', this.onTestingCaptureStopAction, '#8D6E63');
+      this.testingCaptureHelpText = testingText('Debug Mode enables diagnostics capability only. Capture defaults OFF and never auto-starts.', '#CFD8DC', 42);
+      this.testingRows = [
+        this.d1bStartButton, this.d1bStopButton, this.d1bSavePcButton,
+        this.d1bDownloadButton,
+        this.testingCaptureStartButton, this.testingCaptureStopButton
+      ];
       this._updateD1bCaptureUi();
+      this._updateTestingTelemetryUi();
     }
     // In-scene numeric keypad modal for Custom clamp entry. There is no
     // native Quest keyboard or DOM input in this UI, so Custom values are
@@ -853,10 +946,17 @@ AFRAME.registerComponent('websocket-panel', {
       // input processing, still released/rearmed (fresh Clutch press needed).
       this._setMappingEditorActive(false);
     }
-    this.activeTab = ['control', 'general', 'recording'].includes(tab) ? tab : 'general';
+    // Testing is a peer tab while Debug diagnostics are on; otherwise the
+    // whitelist is exactly the three classic tabs. Never auto-selects
+    // Testing: an unknown token falls back to general.
+    const allowed = this.d1bDiagnosticsEnabled
+      ? ['control', 'general', 'recording', 'testing']
+      : ['control', 'general', 'recording'];
+    this.activeTab = allowed.includes(tab) ? tab : 'general';
     this.controlGroup?.setAttribute('visible', this.activeTab === 'control');
     this.generalGroup?.setAttribute('visible', this.activeTab === 'general');
     this.recordingGroup?.setAttribute('visible', this.activeTab === 'recording');
+    this.testingGroup?.setAttribute('visible', this.activeTab === 'testing');
     // Full repaint (superset of layout + interactive sync): restores the tab
     // page from the authoritative applied state after a discard.
     this.updateControlControls();
@@ -869,10 +969,24 @@ AFRAME.registerComponent('websocket-panel', {
     this.tabRecordingButton?.components['vr-button']?.setColor(
       this.activeTab === 'recording' ? '#3949AB' : '#263238'
     );
+    this.tabTestingButton?.components['vr-button']?.setColor(
+      this.activeTab === 'testing' ? '#3949AB' : '#263238'
+    );
   },
 
   tick: function(time) {
-    if (!this.d1bDiagnosticsEnabled || !this.d1bOpen || time - this.d1bLastUiPollMs < 500) return;
+    // The Debug flag is injected per page load (no live toggle exists). If it
+    // ever reads off while the Testing tab is selected, fall back to General.
+    if (!this.d1bDiagnosticsEnabled) {
+      if (this.activeTab === 'testing') {
+        this._setActiveTab('general');
+      }
+      this.testingOpen = false;
+      this.d1bOpen = false;
+      return;
+    }
+    // The 500 ms status poll runs while the Testing tab is active.
+    if (this.activeTab !== 'testing' || time - this.d1bLastUiPollMs < 500) return;
     this.d1bLastUiPollMs = time;
     this._updateD1bCaptureUi();
   },
@@ -893,18 +1007,147 @@ AFRAME.registerComponent('websocket-panel', {
     this.setButtonDisabled(this.d1bDownloadButton, count === 0 || typeof api?.download !== 'function');
   },
 
-  onD1bOpenAction: function() {
-    if (!this.d1bDiagnosticsEnabled || !this.d1bGroup) return;
-    this.d1bOpen = true;
-    this._updateD1bCaptureUi();
-    this._layoutContent();
-    this._syncInteractiveTargets();
+  // Testing is a peer tab: selecting it switches tabs (never a modal, no
+  // Back navigation). There is no General-page Testing entry anymore.
+  onTestingTabAction: function() { this._setActiveTab('testing'); },
+
+  // Live teleop telemetry from the backend (server-computed only; the panel
+  // never computes timing). Caches the LAST VALID sample so the tab renders
+  // "Last session (completed)" after active goes false.
+  onTeleopTelemetry: function(event) {
+    if (!this.d1bDiagnosticsEnabled) return;
+    const detail = (event && event.detail) || {};
+    const metrics = detail.teleop_metrics;
+    const capture = detail.capture;
+    const validMetrics = metrics && typeof metrics === 'object' && !Array.isArray(metrics);
+    const validCapture = capture && typeof capture === 'object' && !Array.isArray(capture);
+    if (!validMetrics && !validCapture) return;
+    this.teleopTelemetry = {
+      active: detail.active === true,
+      teleop_metrics: validMetrics ? { ...metrics } : null,
+      capture: validCapture ? { ...capture } : null
+    };
+    if (validMetrics) this.teleopTelemetryHasSample = true;
+    this._updateTestingTelemetryUi();
   },
 
-  onD1bBackAction: function() {
-    this.d1bOpen = false;
-    this._layoutContent();
-    this._syncInteractiveTargets();
+  _telemetryNumber: function(value, digits) {
+    if (typeof value === 'boolean' || value === null || value === undefined) return null;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return null;
+    return number.toFixed(digits === undefined ? 1 : digits);
+  },
+
+  // In-headset capture rendering shows the DIRECTORY BASENAME ONLY (e.g.
+  // quest_motion_20261005_081630). The full absolute path stays in
+  // desktop/log/metadata untouched; only the panel text is shortened.
+  _testingCaptureBasename: function(path) {
+    try {
+      const raw = String(path == null ? '' : path);
+      if (!raw) return '';
+      const parts = raw.split(/[\\/]+/).filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : '';
+    } catch (_) { return ''; }
+  },
+
+  _updateTestingTelemetryUi: function() {
+    if (!this.d1bDiagnosticsEnabled) return;
+    if (!this.testingPerfStatusText || !this.testingCaptureStatusText) return;
+    const sample = this.teleopTelemetry;
+    const metrics = (sample && sample.teleop_metrics) || null;
+    // Performance section: status line above 9 two-column rows. Status is
+    // Active (live), Last session (completed) (cached), or unavailable
+    // (no valid sample ever). Every row always shows a value or
+    // 'unavailable' so no telemetry is dropped from state.
+    const setRow = (key, value) => {
+      try {
+        if (this.testingPerfRowValues && this.testingPerfRowValues[key]) {
+          this.testingPerfRowValues[key].setAttribute('value', value);
+        }
+      } catch (_) { /* display must never break telemetry */ }
+    };
+    if (!metrics) {
+      this.testingPerfStatusText.setAttribute('value', 'unavailable');
+      this.testingPerfStatusText.setAttribute('color', '#CFD8DC');
+      if (this.testingPerfMetricKeys) {
+        for (const key of this.testingPerfMetricKeys) setRow(key, 'unavailable');
+      }
+    } else {
+      const status = sample && sample.active === true ? 'Active' : 'Last session (completed)';
+      this.testingPerfStatusText.setAttribute('value', status);
+      this.testingPerfStatusText.setAttribute('color', '#CFD8DC');
+      const actual = this._telemetryNumber(metrics.actual_hz);
+      const work = this._telemetryNumber(metrics.work_ms);
+      const jitter = this._telemetryNumber(metrics.jitter_p95_ms);
+      const questAge = this._telemetryNumber(metrics.quest_receive_age_ms);
+      const overruns = metrics.overruns;
+      const cycles = metrics.cycle_count;
+      setRow('actual', actual !== null ? `${actual} Hz` : 'unavailable');
+      setRow('work', work !== null ? `${work} ms` : 'unavailable');
+      setRow('jitter', jitter !== null ? `${jitter} ms` : 'unavailable');
+      setRow('overruns', (typeof overruns === 'number' && typeof cycles === 'number')
+        ? `${overruns}/${cycles}` : 'unavailable');
+      setRow('quest_age', questAge !== null ? `${questAge} ms` : 'unavailable');
+      const ik = this._telemetryNumber(metrics.ik_ms);
+      const read = this._telemetryNumber(metrics.robot_read_ms);
+      const send = this._telemetryNumber(metrics.robot_send_ms);
+      const cmd = this._telemetryNumber(metrics.command_path_ms);
+      setRow('ik', ik !== null ? `${ik} ms` : 'unavailable');
+      setRow('robot_read', read !== null ? `${read} ms` : 'unavailable');
+      setRow('robot_send', send !== null ? `${send} ms` : 'unavailable');
+      setRow('command_path', cmd !== null ? `${cmd} ms` : 'unavailable');
+    }
+    // Capture: status line + basename-only last-capture line.
+    const capture = (sample && sample.capture) || null;
+    if (!capture) {
+      this.testingCaptureStatusText.setAttribute('value', 'Stopped');
+      this.testingCaptureStatusText.setAttribute('color', '#CFD8DC');
+      if (this.testingCaptureNameText) this.testingCaptureNameText.setAttribute('value', '');
+    } else if (capture.active === true) {
+      const n = Number(capture.samples);
+      const dur = Number(capture.duration_s);
+      let line = `Recording · ${Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0} samples`;
+      if (Number.isFinite(dur)) line += ` · ${dur.toFixed(1)} s`;
+      this.testingCaptureStatusText.setAttribute('value', line);
+      this.testingCaptureStatusText.setAttribute('color', '#A5D6A7');
+      if (this.testingCaptureNameText) this.testingCaptureNameText.setAttribute('value', '');
+    } else if (typeof capture.path === 'string' && capture.path) {
+      this.testingCaptureStatusText.setAttribute('value', 'Stopped');
+      this.testingCaptureStatusText.setAttribute('color', '#CFD8DC');
+      const base = this._testingCaptureBasename(capture.path);
+      if (this.testingCaptureNameText) {
+        this.testingCaptureNameText.setAttribute('value', base ? `Last capture: ${base}` : 'Last capture: unavailable');
+      }
+    } else {
+      this.testingCaptureStatusText.setAttribute('value', 'Stopped');
+      this.testingCaptureStatusText.setAttribute('color', '#CFD8DC');
+      if (this.testingCaptureNameText) this.testingCaptureNameText.setAttribute('value', '');
+    }
+    const captureActive = !!(capture && capture.active === true);
+    this.setButtonDisabled(this.testingCaptureStartButton, captureActive);
+    this.setButtonDisabled(this.testingCaptureStopButton, !captureActive);
+    if (this.activeTab === 'testing') this._layoutContent();
+  },
+
+  // Diagnostic Capture relay: narrow teleop_capture {enabled} message to the
+  // backend. Debug Mode never auto-starts capture; Stop drives the existing
+  // recorder through the existing poller.
+  onTestingCaptureStartAction: function() {
+    if (!this.d1bDiagnosticsEnabled) return;
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.sendTeleopCapture === 'function') {
+        window.webSocketManager.sendTeleopCapture(true);
+      }
+    } catch (_) { /* relay must never break the panel */ }
+  },
+
+  onTestingCaptureStopAction: function() {
+    if (!this.d1bDiagnosticsEnabled) return;
+    try {
+      if (window.webSocketManager && typeof window.webSocketManager.sendTeleopCapture === 'function') {
+        window.webSocketManager.sendTeleopCapture(false);
+      }
+    } catch (_) { /* relay must never break the panel */ }
   },
 
   onD1bStartAction: function() {
@@ -969,9 +1212,9 @@ AFRAME.registerComponent('websocket-panel', {
     this.d1bSaveResultText.setAttribute('value', message);
     const color = state === 'success' ? '#A5D6A7' : state === 'error' ? '#FF8A80' : '#CFD8DC';
     this.d1bSaveResultText.setAttribute('color', color);
-    // A result arriving while the trace modal is open changes the wrapped
-    // line count, so re-seat the d1b rows (layout only, no text change).
-    if (this.d1bOpen) this._layoutContent();
+    // A result arriving while the Testing tab is open changes the wrapped
+    // line count, so re-seat the testing rows (layout only, no text change).
+    if (this.activeTab === 'testing') this._layoutContent();
   },
 
   onControlTabAction: function() { this._setActiveTab('control'); },
@@ -1011,54 +1254,112 @@ AFRAME.registerComponent('websocket-panel', {
 
   _layoutContent: function() {
     if (!this.layout || !this.panel) return;
-    if (this.d1bOpen && this.d1bGroup) {
-      this.statusIndicator?.setAttribute('visible', false);
-      this.statusText?.setAttribute('visible', false);
-      this.tabControlButton?.setAttribute('visible', false);
-      this.tabGeneralButton?.setAttribute('visible', false);
-      this.tabRecordingButton?.setAttribute('visible', false);
-      this.controlGroup?.setAttribute('visible', false);
-      this.generalGroup?.setAttribute('visible', false);
-      this.recordingGroup?.setAttribute('visible', false);
+    // Defensive fallback: the Debug flag is injected per page load (no live
+    // toggle exists). Never lay out the Testing tab while the flag reads
+    // off; fall back to General.
+    if (!this.d1bDiagnosticsEnabled && this.activeTab === 'testing') {
+      this.activeTab = 'general';
+    }
+    this.testingOpen = false;
+    this.d1bOpen = false;
+    if (this.activeTab === 'testing' && this.d1bDiagnosticsEnabled && this.testingGroup) {
+      // Testing peer-tab vertical layout (Quest-readable, worst-case
+      // reserved). Order top-to-bottom: tab strip (0.225, bottom 0.192) ->
+      // divider (0.172) -> Testing title (0.135, top 0.155) -> Teleop Trace
+      // (title/status/save[2 lines]/4 buttons @0.070/help) -> Teleop
+      // Performance (title/status/9 two-column rows @0.032) -> Diagnostic
+      // Capture (title/status/name[1+ lines]/2 buttons @0.070/footer help).
+      // Every dynamic text reserves its wrapped lines (save 2 fixed,
+      // statuses/names/helps actual); section gaps are 0.06 edge-to-edge
+      // and button cadence is the Control-proven 0.070. The panel grows via
+      // _fitPanelToContent: no scrolling, shrinking, or hiding.
       this.keypadGroup?.setAttribute('visible', false);
       this.mappingGroup?.setAttribute('visible', false);
-      // E1 precision status lives on the tab layer, not in any group:
-      // hide it explicitly under every modal.
       this.precisionStatusText?.setAttribute('visible', false);
-      this.d1bGroup.setAttribute('visible', true);
-      this.d1bTitleText?.setAttribute('position', '0 0.26 0.018');
-      this.d1bStatusText?.setAttribute('position', '0 0.17 0.018');
-      // Dynamic Teleop Trace seating (mirrors the mapping-modal line
-      // reservation below): saveResult and help both wrap at wrap-count 42,
-      // so each reserves ceil(len/42) lines at the shared 0.040 line pitch.
-      // Help sits a text gap below the saveResult block bottom and Start sits
-      // a comfortable gap below the help block bottom; the four lower buttons
-      // keep their 0.080 cadence below Start and _fitPanelToContent grows the
-      // panel. The text gap (0.055) covers two 0.02 text halves plus margin so
-      // wrapped blocks always clear each other; the button gap (0.080) mirrors
-      // the mapping modal. Wrap-count and copy are untouched.
-      const d1bWrapCount = 42;
-      const d1bLineH = 0.040;
-      const d1bTextGap = 0.055;
-      const d1bButtonGap = 0.080;
-      const d1bTextLines = (value) => {
+      this.testingGroup.setAttribute('visible', true);
+      const wrapCount = 42;
+      const lineH = 0.040;
+      const textHalf = 0.020;
+      const buttonHalf = 0.033;
+      const buttonStep = 0.070;
+      const sectionGap = 0.060;
+      const edgeGap = 0.020;
+      const titleStatusStep = 0.055;
+      const metricPitch = this.testingPerfMetricPitch || 0.032;
+      const metricHalf = this.testingPerfMetricHalf || 0.012;
+      const textLines = (value, wrap) => {
+        const w = wrap || wrapCount;
         const text = String(value == null ? '' : value);
         if (!text) return 0;
-        return Math.max(1, Math.ceil(text.length / d1bWrapCount));
+        return Math.max(1, Math.ceil(text.length / w));
       };
-      const d1bSaveLines = d1bTextLines(this.d1bSaveResultText?.getAttribute('value'));
-      const d1bHelpLines = Math.max(1, d1bTextLines(this.d1bHelpText?.getAttribute('value')));
-      const d1bSaveY = 0.105;
-      const d1bHelpY = d1bSaveY - (d1bSaveLines > 1 ? (d1bSaveLines - 1) * d1bLineH : 0) - d1bTextGap;
-      const d1bStartY = d1bHelpY - (d1bHelpLines - 1) * d1bLineH - d1bButtonGap;
-      this.d1bSaveResultText?.setAttribute('position', `0 ${d1bSaveY} 0.018`);
-      this.d1bHelpText?.setAttribute('position', `0 ${d1bHelpY} 0.018`);
-      this.d1bStartButton?.setAttribute('position', `0 ${d1bStartY} 0.015`);
-      this.d1bStopButton?.setAttribute('position', `0 ${d1bStartY - 0.080} 0.015`);
-      this.d1bSavePcButton?.setAttribute('position', `0 ${d1bStartY - 0.160} 0.015`);
-      this.d1bDownloadButton?.setAttribute('position', `0 ${d1bStartY - 0.240} 0.015`);
-      this.d1bBackButton?.setAttribute('position', `0 ${d1bStartY - 0.320} 0.015`);
-      this._fitPanelToContent(d1bStartY - 0.320 - this.layout.buttonHeight / 2 - this.layout.bottomPadding);
+      const traceStatusLines = Math.max(1, textLines(this.d1bStatusText?.getAttribute('value')));
+      const traceHelpLines = Math.max(1, textLines(this.d1bHelpText?.getAttribute('value')));
+      const perfStatusLines = Math.max(1, textLines(this.testingPerfStatusText?.getAttribute('value')));
+      const capStatusLines = Math.max(1, textLines(this.testingCaptureStatusText?.getAttribute('value')));
+      const capNameValue = this.testingCaptureNameText?.getAttribute('value');
+      const capNameLines = capNameValue ? Math.max(1, textLines(capNameValue)) : 1;
+      const capHelpLines = Math.max(1, textLines(this.testingCaptureHelpText?.getAttribute('value')));
+      // Save-result always reserves 2 lines worst case (empty or short
+      // still occupies the block so buttons never shift under it).
+      const saveReserved = 2;
+      // TOP: title clearly below the tab band (tab bottom 0.192, title top
+      // 0.155 = 0.037 visible gap) with the mapping-style divider between.
+      const titleY = 0.135;
+      this.testingTitleText?.setAttribute('position', `0 ${titleY} 0.018`);
+      this.testingDivider?.setAttribute('position', '0 0.172 0.015');
+      // TELEOP TRACE section.
+      const titleBottom = titleY - textHalf;
+      const traceTitleY = titleBottom - sectionGap - textHalf;
+      this.d1bTitleText?.setAttribute('position', `0 ${traceTitleY} 0.018`);
+      const traceStatusY = traceTitleY - titleStatusStep;
+      this.d1bStatusText?.setAttribute('position', `0 ${traceStatusY} 0.018`);
+      const traceStatusBottom = traceStatusY - (traceStatusLines - 1) * lineH - textHalf;
+      const saveTopY = traceStatusBottom - edgeGap - textHalf;
+      this.d1bSaveResultText?.setAttribute('position', `0 ${saveTopY} 0.018`);
+      const saveBottom = saveTopY - (saveReserved - 1) * lineH - textHalf;
+      const traceStartY = saveBottom - edgeGap - buttonHalf;
+      this.d1bStartButton?.setAttribute('position', `0 ${traceStartY} 0.015`);
+      this.d1bStopButton?.setAttribute('position', `0 ${traceStartY - buttonStep} 0.015`);
+      this.d1bSavePcButton?.setAttribute('position', `0 ${traceStartY - 2 * buttonStep} 0.015`);
+      this.d1bDownloadButton?.setAttribute('position', `0 ${traceStartY - 3 * buttonStep} 0.015`);
+      const lastTraceBtnY = traceStartY - 3 * buttonStep;
+      const traceHelpTopY = (lastTraceBtnY - buttonHalf) - edgeGap - textHalf;
+      this.d1bHelpText?.setAttribute('position', `0 ${traceHelpTopY} 0.018`);
+      const traceHelpBottom = traceHelpTopY - (traceHelpLines - 1) * lineH - textHalf;
+      // TELEOP PERFORMANCE section: title, status, 9 two-column rows.
+      const perfLabelY = traceHelpBottom - sectionGap - textHalf;
+      this.testingPerfLabel?.setAttribute('position', `0 ${perfLabelY} 0.018`);
+      const perfStatusY = perfLabelY - titleStatusStep;
+      this.testingPerfStatusText?.setAttribute('position', `0 ${perfStatusY} 0.018`);
+      const perfStatusBottom = perfStatusY - (perfStatusLines - 1) * lineH - textHalf;
+      const firstRowY = perfStatusBottom - edgeGap - metricHalf;
+      const metricKeys = this.testingPerfMetricKeys || [];
+      metricKeys.forEach((key, index) => {
+        const rowY = firstRowY - index * metricPitch;
+        this.testingPerfRowLabels?.[key]?.setAttribute('position', `-0.30 ${rowY} 0.018`);
+        this.testingPerfRowValues?.[key]?.setAttribute('position', `0.30 ${rowY} 0.018`);
+      });
+      const lastRowY = firstRowY - Math.max(0, metricKeys.length - 1) * metricPitch;
+      const lastRowBottom = lastRowY - metricHalf;
+      // DIAGNOSTIC CAPTURE section.
+      const capLabelY = lastRowBottom - sectionGap - textHalf;
+      this.testingCaptureLabel?.setAttribute('position', `0 ${capLabelY} 0.018`);
+      const capStatusY = capLabelY - titleStatusStep;
+      this.testingCaptureStatusText?.setAttribute('position', `0 ${capStatusY} 0.018`);
+      const capStatusBottom = capStatusY - (capStatusLines - 1) * lineH - textHalf;
+      const capNameTopY = capStatusBottom - edgeGap - textHalf;
+      this.testingCaptureNameText?.setAttribute('position', `0 ${capNameTopY} 0.018`);
+      const capNameBottom = capNameTopY - (capNameLines - 1) * lineH - textHalf;
+      const capStartY = capNameBottom - edgeGap - buttonHalf;
+      this.testingCaptureStartButton?.setAttribute('position', `0 ${capStartY} 0.015`);
+      this.testingCaptureStopButton?.setAttribute('position', `0 ${capStartY - buttonStep} 0.015`);
+      const lastCapBtnY = capStartY - buttonStep;
+      const capHelpTopY = (lastCapBtnY - buttonHalf) - edgeGap - textHalf;
+      this.testingCaptureHelpText?.setAttribute('position', `0 ${capHelpTopY} 0.018`);
+      const capHelpBottom = capHelpTopY - (capHelpLines - 1) * lineH - textHalf;
+      const bottom = capHelpBottom - this.layout.bottomPadding;
+      this._fitPanelToContent(bottom);
       return;
     }
     if (this.keypadOpen && this.keypadGroup) {
@@ -1167,17 +1468,24 @@ AFRAME.registerComponent('websocket-panel', {
     }
     this.keypadGroup?.setAttribute('visible', false);
     this.mappingGroup?.setAttribute('visible', false);
-    this.d1bGroup?.setAttribute('visible', false);
+    this.testingGroup?.setAttribute('visible', this.activeTab === 'testing');
     this.statusIndicator?.setAttribute('visible', true);
     this.statusText?.setAttribute('visible', true);
     this.tabControlButton?.setAttribute('visible', true);
     this.tabGeneralButton?.setAttribute('visible', true);
     this.tabRecordingButton?.setAttribute('visible', true);
+    this.tabTestingButton?.setAttribute('visible', true);
     // Restore tab-group visibility without switching tabs (keypad close path).
-    if (['control', 'general', 'recording'].includes(this.activeTab)) {
-      this.controlGroup?.setAttribute('visible', this.activeTab === 'control');
-      this.generalGroup?.setAttribute('visible', this.activeTab === 'general');
-      this.recordingGroup?.setAttribute('visible', this.activeTab === 'recording');
+    {
+      const allowed = this.d1bDiagnosticsEnabled
+        ? ['control', 'general', 'recording', 'testing']
+        : ['control', 'general', 'recording'];
+      if (allowed.includes(this.activeTab)) {
+        this.controlGroup?.setAttribute('visible', this.activeTab === 'control');
+        this.generalGroup?.setAttribute('visible', this.activeTab === 'general');
+        this.recordingGroup?.setAttribute('visible', this.activeTab === 'recording');
+        this.testingGroup?.setAttribute('visible', this.activeTab === 'testing');
+      }
     }
     // B7 requirement 13, visible+disabled convention: the Trigger row stays
     // in the layout while visible on the Control tab and is greyed/disabled
@@ -1186,6 +1494,11 @@ AFRAME.registerComponent('websocket-panel', {
     // convention. The Control Scheme row itself is always visible, and the
     // mapping sub-page nav row is the single mapping entry, always visible
     // on the Control tab (hidden on every other tab like the other rows).
+    // Unified clamps: the single Movement Clamps row is always visible on
+    // Control; BOTH custom rows show while the unified mode is Custom
+    // (either field Custom covers a legacy split), hidden otherwise.
+    // Stored custom values are retained while hidden.
+    const showBothCustom = this.jointClampMode === 'Custom' || this.endEffectorClampMode === 'Custom';
     const controlVisible = [
       this.scaleButton,
       this.triggerModeButton,
@@ -1193,9 +1506,9 @@ AFRAME.registerComponent('websocket-panel', {
       this.gripSpeedRowVisible ? this.gripSpeedButton : null,
       this.wristRollRowVisible ? this.wristRollSpeedButton : null,
       this.naturalWristArcButton,
-      this.jointClampButton, this.endEffectorClampButton,
-      this.jointClampMode === 'Custom' ? this.jointCustomButton : null,
-      this.endEffectorClampMode === 'Custom' ? this.endEffectorCustomButton : null,
+      this.movementClampsButton,
+      showBothCustom ? this.jointCustomButton : null,
+      showBothCustom ? this.endEffectorCustomButton : null,
       this.controlSchemeButton,
       this.mappingNavButton
     ].filter(Boolean);
@@ -1230,8 +1543,12 @@ AFRAME.registerComponent('websocket-panel', {
     // ONE shared Custom reference block seated after the last Control
     // row. It takes no space when no Custom row is shown, and the Custom
     // buttons themselves keep their exact packed positions. The seat is the
-    // same whether one or both Custom rows show (no per-source stacking):
-    // each line steps a uniform 0.040 below the lastY - 0.055 seat.
+    // same whether one or both Custom rows show (no per-source stacking).
+    // Half-height-aware seating: help1 clears the last (button) row by one
+    // edgeGap, help lines step at a 0.044 pitch (0.004 edge gap), and the
+    // precision line below clears help3 by one edgeGap. With buttonHalf
+    // 0.033 / textHalf 0.020 / edgeGap 0.020: help1 = lastY - 0.073 and
+    // precision = help3 - 0.060.
     const showCustomHelp = this.activeTab === 'control'
       && (this.jointClampMode === 'Custom' || this.endEffectorClampMode === 'Custom');
     this.customHelpLine1?.setAttribute('visible', showCustomHelp);
@@ -1241,12 +1558,18 @@ AFRAME.registerComponent('websocket-panel', {
       // The compact control rows use the reclaimed seat immediately above the
       // help block; move the shared block up with it so its final glyph keeps
       // the established 0.02 m lower margin.
-      let helpY = lastY - (this.activeTab === 'control' ? 0.035 : 0.055);
+      const buttonHalf = 0.033;
+      const textHalf = 0.020;
+      const edgeGap = 0.020;
+      const helpPitch = 0.044;
+      let helpY = lastY - buttonHalf - edgeGap - textHalf;
       for (const line of [this.customHelpLine1, this.customHelpLine2, this.customHelpLine3]) {
         line.setAttribute('position', `0 ${helpY} 0.015`);
-        helpY -= 0.040;
+        helpY -= helpPitch;
       }
-      bottom = helpY;
+      // Seat the cursor one textHalf + edgeGap below help3 so the shared
+      // precision line below lands exactly on help3 - 0.060.
+      bottom = helpY + helpPitch - textHalf - edgeGap;
     }
     // E1 precision status: one compact line anchored below whatever the
     // tab already seated (Custom help block or the last row) on the
@@ -1304,40 +1627,25 @@ AFRAME.registerComponent('websocket-panel', {
     const plan = new Map();
     const set = (button, active) => { if (button) plan.set(button, !!active); };
     const applyPlan = () => this._applyInteractivePlan(plan);
-    if (this.d1bOpen) {
-      (this.controlRows || []).forEach((button) => set(button, false));
-      (this.generalRows || []).forEach((button) => set(button, false));
-      (this.recordingRows || []).forEach((button) => set(button, false));
-      [this.tabControlButton, this.tabGeneralButton, this.tabRecordingButton,
-        this.d1bStartButton, this.d1bStopButton, this.d1bSavePcButton, this.d1bDownloadButton,
-        this.d1bBackButton].forEach((button) => {
-        const component = button?.components && button.components['vr-button'];
-        const visible = button?.getAttribute('visible') !== false && button?.getAttribute('visible') !== 'false';
-        set(button, visible && !(component && component.data && component.data.disabled));
-      });
-      this._refreshRaycasters();
-      applyPlan();
-      return;
-    }
     // Explicitly clear every hidden modal target on exit. Hidden A-Frame
     // entities can otherwise retain a stale clickable class until the next
     // modal open.
     (this.mappingRowButtons || []).forEach((button) => set(button, false));
     set(this.mappingApplyButton, false);
     set(this.mappingBackButton, false);
-    [this.d1bStartButton, this.d1bStopButton, this.d1bSavePcButton, this.d1bDownloadButton, this.d1bBackButton]
-      .forEach((button) => set(button, false));
     if (this.keypadOpen) {
       // Modal exclusivity: every panel button outside the modal loses its
       // raycast class (with the existing stale-hover/press clearing) and
       // only the modal keys stay targets. Other panels' components are
-      // untouched.
+      // untouched. The tab strip loses its targets while the keypad is open.
       (this.controlRows || []).forEach((button) => set(button, false));
       (this.generalRows || []).forEach((button) => set(button, false));
       (this.recordingRows || []).forEach((button) => set(button, false));
+      (this.testingRows || []).forEach((button) => set(button, false));
       set(this.tabControlButton, false);
       set(this.tabGeneralButton, false);
       set(this.tabRecordingButton, false);
+      set(this.tabTestingButton, false);
       (this.keypadButtons || []).forEach((button) => set(button, true));
       this._refreshRaycasters();
       applyPlan();
@@ -1346,16 +1654,17 @@ AFRAME.registerComponent('websocket-panel', {
     if (this.mappingOpen) {
       // Modal exclusivity with live tabs: the 6 mapping rows, Apply (while
       // the draft is valid), and the back row stay raycast targets while the
-      // sub-page is open, AND the Control/General/Recording tabs stay
-      // interactive so tapping one discards the draft and switches
-      // immediately (see _setActiveTab). Everything else loses its raycast
-      // class.
+      // sub-page is open, AND the tabs stay interactive so tapping one
+      // discards the draft and switches immediately (see _setActiveTab).
+      // Everything else loses its raycast class.
       (this.controlRows || []).forEach((button) => set(button, false));
       (this.generalRows || []).forEach((button) => set(button, false));
       (this.recordingRows || []).forEach((button) => set(button, false));
+      (this.testingRows || []).forEach((button) => set(button, false));
       set(this.tabControlButton, true);
       set(this.tabGeneralButton, true);
       set(this.tabRecordingButton, true);
+      set(this.tabTestingButton, this.d1bDiagnosticsEnabled === true);
       (this.keypadButtons || []).forEach((button) => set(button, false));
       // Draft edits never enter the pending state, so the rows stay live
       // for multi-tap editing; an in-flight Apply send still freezes the
@@ -1373,6 +1682,7 @@ AFRAME.registerComponent('websocket-panel', {
     const controlActive = this.activeTab === 'control';
     const generalActive = this.activeTab === 'general';
     const recordingActive = this.activeTab === 'recording';
+    const testingActive = this.activeTab === 'testing' && this.d1bDiagnosticsEnabled === true;
     (this.controlRows || []).forEach((button) => {
       // Custom rows and the requirement-13 contextual rows (Trigger, Grip
       // Speed) are raycastable only while visible; every other Control row
@@ -1397,12 +1707,17 @@ AFRAME.registerComponent('websocket-panel', {
       const component = button.components && button.components['vr-button'];
       set(button, recordingActive && !(component && component.data && component.data.disabled));
     });
+    (this.testingRows || []).forEach((button) => {
+      const component = button && button.components && button.components['vr-button'];
+      set(button, testingActive && !(component && component.data && component.data.disabled));
+    });
     // The tab strip stays reachable in normal mode (it must be re-armed
     // after modal exclusivity removed it), while the hidden keypad keys and
     // mapping controls are never raycast targets outside their modals.
     set(this.tabControlButton, true);
     set(this.tabGeneralButton, true);
     set(this.tabRecordingButton, true);
+    set(this.tabTestingButton, this.d1bDiagnosticsEnabled === true);
     (this.keypadButtons || []).forEach((button) => set(button, false));
     (this.mappingRowButtons || []).forEach((button) => set(button, false));
     set(this.mappingApplyButton, false);
@@ -1444,12 +1759,17 @@ AFRAME.registerComponent('websocket-panel', {
     setText(this.gripSpeedButton, `Grip Speed: ${this.gripperSpeedMode}`);
     setText(this.wristRollSpeedButton, `Wrist Roll Speed: ${this.wristRollSpeedMode}`);
     setText(this.naturalWristArcButton, `Natural Arc: ${this.naturalWristArc}`);
-    setText(this.jointClampButton, `Joint: ${this.jointClampMode}`);
-    setText(this.endEffectorClampButton, `EE: ${this.endEffectorClampMode}`);
+    setText(this.movementClampsButton, `Movement Clamps: ${this._movementClampDisplay()}`);
     setText(this.jointCustomButton, `Joint Custom: ${this.jointCustomDeg} ${Number(this.jointCustomDeg) === 1 ? 'degree' : 'degrees'}`);
     setText(this.endEffectorCustomButton, `EE Custom: ${this.endEffectorCustomMm} mm`);
-    this.jointCustomButton?.setAttribute('visible', this.jointClampMode === 'Custom');
-    this.endEffectorCustomButton?.setAttribute('visible', this.endEffectorClampMode === 'Custom');
+    // Unified Custom: BOTH custom rows show while the unified mode is Custom
+    // (either field Custom covers a legacy joint!=EE split); otherwise both
+    // hide. Changing away never deletes the stored values.
+    {
+      const showBothCustom = this.jointClampMode === 'Custom' || this.endEffectorClampMode === 'Custom';
+      this.jointCustomButton?.setAttribute('visible', showBothCustom);
+      this.endEffectorCustomButton?.setAttribute('visible', showBothCustom);
+    }
     setText(this.controlSchemeButton, `Control Scheme: ${this.controlScheme}`);
     // Sub-page nav row: constant label, visible on the Control tab only. It
     // is the single mapping navigation entry (the old Custom-only Edit
@@ -1798,16 +2118,29 @@ AFRAME.registerComponent('websocket-panel', {
     );
   },
 
-  onJointClampButtonAction: function() {
-    const index = this.jointClampModes.indexOf(this.jointClampMode);
-    this.jointClampMode = this.jointClampModes[(index + 1) % this.jointClampModes.length];
-    this.clampSettingsDirty = true;
-    this.updateControlControls(); this.sendCurrentRuntimeSettings();
+  // ONE shared Movement Clamps cycle (canonical order Off, Low, Medium,
+  // High, Custom). Mirrors the desktop cycleSharedClamp policy exactly: a
+  // joint!=EE split renders as display-only Mixed (never sent) and the first
+  // press from Mixed resolves BOTH fields to Medium, the repository fresh
+  // default, so a legacy split can never loosen clamps to Off; later presses
+  // continue the canonical order from Medium.
+  _movementClampDisplay: function() {
+    return this.jointClampMode === this.endEffectorClampMode ? this.jointClampMode : 'Mixed';
   },
 
-  onEndEffectorClampButtonAction: function() {
-    const index = this.endEffectorClampModes.indexOf(this.endEffectorClampMode);
-    this.endEffectorClampMode = this.endEffectorClampModes[(index + 1) % this.endEffectorClampModes.length];
+  onMovementClampsButtonAction: function() {
+    const order = this.jointClampModes;
+    const current = this._movementClampDisplay();
+    let next;
+    if (current === 'Mixed') {
+      next = 'Medium';
+    } else {
+      const base = current || order[0];
+      const index = order.indexOf(base);
+      next = index < 0 ? order[0] : order[(index + 1) % order.length];
+    }
+    this.jointClampMode = next;
+    this.endEffectorClampMode = next;
     this.clampSettingsDirty = true;
     this.updateControlControls(); this.sendCurrentRuntimeSettings();
   },
@@ -2901,8 +3234,7 @@ AFRAME.registerComponent('websocket-panel', {
       removeAction(this.wristRollSpeedButton, this.onWristRollSpeedButtonAction);
     }
     removeAction(this.naturalWristArcButton, this.onNaturalWristArcButtonAction);
-    removeAction(this.jointClampButton, this.onJointClampButtonAction);
-    removeAction(this.endEffectorClampButton, this.onEndEffectorClampButtonAction);
+    removeAction(this.movementClampsButton, this.onMovementClampsButtonAction);
     removeAction(this.jointCustomButton, this.onJointCustomButtonAction);
     removeAction(this.endEffectorCustomButton, this.onEndEffectorCustomButtonAction);
     removeAction(this.controlSchemeButton, this.onControlSchemeButtonAction);
@@ -2922,12 +3254,15 @@ AFRAME.registerComponent('websocket-panel', {
     if (typeof window.webSocketManager?.setMappingEditorActive === 'function') {
       try { window.webSocketManager.setMappingEditorActive(false); } catch (_) { /* teardown */ }
     }
-    removeAction(this.d1bEntryButton, this.onD1bOpenAction);
+    removeAction(this.tabTestingButton, this.onTestingTabAction);
+    this.testingOpen = false;
+    this.d1bOpen = false;
     removeAction(this.d1bStartButton, this.onD1bStartAction);
     removeAction(this.d1bStopButton, this.onD1bStopAction);
     removeAction(this.d1bSavePcButton, this.onD1bSavePcAction);
     removeAction(this.d1bDownloadButton, this.onD1bDownloadAction);
-    removeAction(this.d1bBackButton, this.onD1bBackAction);
+    removeAction(this.testingCaptureStartButton, this.onTestingCaptureStartAction);
+    removeAction(this.testingCaptureStopButton, this.onTestingCaptureStopAction);
     (this.keypadButtons || []).forEach((button) => {
       if (button) button.removeEventListener('button-action', button._websocketPanelActionHandler);
     });
@@ -2942,6 +3277,7 @@ AFRAME.registerComponent('websocket-panel', {
     removeAction(this.tabControlButton, this.onControlTabAction);
     removeAction(this.tabGeneralButton, this.onGeneralTabAction);
     removeAction(this.tabRecordingButton, this.onRecordingTabAction);
+    removeAction(this.tabTestingButton, this.onTestingTabAction);
     removeAction(this.recordButton, this.onRecordAction);
     removeAction(this.discardButton, this.onDiscardAction);
     removeAction(this.finalizeButton, this.onFinalizeAction);
@@ -2953,6 +3289,14 @@ AFRAME.registerComponent('websocket-panel', {
     }
     window.removeEventListener('telerobot-runtime-settings', this.onRuntimeSettingsState);
     window.removeEventListener('telerobot-runtime-settings-ack', this.onRuntimeSettingsAck);
+    try {
+      if (this._onTeleopTelemetryEvent) {
+        window.removeEventListener('telerobot-teleop-telemetry', this._onTeleopTelemetryEvent);
+      }
+    } catch (_) { /* teardown */ }
+    this._onTeleopTelemetryEvent = null;
+    this.teleopTelemetry = null;
+    this.teleopTelemetryHasSample = false;
     window.removeEventListener('telerobot-ar-unsupported', this.onArUnsupported);
     window.removeEventListener('telerobot-recording-stop-requested', this.onExternalStopRequested);
     // E1 precision display teardown (best-effort; never breaks remove).

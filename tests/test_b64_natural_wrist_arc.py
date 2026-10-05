@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from telerobot.controller.teleop_math import natural_wrist_arc_position, shared_wrist_pivot
-from telerobot.controller.vr_processor import EEReferenceAndDelta
+from telerobot.controller.vr_processor import EEReferenceAndDelta, KinematicsNumericalFailure
 
 
 def test_identity_orientation_has_zero_arc_delta_and_preserves_translation():
@@ -1106,7 +1106,7 @@ def test_ik_still_runs_on_arc_output_with_joint_clamp_settings():
         natural_wrist_arc=True,
     )
     step_names = [type(step).__name__ for step in pipeline.steps]
-    assert step_names.index("InverseKinematicsEEToJoints") > step_names.index(
+    assert step_names.index("ContainedInverseKinematicsEEToJoints") > step_names.index(
         "EEBoundsAndSafety"
     )
     ee_step = pipeline.steps[1]
@@ -1675,7 +1675,7 @@ def test_natural_arc_persistent_fk_failure_still_raises():
         natural_wrist_arc=False,
     )
     step.natural_wrist_arc = True
-    with pytest.raises(RuntimeError, match="persistent FK failure"):
+    with pytest.raises(KinematicsNumericalFailure, match="persistent FK failure"):
         step(_ee_transition(_ee_action()))
 
 
@@ -2255,7 +2255,7 @@ def test_missing_robot_state_is_never_silently_manufactured():
             motor_names=["shoulder_pan"],
             natural_wrist_arc=natural,
         )
-        with pytest.raises(ValueError, match="Joints observation is require"):
+        with pytest.raises(KinematicsNumericalFailure, match="Joints observation is require"):
             step({"action": dict(_ee_action()), "observation": None})
 
     class _StrictKinematics(_CrossedKinematics):
@@ -2273,7 +2273,7 @@ def test_missing_robot_state_is_never_silently_manufactured():
             motor_names=["shoulder_pan"],
             natural_wrist_arc=natural,
         )
-        with pytest.raises(ValueError, match="no joint state"):
+        with pytest.raises(KinematicsNumericalFailure, match="no joint state"):
             step({"action": _ee_action(), "observation": {}})
 
     class _AlwaysNanKinematics(_CrossedKinematics):

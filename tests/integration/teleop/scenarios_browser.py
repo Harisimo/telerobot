@@ -36,6 +36,7 @@ BACKEND_PORT = 8080  # the production page hardcodes ws(s)://<host>:8080
 
 BROWSER_ORDER = [
     "b7_visual",
+    "b7_testing_visual",
     "browser_load",
     "browser_standard",
     "browser_alternative",
@@ -58,6 +59,17 @@ BROWSER_SCENARIOS = {
         },
         "invariants": [
             "mapping_change_alone_causes_no_motion",
+            "sequence_numbers_monotonic",
+        ],
+    },
+    "b7_testing_visual": {
+        "description": "real production-page Debug Testing-page visual inspection (visual-only, no backend connect): Debug ON controls with Testing nav, Movement Clamps High/Custom/Mixed, Testing page, Teleop Trace stopped + section + recording + save-blocked + long-save, live/stopped/recording telemetry fixtures, short/long capture basenames, narrow Testing, back to controls; Debug OFF captures the plain controls page",
+        "expects": {
+            "visual_min": 17,
+            "visual_only": True,
+            "testing_visual": True,
+        },
+        "invariants": [
             "sequence_numbers_monotonic",
         ],
     },

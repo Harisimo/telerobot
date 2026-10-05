@@ -8,9 +8,11 @@ loop and no Tk objects.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +70,23 @@ from .policy_runtime import extract_dataset_task, normalize_task_instruction
 _BASE_READS = frozenset({"snapshot", "logs", "logs.ai"})
 _OPTIONAL_READS = frozenset({"remote-link", "webxr-link", "camera-previews", "calibration-export"})
 _KNOWN_READS = _BASE_READS | _OPTIONAL_READS
+# Server-side D1B teleop-trace bridge. The desktop dashboard cannot reach
+# the browser-local ``/api/d1b/capture`` records; its trace is the
+# backend's D1B session rings, driven through a one-shot command file the
+# CLI polls (mirroring the quest-capture handoff) and observed through a
+# status sidecar plus the genuine ``teleop_trace_*.json`` artifacts.
+_TELEOP_TRACE_ACTIONS = frozenset({"start", "stop", "save"})
+_TELEOP_TRACE_SESSIONS = frozenset({"idle", "recording", "stopped"})
+_TELEOP_TRACE_COMMAND_NAME = ".teleop_trace_command.json"
+_TELEOP_TRACE_STATUS_NAME = ".teleop_trace_status.json"
+# Only the real server-side trace artifacts are ever listed or served:
+# ``teleop_trace_<UTC>.json`` (legacy shutdown dump),
+# ``teleop_trace_session_<UTC>_<hex8>.json`` (explicit desktop-session save),
+# and ``teleop_trace_browser_<UTC>_<us>Z_<hex8>.json`` (browser upload capture).
+_TELEOP_TRACE_FILE_PATTERN = re.compile(
+    r"^teleop_trace_(\d{8}T\d{6}Z|session_\d{8}T\d{6}Z_[0-9a-f]{8}|browser_\d{8}T\d{6}_\d{6}Z_[0-9a-f]{8})\.json$"
+)
+_TELEOP_TRACE_MAX_FILES = 50
 # B7 control keys ride the same runtime-settings channel as the other live
 # teleop controls, but they are DURABLE (never reset as session-only; see
 # _reset_session_teleop_settings and LauncherSettingsRepository.save).
@@ -206,6 +225,12 @@ class HeadlessBrowserSupervisor:
         self.recording_target = BrowserRecordingTargetService(Path(config_path))
         self._quest_capture_command_path = (
             Path(config_path).resolve().parent / ".quest_motion_capture_command.json"
+        )
+        self._teleop_trace_command_path = (
+            Path(config_path).resolve().parent / _TELEOP_TRACE_COMMAND_NAME
+        )
+        self._teleop_trace_status_path = (
+            Path(config_path).resolve().parent / _TELEOP_TRACE_STATUS_NAME
         )
         # These switches belong to a running dashboard session, not the saved
         # preferences. Server restarts reuse this instance and keep user choices.
@@ -670,6 +695,8 @@ class HeadlessBrowserSupervisor:
             return self._set_teleop_settings(command.get("payload"))
         if command_type == "teleop.capture":
             return self._set_teleop_capture(command.get("payload"))
+        if command_type == "teleop.trace":
+            return self._set_teleop_trace(command.get("payload"))
         if command_type == "recording.config":
             return self._set_recording_config(command.get("payload"))
         if command_type in PART_2_COMMANDS:
@@ -1209,6 +1236,138 @@ class HeadlessBrowserSupervisor:
             return {"status": "failed", "reason_code": "capture_command_failed"}
         return {"status": "succeeded"}
 
+    def _set_teleop_trace(self, payload: object) -> Mapping[str, Any]:
+        """Request one server-side D1B trace transition via the CLI handoff.
+
+        The desktop dashboard drives the backend's existing D1B session
+        rings only; nothing here touches the browser-local headset capture.
+        """
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != {"action"}
+            or payload["action"] not in _TELEOP_TRACE_ACTIONS
+        ):
+            return {"status": "rejected", "reason_code": "invalid_payload"}
+        if self.backend.lifecycle.snapshot()["status"] != "running":
+            return {"status": "rejected", "reason_code": "server_must_be_running"}
+        if not self._settings.debug_logs:
+            return {"status": "rejected", "reason_code": "trace_unavailable"}
+        command = {
+            "action": payload["action"],
+            "requested_at": time.time(),
+            "request_id": f"{time.time_ns():x}",
+        }
+        temporary = self._teleop_trace_command_path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps(command), encoding="utf-8")
+            temporary.replace(self._teleop_trace_command_path)
+        except OSError as exc:
+            self._log(f"Teleop trace command failed: {exc}")
+            return {"status": "failed", "reason_code": "trace_command_failed"}
+        return {"status": "succeeded"}
+
+    def _teleop_trace_runtime_dir(self) -> Path:
+        """Return the `_runtime` dir shared with the backend process.
+
+        The WSL backend starts with its checkout as cwd and writes relative
+        ``_runtime/teleop_trace_*.json`` dumps; the config file lives at the
+        checkout root, so ``config.parent/_runtime`` is the same directory
+        the supervisor sees natively on Windows.
+        """
+        return self.recording_target.config_path.resolve().parent / "_runtime"
+
+    def _read_teleop_trace_status(self) -> Mapping[str, Any]:
+        try:
+            document = json.loads(
+                self._teleop_trace_status_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return {}
+        return document if isinstance(document, Mapping) else {}
+
+    def _teleop_trace_snapshot(self) -> Mapping[str, Any]:
+        """Describe the server-side D1B session trace without copying records.
+
+        Records stay in the backend rings (the headset panel's cheap
+        ``count()`` rule applies); the snapshot carries only the status
+        sidecar plus the genuine artifact listing.
+        """
+        status = self._read_teleop_trace_status()
+        files: list[dict[str, Any]] = []
+        try:
+            runtime_dir = self._teleop_trace_runtime_dir()
+            candidates = [
+                path
+                for path in runtime_dir.glob("teleop_trace_*.json")
+                if path.is_file()
+                and _TELEOP_TRACE_FILE_PATTERN.fullmatch(path.name) is not None
+            ]
+            candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+            for path in candidates[:_TELEOP_TRACE_MAX_FILES]:
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                try:
+                    modified = datetime.fromtimestamp(
+                        stat.st_mtime, tz=timezone.utc
+                    ).isoformat().replace("+00:00", "Z")
+                except (OSError, OverflowError, ValueError):
+                    modified = None
+                files.append(
+                    {
+                        "name": path.name,
+                        "size_bytes": stat.st_size,
+                        "modified_at": modified,
+                    }
+                )
+        except OSError:
+            files = []
+        recording = status.get("recording")
+        records = status.get("records")
+        session = status.get("session")
+        return {
+            "origin": "server_d1b_session",
+            "available": bool(self._settings.debug_logs),
+            "session": session if session in _TELEOP_TRACE_SESSIONS else "idle",
+            "recording": recording if isinstance(recording, bool) else False,
+            "records": records if isinstance(records, int) and records >= 0 else 0,
+            "last_path": (
+                status.get("last_path")
+                if isinstance(status.get("last_path"), str)
+                else None
+            ),
+            "updated_at": (
+                status.get("updated_at")
+                if isinstance(status.get("updated_at"), str)
+                else None
+            ),
+            "files": files,
+        }
+
+    def read_teleop_trace_file(self, name: object) -> Path | None:
+        """Resolve one allowlisted trace artifact for download, or None.
+
+        Serves only genuine ``teleop_trace_*.json`` names; the resolved
+        path must stay contained inside the shared runtime dir.
+        """
+        if (
+            not isinstance(name, str)
+            or _TELEOP_TRACE_FILE_PATTERN.fullmatch(name) is None
+        ):
+            return None
+        try:
+            runtime_dir = self._teleop_trace_runtime_dir().resolve()
+            candidate = (runtime_dir / name).resolve()
+        except (OSError, ValueError):
+            return None
+        if candidate != runtime_dir and runtime_dir not in candidate.parents:
+            return None
+        try:
+            return candidate if candidate.is_file() else None
+        except OSError:
+            return None
+
     def _set_recording_config(self, payload: object) -> Mapping[str, Any]:
         required = {
             "enabled",
@@ -1580,15 +1739,16 @@ class HeadlessBrowserSupervisor:
             if self._training is not None and selected_dataset
             else {}
         )
-        return project_supervisor_observation(
-            lifecycle=lifecycle,
-            settings=self._settings,
-            recording=recording,
-            runtime_telemetry=self._runtime_telemetry,
-            assignment=assignment,
-            supported_commands=self.supported_commands,
-            supported_reads=self.supported_reads,
-            profile_requires_new_dataset=self._profile_requires_new_dataset,
+        observation = dict(
+            project_supervisor_observation(
+                lifecycle=lifecycle,
+                settings=self._settings,
+                recording=recording,
+                runtime_telemetry=self._runtime_telemetry,
+                assignment=assignment,
+                supported_commands=self.supported_commands,
+                supported_reads=self.supported_reads,
+                profile_requires_new_dataset=self._profile_requires_new_dataset,
             validation=validation,
             dataset_fusion=(
                 self._fusion.snapshot().as_dict() if self._fusion is not None else None
@@ -1655,7 +1815,24 @@ class HeadlessBrowserSupervisor:
                     if isinstance(validation.get("summary", {}), Mapping) else False
                 ),
             },
+            )
         )
+        # Sibling key: existing snapshot consumers tolerate unknown top-level
+        # keys, and the trace projection never mutates supervisor state.
+        try:
+            observation["trace"] = dict(self._teleop_trace_snapshot())
+        except Exception:
+            observation["trace"] = {
+                "origin": "server_d1b_session",
+                "available": bool(self._settings.debug_logs),
+                "session": "idle",
+                "recording": False,
+                "records": 0,
+                "last_path": None,
+                "updated_at": None,
+                "files": [],
+            }
+        return observation
 
     def _recover(self, exc: Exception) -> None:
         self._last_error = type(exc).__name__

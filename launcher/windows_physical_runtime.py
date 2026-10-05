@@ -189,7 +189,6 @@ class WindowsPhysicalRuntime:
                     f"⚠️ Failed to attach Arm BUSID {arm_busid}: {detail}\n"
                 )
                 return False
-            self.log_to_terminal(f"✨ Successfully attached Arm BUSID {arm_busid}!\n")
             port = self._find_serial_port(self, attempts=12, delay_s=1.0)
             if not port:
                 self.log_to_terminal(
@@ -197,7 +196,7 @@ class WindowsPhysicalRuntime:
                 )
                 return False
             self.detected_port = port
-            self.log_to_terminal(f"✨ Auto-detected Arm Port: {port}\n")
+            self.log_to_terminal(f"✅ Robot USB attached to WSL — BUSID {arm_busid}, {port}\n")
             return True
         except Exception as exc:
             self.log_to_terminal(f"⚠️ Error attaching Arm: {exc}\n")

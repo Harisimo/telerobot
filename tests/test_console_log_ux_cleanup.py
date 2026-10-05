@@ -1,18 +1,24 @@
-"""Console/log UX cleanup: metrics throttle, unavailable-transition, delta logging.
+"""Console/log UX cleanup: transition-only metrics, stop summary, delta logging.
 
 Covers the ``telerobot.logger`` emission rules and the
 ``telerobot.cli`` runtime-settings debug dumps:
 
-* no-samples (``actual=unavailable`` / ``control=0/0``) metrics emit at
-  most one state-transition line per streak, then suppress repeats until
-  meaningful metrics return (including post-stop);
-* valid active-metrics lines are wall-clock throttled to roughly 5 s
-  (``METRICS_EMIT_INTERVAL_S``) via an injectable monotonic clock, while
-  ``Loop`` / durable ``Recording loop`` lines keep their cadence;
+* the ``⏱ Teleop metrics`` line emits once per validity-state
+  transition only (first valid sample, then only
+  valid<->unavailable crossings that carry information): initial and
+  terminal invalid windows emit nothing, while an invalid window that
+  carries active capture progress still emits so the dashboard capture
+  slice stays live; steady valid or steady unavailable windows emit
+  nothing, so there is no periodic steady-state line;
+* a short ``METRICS_TRANSITION_DEBOUNCE_S`` debounce drops flapping
+  transitions while still tracking state, via an injectable clock;
+* at teleop stop exactly one display-only ``Teleop summary`` line is
+  emitted from the last valid sample (ignored by the telemetry parser
+  by design);
 * unchanged runtime-settings applies log no dict; changed applies log
   only the changed fields (delta);
 * warnings/errors/lifecycle paths are never gated;
-* the valid metrics line keeps the prefix/shape (including the
+* the transition metrics line keeps the prefix/shape (including the
   ``capture_active={0|1}`` suffix) that ``launcher/runtime_telemetry.py``
   parses.
 """
@@ -28,7 +34,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from launcher.runtime_telemetry import RuntimeTelemetry  # noqa: E402
 from telerobot.logger import (  # noqa: E402
-    METRICS_EMIT_INTERVAL_S,
+    METRICS_TRANSITION_DEBOUNCE_S,
+    format_teleop_summary,
     maybe_log_loop_timing,
     reset_metrics_emit_state,
     teleop_metrics_have_samples,
@@ -164,24 +171,28 @@ class UnavailableTransitionTests(unittest.TestCase):
     def setUp(self):
         reset_metrics_emit_state()
 
-    def test_single_transition_then_suppressed_until_samples_return(self):
+    def test_initial_invalid_window_is_silent_but_tracks_state(self):
         logger = Mock()
         _emit(logger, 100, _empty_metrics(), now=1000.0)
         _emit(logger, 200, _empty_metrics(), now=1001.0)
         _emit(logger, 300, _empty_metrics(), now=1002.0)
+        # Initial/steady invalid windows carry no samples and no capture
+        # progress: no terminal spam.  The idle cadence line itself is gone
+        # too, so the backend emits nothing at all here.
+        self.assertEqual(_metrics_lines(logger), [])
+        self.assertEqual(logger.info.call_count, 0)
+        # State was still tracked: the first valid window emits as the
+        # unavailable->valid transition.
+        _emit(logger, 400, _valid_metrics(), now=1010.0)
         lines = _metrics_lines(logger)
         self.assertEqual(len(lines), 1)
-        self.assertIn("actual=unavailable", lines[0])
-        self.assertIn("control=0/0", lines[0])
-        # The idle cadence line itself is unaffected by metrics gating.
-        self.assertEqual(logger.info.call_count, 3 + 1)
+        self.assertIn("actual=29.8Hz", lines[0])
 
     def test_post_stop_repetition_uses_the_same_mechanism(self):
         logger = Mock()
         _emit(logger, 100, _empty_metrics(), now=1000.0, recording=True)
         _emit(logger, 200, _empty_metrics(), now=1001.0, recording=True)
-        lines = _metrics_lines(logger)
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(_metrics_lines(logger), [])
         # Durable recording lines still emit on every cadence tick.
         recording = [
             call.args[0]
@@ -190,50 +201,178 @@ class UnavailableTransitionTests(unittest.TestCase):
         ]
         self.assertEqual(len(recording), 2)
 
-    def test_new_empty_streak_after_valid_metrics_emits_once_more(self):
+    def test_terminal_invalid_after_valid_is_silent(self):
         logger = Mock()
         _emit(logger, 100, _empty_metrics(), now=1000.0)
         _emit(logger, 200, _empty_metrics(), now=1001.0)
         _emit(logger, 300, _valid_metrics(), now=1010.0)
-        _emit(logger, 400, _empty_metrics(), now=1011.0)
-        _emit(logger, 500, _empty_metrics(), now=1012.0)
+        _emit(logger, 400, _empty_metrics(), now=1020.0)
+        _emit(logger, 500, _empty_metrics(), now=1021.0)
+        # Only the first valid window emits; the initial and terminal
+        # invalid windows are suppressed.
         lines = _metrics_lines(logger)
-        self.assertEqual(len(lines), 3)
-        self.assertIn("actual=unavailable", lines[0])
-        self.assertIn("actual=29.8Hz", lines[1])
-        self.assertIn("actual=unavailable", lines[2])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("actual=29.8Hz", lines[0])
 
-
-class MetricsThrottleTests(unittest.TestCase):
-    def setUp(self):
-        reset_metrics_emit_state()
-
-    def test_interval_constant_is_roughly_five_seconds(self):
-        self.assertEqual(METRICS_EMIT_INTERVAL_S, 5.0)
-
-    def test_valid_metrics_emit_at_most_once_per_five_seconds(self):
+    def test_invalid_window_with_capture_progress_still_emits(self):
         logger = Mock()
         _emit(logger, 100, _valid_metrics(), now=1000.0)
         self.assertEqual(len(_metrics_lines(logger)), 1)
-        # ~1.7 s later (the old every-100-loops cadence at 60 Hz): suppressed.
-        _emit(logger, 200, _valid_metrics(), now=1001.7)
-        self.assertEqual(len(_metrics_lines(logger)), 1)
-        # Still inside the window: suppressed.
-        _emit(logger, 300, _valid_metrics(), now=1004.9)
-        self.assertEqual(len(_metrics_lines(logger)), 1)
-        # Past the window: emits again.
-        _emit(logger, 400, _valid_metrics(), now=1005.1)
+        # Valid->unavailable crossing that carries active capture progress
+        # still emits: RuntimeTelemetry updates the dashboard capture slice
+        # from it.
+        _emit(
+            logger,
+            200,
+            _empty_metrics(),
+            now=1010.0,
+            capture_active=True,
+            capture_samples=9,
+            capture_duration_s=2.0,
+        )
         lines = _metrics_lines(logger)
         self.assertEqual(len(lines), 2)
-        # Every cadence tick still produced its idle line.
+        self.assertIn("actual=unavailable", lines[1])
+        self.assertIn("capture_active=1", lines[1])
+        self.assertIn("capture_samples=9", lines[1])
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        telemetry.consume(lines[1])
+        self.assertEqual(telemetry.capture["status"], "capturing")
+        self.assertEqual(telemetry.capture["samples"], 9)
+        self.assertAlmostEqual(telemetry.capture["duration_s"], 2.0)
+        # Steady capture-carrying invalid afterwards: silent again.
+        _emit(
+            logger,
+            300,
+            _empty_metrics(),
+            now=1020.0,
+            capture_active=True,
+            capture_samples=10,
+            capture_duration_s=3.0,
+        )
+        self.assertEqual(len(_metrics_lines(logger)), 2)
+
+
+class TransitionPolicyTests(unittest.TestCase):
+    """Steady-state silence: no periodic metrics line in either state."""
+
+    def setUp(self):
+        reset_metrics_emit_state()
+
+    def tearDown(self):
+        reset_metrics_emit_state()
+
+    def test_debounce_constant_is_five_seconds(self):
+        self.assertEqual(METRICS_TRANSITION_DEBOUNCE_S, 5.0)
+
+    def test_steady_valid_emits_exactly_once_never_periodic(self):
+        logger = Mock()
+        _emit(logger, 100, _valid_metrics(), now=1000.0)
+        self.assertEqual(len(_metrics_lines(logger)), 1)
+        # Every later tick is steady valid: silent, however far apart --
+        # including well past the old ~10 s periodic window.
+        for loop_count, now in (
+            (200, 1001.7),
+            (300, 1004.9),
+            (400, 1005.1),
+            (500, 1009.9),
+            (600, 1010.1),
+            (700, 1100.0),
+            (800, 2000.0),
+        ):
+            _emit(logger, loop_count, _valid_metrics(), now=now)
+            self.assertEqual(len(_metrics_lines(logger)), 1)
+        # The idle ``⏱ Loop`` cadence line is gone: the only emission across
+        # all eight ticks is the single metrics transition line.
         idle = [
             call.args[0]
             for call in logger.info.call_args_list
             if call.args[0].startswith("⏱ Loop")
         ]
-        self.assertEqual(len(idle), 4)
+        self.assertEqual(idle, [])
+        self.assertEqual(logger.info.call_count, 1)
 
-    def test_recording_line_stays_durable_while_metrics_throttle(self):
+    def test_unavailable_to_valid_emits_once(self):
+        logger = Mock()
+        # The initial invalid window is silent (but tracked)...
+        _emit(logger, 100, _empty_metrics(), now=1000.0)
+        self.assertEqual(_metrics_lines(logger), [])
+        # ...so the first valid window emits as the transition.
+        _emit(logger, 200, _valid_metrics(), now=1010.0)
+        lines = _metrics_lines(logger)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("actual=29.8Hz", lines[0])
+        # Steady valid afterwards: silent.
+        _emit(logger, 300, _valid_metrics(), now=1020.0)
+        self.assertEqual(len(_metrics_lines(logger)), 1)
+
+    def test_valid_to_unavailable_is_silent_terminal(self):
+        logger = Mock()
+        _emit(logger, 100, _valid_metrics(), now=1000.0)
+        # The terminal invalid window carries no samples and no capture
+        # progress: suppressed, not a second transition line.
+        _emit(logger, 200, _empty_metrics(), now=1010.0)
+        lines = _metrics_lines(logger)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("actual=29.8Hz", lines[0])
+        # Steady unavailable afterwards: silent.
+        _emit(logger, 300, _empty_metrics(), now=1020.0)
+        self.assertEqual(len(_metrics_lines(logger)), 1)
+
+    def test_steady_unavailable_never_emits(self):
+        logger = Mock()
+        for loop_count, now in ((100, 1000.0), (200, 1001.0), (300, 1100.0)):
+            _emit(logger, loop_count, _empty_metrics(), now=now)
+        self.assertEqual(_metrics_lines(logger), [])
+        self.assertEqual(logger.info.call_count, 0)
+
+    def test_rapid_flap_is_debounced_but_settled_state_emits(self):
+        logger = Mock()
+        _emit(logger, 100, _valid_metrics(), now=1000.0)
+        self.assertEqual(len(_metrics_lines(logger)), 1)
+        # Flapping faster than the debounce: crossings tracked, lines
+        # dropped.
+        _emit(logger, 200, _empty_metrics(), now=1001.0)
+        _emit(logger, 300, _valid_metrics(), now=1002.0)
+        self.assertEqual(len(_metrics_lines(logger)), 1)
+        # The settled invalid state persists past the debounce but carries
+        # no capture progress: still silent (terminal, not a transition).
+        _emit(logger, 400, _empty_metrics(), now=1010.0)
+        self.assertEqual(len(_metrics_lines(logger)), 1)
+        # A settled valid->unavailable crossing WITH capture progress emits
+        # once: the dashboard capture slice must stay live.  Flapping
+        # capture-carrying crossings are still debounced first.
+        reset_metrics_emit_state()
+        settled = Mock()
+        _emit(settled, 100, _valid_metrics(), now=2000.0)
+        self.assertEqual(len(_metrics_lines(settled)), 1)
+        _emit(
+            settled,
+            200,
+            _empty_metrics(),
+            now=2001.0,
+            capture_active=True,
+            capture_samples=5,
+            capture_duration_s=1.0,
+        )
+        _emit(settled, 300, _valid_metrics(), now=2002.0)
+        self.assertEqual(len(_metrics_lines(settled)), 1)
+        _emit(
+            settled,
+            400,
+            _empty_metrics(),
+            now=2010.0,
+            capture_active=True,
+            capture_samples=6,
+            capture_duration_s=2.0,
+        )
+        lines = _metrics_lines(settled)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("actual=unavailable", lines[1])
+        self.assertIn("capture_active=1", lines[1])
+
+    def test_recording_line_stays_durable_while_metrics_silent(self):
         logger = Mock()
         _emit(logger, 100, _valid_metrics(), now=1000.0, recording=True)
         _emit(logger, 200, _valid_metrics(), now=1001.0, recording=True)
@@ -393,7 +532,7 @@ class WarningsErrorsUnaffectedTests(unittest.TestCase):
         # Drive the metrics line into its suppressed state first.
         _emit(logger, 100, _empty_metrics(), now=1000.0)
         _emit(logger, 200, _empty_metrics(), now=1001.0)
-        self.assertEqual(len(_metrics_lines(logger)), 1)
+        self.assertEqual(len(_metrics_lines(logger)), 0)
         logger.warning("Controller input lost; holding last command.")
         logger.error("Dataset record error: disk full")
         logger.warning("Quest capture failed: device unreachable")
@@ -456,18 +595,237 @@ class MetricsFormatTelemetryContractTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["actual"], 29.8)
         self.assertEqual(metrics["capture_active"], 1)
 
-    def test_unavailable_transition_line_still_parses_without_capture_flip(self):
+    def test_unavailable_line_still_parses_without_capture_flip(self):
+        # The backend no longer emits a plain initial invalid line, but the
+        # parser contract for such lines (old logs, hand-written snapshots)
+        # is unchanged: ``actual`` reads unavailable, counters stay 0, and
+        # the capture slice is untouched.
         logger = Mock()
         _emit(logger, 100, _empty_metrics(), now=1000.0)
-        lines = _metrics_lines(logger)
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(_metrics_lines(logger), [])
+        line = (
+            "⏱ Teleop metrics | target=30Hz | actual=unavailable "
+            "| work=unavailable | control=0/0 | capture_active=0"
+        )
         telemetry = RuntimeTelemetry()
         telemetry.begin_session(recording_enabled=True)
-        telemetry.consume(lines[0])
+        telemetry.consume(line)
         metrics = telemetry.as_dict()["teleop_metrics"]
         self.assertIsNone(metrics["actual"])
         self.assertEqual(metrics["capture_active"], 0)
         self.assertEqual(telemetry.capture["status"], "stopped")
+
+
+class TeleopSummaryTests(unittest.TestCase):
+    """The teleop-stop ``Teleop summary`` line: format and parser contract."""
+
+    def test_full_sample_formats_exactly(self):
+        metrics = {
+            "target_hz": 60.0,
+            "actual_hz": 59.5,
+            "work_ms": 3.3,
+            "jitter_p95_ms": 0.2,
+            "overruns": 0,
+            "cycle_count": 100,
+            "control_completed": 100,
+            "control_attempts": 100,
+            "quest_receive_age_ms": 6.2,
+            "ik_ms": 0.4,
+            "robot_read_ms": 1.8,
+            "robot_send_ms": 0.5,
+            "command_path_ms": 2.9,
+        }
+        self.assertEqual(
+            format_teleop_summary(metrics),
+            "Teleop summary | actual=59.5Hz | work=3.3ms | jitter_p95=0.2ms | "
+            "overruns=0 | quest_age=6.2ms | ik=0.4ms | read=1.8ms | "
+            "send=0.5ms | command_path=2.9ms",
+        )
+
+    def test_partial_sample_omits_fields_without_data(self):
+        self.assertEqual(
+            format_teleop_summary(
+                {
+                    "target_hz": 30.0,
+                    "actual_hz": 29.8,
+                    "work_ms": None,
+                    "jitter_p95_ms": None,
+                    "overruns": 2,
+                    "cycle_count": 50,
+                    "control_completed": 50,
+                    "control_attempts": 50,
+                    "quest_receive_age_ms": None,
+                    "ik_ms": None,
+                    "robot_read_ms": None,
+                    "robot_send_ms": None,
+                    "command_path_ms": None,
+                }
+            ),
+            "Teleop summary | actual=29.8Hz | overruns=2",
+        )
+
+    def test_no_valid_sample_returns_none(self):
+        self.assertIsNone(format_teleop_summary(None))
+        self.assertIsNone(format_teleop_summary({}))
+        self.assertIsNone(format_teleop_summary(_empty_metrics()))
+
+    def test_summary_line_is_ignored_by_the_telemetry_parser(self):
+        summary = format_teleop_summary(_valid_metrics())
+        self.assertTrue(summary.startswith("Teleop summary | "))
+        telemetry = RuntimeTelemetry()
+        telemetry.begin_session(recording_enabled=True)
+        before = telemetry.as_dict()
+        telemetry.consume(summary)
+        after = telemetry.as_dict()
+        # Ignored by design: no live state changes.
+        self.assertEqual(after["teleop_metrics"], before["teleop_metrics"])
+        self.assertEqual(after["capture"], before["capture"])
+        self.assertEqual(after["loop_count"], before["loop_count"])
+
+    def test_transition_line_still_updates_dashboard_and_capture(self):
+        reset_metrics_emit_state()
+        try:
+            logger = Mock()
+            _emit(
+                logger,
+                100,
+                _valid_metrics(),
+                now=1000.0,
+                capture_active=True,
+                capture_samples=42,
+                capture_duration_s=3.5,
+                ee_clamp_events=7,
+            )
+            line = _metrics_lines(logger)[0]
+            telemetry = RuntimeTelemetry()
+            telemetry.begin_session(recording_enabled=True)
+            telemetry.consume(line)
+            self.assertEqual(telemetry.capture["status"], "capturing")
+            self.assertEqual(telemetry.capture["samples"], 42)
+            self.assertAlmostEqual(telemetry.capture["duration_s"], 3.5)
+            metrics = telemetry.as_dict()["teleop_metrics"]
+            self.assertAlmostEqual(metrics["actual"], 29.8)
+            self.assertEqual(metrics["capture_active"], 1)
+        finally:
+            reset_metrics_emit_state()
+
+
+class TeleopStopSummaryExitContractTests(unittest.TestCase):
+    """Source contract for the ``cli.py`` finally-path stop summary.
+
+    A full teleop loop cannot run in this environment, so these tests
+    pin the wiring structure instead: the last valid sample is retained
+    from each emission-tick window, and the ``finally:`` block emits the
+    display-only summary exactly once, after the capture-stop section
+    and before teardown, without touching the WebXR push cadence.
+    """
+
+    @classmethod
+    def _cli_source(cls):
+        return (PROJECT_ROOT / "src" / "telerobot" / "cli.py").read_text(
+            encoding="utf-8"
+        )
+
+    def test_last_valid_sample_is_retained_from_emission_windows(self):
+        source = self._cli_source()
+        self.assertIn("last_valid_teleop_metrics = None", source)
+        self.assertIn(
+            "if teleop_metrics_have_samples(_take_metrics):", source
+        )
+        self.assertIn("last_valid_teleop_metrics = dict(_take_metrics)", source)
+        # Retention sits inside the single emission-tick branch, right
+        # after the window is consumed and before the log call.
+        take_idx = source.index("timing_take = loop_timing.take(")
+        retain_idx = source.index("last_valid_teleop_metrics = dict(_take_metrics)")
+        log_idx = source.index("maybe_log_loop_timing(", take_idx)
+        self.assertLess(take_idx, retain_idx)
+        self.assertLess(retain_idx, log_idx)
+        guard_idx = source.index("if loop_count % TIMING_INTERVAL == 0:")
+        self.assertLess(guard_idx, take_idx)
+
+    def test_finally_emits_the_summary_exactly_once_after_capture_stop(self):
+        source = self._cli_source()
+        # Anchor the process-exit convergence point: the ``finally:``
+        # paired with the main loop's ``except KeyboardInterrupt:``.
+        kb_idx = source.index("    except KeyboardInterrupt:")
+        finally_idx = source.index("    finally:", kb_idx)
+        guard = "if teleop_loop_started and last_valid_teleop_metrics is not None:"
+        self.assertIn(guard, source)
+        guard_idx = source.index(guard)
+        self.assertGreater(guard_idx, finally_idx)
+        capture_stop_idx = source.index("Quest capture stopped", finally_idx)
+        self.assertGreater(guard_idx, capture_stop_idx)
+        # Teardown starts here; the summary precedes it.
+        teardown_idx = source.index(
+            "# Also runs when startup was cancelled", guard_idx
+        )
+        self.assertGreater(teardown_idx, guard_idx)
+        summary_idx = source.index(
+            "format_teleop_summary(last_valid_teleop_metrics)", guard_idx
+        )
+        self.assertLess(summary_idx, teardown_idx)
+        # Exactly one summary emission path (plus the import line, which
+        # carries no call parens).
+        self.assertEqual(source.count("format_teleop_summary("), 1)
+        # The only other "Teleop summary" mention is the by-design-ignore
+        # note in the finally comment; the literal line lives in logger.py.
+        self.assertEqual(source.count("Teleop summary"), 1)
+
+    def test_webxr_push_keeps_its_own_cadence_and_data_source(self):
+        source = self._cli_source()
+        # The headset push still fires from the same emission-tick window
+        # and still reads the raw window, not the retained sample.
+        self.assertEqual(source.count("publish_teleop_telemetry"), 1)
+        self.assertIn('_telemetry_metrics = (timing_take.get("teleop_metrics")', source)
+        # Loop-window contracts are untouched: one take, three notes.
+        self.assertEqual(source.count("take("), 1)
+        self.assertEqual(source.count(".note("), 3)
+
+
+class TeleopTraceNamingTests(unittest.TestCase):
+    """User-facing D1B strings now read ``Teleop Trace``.
+
+    Internal identifiers (``TELEROBOT_D1B_DIAGNOSTICS``, ``d1b_ring``,
+    ``/api/d1b/capture``, ``teleop_d1b_*`` schemas,
+    ``d1bDiagnosticsEnabled``) are untouched; only the four terminal/export
+    message templates changed to operator-facing wording.
+    """
+
+    def test_cli_trace_messages_say_teleop_trace_not_d1b(self):
+        source = (PROJECT_ROOT / "src" / "telerobot" / "cli.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(source.count("Teleop trace saved:"), 2)
+        self.assertEqual(source.count("Teleop trace export failed:"), 2)
+        self.assertNotIn("D1B diagnostics saved:", source)
+        self.assertNotIn("D1B diagnostics export failed:", source)
+        for identifier in (
+            "TELEROBOT_D1B_DIAGNOSTICS",
+            "d1b_ring",
+            "teleop_d1b_diagnostics",
+            "get_d1b_diagnostic_snapshot",
+        ):
+            self.assertIn(identifier, source)
+
+    def test_webxr_capture_errors_say_teleop_not_d1(self):
+        source = (
+            PROJECT_ROOT / "src" / "telerobot" / "server" / "webxr_server.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Invalid teleop capture:", source)
+        self.assertIn(
+            "expected a teleop browser capture with a records list", source
+        )
+        self.assertNotIn("Invalid D1 capture:", source)
+        self.assertNotIn(
+            "expected a D1B browser capture with a records list", source
+        )
+        for identifier in (
+            "TELEROBOT_D1B_DIAGNOSTICS",
+            "/api/d1b/capture",
+            "teleop_d1b_browser",
+            "d1bDiagnosticsEnabled",
+        ):
+            self.assertIn(identifier, source)
 
 
 class JointClampDebugCoalescingTests(unittest.TestCase):

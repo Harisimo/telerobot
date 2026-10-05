@@ -63,13 +63,15 @@
 body { min-height: 100vh; background: linear-gradient(180deg, #252930 0, #202328 22rem); }
 .site-header, main { width: min(860px, calc(100% - 24px)); }
 .control-binding-row { display: grid; gap: 4px; margin: 7px 0; font-size: 12px; color: #ddd; }
-.clamp-setting { display: grid; gap: 2px; align-content: start; min-width: 0; }
-.clamp-custom-row { width: min(160px, 100%); }
-.clamp-custom-row input { width: 100%; }
+.clamp-setting { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: end; min-width: 0; max-width: 100%; }
+.clamp-setting > label, .clamp-setting > .clamp-mode-label { min-width: 0; max-width: 100%; flex: 1 1 240px; }
+.clamp-mode-label { flex: 1 1 100%; }
+.clamp-custom-row { flex: 1 1 240px; min-width: 0; max-width: 100%; width: min(260px, 100%); }
+.clamp-custom-row input { width: min(200px, 100%); max-width: 100%; min-width: 0; }
 /* E2.3 overlap fixes (layout only): long unbroken capture paths in
    .status-line/.hint and long Custom clamp labels must wrap instead of
    colliding with neighboring controls; nothing is hidden or truncated. */
-.status-line, .hint, .settings-stack label { overflow-wrap: anywhere; }
+.status-line, .hint, .settings-stack label, .settings-stack .clamp-mode-label { overflow-wrap: anywhere; }
 @media (max-width: 600px) { .settings-stack { grid-template-columns: 1fr; } }
 .site-header { padding-top: 22px; }
 .site-subtitle { margin: 3px 0 0; color: #9ca6b2; font-size: 12px; }
@@ -143,6 +145,13 @@ summary { padding: 3px 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before { animation: none !important; transition: none !important; }
 }
+
+/* Debug-only Testing tab: reuses .panel/.status-line/.hint. The tab itself
+   follows the existing .tabs rules (flex: 1 at <=700px covers 3 tabs); the
+   panel only pins wrapping for long unbroken capture paths so nothing
+   overflows horizontally. */
+#testing-panel { min-width: 0; }
+#testing-panel .status-line { overflow-wrap: anywhere; }
 
 /* The UA [hidden] rule loses to the element display rules above, so
    conditional rows (task instruction, custom steps) must stay pinned. */

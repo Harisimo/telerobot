@@ -23,29 +23,95 @@ const FUSION_OPERATION_ADOPTION_MS = 8000;
 // must not make its startup depend on a newly-added named export from that
 // module: a mixed/stale asset graph would otherwise fail the entire module
 // before the first snapshot can populate any select controls.
-// B7 controller mapping: the Custom bindings editor follows the selected
-// scheme immediately, without waiting for the snapshot round-trip. Contextual
-// gripper rows stay snapshot-driven inside renderControlMapping (dashboard
-// view), so this only owns the editor.
+// B7 controller mapping: the Custom bindings editor is shown whenever the
+// mapping draft is open, without waiting for the snapshot round-trip. The
+// editor is Custom-only (scheme selection lives on the main-page Control
+// Scheme select), so no scheme check is needed here.
 function syncControlMappingVisibility() {
-  const scheme = byId("teleop-control-scheme");
   const editor = byId("teleop-control-bindings");
   // The mapping editor lives on the dedicated sub-page. Outside the draft it
-  // stays hidden with the sub-page; inside the draft it follows the draft
-  // scheme selection immediately, without waiting for a snapshot round-trip.
-  if (!state.mappingDraftActive) {
-    if (editor) editor.hidden = true;
-    return;
+  // stays hidden with the sub-page; inside the draft it is always shown.
+  if (editor) editor.hidden = !state.mappingDraftActive;
+}
+// Shared movement-clamp select: the canonical mode order is the
+// server-provided snapshot option list (options.joint_movement_clamp /
+// options.end_effector_movement_clamp, sourced from launcher_options.py and
+// config.py via supervisor_snapshot.py and cached on state.teleopOptions).
+// No dashboard-side enum is kept. One change writes the same mode token to
+// BOTH backend fields through the existing teleop save.
+function clampSelectValue(select) {
+  if (!select || select.value === null || select.value === undefined) return "";
+  return String(select.value);
+}
+function clampOptionsFor(select) {
+  for (const optionKey of ["joint_movement_clamp", "end_effector_movement_clamp"]) {
+    const fromState = (state.teleopOptions || {})[optionKey];
+    if (Array.isArray(fromState) && fromState.length) {
+      return fromState.map((item) => typeof item === "object" ? String(item.value) : String(item));
+    }
   }
-  if (editor) editor.hidden = !scheme || scheme.value !== "Custom";
+  // Fallback: the select's own options (excluding the transient Mixed
+  // display option, which is never a canonical mode).
+  if (select && select.options && select.options.length) {
+    const own = Array.from(select.options).map((option) => String(option.value)).filter((token) => token !== "" && token !== "Mixed");
+    if (own.length) return own;
+  }
+  return [];
+}
+function clampFieldModes(select) {
+  // K1: resolve the pair of real tokens for the payload. The select VALUE
+  // may be Mixed (display-only for a legacy split pair); the payload must
+  // never be Mixed. Order: a valid selected token wins for BOTH fields ->
+  // tracked per-field pair -> last known good snapshot pair -> Medium/Medium.
+  // Never throws; never returns Mixed.
+  const order = clampOptionsFor(select);
+  const valid = (token) => typeof token === "string" && token !== "" && token !== "Mixed" && (order.length ? order.indexOf(token) !== -1 : true);
+  const current = clampSelectValue(select);
+  if (valid(current)) return { joint: current, ee: current };
+  const dataset = (select && select.dataset) || {};
+  let joint = typeof dataset.jointMode === "string" ? dataset.jointMode : "";
+  let ee = typeof dataset.eeMode === "string" ? dataset.eeMode : "";
+  const snapshot = (state.lastClampModes && typeof state.lastClampModes === "object") ? state.lastClampModes : {};
+  const lastSettings = (state.lastTeleopSettings && typeof state.lastTeleopSettings === "object") ? state.lastTeleopSettings : {};
+  const snapshotJoint = valid(snapshot.joint) ? snapshot.joint : (typeof lastSettings.joint_movement_clamp === "string" && valid(String(lastSettings.joint_movement_clamp)) ? String(lastSettings.joint_movement_clamp) : "");
+  const snapshotEe = valid(snapshot.ee) ? snapshot.ee : (typeof lastSettings.end_effector_movement_clamp === "string" && valid(String(lastSettings.end_effector_movement_clamp)) ? String(lastSettings.end_effector_movement_clamp) : "");
+  if (!valid(joint)) joint = snapshotJoint || "";
+  if (!valid(ee)) ee = snapshotEe || "";
+  if (!valid(joint)) joint = "Medium";
+  if (!valid(ee)) ee = "Medium";
+  return { joint, ee };
+}
+function removeClampMixedOption(select) {
+  if (!select || !select.options) return;
+  const mixed = Array.from(select.options).find((option) => String(option.value) === "Mixed");
+  if (mixed && typeof mixed.remove === "function") mixed.remove();
+}
+function onClampSelectChange() {
+  const select = byId("teleop-movement-clamps");
+  if (!select || select.disabled) return;
+  const next = clampSelectValue(select);
+  const order = clampOptionsFor(select);
+  const known = next !== "" && next !== "Mixed" && (order.length ? order.indexOf(next) !== -1 : true);
+  // The display-only Mixed token (or an unknown token) never posts: only a
+  // concrete canonical pick writes BOTH backend fields.
+  if (!known) return;
+  if (select.dataset) {
+    select.dataset.jointMode = next;
+    select.dataset.eeMode = next;
+  }
+  state.lastClampModes = { joint: next, ee: next };
+  removeClampMixedOption(select);
+  guard.noteUserEdit(select);
+  syncClampCustomVisibility();
+  teleopChanged();
 }
 function syncClampCustomVisibility() {
-  const joint = byId("teleop-joint-movement-clamp");
-  const ee = byId("teleop-end-effector-movement-clamp");
+  const shared = byId("teleop-movement-clamps");
   const jointRow = byId("teleop-joint-custom-row");
   const eeRow = byId("teleop-ee-custom-row");
-  if (jointRow) jointRow.hidden = !joint || joint.value !== "Custom";
-  if (eeRow) eeRow.hidden = !ee || ee.value !== "Custom";
+  const custom = shared && clampSelectValue(shared) === "Custom";
+  if (jointRow) jointRow.hidden = !custom;
+  if (eeRow) eeRow.hidden = !custom;
 }
 
 // Universal input-time edit ownership (RACE A). Dirty flags used to be set on
@@ -485,21 +551,29 @@ async function cancelCameraAssignment() {
     state.cameraAssignmentCancelPending = false;
   }
 }
-const TELEOP_MAPPING_IDS = ["teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"];
+const TELEOP_MAPPING_IDS = ["teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"];
 // Clutch (engage) is an ordinary action on the eligible binding rows, so
-// there is no separate selector: the mapping draft is exactly the scheme
-// plus the six binding rows below.
-const TELEOP_AUTO_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-frequency"];
+// there is no separate selector: the mapping draft is exactly the six
+// binding rows below. The scheme itself is never drafted in-DOM: the editor
+// is Custom-only and the main-page select stages scheme changes.
+const TELEOP_AUTO_IDS = ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-movement-clamps", "teleop-control-scheme", "teleop-frequency"];
 const TELEOP_IDS = [...TELEOP_AUTO_IDS, ...TELEOP_MAPPING_IDS];
 // B7 binding selects, in editor display order.
 const CONTROL_BINDING_IDS = TELEOP_MAPPING_IDS.filter((id) => id.startsWith("teleop-binding-"));
 const CONTROL_BINDING_INPUTS = CONTROL_BINDING_IDS.map((id) => id.replace("teleop-binding-", ""));
-const SAFETY_CUSTOM_IDS = ["teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm"];
+const SAFETY_CUSTOM_IDS = ["teleop-joint-custom-deg", "teleop-end-effector-custom-cm"];
 // Keep the legacy declaration stable for older dashboard consumers/tests while
 // including the launch-time B2 controls in the same edit-guard transaction.
 TELEOP_IDS.push(...SAFETY_CUSTOM_IDS);
 TELEOP_AUTO_IDS.push(...SAFETY_CUSTOM_IDS);
 function readTeleopValues() {
+  // K1: the shared select VALUE may be Mixed (display-only for a legacy split
+  // pair). The guard tracks that display under "teleop-movement-clamps" for
+  // ownership and snapshot confirmation, but the payload NEVER uses it when
+  // it is Mixed: saveTeleop posts the per-field pair below (tracked pair with
+  // snapshot/Medium fallbacks, never Mixed).
+  const clampSelect = byId("teleop-movement-clamps");
+  const clampModes = clampFieldModes(clampSelect);
   const values = {
     "teleop-workspace-scale": readControlValue(byId("teleop-workspace-scale")),
     "teleop-gripper-trigger": readControlValue(byId("teleop-gripper-trigger")),
@@ -507,9 +581,10 @@ function readTeleopValues() {
     "teleop-gripper-speed": readControlValue(byId("teleop-gripper-speed")),
     "teleop-wrist-roll-speed": readControlValue(byId("teleop-wrist-roll-speed")),
     "teleop-natural-wrist-arc": readControlValue(byId("teleop-natural-wrist-arc")),
-    "teleop-joint-movement-clamp": readControlValue(byId("teleop-joint-movement-clamp")),
+    "teleop-movement-clamps": readControlValue(clampSelect),
+    "teleop-movement-clamps-joint": clampModes.joint,
+    "teleop-movement-clamps-ee": clampModes.ee,
     "teleop-joint-custom-deg": readControlValue(byId("teleop-joint-custom-deg")),
-    "teleop-end-effector-movement-clamp": readControlValue(byId("teleop-end-effector-movement-clamp")),
     "teleop-end-effector-custom-cm": readControlValue(byId("teleop-end-effector-custom-cm")),
     "teleop-frequency": readControlValue(byId("teleop-frequency")),
   };
@@ -597,9 +672,13 @@ async function saveTeleop() {
         gripper_speed_mode: values["teleop-gripper-speed"],
         wrist_roll_speed_mode: values["teleop-wrist-roll-speed"],
         natural_wrist_arc: values["teleop-natural-wrist-arc"],
-        joint_movement_clamp: values["teleop-joint-movement-clamp"],
+        // K1: never post the display-only Mixed label. A unified display
+        // carries the same token as both per-field modes, so it is posted
+        // directly; a Mixed (or missing) display posts the tracked per-field
+        // pair (dataset.jointMode/eeMode with snapshot/Medium fallbacks).
+        joint_movement_clamp: values["teleop-movement-clamps"] === "Mixed" || !values["teleop-movement-clamps"] ? (values["teleop-movement-clamps-joint"] && values["teleop-movement-clamps-joint"] !== "Mixed" ? values["teleop-movement-clamps-joint"] : "Medium") : values["teleop-movement-clamps"],
         joint_movement_clamp_custom_deg: Number(values["teleop-joint-custom-deg"]),
-        end_effector_movement_clamp: values["teleop-end-effector-movement-clamp"],
+        end_effector_movement_clamp: values["teleop-movement-clamps"] === "Mixed" || !values["teleop-movement-clamps"] ? (values["teleop-movement-clamps-ee"] && values["teleop-movement-clamps-ee"] !== "Mixed" ? values["teleop-movement-clamps-ee"] : "Medium") : values["teleop-movement-clamps"],
         // Present millimetres to the user while retaining the cm API/config key.
         end_effector_movement_clamp_custom_cm: Number(values["teleop-end-effector-custom-cm"]) / 10,
         teleop_frequency: values["teleop-frequency"],
@@ -650,13 +729,13 @@ async function saveTeleop() {
     state.teleopPending = false;
   }
 }
-// ---- Controller Mapping draft sub-page (LOCAL DRAFT, explicit Apply) ----
-// Entering the sub-page copies the effective/applied {scheme, bindings} into
-// a dashboard-local draft. Row/scheme edits mutate only the draft DOM:
-// no POST, no snapshot mutation, no backend message until Apply validates
-// locally and posts exactly once. Back discards the draft and re-renders
-// from applied state. Validation is generic over the snapshot teleop_options
-// metadata (compatibility, known actions, analog actions, presets):
+// ---- Custom bindings draft sub-page (LOCAL DRAFT, explicit Apply) ----
+// Entering the sub-page copies the applied Custom {scheme, bindings} into a
+// dashboard-local draft. Row edits mutate only the draft DOM: no POST, no
+// snapshot mutation, no backend message until Apply validates locally and
+// posts exactly once. Back discards the draft and re-renders from applied
+// state. Validation is generic over the snapshot teleop_options metadata
+// (compatibility, known actions, analog actions, presets):
 // no compatibility table is duplicated here.
 function draftBindingsFromDom() {
   const bindings = {};
@@ -823,7 +902,9 @@ function setBindingRowOptions(input) {
 }
 function refreshMappingDraftUI() {
   if (!state.mappingDraftActive) return;
-  const scheme = readControlValue(byId("teleop-control-scheme"));
+  // Custom-only editor: the draft scheme is always Custom (scheme selection
+  // lives on the main-page Control Scheme select and never enters the draft).
+  const scheme = "Custom";
   const bindings = draftBindingsFromDom();
   syncControlMappingVisibility();
   // The engage holder in display order (or null when the draft holds no
@@ -876,7 +957,10 @@ function refreshMappingDraftUI() {
 }
 function openMappingSubpage() {
   const applied = state.appliedMapping || { scheme: "Standard", bindings: {} };
-  const appliedScheme = applied.scheme || "Standard";
+  // Custom-only editor: the edit button is enabled only while the applied
+  // scheme is Custom. Refuse a non-Custom open outright so the draft can
+  // never seed from a preset scheme.
+  if ((applied.scheme || "Standard") !== "Custom") return;
   state.mappingDraftActive = true;
   // Reopening clears the applied flash and re-seeds verbatim from the
   // applied map (Quest parity).
@@ -886,11 +970,6 @@ function openMappingSubpage() {
     state.mappingAppliedFlashTimer = null;
   }
   setMappingNotice("");
-  const schemeSelect = byId("teleop-control-scheme");
-  if (schemeSelect) {
-    try { schemeSelect.value = appliedScheme; } catch (error) { /* keep DOM */ }
-    guard.noteUserEdit(schemeSelect);
-  }
   // Seed the panel-local draft VERBATIM from the applied mapping (Quest
   // parity): no sanitization, no auto-repair. A legacy/invalid seed stays
   // as-is and validation reports the problem. Rebuild every row's option
@@ -915,10 +994,6 @@ function discardMappingDraft() {
   // Discard: restore every draft select from the applied snapshot truth, then
   // hand visibility back to the snapshot renderer on the next poll.
   const applied = state.appliedMapping || { scheme: "Standard", bindings: {} };
-  const schemeSelect = byId("teleop-control-scheme");
-  if (schemeSelect) {
-    try { schemeSelect.value = applied.scheme || "Standard"; } catch (error) { /* keep DOM */ }
-  }
   // Rebuild every row's option list BEFORE restoring values (strict-select
   // semantics): the draft may hold values the current lists do not offer.
   for (const input of CONTROL_BINDING_INPUTS) setBindingRowOptions(input);
@@ -936,37 +1011,64 @@ function discardMappingDraft() {
   window.clearTimeout(state.timer);
   state.timer = window.setTimeout(refresh, 150);
 }
-function onDraftSchemeChange() {
-  if (!state.mappingDraftActive) return;
-  const schemeSelect = byId("teleop-control-scheme");
-  guard.noteUserEdit(schemeSelect);
-  const scheme = readControlValue(schemeSelect);
-  // Selecting a whole-preset scheme fills the draft from the snapshot preset
-  // so the draft never holds a half-preset mix (presets display as-is).
-  // In-editor scheme switches mutate ONLY the local draft: they never send
-  // and never sanitize (Quest parity). Switching the draft TO Custom keeps
-  // the current rows verbatim; validation reports any problem instead of
-  // auto-repairing it. Scheme selection never opens the mapping sub-page:
-  // this handler early-returns unless the draft is already active.
-  if (scheme !== "Custom") {
-    const presets = (state.teleopOptions || {}).control_scheme_presets || {};
-    const preset = presets[scheme];
-    if (preset) {
-      // Rebuild every row's option list BEFORE assigning (strict-select
-      // semantics), so cross-holder preset switches cannot drop values the
-      // old lists did not offer.
-      for (const input of CONTROL_BINDING_INPUTS) setBindingRowOptions(input);
-      for (const input of CONTROL_BINDING_INPUTS) {
-        const select = byId(`teleop-binding-${input}`);
-        if (!select || preset[input] === undefined) continue;
-        if (select.value !== preset[input]) {
-          try { select.value = preset[input]; } catch (error) { /* keep DOM */ }
-          guard.noteUserEdit(select);
-        }
-      }
-    }
+// ---- Main-page Control Scheme select (single scheme control) ----
+// The canonical scheme order is the server-provided snapshot option list
+// (options.control_scheme, sourced from control_bindings.py via
+// supervisor_snapshot.py and cached on state.teleopOptions). No
+// dashboard-side enum is kept: an empty/missing list disables the select
+// instead of inventing tokens. One change stages exactly one update through
+// the existing mapping-draft machinery (state.pendingMappingDraft consumed
+// once by saveTeleop): a preset scheme carries its backend canonical preset
+// bindings, while Custom keeps the stored applied bindings verbatim,
+// sanitized per key the same way auto-saves sanitize them. Changing the
+// select never opens the editor and never touches the draft DOM.
+function controlSchemeOrder() {
+  const list = (state.teleopOptions || {}).control_scheme;
+  if (!Array.isArray(list) || !list.length) return [];
+  return list.map(String);
+}
+function bindingsForScheme(next) {
+  const presets = (state.teleopOptions || {}).control_scheme_presets || {};
+  const standard = presets.Standard || {};
+  const source = next === "Custom"
+    ? ((state.appliedMapping || {}).bindings || {})
+    : presets[next];
+  // Unknown preset scheme: stage nothing and post nothing (fail closed).
+  if (!source || typeof source !== "object") return null;
+  const bindings = {};
+  for (const input of CONTROL_BINDING_INPUTS) {
+    const value = source[input];
+    if (typeof value === "string" && value !== "") bindings[input] = value;
+    else if (typeof standard[input] === "string" && standard[input] !== "") bindings[input] = standard[input];
+    else bindings[input] = "none";
   }
-  refreshMappingDraftUI();
+  return bindings;
+}
+async function onControlSchemeChange() {
+  const select = byId("teleop-control-scheme");
+  if (!select || select.disabled) return;
+  // Changing the select never opens the editor; while the editor is open the
+  // main page (and its select) is hidden behind the draft anyway.
+  if (state.mappingDraftActive) return;
+  // A teleop save is in flight: saveTeleop would early-return and strand the
+  // staged draft for a later auto-save, so stage nothing instead of queuing
+  // a divergent send behind the in-flight one (Apply-path parity). The
+  // render disables the select while pending; this is the backstop.
+  if (state.teleopPending) return;
+  const next = String(select.value || "");
+  const order = controlSchemeOrder();
+  // Unknown token: stage nothing and post nothing (fail closed).
+  if (!order.length || order.indexOf(next) === -1) return;
+  const bindings = bindingsForScheme(next);
+  if (!bindings) return;
+  guard.noteUserEdit(select);
+  state.teleopDirty = true;
+  state.pendingMappingDraft = { scheme: next, bindings };
+  // Exactly one POST through the existing teleop settings endpoint with the
+  // unchanged payload keys (control_scheme + control_bindings); the
+  // in-flight/snapshot-confirm path lives in saveTeleop, which consumes the
+  // staged draft. Live/stopped semantics unchanged.
+  await saveTeleop();
 }
 function onDraftBindingChange(event) {
   if (!state.mappingDraftActive) return;
@@ -989,10 +1091,10 @@ async function applyMappingDraft() {
     if (statusNode) statusNode.textContent = "Save in flight — retry Apply.";
     return;
   }
-  const scheme = readControlValue(byId("teleop-control-scheme"));
-  // The staged draft carries exactly the six editor rows; preset drafts ride
-  // the same six keys, so the single POST below always sends six keys with
-  // no per-scheme special-casing.
+  // Custom-only editor: the staged draft is always Custom with exactly the
+  // six editor rows, so the single POST below always sends six keys with no
+  // per-scheme special-casing.
+  const scheme = "Custom";
   const bindings = draftBindingsFromDom();
   const { valid, reasons } = validateMappingDraftLocal(scheme, bindings);
   if (!valid) {
@@ -1016,11 +1118,10 @@ async function applyMappingDraft() {
   await saveTeleop();
 }
 async function requestQuestCapture(enabled) {
-  // One shared file-capture action: the Teleop Performance buttons and the
-  // Startup Options Diagnostic Capture buttons post the same command and
-  // share the same transitional text. Authoritative state for both rows
-  // arrives via the snapshot render (renderTeleopPerformance).
-  const statusNodes = [byId("quest-capture-status"), byId("diagnostic-capture-status")].filter(Boolean);
+  // One shared file-capture action: the single Diagnostic Capture pair on the
+  // Debug-only Testing tab posts this command. Authoritative state arrives
+  // via the snapshot render (renderTeleopPerformance).
+  const statusNodes = [byId("diagnostic-capture-status")].filter(Boolean);
   for (const node of statusNodes) node.textContent = enabled ? "Starting motion capture…" : "Stopping motion capture…";
   try {
     await postCommand("/api/v1/teleop/capture", { enabled }, () => state.serverStatus === "running");
@@ -1030,6 +1131,49 @@ async function requestQuestCapture(enabled) {
   } catch (error) {
     for (const node of statusNodes) node.textContent = `Motion capture rejected: ${error.message}`;
   }
+}
+// Server-side teleop trace actions (Debug-only Testing tab). Each button
+// posts exactly once to the single trace endpoint; the snapshot render
+// (renderTeleopTrace) owns the buttons and status afterwards. The Save action
+// dumps the existing server rings to a `_runtime/teleop_trace_<UTC>.json`
+// artifact; Download fetches that saved artifact through the allowlisted
+// file endpoint. Nothing here touches headset machinery.
+async function sendTeleopTrace(action) {
+  const statusNode = byId("teleop-trace-status");
+  if (state.teleopTracePending || state.serverStatus !== "running") return;
+  state.teleopTracePending = true;
+  if (statusNode) {
+    statusNode.textContent = action === "start"
+      ? "Starting trace…"
+      : action === "stop" ? "Stopping trace…" : "Saving trace…";
+  }
+  try {
+    await postCommand("/api/v1/teleop/trace", { action }, () => state.serverStatus === "running");
+    if (statusNode) {
+      statusNode.textContent = action === "start"
+        ? "Trace start requested."
+        : action === "stop" ? "Trace stop requested." : "Trace save requested.";
+    }
+    window.clearTimeout(state.timer);
+    state.timer = window.setTimeout(refresh, 150);
+  } catch (error) {
+    if (statusNode) statusNode.textContent = `Trace rejected: ${error.message}`;
+  } finally {
+    state.teleopTracePending = false;
+  }
+}
+function downloadTeleopTrace() {
+  // Download only the newest saved artifact the snapshot advertised; with no
+  // file there is nothing to fetch, so do nothing (the button stays
+  // disabled in that state).
+  const name = state.teleopTraceFile || "";
+  if (!name || state.serverStatus !== "running") return;
+  const link = document.createElement("a");
+  link.href = `/api/v1/teleop/trace/file?name=${encodeURIComponent(name)}`;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
 }
 const RECORDING_IDS = ["recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository"];
 function readRecordingValues() {
@@ -1941,7 +2085,7 @@ async function refresh() {
     setConnectionStatus("TeLeRobot is temporarily unavailable. Reconnecting…", "reconnecting");
     status("supervisor", "unavailable");
     const button = byId("server-action"); button.disabled = true; button.textContent = "TeLeRobot Unavailable";
-    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-joint-custom-deg", "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "quest-capture-start", "quest-capture-stop", "diagnostic-capture-start", "diagnostic-capture-stop", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
+    for (const id of ["camera-resolution", "camera-fps", "camera-profile-apply", "camera-scan", "camera-roles-apply", "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-movement-clamps", "teleop-joint-custom-deg", "teleop-end-effector-custom-cm", "teleop-frequency", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x", "diagnostic-capture-start", "diagnostic-capture-stop", "teleop-trace-start", "teleop-trace-stop", "teleop-trace-save", "teleop-trace-download", "recording-enabled", "recording-dataset-name", "recording-push-to-hub", "recording-reset-after", "recording-hf-owner", "recording-hf-repository", "dataset-library", "dataset-choose-open", "dataset-select", "dataset-manual-path", "dataset-import-path", "deep-validation-action", "dataset-more-info", "training-policy", "training-batch", "training-preset", "training-resume", "training-output-name", "training-action", "training-output-open", "trained-run", "checkpoint-search-open", "policy-task-instruction", "policy-action-smoothing", "policy-action", "policy-pose", "server-reset-pose", "calibration-import", "calibration-export", "calibration-delete"]) byId(id).disabled = true;
     state.retryMs = Math.min(state.retryMs * 2, MAX_BACKOFF_MS);
   } finally {
     window.clearTimeout(state.timer);
@@ -1953,10 +2097,24 @@ byId("server-action").addEventListener("click", () => {
   else sendServerCommand();
 });
 byId("server-reset-pose").addEventListener("click", resetServerPose);
-byId("quest-capture-start").addEventListener("click", () => { void requestQuestCapture(true); });
-byId("quest-capture-stop").addEventListener("click", () => { void requestQuestCapture(false); });
 byId("diagnostic-capture-start").addEventListener("click", () => { void requestQuestCapture(true); });
 byId("diagnostic-capture-stop").addEventListener("click", () => { void requestQuestCapture(false); });
+byId("teleop-trace-start").addEventListener("click", () => {
+  if (byId("teleop-trace-start").disabled) return;
+  void sendTeleopTrace("start");
+});
+byId("teleop-trace-stop").addEventListener("click", () => {
+  if (byId("teleop-trace-stop").disabled) return;
+  void sendTeleopTrace("stop");
+});
+byId("teleop-trace-save").addEventListener("click", () => {
+  if (byId("teleop-trace-save").disabled) return;
+  void sendTeleopTrace("save");
+});
+byId("teleop-trace-download").addEventListener("click", () => {
+  if (byId("teleop-trace-download").disabled) return;
+  downloadTeleopTrace();
+});
 byId("recording-start-cancel").addEventListener("click", closeRecordingStartDialog);
 byId("recording-start-resume").addEventListener("click", () => startRecordingWith("resume"));
 byId("recording-start-new").addEventListener("click", () => startRecordingWith("new"));
@@ -1984,18 +2142,23 @@ document.addEventListener("change", (event) => {
   if (!event.isTrusted || !target || typeof target.id !== "string") return;
   if (!teleopPanel || !teleopPanel.contains(target)) return;
   // Mapping draft controls never auto-save: they mutate only the local draft.
+  // (Custom-only editor: the six binding rows are the entire draft.)
   if (TELEOP_MAPPING_IDS.includes(target.id)) {
     if (!state.mappingDraftActive) return;
-    if (target.id === "teleop-control-scheme") {
-      onDraftSchemeChange();
-    } else {
-      onDraftBindingChange(event);
-    }
+    onDraftBindingChange(event);
     return;
   }
   if (!TELEOP_AUTO_IDS.includes(target.id)) return;
-  if (target.id === "teleop-joint-movement-clamp" || target.id === "teleop-end-effector-movement-clamp") {
-    syncClampCustomVisibility();
+  // The two shared selects stage their own saves: the clamp select resolves
+  // BOTH backend fields from the single pick, and the scheme select stages
+  // its preset bindings through the mapping-draft machinery.
+  if (target.id === "teleop-movement-clamps") {
+    onClampSelectChange();
+    return;
+  }
+  if (target.id === "teleop-control-scheme") {
+    void onControlSchemeChange();
+    return;
   }
   teleopChanged(event);
 }, false);
@@ -2092,14 +2255,30 @@ byId("dashboard-go-page").addEventListener("click", () => goToConnectionPage("da
 byId("webxr-go-page").addEventListener("click", () => goToConnectionPage("webxr-go-page"));
 byId("restart-program").addEventListener("click", () => runLauncherAction("restart"));
 byId("exit-program").addEventListener("click", () => runLauncherAction("exit"));
-for (const [tabId, panelId] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
-  byId(tabId).addEventListener("click", () => {
-    for (const [otherTab, otherPanel] of [["control-tab", "control-panel"], ["training-tab", "training-panel"]]) {
-      const active = otherTab === tabId;
-      byId(otherTab).classList.toggle("active", active);
-      byId(otherTab).setAttribute("aria-selected", String(active));
-      byId(otherPanel).hidden = !active;
+// Dashboard tabs (Control Center, Training & AI, Debug-only Testing). The
+// Testing tab is hidden unless Debug Mode is on; its visibility is driven by
+// the snapshot render (renderTestingTabVisibility in dashboard_view.js). This
+// local helper mirrors that module's activateTab semantics exactly but stays
+// local so startup never depends on a newly-added named export (see the
+// stale-asset note at the top of this file).
+const DASHBOARD_TABS = [["control-tab", "control-panel"], ["training-tab", "training-panel"], ["testing-tab", "testing-panel"]];
+function activateTab(tabId, panelId) {
+  for (const [otherTab, otherPanel] of DASHBOARD_TABS) {
+    const active = otherTab === tabId;
+    const tab = byId(otherTab);
+    if (tab) {
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
     }
+    const panel = byId(otherPanel);
+    if (panel) panel.hidden = !active;
+  }
+}
+for (const [tabId, panelId] of DASHBOARD_TABS) {
+  byId(tabId).addEventListener("click", () => {
+    // A hidden tab (Testing while Debug Mode is off) is never reachable.
+    if (byId(tabId).hidden) return;
+    activateTab(tabId, panelId);
   });
 }
 for (const [buttonId, bodyId] of [["logs-toggle", "logs-body"], ["ai-logs-toggle", "ai-logs-body"]]) {

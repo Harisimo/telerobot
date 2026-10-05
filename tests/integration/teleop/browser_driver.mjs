@@ -328,7 +328,9 @@ const TELEOP_API_SRC = `
         draft: copy(p._mappingDraft),
         pending: !!p.controlMappingPending, mappingOpen: !!p.mappingOpen,
         mappingStatus, mappingNotice, schemeText, activeTab: p.activeTab || null,
-        unconfirmed: !!p.controlMappingUnconfirmed };
+        unconfirmed: !!p.controlMappingUnconfirmed,
+        testingOpen: !!p.testingOpen, d1bOpen: !!p.d1bOpen,
+        debugDiagnostics: !!p.d1bDiagnosticsEnabled };
     }
     return {
       connected: !!(m && m.isConnected),
@@ -400,6 +402,42 @@ const TELEOP_API_SRC = `
       for (let i = 0; i < els.length; i++) {
         const c = els[i].components && els[i].components['vr-button'];
         if (c && c.data && c.data.text === label) return els[i];
+      }
+    } catch (e) {}
+    return null;
+  }
+  // Exact-label lookup inside the Debug Testing tab group. Testing is a
+  // top-level tab (no General entry, no modal): the embedded Teleop Trace
+  // rows, the live performance section, and the Diagnostic Capture pair all
+  // live in the Testing group. 'trace' stays a legacy alias for the Testing
+  // group so older callers keep resolving the embedded trace rows. Only a
+  // VISIBLE button is ever returned.
+  function testingButtonByLabel(label, group) {
+    try {
+      const pel = document.querySelector('#websocket-panel');
+      const p = pel && pel.components ? pel.components['websocket-panel'] : null;
+      if (!p) return null;
+      const groups = group === 'general' ? [p.generalGroup]
+        : group === 'testing' ? [p.testingGroup]
+        : group === 'trace' ? [p.testingGroup]
+        : [p.testingGroup, p.generalGroup];
+      const visOn = (el) => {
+        let cur = el;
+        while (cur) {
+          try {
+            if (cur.getAttribute && cur.getAttribute('visible') === false) return false;
+          } catch (e) { return false; }
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      for (const g of groups) {
+        if (!g) continue;
+        const els = g.querySelectorAll('[vr-button]');
+        for (let i = 0; i < els.length; i++) {
+          const c = els[i].components && els[i].components['vr-button'];
+          if (c && c.data && c.data.text === label && visOn(els[i])) return els[i];
+        }
       }
     } catch (e) {}
     return null;
@@ -835,6 +873,363 @@ const TELEOP_API_SRC = `
       }
       return new Promise((resolve) => { pressEl(b, label, { holdMs }, resolve); });
     },
+    clickTestingButton(label, group, holdMs) {
+      // Exact-label press on a Debug Testing/Trace button through the same
+      // real ray/trigger path. A hidden button is never matched and a
+      // disabled press is swallowed by vr-button (fired:false), so either
+      // case fails loudly instead of silently desyncing the page.
+      try { install('right'); } catch (e) {
+        return Promise.resolve({ ok: false, error: 'install failed: ' + e.message });
+      }
+      const b = testingButtonByLabel(label, group);
+      if (!b) return Promise.resolve({ ok: false, error: 'testing button not found: ' + label });
+      return new Promise((resolve) => { pressEl(b, label, { holdMs: holdMs || 150 }, resolve); });
+    },
+    // testingInventory: Debug flag + Testing-tab button labels with
+    // visibility/disabled bits (read-only DOM probe; never mutates state).
+    // Testing is a top-level tab: the probe covers the tab button plus the
+    // embedded trace + capture rows inside the Testing group.
+    testingInventory() {
+      try {
+        const pel = document.querySelector('#websocket-panel');
+        const p = pel && pel.components ? pel.components['websocket-panel'] : null;
+        if (!p) return { error: 'no panel component' };
+        const visOn = (el) => {
+          let cur = el;
+          while (cur) {
+            try {
+              if (cur.getAttribute && cur.getAttribute('visible') === false) return false;
+            } catch (e) { return false; }
+            cur = cur.parentElement;
+          }
+          return true;
+        };
+        const buttons = [];
+        if (p.tabTestingButton) {
+          const c = p.tabTestingButton.components && p.tabTestingButton.components['vr-button'];
+          buttons.push({ group: 'tabs', label: c && c.data ? c.data.text : null,
+            visible: visOn(p.tabTestingButton), disabled: !!(c && c.data && c.data.disabled) });
+        }
+        for (const [group, el] of [['testing', p.d1bStartButton], ['testing', p.d1bStopButton],
+            ['testing', p.d1bSavePcButton], ['testing', p.d1bDownloadButton],
+            ['testing', p.testingCaptureStartButton], ['testing', p.testingCaptureStopButton]]) {
+          if (!el) continue;
+          const c = el.components && el.components['vr-button'];
+          buttons.push({ group, label: c && c.data ? c.data.text : null,
+            visible: visOn(el), disabled: !!(c && c.data && c.data.disabled) });
+        }
+        const yOfInv = (el) => {
+          try {
+            const v = el && el.getAttribute ? el.getAttribute('position') : null;
+            if (!v) return null;
+            if (typeof v === 'string') {
+              const parts = v.split(' ');
+              return parts.length === 3 ? Number(parts[1]) : null;
+            }
+            return (typeof v.y === 'number') ? v.y : null;
+          } catch (e) { return null; }
+        };
+        const valOfInv = (el) => {
+          try { return el ? el.getAttribute('value') : null; } catch (e) { return null; }
+        };
+        const wrapOfInv = (el, fallback) => {
+          try {
+            const w = el ? el.getAttribute('wrap-count') : null;
+            const n = Number(w);
+            return Number.isFinite(n) && n > 0 ? n : fallback;
+          } catch (e) { return fallback; }
+        };
+        const linesOfInv = (value, wrap) => {
+          const s = String(value == null ? '' : value);
+          if (!s) return 0;
+          return Math.max(1, Math.ceil(s.length / wrap));
+        };
+        const invGeometry = { tabBottom: 0.192, entities: [] };
+        try {
+          const pushInvText = (name, el, half, lineH, wrapFallback) => {
+            if (!el) return;
+            const y = yOfInv(el);
+            if (y === null || !Number.isFinite(y)) return;
+            const v = valOfInv(el);
+            const wrap = wrapOfInv(el, wrapFallback || 42);
+            const lines = v ? linesOfInv(v, wrap) : 1;
+            invGeometry.entities.push({ name, y, half, lineH, wrap, lines,
+              top: y + half, bottom: y - (Math.max(1, lines) - 1) * lineH - half, value: v });
+          };
+          const pushInvButton = (name, el) => {
+            if (!el) return;
+            const y = yOfInv(el);
+            if (y === null || !Number.isFinite(y)) return;
+            invGeometry.entities.push({ name, y, half: 0.033, lines: 1, top: y + 0.033, bottom: y - 0.033 });
+          };
+          pushInvText('testingTitle', p.testingTitleText, 0.02, 0.040, 42);
+          pushInvText('traceStatus', p.d1bStatusText, 0.02, 0.040, 42);
+          pushInvButton('traceStart', p.d1bStartButton);
+          pushInvButton('traceStop', p.d1bStopButton);
+          pushInvButton('traceSavePc', p.d1bSavePcButton);
+          pushInvButton('traceDownload', p.d1bDownloadButton);
+          pushInvText('perfStatus', p.testingPerfStatusText, 0.02, 0.040, 42);
+          try {
+            for (const key of (p.testingPerfMetricKeys || [])) {
+              pushInvText('perfRowValue:' + key,
+                p.testingPerfRowValues ? p.testingPerfRowValues[key] : null, 0.012, 0.032, 20);
+            }
+          } catch (e) {}
+          pushInvText('captureStatus', p.testingCaptureStatusText, 0.02, 0.040, 42);
+          pushInvText('captureName', p.testingCaptureNameText, 0.02, 0.040, 42);
+          pushInvButton('captureStart', p.testingCaptureStartButton);
+          pushInvButton('captureStop', p.testingCaptureStopButton);
+          invGeometry.titleY = yOfInv(p.testingTitleText);
+        } catch (e) {}
+        return { debug: !!p.d1bDiagnosticsEnabled,
+          activeTab: p.activeTab || null,
+          testingOpen: (p.activeTab || null) === 'testing', d1bOpen: false,
+          tabPresent: !!p.tabTestingButton,
+          entryPresent: false, buttons, geometry: invGeometry };
+      } catch (e) { return { error: String(e && e.message) }; }
+    },
+    // testingStatus: Testing-tab state + embedded trace status/save-result
+    // + live performance values + capture status (read-only DOM probe;
+    // never mutates state).
+    testingStatus() {
+      try {
+        const pel = document.querySelector('#websocket-panel');
+        const p = pel && pel.components ? pel.components['websocket-panel'] : null;
+        if (!p) return { error: 'no panel component' };
+        const valOf = (el) => {
+          try { return el ? el.getAttribute('value') : null; } catch (e) { return null; }
+        };
+        const disOf = (el) => {
+          try {
+            const c = el && el.components ? el.components['vr-button'] : null;
+            return !!(c && c.data && c.data.disabled);
+          } catch (e) { return null; }
+        };
+        const yOf2 = (el) => {
+          try {
+            const v = el && el.getAttribute ? el.getAttribute('position') : null;
+            if (!v) return null;
+            if (typeof v === 'string') {
+              const parts = v.split(' ');
+              return parts.length === 3 ? Number(parts[1]) : null;
+            }
+            return (typeof v.y === 'number') ? v.y : null;
+          } catch (e) { return null; }
+        };
+        const xOf2 = (el) => {
+          try {
+            const v = el && el.getAttribute ? el.getAttribute('position') : null;
+            if (!v) return null;
+            if (typeof v === 'string') {
+              const parts = v.split(' ');
+              return parts.length === 3 ? Number(parts[0]) : null;
+            }
+            return (typeof v.x === 'number') ? v.x : null;
+          } catch (e) { return null; }
+        };
+        const wrapOf = (el, fallback) => {
+          try {
+            const w = el ? el.getAttribute('wrap-count') : null;
+            const n = Number(w);
+            return Number.isFinite(n) && n > 0 ? n : fallback;
+          } catch (e) { return fallback; }
+        };
+        const widthOf = (el, fallback) => {
+          try {
+            const w = el ? el.getAttribute('width') : null;
+            const n = Number(w);
+            return Number.isFinite(n) ? n : fallback;
+          } catch (e) { return fallback; }
+        };
+        const linesOf = (value, wrap) => {
+          const s = String(value == null ? '' : value);
+          if (!s) return 0;
+          return Math.max(1, Math.ceil(s.length / wrap));
+        };
+        const geomText = (name, el, half, lineH, wrapFallback) => {
+          if (!el) return null;
+          const y = yOf2(el);
+          const v = valOf(el);
+          const wrap = wrapOf(el, wrapFallback || 42);
+          const width = widthOf(el, 0.7912);
+          const lines = v ? linesOf(v, wrap) : 1;
+          if (y === null || !Number.isFinite(y)) return { name, y: null };
+          return { name, y, x: xOf2(el), half, lineH, wrap, width,
+            lines, top: y + half, bottom: y - (Math.max(1, lines) - 1) * lineH - half,
+            value: v };
+        };
+        const geomButton = (name, el) => {
+          if (!el) return null;
+          const y = yOf2(el);
+          if (y === null || !Number.isFinite(y)) return { name, y: null };
+          let label = null;
+          try {
+            const c = el.components ? el.components['vr-button'] : null;
+            label = c && c.data ? c.data.text : null;
+          } catch (e) {}
+          return { name, y, x: xOf2(el), half: 0.033, lines: 1,
+            top: y + 0.033, bottom: y - 0.033, label };
+        };
+        const perfRows = [];
+        try {
+          const keys = (p.testingPerfMetricKeys || []);
+          for (const key of keys) {
+            const lab = p.testingPerfRowLabels ? p.testingPerfRowLabels[key] : null;
+            const val = p.testingPerfRowValues ? p.testingPerfRowValues[key] : null;
+            perfRows.push({ key, label: valOf(lab), value: valOf(val),
+              labelY: yOf2(lab), valueY: yOf2(val),
+              labelX: xOf2(lab), valueX: xOf2(val) });
+          }
+        } catch (e) {}
+        const perfStatusVal = valOf(p.testingPerfStatusText);
+        const geometry = { tabBottom: 0.192, entities: [] };
+        try {
+          const push = (g) => { if (g) geometry.entities.push(g); };
+          push(geomText('testingTitle', p.testingTitleText, 0.02, 0.040, 42));
+          push(geomText('traceTitle', p.d1bTitleText, 0.02, 0.040, 42));
+          push(geomText('traceStatus', p.d1bStatusText, 0.02, 0.040, 42));
+          push(Object.assign(geomText('traceSave', p.d1bSaveResultText, 0.02, 0.040, 42) || {}, { reservedLines: 2 }));
+          push(geomButton('traceStart', p.d1bStartButton));
+          push(geomButton('traceStop', p.d1bStopButton));
+          push(geomButton('traceSavePc', p.d1bSavePcButton));
+          push(geomButton('traceDownload', p.d1bDownloadButton));
+          push(geomText('traceHelp', p.d1bHelpText, 0.02, 0.040, 42));
+          push(geomText('perfLabel', p.testingPerfLabel, 0.02, 0.040, 42));
+          push(geomText('perfStatus', p.testingPerfStatusText, 0.02, 0.040, 42));
+          try {
+            const keys = (p.testingPerfMetricKeys || []);
+            for (const key of keys) {
+              push(geomText('perfRowLabel:' + key,
+                p.testingPerfRowLabels ? p.testingPerfRowLabels[key] : null, 0.012, 0.032, 20));
+              push(geomText('perfRowValue:' + key,
+                p.testingPerfRowValues ? p.testingPerfRowValues[key] : null, 0.012, 0.032, 20));
+            }
+          } catch (e) {}
+          push(geomText('captureLabel', p.testingCaptureLabel, 0.02, 0.040, 42));
+          push(geomText('captureStatus', p.testingCaptureStatusText, 0.02, 0.040, 42));
+          push(geomText('captureName', p.testingCaptureNameText, 0.02, 0.040, 42));
+          push(geomButton('captureStart', p.testingCaptureStartButton));
+          push(geomButton('captureStop', p.testingCaptureStopButton));
+          push(geomText('captureHelp', p.testingCaptureHelpText, 0.02, 0.040, 42));
+          try {
+            geometry.titleY = yOf2(p.testingTitleText);
+            geometry.dividerY = yOf2(p.testingDivider);
+            geometry.panelHeight = Number(p.panel ? p.panel.getAttribute('height') : NaN);
+          } catch (e) {}
+        } catch (e) {}
+        return { debug: !!p.d1bDiagnosticsEnabled,
+          testingOpen: (p.activeTab || null) === 'testing', d1bOpen: false,
+          activeTab: p.activeTab || null,
+          recording: !!p.d1bCaptureRecording,
+          status: valOf(p.d1bStatusText),
+          saveResult: valOf(p.d1bSaveResultText),
+          perf: perfStatusVal,
+          perfStatus: perfStatusVal,
+          perfRows,
+          captureStatus: valOf(p.testingCaptureStatusText),
+          captureName: valOf(p.testingCaptureNameText),
+          startDisabled: disOf(p.d1bStartButton),
+          stopDisabled: disOf(p.d1bStopButton),
+          saveDisabled: disOf(p.d1bSavePcButton),
+          downloadDisabled: disOf(p.d1bDownloadButton),
+          captureStartDisabled: disOf(p.testingCaptureStartButton),
+          captureStopDisabled: disOf(p.testingCaptureStopButton),
+          geometry };
+      } catch (e) { return { error: String(e && e.message) }; }
+    },
+    // clampAudit: unified Movement Clamps row label + both Custom rows'
+    // visibility (read-only DOM probe; never mutates state). The shared row
+    // reads 'Movement Clamps: <Off|Low|Medium|High|Custom|Mixed>'; the Joint
+    // / EE custom rows are visible only while either field is Custom.
+    // Per-entity position.y/height geometry (buttons half-height 0.033,
+    // help/precision text half-height 0.020) rides along in 'geometry' so
+    // the suite can gate the Custom-stack adjacencies without a second
+    // round-trip.
+    clampAudit() {
+      try {
+        const pel = document.querySelector('#websocket-panel');
+        const p = pel && pel.components ? pel.components['websocket-panel'] : null;
+        if (!p) return { error: 'no panel component' };
+        const textOf = (el) => {
+          try {
+            const c = el && el.components ? el.components['vr-button'] : null;
+            return (c && c.data && typeof c.data.text === 'string') ? c.data.text : null;
+          } catch (e) { return null; }
+        };
+        const visOf = (el) => {
+          try {
+            let cur = el;
+            while (cur) {
+              if (cur.getAttribute && cur.getAttribute('visible') === false) return false;
+              cur = cur.parentElement;
+            }
+            return true;
+          } catch (e) { return null; }
+        };
+        const yOf = (el) => {
+          try {
+            const v = el && el.getAttribute ? el.getAttribute('position') : null;
+            if (!v) return null;
+            if (typeof v === 'string') {
+              const parts = v.split(' ');
+              return parts.length === 3 ? Number(parts[1]) : null;
+            }
+            return (typeof v.y === 'number') ? v.y : null;
+          } catch (e) { return null; }
+        };
+        const geomButton = (name, el) => {
+          const y = yOf(el);
+          if (y === null || !Number.isFinite(y)) return { name, y: null };
+          return { name, y, half: 0.033, height: 0.066, lines: 1,
+            top: y + 0.033, bottom: y - 0.033, visible: visOf(el) };
+        };
+        const geomText = (name, el) => {
+          const y = yOf(el);
+          if (y === null || !Number.isFinite(y)) return { name, y: null };
+          let value = null;
+          try { value = el ? el.getAttribute('value') : null; } catch (e) {}
+          return { name, y, half: 0.020, height: 0.040, lines: 1,
+            top: y + 0.020, bottom: y - 0.020, visible: visOf(el), value };
+        };
+        const clampGeom = (el, half) => {
+          const y = yOf(el);
+          return (y === null || !Number.isFinite(y)) ? null : { y, height: half * 2 };
+        };
+        const jointGeom = clampGeom(p.jointCustomButton, 0.033);
+        const eeGeom = clampGeom(p.endEffectorCustomButton, 0.033);
+        const schemeGeom = clampGeom(p.controlSchemeButton, 0.033);
+        const navGeom = clampGeom(p.mappingNavButton, 0.033);
+        const helpGeom = [p.customHelpLine1, p.customHelpLine2, p.customHelpLine3]
+          .map((el) => clampGeom(el, 0.020));
+        const precGeom = clampGeom(p.precisionStatusText, 0.020);
+        let panelHeight = null;
+        try { panelHeight = Number(p.panel ? p.panel.getAttribute('height') : NaN); } catch (e) {}
+        const geometry = { panelHeight, entities: [] };
+        try {
+          const push = (g) => { if (g && g.y !== null) geometry.entities.push(g); };
+          push(geomButton('jointCustom', p.jointCustomButton));
+          push(geomButton('endEffectorCustom', p.endEffectorCustomButton));
+          push(geomButton('controlScheme', p.controlSchemeButton));
+          push(geomButton('mappingNav', p.mappingNavButton));
+          push(geomText('help1', p.customHelpLine1));
+          push(geomText('help2', p.customHelpLine2));
+          push(geomText('help3', p.customHelpLine3));
+          push(geomText('precision', p.precisionStatusText));
+        } catch (e) {}
+        return { activeTab: p.activeTab || null,
+          clampLabel: textOf(p.movementClampsButton),
+          jointMode: p.jointClampMode || null,
+          eeMode: p.endEffectorClampMode || null,
+          scheme: p.controlScheme || null,
+          jointCustomText: textOf(p.jointCustomButton),
+          jointCustomVisible: visOf(p.jointCustomButton),
+          eeCustomText: textOf(p.endEffectorCustomButton),
+          eeCustomVisible: visOf(p.endEffectorCustomButton),
+          jointCustom: jointGeom, endEffectorCustom: eeGeom,
+          controlScheme: schemeGeom, mappingNav: navGeom,
+          help: helpGeom, precision: precGeom, panelHeight, geometry };
+      } catch (e) { return { error: String(e && e.message) }; }
+    },
     // Wrap the nav/open path AFTER the component init ran (TELEOP_API_SRC
     // evaluates post-load): records onMappingNavAction invocations,
     // _openMapping entry/exit with mappingOpen before/after, and every
@@ -1182,12 +1577,26 @@ const TELEOP_API_SRC = `
           ['tab-control', p.tabControlButton, 'tabs'],
           ['tab-general', p.tabGeneralButton, 'tabs'],
           ['tab-recording', p.tabRecordingButton, 'tabs'],
+          ['tab-testing', p.tabTestingButton, 'tabs'],
           ['trigger', p.triggerModeButton, 'controls'],
           ['natural-arc', p.naturalWristArcButton, 'controls'],
           ['control-scheme', p.controlSchemeButton, 'controls'],
           ['mapping-nav', p.mappingNavButton, 'controls'],
+          ['movement-clamps', p.movementClampsButton, 'controls'],
+          ['joint-custom', p.jointCustomButton, 'controls'],
+          ['ee-custom', p.endEffectorCustomButton, 'controls'],
+          ['clamp-help-1', p.customHelpLine1, 'controls'],
+          ['clamp-help-2', p.customHelpLine2, 'controls'],
+          ['clamp-help-3', p.customHelpLine3, 'controls'],
+          ['precision-status', p.precisionStatusText, 'controls'],
           ['mapping-apply', p.mappingApplyButton, 'mapping'],
           ['mapping-back', p.mappingBackButton, 'mapping'],
+          ['trace-start', p.d1bStartButton, 'testing'],
+          ['trace-stop', p.d1bStopButton, 'testing'],
+          ['trace-save', p.d1bSavePcButton, 'testing'],
+          ['trace-download', p.d1bDownloadButton, 'testing'],
+          ['capture-start', p.testingCaptureStartButton, 'testing'],
+          ['capture-stop', p.testingCaptureStopButton, 'testing'],
         ];
         const elements = controls.map(([name, el, parent]) => item(name, el, parent));
         for (const input of (p.mappingInputOrder || [])) {
@@ -1204,7 +1613,11 @@ const TELEOP_API_SRC = `
         for (const [text, names] of seen) if (names.length > 1) duplicateLabels.push({ text, names });
         const warnings = [];
         const navCount = visibleButtons.filter((x) => x.text === 'Custom Controller Mapping  >').length;
-        if (!p.mappingOpen && navCount !== 1) {
+        // The mapping nav row lives on the Control tab, so the uniqueness
+        // expectation only applies there: other tabs (including the Testing
+        // tab, a normal peer tab) legitimately show zero.
+        if (!p.mappingOpen
+          && (p.activeTab || null) === 'control' && navCount !== 1) {
           warnings.push('expected one Custom Controller Mapping nav, found ' + navCount);
         }
         const teleopHits = visibleButtons.filter((x) => typeof x.text === 'string'
@@ -1327,6 +1740,7 @@ const TELEOP_API_SRC = `
         // descendant of the production teleoperation panel.
         const entities = [
           p.panel, p.tabControlButton, p.tabGeneralButton, p.tabRecordingButton,
+          p.tabTestingButton,
           p.triggerModeButton,
           p.naturalWristArcButton,           p.controlSchemeButton, p.mappingNavButton,
           p.mappingApplyButton, p.mappingBackButton,
@@ -2177,6 +2591,31 @@ function makeHelpers(cdp, opts, shared) {
       { timeout, desc: `acks>=${count}` });
   }
 
+  async function setViewport(width, height) {
+    // Harness-only viewport switch for the constrained-headset visual case:
+    // the same CDP Emulation seam the main() setup uses, then a fixed dwell
+    // (no settle(): this visual-only scenario never connects, so the
+    // controller sequence never advances) so the A-Frame layout and the next
+    // frameVisual() sample the live size. The caller restores the suite
+    // viewport afterwards. Never production UI.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: Number(width), height: Number(height),
+      deviceScaleFactor: 1, mobile: false,
+    });
+    await sleep(1500);
+  }
+
+  async function resetViewport() {
+    // Restore the suite viewport after a harness-only setViewport switch
+    // (same CDP Emulation seam), then a fixed dwell (no settle(): see
+    // setViewport) before continuing.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: Number(opts.viewportWidth), height: Number(opts.viewportHeight),
+      deviceScaleFactor: 1, mobile: false,
+    });
+    await sleep(1500);
+  }
+
   async function clickRow(label, { prefix = false, holdMs = 150 } = {}) {
     // A click must genuinely fire through the real ray/trigger path: a
     // disabled/swallowed press (ok:true, fired:false) is a loud failure,
@@ -2397,7 +2836,20 @@ function makeHelpers(cdp, opts, shared) {
     return readState();
   }
 
-  return { ev, call, waitFor, readState, settle, waitAcks, clickRow, setScheme, tapMappingRow, tapMappingRowUntil, tapMappingRowToLabel, mappingHolderInput, mappingEditorInventory, mappingRowPrefix, mappingExpectedLabel, applyMapping, backFromMapping, ensureConnected, captureVisual };
+  async function clickTesting(label, group) {
+    // Debug Testing/Trace buttons through the same real ray/trigger path
+    // as every other row: a hidden match never resolves and a disabled
+    // press is swallowed (ok:true, fired:false), so either fails loudly.
+    const res = await ev(
+      `window.__teleop.clickTestingButton(${JSON.stringify(label)}, ${JSON.stringify(group || null)}, 150)`,
+      true);
+    if (!res || !res.ok || !res.fired) {
+      throw new Error('testing press failed: ' + JSON.stringify(res));
+    }
+    return res;
+  }
+
+  return { ev, call, waitFor, readState, settle, waitAcks, setViewport, resetViewport, clickRow, setScheme, tapMappingRow, tapMappingRowUntil, tapMappingRowToLabel, mappingHolderInput, mappingEditorInventory, mappingRowPrefix, mappingExpectedLabel, applyMapping, backFromMapping, ensureConnected, clickTesting, captureVisual };
 }
 
 function newResult(scenario, seed) {
@@ -2502,7 +2954,8 @@ async function captureFailureVisual(cdp, opts, result) {
       viewport: { width: opts.viewportWidth, height: opts.viewportHeight, deviceScaleFactor: 1 },
       state: { activeTab: state?.panel?.activeTab || null, scheme: state?.panel?.scheme || null,
         mappingOpen: !!state?.panel?.mappingOpen },
-      metadata: { failure: true,
+      metadata: { failure: true, producedBy: 'real',
+        how: 'automatic failure capture of the live page at scenario abort; not part of the required set',
         ...(framingFallback ? { framingFallback: capture.fallback || 'framing-unavailable' } : {}) },
       framing: { ...(framing || { ok: false }), view: 'inspection', capture,
         postCapture: seq.postCapture || null },
@@ -5248,6 +5701,527 @@ async function scen_b7_visual(h, result, opts) {
   result.snapshots.visualCount = result.visual?.entries?.length || 0;
 }
 
+async function pinTestingState(h, result, name) {
+  const st = await h.ev('window.__teleop.testingStatus()');
+  result.snapshots.testingStates = result.snapshots.testingStates || {};
+  result.snapshots.testingStates[name] = st;
+  return st;
+}
+
+async function scen_b7_testing_visual(h, result, opts) {
+  // Debug Testing-tab visual inspection (visual-only: no backend connect;
+  // the Testing tab is pure client UI plus live text that only a backend
+  // push can fill). Debug state comes from the harness page-server config
+  // injection (TELEROBOT_D1B_DIAGNOSTICS in the suite process env, mirroring
+  // the production per-GET injection). Testing is a 4th peer tab (Control |
+  // General | Recording | Testing): there is no General-page entry and no
+  // modal, so tab switches go through the tab strip (clickRow) and state
+  // pins come from testingStatus()/testingInventory() (activeTab-derived),
+  // never from the legacy page-side testingOpen/d1bOpen props (pinned
+  // false). Debug OFF branch: one plain-controls capture, then return.
+  // Debug ON: General-tab controls with the Testing tab; Testing tab;
+  // embedded trace stopped; trace recording (Start through the real
+  // ray/trigger path); save-blocked pin (Save stays production-disabled at
+  // 0 records -- the fake stack cannot inject trace records, which come only
+  // from real connected sends, and vr-button swallows disabled presses, so
+  // the scenario pins the disabled affordance instead of clicking it);
+  // a harness-safe Diagnostic Capture start-press probe (no backend is
+  // connected, so the relay no-ops and writes nothing under captures/; the
+  // disabled Stop press is asserted-not-clicked instead); Movement Clamps
+  // preset/custom/mixed on the Control tab (real unified-row clicks for
+  // High and Custom, a synthetic runtime_settings adoption for the legacy
+  // Mixed split, one real press back to Medium); synthetic
+  // telerobot-teleop-telemetry fixtures for live performance values and
+  // stopped/recording capture lines (same window event the manager emits,
+  // labeled injected-fixture per capture); a harness-only narrow-viewport
+  // Testing capture; back via General.
+  const inv0 = await h.ev('window.__teleop.testingInventory()');
+  result.snapshots.testingDebug = {
+    debug: !!(inv0 && inv0.debug),
+    tabPresent: !!(inv0 && inv0.tabPresent),
+  };
+  if (!inv0 || !inv0.debug || !inv0.tabPresent) {
+    if (inv0 && inv0.tabPresent) {
+      fail(result, 'visual: Testing tab present while Debug is OFF', inv0);
+    }
+    await h.captureVisual('testing-debug-off-controls', {
+      state: 'Controls / Debug OFF',
+      description: 'Plain controls page, no Testing tab',
+      producedBy: 'real',
+      how: 'Debug-OFF run (no diagnostics flag); plain controls page as served',
+    });
+    await pinTestingState(h, result, 'testing-debug-off-controls');
+    result.snapshots.visualCount = result.visual?.entries?.length || 0;
+    return;
+  }
+  // (1) Debug ON normal controls: Testing is the 4th tab button -- unique,
+  // visible, and NOT a General-group row.
+  await h.clickRow('General');
+  await sleep(400);
+  await h.captureVisual('testing-debug-on-controls', {
+    state: 'Controls / General / Debug ON',
+    description: 'Normal controls with the 4th Testing tab',
+    producedBy: 'real',
+    how: 'Debug-ON run; real tab-strip press on General',
+  });
+  await pinTestingState(h, result, 'testing-debug-on-controls');
+  {
+    const inv = await h.ev('window.__teleop.testingInventory()');
+    const tabs = (inv.buttons || []).filter((b) => b.label === 'Testing');
+    if (tabs.length !== 1 || tabs[0].group !== 'tabs' || !tabs[0].visible) {
+      fail(result, 'visual: Testing tab is not unique and visible', inv);
+    }
+    const rows = (inv.buttons || []).filter((b) => b.label === 'Testing' && b.group !== 'tabs');
+    if (rows.length !== 0) {
+      fail(result, 'visual: Testing leaked into a non-tab group', inv);
+    }
+  }
+  // (cases 17-19) Movement Clamps via the unified Control-tab row (real clicks through
+  // the ray/trigger path; the send no-ops while disconnected, so the label
+  // -- not an ack -- is the pin). (17) Medium -> High with one press; (18)
+  // High -> Custom with BOTH custom rows visible; (19) a legacy joint!=EE
+  // split mirrored through the existing runtime_settings adoption path
+  // (display-only Mixed); then one real Mixed press restores the Medium
+  // baseline (Mixed resolves BOTH fields to Medium).
+  await h.clickRow('Control');
+  await sleep(400);
+  const pinClamp = async (name) => {
+    const audit = await h.ev('window.__teleop.clampAudit()');
+    result.snapshots.testingClamps = result.snapshots.testingClamps || {};
+    result.snapshots.testingClamps[name] = audit;
+    return audit;
+  };
+  const waitClampLabel = (label) => h.waitFor(async () =>
+    (await h.ev('window.__teleop.clampAudit()')).clampLabel === label,
+  { desc: 'clamp label ' + label });
+  await h.clickRow('Movement Clamps:', { prefix: true });
+  await waitClampLabel('Movement Clamps: High');
+  await sleep(450);
+  await h.captureVisual('testing-clamps-high', {
+    state: 'Controls / Movement Clamps High',
+    description: 'Unified clamp row reads High after one real press',
+    producedBy: 'real',
+    how: 'real ray/trigger click on the unified Movement Clamps row (Medium -> High); disconnected send no-ops',
+  });
+  await pinTestingState(h, result, 'testing-clamps-high');
+  {
+    const rec = await pinClamp('testing-clamps-high');
+    if (!rec || rec.clampLabel !== 'Movement Clamps: High') {
+      fail(result, 'visual: clamp row does not read High after the real press', rec);
+    }
+  }
+  await h.clickRow('Movement Clamps:', { prefix: true });
+  await waitClampLabel('Movement Clamps: Custom');
+  await sleep(450);
+  await h.captureVisual('testing-clamps-custom', {
+    state: 'Controls / Movement Clamps Custom',
+    description: 'Joint Custom + EE Custom rows both visible',
+    producedBy: 'real',
+    how: 'real ray/trigger click on the unified row (High -> Custom); both custom rows show by production convention',
+  });
+  await pinTestingState(h, result, 'testing-clamps-custom');
+  {
+    const rec = await pinClamp('testing-clamps-custom');
+    if (!rec || rec.clampLabel !== 'Movement Clamps: Custom'
+      || rec.jointCustomVisible !== true || rec.eeCustomVisible !== true) {
+      fail(result, 'visual: Custom clamps do not show both custom rows', rec);
+    }
+  }
+  // (18b) Custom with long-ish numeric values via the panel's existing
+  // runtime-settings state adoption (no keypad entry): Joint 87.5 deg and
+  // EE 87.5 cm (= 875 mm). Labeled injected-fixture: a synthetic
+  // telerobot-runtime-settings window event, not a backend push.
+  await h.ev(`window.dispatchEvent(new CustomEvent('telerobot-runtime-settings', { detail: ${JSON.stringify({ type: 'runtime_settings_state', joint_movement_clamp: 'Custom', joint_movement_clamp_custom_deg: 87.5, end_effector_movement_clamp: 'Custom', end_effector_movement_clamp_custom_cm: 87.5 })} }))`);
+  await h.waitFor(async () => {
+    const audit = await h.ev('window.__teleop.clampAudit()');
+    return audit && audit.clampLabel === 'Movement Clamps: Custom'
+      && audit.jointCustomText === 'Joint Custom: 87.5 degrees'
+      && audit.eeCustomText === 'EE Custom: 875 mm';
+  }, { desc: 'long custom values adopted' });
+  await sleep(450);
+  await h.captureVisual('testing-clamps-custom-long-values', {
+    state: 'Controls / Movement Clamps Custom long values',
+    description: 'Joint Custom 87.5 deg + EE Custom 875 mm both visible',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-runtime-settings window event (joint Custom 87.5 deg, EE Custom 87.5 cm) through the panel state-adoption path; no backend push, no keypad entry',
+  });
+  await pinTestingState(h, result, 'testing-clamps-custom-long-values');
+  {
+    const rec = await pinClamp('testing-clamps-custom-long-values');
+    if (!rec || rec.clampLabel !== 'Movement Clamps: Custom'
+      || rec.jointCustomText !== 'Joint Custom: 87.5 degrees'
+      || rec.eeCustomText !== 'EE Custom: 875 mm') {
+      fail(result, 'visual: long Custom values did not adopt', rec);
+    }
+  }
+  // (18c) Custom clamps + Control Scheme = Custom (same synthetic
+  // adoption path: control_scheme Custom alongside the Custom clamp pair).
+  await h.ev(`window.dispatchEvent(new CustomEvent('telerobot-runtime-settings', { detail: ${JSON.stringify({ type: 'runtime_settings_state', joint_movement_clamp: 'Custom', joint_movement_clamp_custom_deg: 87.5, end_effector_movement_clamp: 'Custom', end_effector_movement_clamp_custom_cm: 87.5, control_scheme: 'Custom' })} }))`);
+  await h.waitFor(async () => {
+    const audit = await h.ev('window.__teleop.clampAudit()');
+    return audit && audit.clampLabel === 'Movement Clamps: Custom'
+      && audit.scheme === 'Custom';
+  }, { desc: 'Custom clamps with Custom scheme adopted' });
+  await sleep(450);
+  await h.captureVisual('testing-clamps-custom-scheme', {
+    state: 'Controls / Movement Clamps Custom + Custom scheme',
+    description: 'Custom clamp rows with Control Scheme Custom',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-runtime-settings window event (Custom clamp pair + control_scheme Custom) through the panel state-adoption path; no backend push',
+  });
+  await pinTestingState(h, result, 'testing-clamps-custom-scheme');
+  {
+    const rec = await pinClamp('testing-clamps-custom-scheme');
+    if (!rec || rec.clampLabel !== 'Movement Clamps: Custom'
+      || rec.scheme !== 'Custom'
+      || rec.jointCustomVisible !== true || rec.eeCustomVisible !== true) {
+      fail(result, 'visual: Custom clamps + Custom scheme did not adopt', rec);
+    }
+  }
+  // (18d) Constrained headset layout for the Custom + Custom-scheme state:
+  // narrow the viewport through the harness-only CDP seam, capture the live
+  // Control tab, then restore the suite viewport.
+  await h.setViewport(760, 900);
+  await h.captureVisual('testing-clamps-custom-narrow', {
+    state: 'Controls / Movement Clamps Custom constrained',
+    description: 'Custom clamp stack at 760x900 (constrained headset view)',
+    producedBy: 'real',
+    how: 'harness-only CDP viewport switch to 760x900 on the live Control tab (Custom clamp pair + Custom scheme from the adoption fixtures); suite viewport restored after',
+    viewport: '760x900',
+  });
+  await pinTestingState(h, result, 'testing-clamps-custom-narrow');
+  {
+    const rec = await pinClamp('testing-clamps-custom-narrow');
+    if (!rec || rec.clampLabel !== 'Movement Clamps: Custom'
+      || rec.jointCustomVisible !== true || rec.eeCustomVisible !== true) {
+      fail(result, 'visual: Custom clamp rows missing in the constrained layout', rec);
+    }
+  }
+  await h.resetViewport();
+  await h.ev(`window.dispatchEvent(new CustomEvent('telerobot-runtime-settings', { detail: ${JSON.stringify({ type: 'runtime_settings_state', joint_movement_clamp: 'High', end_effector_movement_clamp: 'Low' })} }))`);
+  await waitClampLabel('Movement Clamps: Mixed');
+  // No settle(): the label flips synchronously in the adoption handler and
+  // this visual-only scenario never connects (the controller sequence never
+  // advances); captureVisual does its own frame/settle/re-frame.
+  await sleep(700);
+  await h.captureVisual('testing-clamps-mixed', {
+    state: 'Controls / Movement Clamps Mixed',
+    description: 'Display-only Mixed from a persisted joint!=EE split',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-runtime-settings window event (joint High, EE Low) through the panel state-adoption path; no backend push',
+  });
+  await pinTestingState(h, result, 'testing-clamps-mixed');
+  {
+    const rec = await pinClamp('testing-clamps-mixed');
+    if (!rec || rec.clampLabel !== 'Movement Clamps: Mixed') {
+      fail(result, 'visual: clamp row does not read Mixed for the joint!=EE split', rec);
+    }
+  }
+  await h.clickRow('Movement Clamps:', { prefix: true });
+  await waitClampLabel('Movement Clamps: Medium');
+  await sleep(450);
+  // (2, case 12) Testing tab via the tab strip (never a modal, no Back navigation).
+  await h.clickRow('Testing');
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && st.activeTab === 'testing' && st.testingOpen === true;
+  }, { desc: 'testing tab active' });
+  await h.captureVisual('testing-page', {
+    state: 'Testing tab',
+    description: 'Embedded Teleop Trace + performance + Diagnostic Capture',
+    producedBy: 'real',
+    how: 'real tab-strip press on Testing; no backend push (performance unavailable, capture Stopped)',
+  });
+  await pinTestingState(h, result, 'testing-page');
+  // (3) Embedded Teleop Trace, stopped (no modal opens: d1bOpen stays false).
+  await h.captureVisual('testing-trace-stopped', {
+    state: 'Teleop Trace / stopped',
+    description: 'Stopped status, Start enabled, Save disabled at 0 records',
+    producedBy: 'real',
+    how: 'no state change from the Testing tab pin; embedded trace reads Stopped with zero records',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-trace-stopped');
+    if (!rec || typeof rec.status !== 'string' || rec.status.indexOf('Stopped') !== 0) {
+      fail(result, 'visual: embedded trace does not read Stopped on the Testing tab', rec);
+    }
+    if (!rec || rec.d1bOpen !== false) {
+      fail(result, 'visual: trace modal state leaked into the tab model', rec);
+    }
+  }
+  // (case 13) Teleop Trace section: the embedded controls (Start / Stop /
+  // Save / Download rows) visible on the Testing tab. No state change --
+  // the Testing tab as left by the stopped-trace pin; rows pinned read-only
+  // from the existing testing inventory (labels + visibility bits).
+  await h.captureVisual('testing-trace-section', {
+    state: 'Testing / Teleop Trace section',
+    description: 'Embedded trace rows visible; Start enabled, Save disabled at 0 records',
+    producedBy: 'real',
+    how: 'no state change from the stopped-trace pin; trace rows pinned read-only via testingInventory',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-trace-section');
+    if (!rec || typeof rec.status !== 'string' || rec.status.indexOf('Stopped') !== 0) {
+      fail(result, 'visual: trace section does not read Stopped', rec);
+    }
+    const inv = await h.ev('window.__teleop.testingInventory()');
+    const labels = ((inv && inv.buttons) || [])
+      .filter((b) => b.group === 'testing' && b.visible)
+      .map((b) => b.label);
+    result.snapshots.testingTraceSection = { status: rec && rec.status, labels };
+    for (const want of ['Start Trace', 'Stop Trace', 'Save Trace to PC']) {
+      if (labels.indexOf(want) === -1) {
+        fail(result, 'visual: trace section misses embedded row ' + want, inv);
+      }
+    }
+  }
+  // (4) Trace recording via the real Start press.
+  await h.clickTesting('Start Trace', 'testing');
+  await h.waitFor(async () => (await h.ev('window.__teleop.testingStatus()')).recording === true,
+    { desc: 'trace recording' });
+  await h.captureVisual('testing-trace-recording', {
+    state: 'Teleop Trace / recording',
+    description: 'Recording status after the real Start press',
+    producedBy: 'real',
+    how: 'real ray/trigger press on Start Trace in the Testing group',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-trace-recording');
+    if (!rec || typeof rec.status !== 'string' || rec.status.indexOf('Recording') !== 0) {
+      fail(result, 'visual: embedded trace does not read Recording after Start', rec);
+    }
+  }
+  // (5) Stop, then pin the save block: zero records (nothing is connected,
+  // so no real sends exist) keeps Save production-disabled.
+  await h.clickTesting('Stop Trace', 'testing');
+  await h.waitFor(async () => (await h.ev('window.__teleop.testingStatus()')).recording === false,
+    { desc: 'trace stopped' });
+  await h.captureVisual('testing-trace-save-blocked', {
+    state: 'Teleop Trace / save blocked',
+    description: 'Save disabled at 0 records; long save text not injectable',
+    producedBy: 'real',
+    how: 'real ray/trigger press on Stop Trace; Save stays production-disabled at 0 records (pinned, never clicked)',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-trace-save-blocked');
+    if (!rec || rec.saveDisabled !== true) {
+      fail(result, 'visual: Save Trace to PC is not disabled at 0 records', rec);
+    }
+  }
+  // (5b) Diagnostic Capture, harness-safe only: this visual-only scenario
+  // never connects, so the Start Capture press fires through the real
+  // ray/trigger path but the relay no-ops (not connected: warn + false,
+  // nothing sent, nothing written under captures/). The status must stay
+  // truthfully Stopped and Stop must stay disabled (its press is asserted,
+  // never clicked: vr-button would swallow it as fired:false). A real
+  // start/stop against a live backend would pollute captures/ and is
+  // therefore stubbed/skipped here by design.
+  {
+    const res = await h.ev(
+      'window.__teleop.clickTestingButton("Start Capture", "testing", 150)', true);
+    if (!res || !res.ok || !res.fired) {
+      fail(result, 'visual: Start Capture press did not fire', res);
+    }
+    await sleep(250);
+    const after = await h.ev('window.__teleop.testingStatus()');
+    if (!after || after.captureStatus !== 'Stopped') {
+      fail(result, 'visual: capture status is not truthfully Stopped without a backend push', after);
+    }
+    if (!after || after.captureStopDisabled !== true) {
+      fail(result, 'visual: Stop Capture is not disabled while capture is inactive', after);
+    }
+    result.snapshots.testingCaptureProbe = {
+      startFired: true,
+      stopSkippedDisabled: true,
+      captureStatus: after && after.captureStatus,
+    };
+  }
+  // (cases 14-16) Synthetic teleop_telemetry fixtures: the Testing tab only
+  // renders numeric performance rows and a Recording capture line from a
+  // backend teleop_telemetry push, and this visual-only scenario never
+  // connects -- so each state below is produced by dispatching the SAME
+  // window event the manager emits on a real push
+  // (telerobot-teleop-telemetry, full teleop_telemetry shape), labeled as an
+  // injected fixture in the capture metadata. The panel caches the last
+  // valid sample, so later Testing captures keep showing the fixture until
+  // the run ends (noted per capture).
+  const teleopMetricsFixture = {
+    actual_hz: 90.0, work_ms: 3.2, jitter_p95_ms: 1.1,
+    quest_receive_age_ms: 12.4, overruns: 0, cycle_count: 48210,
+    ik_ms: 0.8, robot_read_ms: 1.2, robot_send_ms: 0.9, command_path_ms: 2.6,
+  };
+  const dispatchTelemetry = (detail) => h.ev(
+    `window.dispatchEvent(new CustomEvent('telerobot-teleop-telemetry', { detail: ${
+      JSON.stringify(detail)} }))`);
+  // (case 14) Live performance WITH VALUES (active session sample, rows).
+  await dispatchTelemetry({ type: 'teleop_telemetry', active: true,
+    teleop_metrics: teleopMetricsFixture, capture: { active: false } });
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    const row = (st && st.perfRows || []).find((r) => r.key === 'actual');
+    return st && st.perfStatus === 'Active'
+      && row && typeof row.value === 'string' && row.value.indexOf('90.0 Hz') !== -1;
+  }, { desc: 'injected live perf values' });
+  await h.captureVisual('testing-perf-live-values', {
+    state: 'Testing / Teleop Performance live',
+    description: 'Numeric performance rows (Active, 90 Hz, work/jitter/overruns/quest-age/IK/read/send/command)',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-teleop-telemetry window event (active sample, full metrics) -- same shape the manager emits; no backend connected',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-perf-live-values');
+    const row = (rec && rec.perfRows || []).find((r) => r.key === 'actual');
+    if (!rec || rec.perfStatus !== 'Active'
+      || !row || typeof row.value !== 'string' || row.value.indexOf('90.0 Hz') === -1) {
+      fail(result, 'visual: performance does not show the injected live values', rec);
+    }
+  }
+  // (case 15) Diagnostic Capture stopped status on a completed-session
+  // sample (last-valid perf retained, capture truthfully Stopped).
+  await dispatchTelemetry({ type: 'teleop_telemetry', active: false,
+    teleop_metrics: teleopMetricsFixture, capture: { active: false } });
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && st.perfStatus === 'Last session (completed)'
+      && st.captureStatus === 'Stopped';
+  }, { desc: 'injected completed-session stopped capture' });
+  await h.captureVisual('testing-capture-stopped', {
+    state: 'Testing / Diagnostic Capture stopped',
+    description: 'Stopped capture status with last-valid completed-session performance',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-teleop-telemetry window event (completed-session sample, capture inactive) -- same shape the manager emits; no backend connected',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-capture-stopped');
+    if (!rec || rec.captureStatus !== 'Stopped') {
+      fail(result, 'visual: capture status is not Stopped on the injected completed sample', rec);
+    }
+    if (!rec || rec.perfStatus !== 'Last session (completed)') {
+      fail(result, 'visual: completed-session perf not retained with stopped capture', rec);
+    }
+  }
+  // (case 16) Diagnostic Capture recording status (same synthetic-event
+  // technique with an active capture; both telemetry + capture populated).
+  await dispatchTelemetry({ type: 'teleop_telemetry', active: true,
+    teleop_metrics: teleopMetricsFixture,
+    capture: { active: true, samples: 18432, duration_s: 96.4 } });
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && typeof st.captureStatus === 'string'
+      && st.captureStatus.indexOf('Recording · 18432 samples · 96.4 s') !== -1;
+  }, { desc: 'injected recording capture status' });
+  await h.captureVisual('testing-capture-recording', {
+    state: 'Testing / Diagnostic Capture recording',
+    description: 'Recording capture line with sample count and duration (telemetry + capture both populated)',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-teleop-telemetry window event (active capture: 18432 samples, 96.4 s) -- same shape the manager emits; no backend connected',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-capture-recording');
+    if (!rec || typeof rec.captureStatus !== 'string'
+      || rec.captureStatus.indexOf('Recording') !== 0) {
+      fail(result, 'visual: capture status does not read Recording on the injected sample', rec);
+    }
+  }
+  // (case 16b) Completed capture with the SHORT basename
+  // (quest_motion_20261005_081630): status Stopped, name basename-only.
+  await dispatchTelemetry({ type: 'teleop_telemetry', active: false,
+    teleop_metrics: teleopMetricsFixture,
+    capture: { active: false, path: 'captures/quest_motion_20261005_081630' } });
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && st.captureStatus === 'Stopped'
+      && st.captureName === 'Last capture: quest_motion_20261005_081630';
+  }, { desc: 'injected short-name completed capture' });
+  await h.captureVisual('testing-capture-short-name', {
+    state: 'Testing / Diagnostic Capture short name',
+    description: 'Completed capture shows the directory basename only',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-teleop-telemetry window event (completed sample, path captures/quest_motion_20261005_081630); panel renders basename only',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-capture-short-name');
+    if (!rec || rec.captureName !== 'Last capture: quest_motion_20261005_081630') {
+      fail(result, 'visual: short capture name not basename-only', rec);
+    }
+  }
+  // (case 16c) LONG capture identifier: basename-only, wrapped height
+  // reserved, no absolute path in-headset.
+  await dispatchTelemetry({ type: 'teleop_telemetry', active: false,
+    teleop_metrics: teleopMetricsFixture,
+    capture: { active: false,
+      path: '/data/captures/quest_motion_20261005_081630_extra_long_identifier_12345' } });
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && st.captureName
+      === 'Last capture: quest_motion_20261005_081630_extra_long_identifier_12345';
+  }, { desc: 'injected long-name completed capture' });
+  await h.captureVisual('testing-capture-long-name', {
+    state: 'Testing / Diagnostic Capture long name',
+    description: 'LONG capture identifier renders basename-only with wrapped height reserved',
+    producedBy: 'injected-fixture',
+    how: 'synthetic telerobot-teleop-telemetry window event (completed sample, long absolute path); panel renders basename only',
+  });
+  {
+    const rec = await pinTestingState(h, result, 'testing-capture-long-name');
+    if (!rec || rec.captureName
+      !== 'Last capture: quest_motion_20261005_081630_extra_long_identifier_12345') {
+      fail(result, 'visual: long capture name not basename-only', rec);
+    }
+  }
+  // (case 16d) LONG save-error text (2 wrapped lines at wrap-count 42):
+  // worst-case trace save reservation with full metrics retained.
+  await h.ev(`(() => { try {
+    const pel = document.querySelector('#websocket-panel');
+    const p = pel && pel.components ? pel.components['websocket-panel'] : null;
+    if (p && typeof p._setD1bSaveResult === 'function') {
+      p._setD1bSaveResult('Save failed · PC write error: disk quota exceeded here, retry now!', 'error');
+      return true;
+    }
+    return false;
+  } catch (e) { return false; } })()`);
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && typeof st.saveResult === 'string' && st.saveResult.length > 42;
+  }, { desc: 'injected long save-error text' });
+  await h.captureVisual('testing-trace-long-save', {
+    state: 'Testing / Teleop Trace long save error',
+    description: 'Two-line save-error text with full metrics retained (worst-case save reservation)',
+    producedBy: 'injected-fixture',
+    how: 'page-side _setD1bSaveResult with a 2-line save-error string while full telemetry rows are cached; layout only, no backend',
+  });
+  await pinTestingState(h, result, 'testing-trace-long-save');
+  // (case 20) Constrained headset layout: narrow the viewport through the
+  // harness-only CDP seam, settle, capture the Testing tab (which still
+  // shows the injected recording fixture from the panel cache), then
+  // restore the suite viewport before the closing capture.
+  await h.setViewport(760, 900);
+  await h.captureVisual('testing-narrow', {
+    state: 'Testing / constrained narrow viewport',
+    description: 'Testing tab at 760x900 (constrained headset view)',
+    producedBy: 'real',
+    how: 'harness-only CDP viewport switch to 760x900 on the live Testing tab (injected capture-recording fixture retained from the panel cache); suite viewport restored after',
+    viewport: '760x900',
+  });
+  await pinTestingState(h, result, 'testing-narrow');
+  await h.resetViewport();
+  // (6) Back to the normal tab pages via the General tab.
+  await h.clickRow('General');
+  await sleep(450);
+  await h.waitFor(async () => {
+    const st = await h.ev('window.__teleop.testingStatus()');
+    return st && st.activeTab === 'general' && st.testingOpen === false;
+  }, { desc: 'testing back to general tab' });
+  await h.captureVisual('testing-back-to-controls', {
+    state: 'Controls / back to normal',
+    description: 'Normal tab pages after leaving Testing',
+    producedBy: 'real',
+    how: 'real tab-strip press on General; clamps restored to Medium before the Testing tab was opened',
+  });
+  await pinTestingState(h, result, 'testing-back-to-controls');
+  result.snapshots.visualCount = result.visual?.entries?.length || 0;
+}
+
 async function scen_browser_gripper_precedence(h, result, opts) {
   // Real-gamepad gripper arbitration precedence (kept out of the matrix so
   // the matrix ack/phase shape stays stable): digital gripper actions win
@@ -5949,6 +6923,7 @@ const SCENARIOS = {
   browser_clutch_stress: scen_browser_clutch_stress,
   full_stack_smoke: scen_full_stack_smoke,
   b7_visual: scen_b7_visual,
+  b7_testing_visual: scen_b7_testing_visual,
 };
 
 // ---------------------------------------------------------------------------

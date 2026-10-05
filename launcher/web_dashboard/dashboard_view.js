@@ -42,8 +42,8 @@ function renderSnapshot(snapshot) {
     const teleopControls = [
       "teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing",
       "teleop-natural-wrist-arc",
-      "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-joint-custom-deg",
-      "teleop-end-effector-movement-clamp", "teleop-end-effector-custom-cm", "teleop-frequency",
+      "teleop-gripper-speed", "teleop-movement-clamps", "teleop-joint-custom-deg",
+      "teleop-end-effector-custom-cm", "teleop-frequency",
       "teleop-control-scheme",
       "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary",
       "teleop-binding-face_secondary", "teleop-binding-thumbstick_y",
@@ -92,6 +92,7 @@ function renderSnapshot(snapshot) {
   renderCameraRoles(desired.camera_assignment || {}, server.status, snapshot.revision);
   renderTeleop(teleop, desired.teleop_options || {}, snapshot.revision);
   renderTeleopPerformance(desired.runtime_telemetry || {}, server.status);
+  renderTeleopTrace(snapshot.trace, server.status);
   state.recordingTarget = desired.recording_target || {};
   state.recordingLastSnapshot = { ...(desired.recording_config || {}) };
   renderRecordingConfig(desired.recording_config || {}, server.status, snapshot.revision);
@@ -134,11 +135,15 @@ function collectGuardConfirmValues(desired, snapshot) {
   values["teleop-gripper-speed"] = desired.gripper_speed_mode || "";
   values["teleop-wrist-roll-speed"] = desired.wrist_roll_speed_mode || "";
   values["teleop-natural-wrist-arc"] = desired.natural_wrist_arc || "Off";
-  values["teleop-joint-movement-clamp"] = desired.joint_movement_clamp || "Medium";
+  values["teleop-movement-clamps"] = sharedClampDisplay(desired.joint_movement_clamp, desired.end_effector_movement_clamp);
   values["teleop-joint-custom-deg"] = Number(desired.joint_movement_clamp_custom_deg) || 10;
-  values["teleop-end-effector-movement-clamp"] = desired.end_effector_movement_clamp || "Medium";
   values["teleop-end-effector-custom-cm"] = (Number(desired.end_effector_movement_clamp_custom_cm) || 10) * 10;
   values["teleop-frequency"] = Number(desired.teleop_frequency) || 30;
+  // The main-page scheme select carries the applied scheme token in .value:
+  // the payload carries one control_scheme key, so this entry intentionally
+  // uses a direct assignment. Keep it that way: the C1 confirmation
+  // extractor derives payload keys from direct per-key assignments out of
+  // the desired settings.
   values["teleop-control-scheme"] = desired.control_scheme || "";
   // Bindings confirm by element id: the payload carries one control_bindings
   // object, so these entries intentionally use computed keys. Keep it that
@@ -394,19 +399,23 @@ function renderControlMapping(settings, options, revision = state.revision) {
     bindings: { ...(settings.control_bindings || {}) },
   };
   const draftActive = Boolean(state.mappingDraftActive);
-  const schemeSelect = byId("teleop-control-scheme");
-  const schemeLabels = options.control_scheme_labels || {};
-  // Preserve the local draft value across the option rebuild: replacing the
-  // option list must not drop an in-progress draft selection.
-  const preservedScheme = draftActive && schemeSelect ? schemeSelect.value : null;
-  setOptions(schemeSelect, (options.control_scheme || []).map((value) => ({ value: String(value), text: String(schemeLabels[value] || value) })));
-  if (draftActive && preservedScheme) {
-    try { schemeSelect.value = preservedScheme; } catch (error) { /* keep DOM */ }
-  } else {
-    applyServerControl(schemeSelect, settings.control_scheme || "", revision);
-  }
+  const appliedScheme = settings.control_scheme || "Standard";
   const mappingDisabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
-  schemeSelect.disabled = mappingDisabled || !draftActive;
+  // Main-page Control Scheme select: the single desktop scheme control. Its
+  // value follows the applied scheme; the guard owns the value so a fresh
+  // pick bridges the admission gap. The options are the server-provided
+  // scheme list with snapshot labels; a missing/empty list disables the
+  // select instead of inventing tokens.
+  const schemeSelect = byId("teleop-control-scheme");
+  if (schemeSelect) {
+    const schemeOrder = Array.isArray(options.control_scheme) ? options.control_scheme.map(String) : [];
+    const schemeLabels = options.control_scheme_labels || {};
+    if (schemeOrder.length) {
+      setOptions(schemeSelect, schemeOrder.map((token) => ({ value: token, text: String(schemeLabels[token] || token) })));
+    }
+    applyServerControl(schemeSelect, appliedScheme, revision);
+    schemeSelect.disabled = mappingDisabled || draftActive || schemeOrder.length === 0;
+  }
   const storedBindings = draftActive
     ? Object.fromEntries(CONTROL_BINDING_INPUT_ORDER.map((inputId) => {
       const select = byId(`teleop-binding-${inputId}`);
@@ -455,17 +464,24 @@ function renderControlMapping(settings, options, revision = state.revision) {
   const applyButton = byId("teleop-mapping-apply");
   if (main) main.hidden = draftActive;
   if (subpage) subpage.hidden = !draftActive;
-  if (openButton) openButton.disabled = false;
+  if (openButton) openButton.disabled = mappingDisabled || appliedScheme !== "Custom";
   if (backButton) backButton.disabled = state.teleopPending;
-  // The editor follows the DRAFT scheme while editing, the applied scheme
-  // otherwise. Gripper contextual rows below always follow the backend
-  // EFFECTIVE mapping, never the draft.
+  // Custom-only bindings editor: the grid is shown whenever the draft is
+  // open. Gripper contextual rows below always follow the backend EFFECTIVE
+  // mapping, never the draft.
   const editor = byId("teleop-control-bindings");
-  if (editor) editor.hidden = (draftActive ? (schemeSelect.value || "Standard") : (settings.control_scheme || "Standard")) !== "Custom";
+  if (editor) editor.hidden = !draftActive;
   const summary = byId("teleop-mapping-summary");
   if (summary && !draftActive) {
-    const appliedScheme = settings.control_scheme || "Standard";
-    summary.textContent = `Applied: ${String((options.control_scheme_labels || {})[appliedScheme] || appliedScheme)}. Custom controller mapping is edited on a dedicated page.`;
+    const schemeLabel = String((options.control_scheme_labels || {})[appliedScheme] || appliedScheme);
+    if (appliedScheme === "Custom") {
+      summary.textContent = `Applied: ${schemeLabel}. Select Edit Custom Mapping to change bindings.`;
+    } else {
+      // Options hint rendered from the server-provided order (display prose
+      // only; the select logic never invents tokens).
+      const orderText = (Array.isArray(options.control_scheme) && options.control_scheme.length ? options.control_scheme.map(String) : ["Standard", "Alternative", "Custom"]).join(" → ");
+      summary.textContent = `Applied: ${schemeLabel}. Control Scheme options: ${orderText}. Select Custom to edit bindings.`;
+    }
   }
   // While the draft is active the Apply control is owned by the local draft
   // validator (app.js refreshMappingDraftUI): a snapshot render must never
@@ -510,7 +526,7 @@ function renderControlMapping(settings, options, revision = state.revision) {
       mappingStatus.textContent = "Mapping applied";
       return;
     }
-    const selectedScheme = schemeSelect.value || settings.control_scheme || "Standard";
+    const selectedScheme = appliedScheme;
     const draftValid = settings.draft_control_bindings_valid !== undefined
       ? settings.draft_control_bindings_valid
       : settings.control_bindings_valid;
@@ -527,6 +543,87 @@ function renderControlMapping(settings, options, revision = state.revision) {
     }
   }
 }
+// Shared movement-clamp select: the canonical mode order is the
+// server-provided snapshot option list (options.joint_movement_clamp /
+// options.end_effector_movement_clamp, sourced from launcher_options.py and
+// config.py via supervisor_snapshot.py). No dashboard-side enum is kept. A
+// legacy snapshot whose joint/EE fields disagree renders a transient Mixed
+// option (display-only, never written back); picking any canonical mode
+// writes that token to BOTH backend fields (see onClampSelectChange in
+// app.js) and drops the transient option.
+function clampSelectValue(select) {
+  if (!select || select.value === null || select.value === undefined) return "";
+  return String(select.value);
+}
+function sharedClampDisplay(jointValue, eeValue) {
+  const joint = jointValue || "";
+  const ee = eeValue || "";
+  if (joint && ee) return joint === ee ? joint : "Mixed";
+  return joint || ee || "Medium";
+}
+function syncClampMixedOption(select, display) {
+  if (!select) return;
+  const options = select.options ? Array.from(select.options) : [];
+  const mixed = options.find((option) => String(option.value) === "Mixed");
+  if (display === "Mixed" && !mixed) {
+    const option = document.createElement("option");
+    option.value = "Mixed";
+    option.textContent = "Mixed";
+    select.append(option);
+  } else if (display !== "Mixed" && mixed && typeof mixed.remove === "function") {
+    mixed.remove();
+  }
+}
+function renderClampSelect(select, jointOptions, eeOptions, jointValue, eeValue, revision) {
+  if (!select) return;
+  const optionValues = jointOptions && jointOptions.length ? jointOptions : (eeOptions || []);
+  const normalized = (optionValues || []).map((item) => typeof item === "object" ? String(item.value) : String(item));
+  if (normalized.length) setOptions(select, normalized);
+  // K1: track BOTH real per-field modes across renders. The select VALUE
+  // is the shared display (Mixed when the pair disagrees); the saved/payload
+  // state is always the pair of real tokens in dataset.jointMode /
+  // dataset.eeMode plus the last known good snapshot pair on
+  // state.lastClampModes. Mixed is display-only and is never stored as a
+  // per-field token.
+  const jointToken = jointValue === null || jointValue === undefined ? "" : String(jointValue);
+  const eeToken = eeValue === null || eeValue === undefined ? "" : String(eeValue);
+  const previous = (state.lastClampModes && typeof state.lastClampModes === "object") ? state.lastClampModes : {};
+  const snapshotJoint = jointToken !== "" && jointToken !== "Mixed" ? jointToken : (typeof previous.joint === "string" ? previous.joint : "");
+  const snapshotEe = eeToken !== "" && eeToken !== "Mixed" ? eeToken : (typeof previous.ee === "string" ? previous.ee : "");
+  if (snapshotJoint !== "" || snapshotEe !== "" || previous.joint || previous.ee) {
+    state.lastClampModes = { joint: snapshotJoint, ee: snapshotEe };
+  } else if (!state.lastClampModes) {
+    state.lastClampModes = { joint: "", ee: "" };
+  }
+  // The guard owns the value: fresh picks survive the poll and
+  // admitted-but-unapplied saves bridge until the snapshot confirms them.
+  // applyServerControl writes select.value only when clean; a dirty/pending
+  // user pick keeps its value until the snapshot confirms it. Rendering never
+  // writes to the backend (no fetch here). Per-field datasets follow the
+  // snapshot only while the render owns the select; a dirty/pending user
+  // pick keeps its pair until the snapshot confirms it.
+  const display = sharedClampDisplay(jointValue, eeValue);
+  syncClampMixedOption(select, display);
+  const decision = applyServerControl(select, display, revision);
+  if (!select.dataset) select.dataset = {};
+  const needsSeed = !select.dataset.jointMode || !select.dataset.eeMode;
+  if ((decision && decision.write) || needsSeed) {
+    if (jointToken !== "" && jointToken !== "Mixed") select.dataset.jointMode = jointToken;
+    else if (needsSeed && snapshotJoint !== "" && snapshotJoint !== "Mixed") select.dataset.jointMode = snapshotJoint;
+    if (eeToken !== "" && eeToken !== "Mixed") select.dataset.eeMode = eeToken;
+    else if (needsSeed && snapshotEe !== "" && snapshotEe !== "Mixed") select.dataset.eeMode = snapshotEe;
+    if (needsSeed) {
+      if (!select.dataset.jointMode || select.dataset.jointMode === "Mixed") {
+        select.dataset.jointMode = snapshotJoint && snapshotJoint !== "Mixed" ? snapshotJoint : display === "Mixed" ? "Medium" : (display || "Medium");
+      }
+      if (!select.dataset.eeMode || select.dataset.eeMode === "Mixed") {
+        select.dataset.eeMode = snapshotEe && snapshotEe !== "Mixed" ? snapshotEe : display === "Mixed" ? "Medium" : (display || "Medium");
+      }
+      if (select.dataset.jointMode === "Mixed") select.dataset.jointMode = "Medium";
+      if (select.dataset.eeMode === "Mixed") select.dataset.eeMode = "Medium";
+    }
+  }
+}
 function renderTeleop(settings, options, revision = state.revision) {
   const fields = [
     ["teleop-workspace-scale", "workspace_scale"],
@@ -534,9 +631,7 @@ function renderTeleop(settings, options, revision = state.revision) {
     ["teleop-motion-smoothing", "motion_smoothing"],
     ["teleop-gripper-speed", "gripper_speed_mode"],
     ["teleop-wrist-roll-speed", "wrist_roll_speed_mode"],
-    ["teleop-natural-wrist-arc", "natural_wrist_arc"],
-    ["teleop-joint-movement-clamp", "joint_movement_clamp"],
-    ["teleop-end-effector-movement-clamp", "end_effector_movement_clamp"]
+    ["teleop-natural-wrist-arc", "natural_wrist_arc"]
   ];
   for (const [id, key] of fields) {
     const select = byId(id);
@@ -544,34 +639,37 @@ function renderTeleop(settings, options, revision = state.revision) {
     // The guard owns the value: mid-typing/fresh picks survive the poll and
     // admitted-but-unapplied saves bridge until the snapshot confirms them.
     applyServerControl(select, settings[key] || "", revision);
-    select.disabled = state.teleopPending || (
-      key === "joint_movement_clamp"
-        ? (state.serverStatus === "running" && !supportsFeature("teleop_live"))
-        : key === "end_effector_movement_clamp"
-          ? (state.serverStatus === "running" && !supportsFeature("teleop_live"))
-          : (state.serverStatus === "running" && !supportsFeature("teleop_live"))
-    );
+    select.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
   }
+  // The shared Movement Clamps select shares the same live-update/disabled/
+  // pending gating as the surrounding selects. Its mode order comes from the
+  // server-provided option lists above; one control writes the same token to
+  // both backend fields (see saveTeleop in app.js).
+  const clampDisabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live"));
+  const sharedSelect = byId("teleop-movement-clamps");
+  renderClampSelect(sharedSelect, options.joint_movement_clamp, options.end_effector_movement_clamp, settings.joint_movement_clamp || "", settings.end_effector_movement_clamp || "", revision);
+  if (sharedSelect) sharedSelect.disabled = clampDisabled;
+  const sharedMode = (sharedSelect && clampSelectValue(sharedSelect)) || sharedClampDisplay(settings.joint_movement_clamp, settings.end_effector_movement_clamp);
   const custom = byId("teleop-end-effector-custom-cm");
   applyServerControl(custom, String((Number(settings.end_effector_movement_clamp_custom_cm) || 10) * 10), revision);
-  custom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || settings.end_effector_movement_clamp !== "Custom";
+  custom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || sharedMode !== "Custom";
   const jointCustom = byId("teleop-joint-custom-deg");
   applyServerControl(jointCustom, String(Number(settings.joint_movement_clamp_custom_deg) || 10), revision);
-  jointCustom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || settings.joint_movement_clamp !== "Custom";
+  jointCustom.disabled = state.teleopPending || (state.serverStatus === "running" && !supportsFeature("teleop_live")) || sharedMode !== "Custom";
   syncClampCustomVisibility();
   const frequency = byId("teleop-frequency");
   applyServerControl(frequency, String(Number(settings.teleop_frequency) || 30), revision);
   frequency.disabled = state.teleopPending || !serverIsStopped(state.serverStatus);
   renderControlMapping(settings, options, revision);
-  if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Settings will be used on the next server launch.";
+  if (!state.teleopDirty && !state.teleopPending) byId("teleop-status").textContent = state.serverStatus === "running" ? (supportsFeature("teleop_live") ? "Changes are applied live." : "Stop the server before changing teleoperation settings.") : "Changes apply immediately unless noted. Control frequency requires a server restart.";
 }
 function syncClampCustomVisibility() {
-  const joint = byId("teleop-joint-movement-clamp");
-  const ee = byId("teleop-end-effector-movement-clamp");
+  const shared = byId("teleop-movement-clamps");
   const jointRow = byId("teleop-joint-custom-row");
   const eeRow = byId("teleop-ee-custom-row");
-  if (jointRow) jointRow.hidden = !joint || joint.value !== "Custom";
-  if (eeRow) eeRow.hidden = !ee || ee.value !== "Custom";
+  const custom = shared && clampSelectValue(shared) === "Custom";
+  if (jointRow) jointRow.hidden = !custom;
+  if (eeRow) eeRow.hidden = !custom;
 }
 function renderTeleopPerformance(telemetry, serverStatus) {
   const active = telemetry && telemetry.session_active;
@@ -582,8 +680,18 @@ function renderTeleopPerformance(telemetry, serverStatus) {
     const raw = metrics && metrics[key];
     return typeof raw === "number" && Number.isFinite(raw) ? `${raw.toFixed(1)}${suffix}` : "unavailable";
   };
+  // A completed session presents its LAST VALID sample (the backend retains
+  // it across a trailing all-unavailable snapshot); the numbers below are
+  // that single sample, never whole-session averages.
+  const endedKind = last ? (last.recording_status === "failed" ? "failed" : "completed") : "";
+  // `target` is not a sample signal: the backend echoes the scheduler
+  // constant on every metrics line, including no-sample transition lines,
+  // so only real measurements count toward a valid sample (mirrors
+  // `_teleop_sample_valid` in launcher/runtime_telemetry.py).
+  const hasValidSample = metrics !== null && ["actual", "work", "jitter_p95", "receive_age", "ik", "read", "send", "command_path"].some((key) => typeof metrics[key] === "number" && Number.isFinite(metrics[key]));
   const rows = [
     ["Session", active ? "Current session" : (last ? `${last.recording_status === "failed" ? "Last session (failed)" : "Last session (completed)"}${telemetry.last_session_ended_at ? ` — ${new Date(Number(telemetry.last_session_ended_at) * 1000).toLocaleString()}` : ""}` : "No completed session")],
+    ...(!active && last ? [["Sample", hasValidSample ? `Last valid sample from ${endedKind} session` : "No valid sample recorded"]] : []),
     ["Target", value("target", " Hz")],
     ["Clamp events", active ? (telemetry && Number.isFinite(Number(telemetry.clamp_events)) ? text(telemetry.clamp_events) : "0") : (last && Number.isFinite(Number(last.clamp_events)) ? text(last.clamp_events) : "0")],
     ["EE clamp events", metrics && Number.isFinite(Number(metrics.ee_clamp_events)) ? text(metrics.ee_clamp_events) : "0"],
@@ -606,15 +714,50 @@ function renderTeleopPerformance(telemetry, serverStatus) {
   }
   const capture = telemetry.capture || {};
   const running = capture.status === "capturing";
-  byId("quest-capture-start").disabled = serverStatus !== "running" || running;
-  byId("quest-capture-stop").disabled = serverStatus !== "running" || !running;
   const captureProgress = running && (capture.duration_s != null || capture.samples > 0)
     ? ` Samples: ${text(capture.samples ?? 0)}; Duration: ${Number(capture.duration_s ?? 0).toFixed(1)} s`
     : "";
-  byId("quest-capture-status").textContent = running
-    ? `Capturing…${captureProgress}`
-    : (capture.last_path ? `Last capture: ${text(capture.last_path)}` : "Motion capture is stopped.");
   renderDiagnosticCapture(capture, running, captureProgress, serverStatus);
+}
+// Debug-only Testing tab: visibility follows the already-snapshotted Debug
+// Mode flag (launcher_toggles.debug_logs) — no new snapshot field, and Debug
+// Mode alone never starts a capture (no side effects here). Debug OFF hides
+// the tab and its panel; if the user was viewing Testing, fall back to
+// Control Center. Debug ON only reveals the tab; it never auto-switches.
+const DASHBOARD_TABS = [
+  ["control-tab", "control-panel"],
+  ["training-tab", "training-panel"],
+  ["testing-tab", "testing-panel"],
+];
+function activateTab(tabId, panelId) {
+  for (const [otherTab, otherPanel] of DASHBOARD_TABS) {
+    const active = otherTab === tabId;
+    const tab = byId(otherTab);
+    if (tab) {
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
+    }
+    const panel = byId(otherPanel);
+    if (panel) panel.hidden = !active;
+  }
+}
+function renderTestingTabVisibility(debugOn) {
+  const tab = byId("testing-tab");
+  const panel = byId("testing-panel");
+  if (!tab || !panel) return;
+  tab.hidden = !debugOn;
+  if (!debugOn) {
+    const viewingTesting = !panel.hidden;
+    panel.hidden = true;
+    if (viewingTesting) {
+      activateTab("control-tab", "control-panel");
+    } else {
+      tab.classList.toggle("active", false);
+      tab.setAttribute("aria-selected", "false");
+    }
+  }
+  // Debug ON: visible and selectable; never auto-navigate away from the
+  // user's current tab.
 }
 // Startup Options manual capture row. Capability (Debug Mode) comes from the
 // already-snapshotted launcher toggles — no new snapshot field — while the
@@ -642,6 +785,81 @@ function renderDiagnosticCapture(capture, running, captureProgress, serverStatus
     statusNode.textContent = `Diagnostics: enabled · Capture: stopped · Last capture: ${text(capture.last_path)}`;
   } else {
     statusNode.textContent = "Diagnostics: enabled · Capture: stopped";
+  }
+  // The Testing tab lives on the same capability flag; keep it in sync with
+  // every capture render (the render path for both rows).
+  renderTestingTabVisibility(diagnosticsEnabled);
+}
+// Server-side teleop trace controls (Debug-only Testing tab). State arrives
+// through the top-level snapshot `trace` field with the explicit-session
+// contract `{available, session: "idle"|"recording"|"stopped", recording,
+// records, last_path, files}`. Only an explicit session counts: "idle" means
+// Start was never pressed (background collection is never shown as a user
+// trace), "recording" is the live explicit session, "stopped" is the frozen
+// Save-able session. A missing field fails closed ("Trace unavailable",
+// everything disabled) and never renders a guess. The buttons post through
+// the existing postCommand helper (app.js); this render only reflects the
+// snapshot truthfully. No headset machinery lives here.
+function traceFileName(trace) {
+  const files = trace && Array.isArray(trace.files) ? trace.files : [];
+  const newest = files.find((entry) => entry && typeof entry.name === "string" && entry.name !== "");
+  if (newest) return newest.name;
+  const lastPath = trace && typeof trace.last_path === "string" ? trace.last_path : "";
+  if (!lastPath) return "";
+  const parts = lastPath.split(/[/\\]/);
+  return parts[parts.length - 1] || lastPath;
+}
+function renderTeleopTrace(trace, serverStatus) {
+  const start = byId("teleop-trace-start");
+  const stop = byId("teleop-trace-stop");
+  const save = byId("teleop-trace-save");
+  const download = byId("teleop-trace-download");
+  const statusNode = byId("teleop-trace-status");
+  if (!start || !stop || !save || !download || !statusNode) return;
+  const present = trace !== null && typeof trace === "object" && !Array.isArray(trace);
+  const capable = supportsCommand("teleop.trace");
+  const serverRunning = serverStatus === "running";
+  const pending = Boolean(state.teleopPending || state.teleopTracePending);
+  const unavailable = present && trace.available === false;
+  // Explicit-session truth: only `session === "recording"` is a live user
+  // trace. The legacy `recording` boolean is ignored so background collection
+  // can never render as Recording.
+  const session = present && typeof trace.session === "string" ? trace.session : "";
+  const isRecording = session === "recording";
+  const isStoppedSession = session === "stopped";
+  const isIdle = !isRecording && !isStoppedSession;
+  const records = present && typeof trace.records === "number" && Number.isFinite(trace.records) && trace.records >= 0
+    ? Math.floor(trace.records)
+    : null;
+  const lastName = present ? traceFileName(trace) : "";
+  // Remember the newest artifact for the Download action (app.js); empty
+  // means no file exists yet, so Download stays disabled.
+  state.teleopTraceFile = lastName;
+  const gated = !capable || !present || unavailable || !serverRunning || pending;
+  start.disabled = gated || isRecording;
+  stop.disabled = gated || !isRecording;
+  // Save needs an explicit session: idle (Start never pressed, including a
+  // legacy snapshot with no session) stays disabled even when a background
+  // record count is present. A started 0-record session may be saved.
+  save.disabled = gated || isIdle;
+  download.disabled = gated || !lastName;
+  if (!present) {
+    statusNode.textContent = "Trace unavailable";
+  } else if (unavailable) {
+    statusNode.textContent = "Trace unavailable — enable Debug Mode.";
+  } else if (isRecording) {
+    const count = records === null ? "" : ` · ${records} records`;
+    const last = lastName ? ` · Last trace: ${lastName}` : "";
+    statusNode.textContent = `Recording${count}${last}`;
+  } else if (isStoppedSession) {
+    const count = records === null ? "" : ` · ${records} records`;
+    const last = lastName ? ` · Last trace: ${lastName}` : "";
+    statusNode.textContent = `Stopped${count}${last}`;
+  } else {
+    // Idle: no explicit session, so never show a background record count as
+    // the session count; only a saved file may be named.
+    const last = lastName ? ` · Last trace: ${lastName}` : "";
+    statusNode.textContent = `Stopped${last}`;
   }
 }
 function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }
@@ -1203,5 +1421,7 @@ export {
   serverIsStopped, renderCameraProfile, cameraRoleAssignments,
   cameraRoleAssignmentsValid, cameraAssignmentWaiting, renderCameraRoles,
   renderCalibration, renderDatasetOptions, renderTeleop, syncClampCustomVisibility,
-  renderTeleopPerformance
+  renderTeleopPerformance, renderDiagnosticCapture, renderTestingTabVisibility,
+  renderTeleopTrace, traceFileName,
+  activateTab, DASHBOARD_TABS
 };

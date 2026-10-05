@@ -8,10 +8,10 @@ const managerSource = fs.readFileSync('src/telerobot/web_ui/js/websocket-manager
 const panelSource = fs.readFileSync('src/telerobot/web_ui/js/components/websocket-panel.js', 'utf8');
 for (const asset of [
   'js/haptics.js?v=8',
-  'js/websocket-manager.js?v=12',
+  'js/websocket-manager.js?v=13',
   'js/bindings.js?v=1',
   'js/components/controller-axes.js?v=10',
-  'js/components/websocket-panel.js?v=12',
+  'js/components/websocket-panel.js?v=13',
 ]) assert.match(index, new RegExp(`src="${asset.replace(/[.?]/g, '\\$&')}"`));
 // bindings.js must load before controller-axes.js (the resolver global must
 // exist before the component's init helper reads it).

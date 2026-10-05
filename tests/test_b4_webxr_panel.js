@@ -112,9 +112,22 @@ assert.equal(panel.controlGroup.getAttribute('visible'), false);
 assert.equal(panel.generalGroup.getAttribute('visible'), true);
 assert.equal(panel.jointClampMode, 'Medium', 'joint clamp defaults to Medium');
 assert.equal(panel.endEffectorClampMode, 'Medium', 'EE clamp defaults to Medium');
-assert.equal(panel.jointClampButton.getAttribute('vr-button').text, 'Joint: Medium',
-  'joint button label shows the Medium default');
-assert.equal(panel.controlGroup.children.length, 15, 'eight settings plus two conditional custom controls plus three shared custom help lines plus the B7 control-scheme row plus the always-visible mapping nav row');
+// ONE shared Movement Clamps control: no independent Joint/EE mode rows.
+assert.equal(panel.jointClampButton, undefined, 'no independent joint clamp mode control');
+assert.equal(panel.endEffectorClampButton, undefined, 'no independent EE clamp mode control');
+assert.equal(typeof panel.onJointClampButtonAction, 'undefined', 'no independent joint clamp handler');
+assert.equal(typeof panel.onEndEffectorClampButtonAction, 'undefined', 'no independent EE clamp handler');
+assert.equal(panel.movementClampsButton.getAttribute('vr-button').text, 'Movement Clamps: Medium',
+  'shared clamp button label shows the Medium default');
+assert.equal(panel.controlGroup.children.length, 14, 'six setting rows plus the shared clamp row plus two conditional custom rows plus three shared custom help lines plus the B7 control-scheme row plus the always-visible mapping nav row');
+// Debug OFF: exactly 3 tabs and no Testing controls anywhere.
+assert.equal(panel.tabTestingButton, undefined, 'Debug OFF has no 4th Testing tab');
+assert.equal(panel.testingGroup, undefined, 'Debug OFF creates no Testing group');
+assert.equal(panel.testingEntryButton, undefined, 'no General-page Testing entry button');
+assert.equal(panel.d1bGroup, undefined, 'no trace modal group while Debug is off');
+assert.equal(panel.d1bStartButton, undefined, 'no trace controls while Debug is off');
+assert.equal(panel.testingCaptureStartButton, undefined, 'no capture controls while Debug is off');
+assert.equal(panel.testingRows, undefined, 'no Testing rows while Debug is off');
 assert.equal(panel.generalGroup.children.length, 6, 'connection, display, refresh, lock, and reset controls');
 assert.equal(panel.recordingGroup.children.length, 5, 'recording status, auto-return, and three dataset actions');
 assert.equal(panel.tabRecordingButton.getAttribute('vr-button').text, 'Recording');
@@ -218,8 +231,7 @@ assert.ok(!panel.controlRows.includes(panel.reducedWristOrientationButton),
     ['grip speed', panel.gripSpeedButton, '#009688'],
     ['wrist roll speed', panel.wristRollSpeedButton, '#00897B'],
     ['natural arc', panel.naturalWristArcButton, '#2E7D32'],
-    ['joint clamp', panel.jointClampButton, '#546E7A'],
-    ['EE clamp', panel.endEffectorClampButton, '#37474F'],
+    ['movement clamps', panel.movementClampsButton, '#546E7A'],
   ];
   for (const [label, button, expected] of familyColors) {
     assert.equal(rowColor(button), expected, `${label} keeps its assigned family color`);
@@ -327,17 +339,55 @@ assert.equal(panel.generalGroup.getAttribute('visible'), false);
 assert.equal(panel.recordingGroup.getAttribute('visible'), true);
 panel.tabControlButton.emit('button-action');
 
+// ONE shared Movement Clamps cycle (canonical Off, Low, Medium, High,
+// Custom): a shared press sets BOTH backend fields to the same token and
+// sends one runtime_settings payload carrying both fields together.
 panel.jointClampMode = 'Off';
+panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
-panel.onJointClampButtonAction();
+assert.equal(panel.movementClampsButton.getAttribute('buttonText'), 'Movement Clamps: Off');
+const clampsBefore = sent.length;
+panel.onMovementClampsButtonAction();
 assert.equal(panel.jointClampMode, 'Low');
+assert.equal(panel.endEffectorClampMode, 'Low');
+assert.equal(panel.movementClampsButton.getAttribute('buttonText'), 'Movement Clamps: Low');
+assert.equal(sent.length, clampsBefore + 1, 'shared press sends exactly once');
+assert.equal(sent.at(-1)[4].joint_movement_clamp, 'Low', 'shared press updates the joint backend field');
+assert.equal(sent.at(-1)[4].end_effector_movement_clamp, 'Low', 'shared press updates the EE backend field together');
+// The canonical order continues from Low.
+for (const expected of ['Medium', 'High', 'Custom', 'Off', 'Low']) {
+  panel.onMovementClampsButtonAction();
+  assert.equal(panel.jointClampMode, expected, `shared cycle reaches ${expected}`);
+  assert.equal(panel.endEffectorClampMode, expected, `shared cycle sets EE to ${expected} too`);
+  assert.equal(sent.at(-1)[4].joint_movement_clamp, expected);
+  assert.equal(sent.at(-1)[4].end_effector_movement_clamp, expected);
+}
+// A joint!=EE split renders as display-only Mixed (never sent); the first
+// press from Mixed resolves BOTH fields to Medium (desktop policy: a legacy
+// split can never loosen clamps to Off).
+panel.jointClampMode = 'Off';
+panel.endEffectorClampMode = 'High';
+panel.updateControlControls();
+assert.equal(panel._movementClampDisplay(), 'Mixed');
+assert.equal(panel.movementClampsButton.getAttribute('buttonText'), 'Movement Clamps: Mixed',
+  'split renders display-only Mixed');
+panel.onMovementClampsButtonAction();
+assert.equal(panel.jointClampMode, 'Medium', 'first press from Mixed resolves joint to Medium');
+assert.equal(panel.endEffectorClampMode, 'Medium', 'first press from Mixed resolves EE to Medium');
+// Unified Custom shows BOTH custom rows; leaving Custom hides both while the
+// stored values are retained.
 panel.jointClampMode = 'Custom';
+panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
 assert.equal(panel.jointCustomButton.getAttribute('visible'), true);
+assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), true,
+  'unified Custom reveals both custom values');
 panel.jointCustomDeg = 42;
 panel.jointClampMode = 'Off';
+panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
 assert.equal(panel.jointCustomButton.getAttribute('visible'), false);
+assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), false);
 assert.equal(panel.jointCustomDeg, 42, 'hidden custom value is retained');
 
 // Joint Custom button label is Quest-safe words (no degree glyph):
@@ -361,6 +411,8 @@ assert.equal(panel.endEffectorCustomButton.getAttribute('buttonText'), 'EE Custo
 panel.jointCustomDeg = 42;
 panel.updateControlControls();
 
+panel.endEffectorClampMode = 'High';
+panel.updateControlControls();
 panel.onScaleButtonAction();
 assert.equal(sent.at(-1)[4].joint_movement_clamp, 'Off');
 assert.equal(sent.at(-1)[4].end_effector_movement_clamp, 'High');
@@ -378,8 +430,10 @@ windowListeners.get('telerobot-runtime-settings')[0]({ detail: {
 assert.equal(panel.jointCustomDeg, 7.5);
 assert.equal(panel.endEffectorCustomMm, 25);
 assert.equal(panel.scaleButton.getAttribute('buttonText'), 'Workspace Scale: 2:1');
-assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), false,
-  'custom fields are independently controlled by their selected mode');
+assert.equal(panel.jointCustomButton.getAttribute('visible'), true,
+  'unified Custom shows the joint custom value');
+assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), true,
+  'unified Custom shows the EE custom value even for a split pair');
 
 // Custom entry now opens the in-scene numeric keypad modal instead of
 // incrementing. Opening sends nothing and pre-fills the current value.
@@ -523,7 +577,7 @@ panel.jointClampMode = 'High';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
 for (const line of helpLines()) assert.equal(line.getAttribute('visible'), false);
-assert.equal(Number(panel.panel.getAttribute('height')), 1.15, 'no-Custom restores the control compact height');
+assert.equal(Number(panel.panel.getAttribute('height')), 1.07, 'no-Custom restores the control compact height');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'High';
 panel.updateControlControls();
@@ -537,22 +591,50 @@ panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
 const expandedH = Number(panel.panel.getAttribute('height'));
 assert.ok(expandedH > 0.955, 'custom expand grows the fitted height');
+assert.ok(Math.abs(expandedH - 1.356) < 1e-9,
+  'custom expand fits the half-height-aware seat (help1 lastY-0.073, 0.044 pitch, precision help3-0.060)');
+{
+  // Pairwise non-overlap gates for the Custom stack (buttonHalf 0.033,
+  // textHalf 0.020): every adjacency keeps a positive edge gap, and every
+  // text-involved adjacency keeps >= 0.02.
+  const cy = (el) => Number(String(el.getAttribute('position')).split(' ')[1]);
+  const jointY = cy(panel.jointCustomButton);
+  const eeY = cy(panel.endEffectorCustomButton);
+  const schemeY = cy(panel.controlSchemeButton);
+  const navY = cy(panel.mappingNavButton);
+  const h1 = cy(panel.customHelpLine1);
+  const h2 = cy(panel.customHelpLine2);
+  const h3 = cy(panel.customHelpLine3);
+  const precY = Number(String(panel.precisionStatusText.getAttribute('position')).split(' ')[1]);
+  assert.ok(Math.abs((jointY - eeY) - 0.080) < 1e-9, 'joint Custom <-> EE Custom keeps the 0.080 pack pitch');
+  assert.ok(jointY - 0.033 - (eeY + 0.033) > 0, 'joint Custom clears EE Custom');
+  assert.ok(eeY - 0.033 - (schemeY + 0.033) > 0, 'EE Custom clears the Control Scheme row');
+  assert.ok(Math.abs((navY - h1) - 0.073) < 1e-9, 'mapping nav <-> help1 seats at lastY - 0.073');
+  assert.ok(navY - 0.033 - (h1 + 0.020) >= 0.02 - 1e-9, 'mapping nav clears help1 by a text edge gap');
+  assert.ok(Math.abs((h1 - h2) - 0.044) < 1e-9 && Math.abs((h2 - h3) - 0.044) < 1e-9,
+    'help lines step at the 0.044 pitch');
+  assert.ok(h1 - 0.020 - (h2 + 0.020) > 0 && h2 - 0.020 - (h3 + 0.020) > 0,
+    'help lines do not overlap');
+  assert.ok(Math.abs((h3 - precY) - 0.060) < 1e-9, 'help3 <-> precision seats at help3 - 0.060');
+  assert.ok(h3 - 0.020 - (precY + 0.020) >= 0.02 - 1e-9, 'help3 clears precision by a text edge gap');
+}
 panel.jointClampMode = 'Off';
 panel.endEffectorClampMode = 'Off';
 panel.updateControlControls();
-assert.equal(Number(panel.panel.getAttribute('height')), 1.15, 'collapse restores the control compact height');
+assert.equal(Number(panel.panel.getAttribute('height')), 1.07, 'collapse restores the control compact height');
 {
   // The top edge stays pinned at topAnchor while the taller control tab
   // grows downward: x/z return exactly, y follows h/2 below the anchor.
   const parts = panel.panel.getAttribute('position').split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'after expand -> collapse x returns exactly');
   assert.equal(parts[2], -1.5, 'after expand -> collapse z returns exactly');
-  assert.ok(Math.abs(parts[1] + 1.15 / 2 - panel.topAnchor) < 1e-9,
+  assert.ok(Math.abs(parts[1] + 1.07 / 2 - panel.topAnchor) < 1e-9,
     'after expand -> collapse the top edge stays pinned');
 }
 console.log('B4 unified WebXR panel wiring check passed');
 
-// D1B is exposed only when the backend-injected, read-only mode flag is true.
+// Testing is a true 4th TOP-LEVEL tab while the backend-injected,
+// read-only Debug flag is true: Control | General | Recording | Testing.
 window.telerobotConfig = { d1bDiagnosticsEnabled: true };
 const d1bCalls = [];
 window.__telerobotD1B = {
@@ -570,29 +652,192 @@ const d1bPanel = Object.assign(Object.create(definition), {
   data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
 });
 definition.init.call(d1bPanel);
-assert.ok(d1bPanel.d1bEntryButton, 'diagnostic mode adds the General entry');
-assert.equal(d1bPanel.d1bEntryButton.getAttribute('vr-button').text, 'Teleop Trace');
+// No auto-select: the default tab stays General even with Debug ON, and the
+// Testing group starts hidden.
+assert.equal(d1bPanel.activeTab, 'general', 'Testing is never auto-selected');
+assert.ok(d1bPanel.tabTestingButton, 'Debug ON adds the 4th Testing tab button');
+assert.equal(d1bPanel.tabTestingButton.getAttribute('vr-button').text, 'Testing');
+assert.equal(d1bPanel.testingGroup.getAttribute('visible'), false, 'Testing group starts hidden');
+// No General-page Testing entry and no modal navigation remain.
+assert.equal(d1bPanel.testingEntryButton, undefined, 'no General-page Testing entry button');
+assert.equal(d1bPanel.d1bGroup, undefined, 'no trace modal group');
+assert.equal(d1bPanel.testingOpenTraceButton, undefined, 'no Open Teleop Trace nav button');
+assert.equal(d1bPanel.testingBackButton, undefined, 'no Back to General nav button');
+assert.equal(typeof d1bPanel.onTestingOpenAction, 'undefined', 'no Testing modal open handler');
+assert.equal(typeof d1bPanel.onTestingBackAction, 'undefined', 'no Testing modal back handler');
+assert.equal(typeof d1bPanel.onD1bOpenAction, 'undefined', 'no trace modal open handler');
+assert.equal(typeof d1bPanel.onD1bBackAction, 'undefined', 'no trace modal back handler');
+// Testing is not a General row.
+for (const row of d1bPanel.generalRows) {
+  assert.doesNotMatch(String(row.getAttribute('vr-button').text), /Testing/,
+    'Testing is not a General row');
+}
+// The Testing tab holds exactly its three sections: embedded Teleop Trace,
+// live Teleop Performance (two-column rows), and Diagnostic Capture.
+assert.equal(d1bPanel.testingTitleText.getAttribute('value'), 'Testing');
 assert.equal(d1bPanel.d1bTitleText.getAttribute('value'), 'Teleop Trace');
+assert.equal(d1bPanel.testingPerfLabel.getAttribute('value'), 'Teleop Performance');
+assert.equal(d1bPanel.testingCaptureLabel.getAttribute('value'), 'Diagnostic Capture');
+// Performance renders as compact two-column rows (one metric per row),
+// not a concatenated paragraph.
+assert.equal(d1bPanel.testingPerfNoteText, undefined, 'concatenated perf paragraph removed');
+assert.equal(d1bPanel.testingPerfStatusText.getAttribute('value'), 'unavailable',
+  'performance shows unavailable before any sample arrives');
+assert.doesNotMatch(
+  [...Object.values(d1bPanel.testingPerfRowValues)].map((el) => el.getAttribute('value')).join(' '),
+  /\d+\s*(ms|Hz)/, 'performance invents no numbers before the first push');
+assert.equal(JSON.stringify([...d1bPanel.testingPerfMetricKeys]),
+  JSON.stringify(['actual', 'work', 'jitter', 'overruns', 'quest_age', 'ik', 'robot_read', 'robot_send', 'command_path']),
+  'nine metric rows in order');
+for (const key of d1bPanel.testingPerfMetricKeys) {
+  const label = d1bPanel.testingPerfRowLabels[key].getAttribute('value');
+  const val = d1bPanel.testingPerfRowValues[key].getAttribute('value');
+  assert.ok(typeof label === 'string' && label.length > 0, `row ${key} has a label`);
+  assert.equal(val, 'unavailable', `row ${key} reads unavailable before any sample`);
+  assert.equal(d1bPanel.testingPerfRowLabels[key].getAttribute('align'), 'left');
+  assert.equal(d1bPanel.testingPerfRowValues[key].getAttribute('align'), 'right');
+  assert.equal(d1bPanel.testingPerfRowLabels[key].getAttribute('wrap-count'), '20');
+  assert.equal(d1bPanel.testingPerfRowValues[key].getAttribute('wrap-count'), '20');
+  // Two-column horizontal proof: label right edge (-0.30+0.28=-0.02)
+  // clears value left edge (+0.30-0.28=+0.02) by 0.04 m.
+  assert.ok(-0.30 + 0.28 + 0.03 <= 0.30 - 0.28, `row ${key} columns do not overlap horizontally`);
+}
+// All centered Testing texts carry an explicit wrap-count.
+for (const el of [d1bPanel.testingTitleText, d1bPanel.d1bTitleText, d1bPanel.d1bStatusText,
+    d1bPanel.d1bSaveResultText, d1bPanel.d1bHelpText, d1bPanel.testingPerfLabel,
+    d1bPanel.testingPerfStatusText, d1bPanel.testingCaptureLabel,
+    d1bPanel.testingCaptureStatusText, d1bPanel.testingCaptureNameText,
+    d1bPanel.testingCaptureHelpText]) {
+  assert.equal(el.getAttribute('wrap-count'), '42', `testing text '${el.getAttribute('value')}' has wrap-count 42`);
+}
+assert.equal(d1bPanel.testingCaptureStatusText.getAttribute('value'), 'Stopped');
+assert.equal(d1bPanel.testingCaptureNameText.getAttribute('value'), '');
+assert.equal(d1bPanel.testingRows.length, 6, 'Testing tab holds the trace + capture rows');
+// Selecting Testing switches peer tabs (no modal, no Back rows); the tab
+// strip stays visible throughout.
+d1bPanel.tabTestingButton.emit('button-action');
+assert.equal(d1bPanel.activeTab, 'testing', 'Testing tab is selectable');
+assert.equal(d1bPanel.testingGroup.getAttribute('visible'), true);
+assert.equal(d1bPanel.generalGroup.getAttribute('visible'), false);
+assert.equal(d1bPanel.tabControlButton.getAttribute('visible'), true, 'tab strip stays visible on Testing');
+assert.equal(d1bPanel.tabGeneralButton.getAttribute('visible'), true, 'tab strip stays visible on Testing');
+assert.equal(d1bPanel.tabRecordingButton.getAttribute('visible'), true, 'tab strip stays visible on Testing');
+assert.equal(d1bPanel.tabTestingButton.getAttribute('visible'), true, 'tab strip stays visible on Testing');
+// Tab-safe header: Testing title sits clearly below the tab band (tab
+// bottom 0.192, title top <= 0.155) with the divider between.
+{
+  const titleY = Number(String(d1bPanel.testingTitleText.getAttribute('position')).split(' ')[1]);
+  assert.ok(Math.abs(titleY - 0.135) < 1e-9, 'Testing title sits at 0.135 below the tab band');
+  assert.ok(titleY + 0.02 <= 0.155 + 1e-9, 'Testing title top stays at/below 0.155');
+  assert.ok(0.192 - (titleY + 0.02) >= 0.03, 'visible gap between tab bottom and title top');
+  assert.ok(d1bPanel.testingDivider, 'Testing divider exists');
+  const divY = Number(String(d1bPanel.testingDivider.getAttribute('position')).split(' ')[1]);
+  assert.ok(divY > titleY && divY < 0.192, 'divider sits between tabs and title');
+}
+// The embedded trace rows keep their exact labels/help/status contract.
 assert.equal(d1bPanel.d1bStartButton.getAttribute('vr-button').text, 'Start Trace');
 assert.equal(d1bPanel.d1bStopButton.getAttribute('vr-button').text, 'Stop Trace');
 assert.equal(d1bPanel.d1bSavePcButton.getAttribute('vr-button').text, 'Save Trace to PC');
 assert.equal(d1bPanel.d1bDownloadButton.getAttribute('vr-button').text, 'Download Trace');
+assert.equal(d1bPanel.testingCaptureStartButton.getAttribute('vr-button').text, 'Start Capture');
+assert.equal(d1bPanel.testingCaptureStopButton.getAttribute('vr-button').text, 'Stop Capture');
 assert.equal(d1bPanel.d1bHelpText.getAttribute('value'),
   'Records detailed teleoperation timing, input cadence, safety, and robot I/O diagnostics for troubleshooting.');
 assert.equal(d1bPanel.d1bHelpText.getAttribute('wrap-count'), '42');
-assert.equal(d1bPanel.generalRows.includes(d1bPanel.d1bEntryButton), true);
-d1bPanel.onD1bOpenAction();
-assert.equal(d1bPanel.d1bGroup.getAttribute('visible'), true);
-assert.equal(d1bPanel.generalGroup.getAttribute('visible'), false, 'modal replaces General content');
 assert.match(d1bPanel.d1bStatusText.getAttribute('value'), /4 records/, 'UI polling uses cheap count()');
 d1bPanel.onD1bStartAction();
 d1bPanel.onD1bStopAction();
 d1bPanel.onD1bDownloadAction();
 assert.deepEqual(d1bCalls, ['start', 'stop', 'download'], 'panel delegates to existing capture API');
-d1bPanel.onD1bBackAction();
-assert.equal(d1bPanel.activeTab, 'general', 'Back restores the prior General tab');
-assert.equal(d1bPanel.d1bGroup.getAttribute('visible'), false);
+// Live Teleop Performance values arrive via the server telemetry push (the
+// panel never computes timing): Active while live, then the LAST VALID
+// sample renders "Last session (completed)".
+const liveMetrics = {
+  target_hz: 30, actual_hz: 29.8, work_ms: 4.2, jitter_p95_ms: 1.1,
+  overruns: 2, cycle_count: 100, quest_receive_age_ms: 3.0,
+  ik_ms: 0.7, robot_read_ms: 1.0, robot_send_ms: 0.4, command_path_ms: 2.5,
+};
+d1bPanel.onTeleopTelemetry({ detail: {
+  active: true, teleop_metrics: liveMetrics,
+  capture: { active: true, samples: 12, duration_s: 3.2, path: null },
+} });
+assert.match(d1bPanel.testingPerfStatusText.getAttribute('value'), /^Active/,
+  'live push renders the active session');
+assert.match(d1bPanel.testingPerfRowValues.actual.getAttribute('value'), /29\.8 Hz/,
+  'live push carries the backend actual rate');
+assert.match(d1bPanel.testingPerfRowValues.work.getAttribute('value'), /4\.2 ms/,
+  'live push carries the backend work time');
+assert.match(d1bPanel.testingPerfRowValues.jitter.getAttribute('value'), /1\.1 ms/,
+  'live push carries the backend jitter');
+assert.match(d1bPanel.testingPerfRowValues.overruns.getAttribute('value'), /2\/100/,
+  'live push carries the desktop overruns form');
+assert.match(d1bPanel.testingPerfRowValues.quest_age.getAttribute('value'), /3\.0 ms/,
+  'live push carries the Quest age');
+assert.match(d1bPanel.testingPerfRowValues.ik.getAttribute('value'), /0\.7 ms/,
+  'live push carries IK when it arrives');
+assert.match(d1bPanel.testingPerfRowValues.robot_read.getAttribute('value'), /1\.0 ms/,
+  'live push carries robot read');
+assert.match(d1bPanel.testingPerfRowValues.robot_send.getAttribute('value'), /0\.4 ms/,
+  'live push carries robot send');
+assert.match(d1bPanel.testingPerfRowValues.command_path.getAttribute('value'), /2\.5 ms/,
+  'live push carries command path');
+assert.match(d1bPanel.testingCaptureStatusText.getAttribute('value'),
+  /^Recording · 12 samples · 3\.2 s$/, 'capture push renders the recording session');
+assert.equal(d1bPanel.testingCaptureNameText.getAttribute('value'), '',
+  'no last-capture line while recording');
+d1bPanel.onTeleopTelemetry({ detail: {
+  active: false, teleop_metrics: liveMetrics,
+  capture: { active: false, samples: 41, duration_s: null, path: 'captures/quest_motion_abc' },
+} });
+assert.match(d1bPanel.testingPerfStatusText.getAttribute('value'), /^Last session \(completed\)/,
+  'the last valid sample survives after active goes false');
+assert.equal(d1bPanel.testingCaptureStatusText.getAttribute('value'), 'Stopped',
+  'completed capture status reads Stopped');
+assert.equal(d1bPanel.testingCaptureNameText.getAttribute('value'), 'Last capture: quest_motion_abc',
+  'completed capture shows the basename only');
+// The full absolute path must NO LONGER appear in ANY in-headset Testing text.
+for (const el of [d1bPanel.testingTitleText, d1bPanel.d1bTitleText, d1bPanel.d1bStatusText,
+    d1bPanel.d1bSaveResultText, d1bPanel.d1bHelpText, d1bPanel.testingPerfLabel,
+    d1bPanel.testingPerfStatusText, ...Object.values(d1bPanel.testingPerfRowLabels),
+    ...Object.values(d1bPanel.testingPerfRowValues), d1bPanel.testingCaptureLabel,
+    d1bPanel.testingCaptureStatusText, d1bPanel.testingCaptureNameText,
+    d1bPanel.testingCaptureHelpText]) {
+  const v = String(el.getAttribute('value') || '');
+  assert.ok(!v.includes('captures/quest_motion_abc') || v === 'Last capture: quest_motion_abc',
+    'no full-path rendering in-headset');
+  assert.ok(!v.includes('captures/'), `full path hidden from '${v.slice(0, 32)}'`);
+}
+// Long capture identifiers also render basename-only.
+d1bPanel.onTeleopTelemetry({ detail: {
+  active: false, teleop_metrics: liveMetrics,
+  capture: { active: false, path: '/data/captures/quest_motion_20261005_081630_extra_long_identifier_12345' },
+} });
+assert.equal(d1bPanel.testingCaptureNameText.getAttribute('value'),
+  'Last capture: quest_motion_20261005_081630_extra_long_identifier_12345');
+for (const el of [d1bPanel.testingCaptureStatusText, d1bPanel.testingCaptureNameText]) {
+  assert.ok(!String(el.getAttribute('value')).includes('/data/'), 'absolute prefix never shown in-headset');
+}
+// The capture pair relays through the narrow teleop_capture message (no
+// second capture engine). Debug Mode never auto-starts capture.
+const captureRelay = [];
+window.webSocketManager.sendTeleopCapture = (enabled) => { captureRelay.push(enabled); return true; };
+d1bPanel.onTestingCaptureStartAction();
+d1bPanel.onTestingCaptureStopAction();
+assert.deepEqual(captureRelay, [true, false], 'capture buttons relay start/stop through the narrow message');
+// Leaving Testing restores the peer tabs; a Debug-off read falls back to
+// General instead of stranding the Testing tab.
+d1bPanel.tabGeneralButton.emit('button-action');
+assert.equal(d1bPanel.activeTab, 'general');
+assert.equal(d1bPanel.testingGroup.getAttribute('visible'), false);
 assert.equal(d1bPanel.generalGroup.getAttribute('visible'), true);
+d1bPanel.tabTestingButton.emit('button-action');
+assert.equal(d1bPanel.activeTab, 'testing');
+d1bPanel.d1bDiagnosticsEnabled = false;
+d1bPanel.tick(2000);
+assert.equal(d1bPanel.activeTab, 'general', 'Debug-off tick falls back to General');
+assert.equal(d1bPanel.generalGroup.getAttribute('visible'), true, 'Debug-off tick restores General');
+d1bPanel.d1bDiagnosticsEnabled = true;
+// Debug OFF build: exactly 3 tabs and no Testing controls anywhere.
 window.telerobotConfig = { d1bDiagnosticsEnabled: false };
 const normalRoot = new Element('a-entity');
 const normalPanel = Object.assign(Object.create(definition), {
@@ -600,8 +845,32 @@ const normalPanel = Object.assign(Object.create(definition), {
   data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
 });
 definition.init.call(normalPanel);
-assert.equal(normalPanel.d1bEntryButton, undefined, 'normal mode has no D1 row or target');
-assert.equal(normalPanel.d1bGroup, undefined, 'normal mode creates no D1 modal');
+assert.equal(normalPanel.tabTestingButton, undefined, 'Debug OFF has exactly 3 tabs');
+assert.equal(normalPanel.testingGroup, undefined, 'Debug OFF creates no Testing group');
+assert.equal(normalPanel.testingTitleText, undefined, 'Debug OFF has no Testing title');
+assert.equal(normalPanel.testingPerfLabel, undefined, 'Debug OFF has no performance rows');
+assert.equal(normalPanel.testingCaptureLabel, undefined, 'Debug OFF has no capture rows');
+assert.equal(normalPanel.d1bStartButton, undefined, 'Debug OFF has no trace controls');
+assert.equal(normalPanel.testingCaptureStartButton, undefined, 'Debug OFF has no capture controls');
+assert.equal(normalPanel.testingRows, undefined, 'Debug OFF has no Testing rows');
+assert.equal(normalPanel.activeTab, 'general', 'Debug OFF defaults to General');
+// remove() detaches the Testing tab listeners.
+window.telerobotConfig = { d1bDiagnosticsEnabled: true };
+const rmRoot = new Element('a-entity');
+const rmPanel = Object.assign(Object.create(definition), {
+  el: rmRoot,
+  data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
+});
+definition.init.call(rmPanel);
+rmPanel.tabTestingButton.emit('button-action');
+assert.equal(rmPanel.activeTab, 'testing');
+rmPanel.remove();
+for (const button of [rmPanel.tabTestingButton, rmPanel.d1bStartButton,
+  rmPanel.d1bStopButton, rmPanel.d1bSavePcButton, rmPanel.d1bDownloadButton,
+  rmPanel.testingCaptureStartButton, rmPanel.testingCaptureStopButton]) {
+  assert.equal((button.listeners.get('button-action') || []).length, 0, 'remove() detaches Testing listeners');
+}
+window.telerobotConfig = { d1bDiagnosticsEnabled: false };
 (async () => {
   const startsBeforeSave = d1bCalls.filter((call) => call === 'start').length;
   d1bPanel.onD1bSavePcAction();

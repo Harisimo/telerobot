@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -52,6 +53,42 @@ def _camera_rates(pattern: re.Pattern[str], value: str) -> dict[str, float]:
     return rates
 
 
+# Measurement keys of a ``⏱ Teleop metrics`` sample: the dashboard renders a
+# finite number here as a value and ``None`` as "unavailable". Counter-only
+# keys (``duplicate_or_stale``, ``skipped``, ``no_fresh``,
+# ``capture_active``, ``capture_samples``) are deliberately excluded: an
+# all-unavailable transition line still carries ``...=0`` counters, which
+# must not count as a valid control sample. ``target`` is excluded too: it
+# is the echoed scheduler constant, present even on no-sample transition
+# lines (``target=30.0Hz | actual=unavailable | ...``), so counting it
+# would let a trailing transition line clobber the retained last valid
+# sample. This mirrors ``teleop_metrics_have_samples`` in
+# ``telerobot/logger.py``, which likewise ignores the target echo.
+_VALID_TELEOP_METRIC_KEYS = (
+    "actual",
+    "work",
+    "jitter_p95",
+    "receive_age",
+    "ik",
+    "read",
+    "send",
+    "command_path",
+)
+
+
+def _teleop_sample_valid(metrics: dict[str, Any] | None) -> bool:
+    """Return True when a parsed metrics sample carries real measurements."""
+    if not isinstance(metrics, dict):
+        return False
+    for key in _VALID_TELEOP_METRIC_KEYS:
+        value = metrics.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return True
+    return False
+
+
 @dataclass
 class RuntimeTelemetry:
     """Truthful dashboard projection; it never controls robot or camera timing."""
@@ -67,6 +104,13 @@ class RuntimeTelemetry:
     total_frames: int | None = None
     last_saved_camera_fps: dict[str, float] = field(default_factory=dict)
     teleop_metrics: dict[str, Any] | None = None
+    # Last VALID teleop sample seen in the current session: a measurement
+    # window that carried at least one finite control measurement (as
+    # opposed to an all-``unavailable`` transition line, whose counters such
+    # as ``duplicate_or_stale=0``/``capture_active=0`` still parse as ints).
+    # Retained so a completed session keeps presenting its last valid sample
+    # instead of a trailing all-unavailable snapshot.
+    last_valid_teleop_metrics: dict[str, Any] | None = None
     # Retained after stop so the dashboard can inspect the completed session
     # without presenting its samples as live current-session state.
     last_session: dict[str, Any] | None = None
@@ -86,12 +130,18 @@ class RuntimeTelemetry:
         self.total_frames = None
         self.last_saved_camera_fps.clear()
         self.teleop_metrics = None
+        self.last_valid_teleop_metrics = None
         self.capture = {"status": "stopped", "samples": 0, "last_path": None}
 
     def end_session(self, *, failed: bool = False) -> None:
         if failed or self.recording_status == "recording":
             self.recording_status = "failed"
         self.last_session = self._current_dict()
+        if not _teleop_sample_valid(self.last_session.get("teleop_metrics")):
+            # A trailing all-unavailable snapshot must not erase the last
+            # valid sample: the completed-session presentation keeps it.
+            if self.last_valid_teleop_metrics is not None:
+                self.last_session["teleop_metrics"] = dict(self.last_valid_teleop_metrics)
         self.last_session_ended_at = time.time()
         self.session_active = False
         # An idle snapshot must not keep serving the previous session's last
@@ -141,6 +191,8 @@ class RuntimeTelemetry:
                     else:
                         metrics[key] = int(value) if value.is_integer() else value
             self.teleop_metrics = metrics
+            if _teleop_sample_valid(metrics):
+                self.last_valid_teleop_metrics = dict(metrics)
             if metrics.get("capture_active") == 1:
                 duration = metrics.get("capture_duration")
                 self.capture = {

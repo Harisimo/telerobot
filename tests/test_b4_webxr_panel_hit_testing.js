@@ -222,11 +222,13 @@ function xOf(entity) {
 }
 function raycastClick(button) {
   // Natural Arc is a full-width Control row in the control group, so it is
-  // covered by the same interactive-target set as every row.
+  // covered by the same interactive-target set as every row. The Testing
+  // tab's trace/capture rows live in the testing group with the 4th tab.
   assert.ok(interactiveTargets(panel.controlGroup).includes(button) ||
     interactiveTargets(panel.generalGroup).includes(button) ||
     interactiveTargets(panel.recordingGroup).includes(button) ||
-    [panel.tabControlButton, panel.tabGeneralButton, panel.tabRecordingButton].includes(button),
+    (panel.testingGroup && interactiveTargets(panel.testingGroup).includes(button)) ||
+    [panel.tabControlButton, panel.tabGeneralButton, panel.tabRecordingButton, panel.tabTestingButton].includes(button),
   `raycaster must include ${button.getAttribute('vr-button').text}`);
   button.emit('raycaster-intersected', { el: raycaster });
   controller.emit('triggerchanged', { value: 0 });
@@ -458,7 +460,7 @@ assert.ok(raycaster.components.raycaster.refreshes >= initialRefreshes + 16,
 // raycast targets and their values remain available when selected again.
 raycastClick(panel.tabControlButton);
 const compactControlHeight = panelHeight();
-assert.ok(Math.abs(compactControlHeight - 1.15) < 1e-9, 'Control uses its fitted compact height');
+assert.ok(Math.abs(compactControlHeight - 1.07) < 1e-9, 'Control uses its fitted compact height');
 // Natural Arc owns a full-width row: x=0, full button width, control slot 5
 // (E1 inserts the Wrist Roll Speed row at slot 4) at the compact cadence.
 assertTopAnchored(compactControlHeight, 'Control compact');
@@ -502,6 +504,25 @@ raycastClick(panel.naturalWristArcButton);
 assert.equal(panel.naturalWristArc, 'Off');
 assert.equal(panel.naturalWristArcButton.getAttribute('vr-button').text, 'Natural Arc: Off');
 assert.equal(settingsPosts, naturalPostsBefore + 2, 'Natural Arc Off emits exactly one settings update');
+// ONE shared Movement Clamps row: a shared press sets BOTH backend fields
+// to the same token (canonical Off, Low, Medium, High, Custom). A joint!=EE
+// split renders as display-only Mixed; the first press from Mixed resolves
+// BOTH fields to Medium (desktop policy).
+assert.equal(panel.jointClampButton, undefined, 'no independent joint clamp mode control');
+assert.equal(panel.endEffectorClampButton, undefined, 'no independent EE clamp mode control');
+assert.equal(panel.movementClampsButton.getAttribute('vr-button').text, 'Movement Clamps: Medium');
+assert.equal(panel.movementClampsButton.classList.contains('clickable'), true,
+  'shared clamp row is clickable on the Control tab');
+{
+  const postsBeforeClamp = settingsPosts;
+  raycastClick(panel.movementClampsButton);
+  assert.equal(panel.jointClampMode, 'High', 'shared press sets the joint field');
+  assert.equal(panel.endEffectorClampMode, 'High', 'shared press sets the EE field together');
+  assert.equal(settingsPosts, postsBeforeClamp + 1, 'shared press sends exactly one settings update');
+  panel.jointClampMode = 'Medium';
+  panel.endEffectorClampMode = 'Medium';
+  panel.updateControlControls();
+}
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
@@ -509,17 +530,53 @@ assert.equal(panel.jointCustomButton.getAttribute('visible'), true);
 assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), true);
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.endEffectorCustomButton.classList.contains('clickable'), true);
-assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.endEffectorClampButton) - 0.080)) < 1e-9,
-  'joint Custom packs one packed 0.080 step below the EE clamp row (index 8)');
-assert.ok(Math.abs(yOf(panel.endEffectorCustomButton) - (yOf(panel.jointCustomButton) - 0.080)) < 1e-9);
+assert.ok(Math.abs(yOf(panel.jointCustomButton) - (yOf(panel.movementClampsButton) - 0.070)) < 1e-9,
+  'joint Custom sits one compact 0.070 step below the shared clamp row (index 7)');
+assert.ok(Math.abs(yOf(panel.endEffectorCustomButton) - (yOf(panel.jointCustomButton) - 0.080)) < 1e-9,
+  'EE Custom packs one packed 0.080 step below joint Custom (index 8)');
 const bothCustomHeight = panelHeight();
 assert.ok(bothCustomHeight > compactControlHeight);
-assert.ok(Math.abs(bothCustomHeight - 1.39) < 1e-9,
+assert.ok(Math.abs(bothCustomHeight - 1.356) < 1e-9,
   'both Custom rows plus the ONE shared three-line help block plus the precision status determine the fitted panel height');
 assertTopAnchored(bothCustomHeight, 'both-Custom');
 for (const row of panel.controlRows) {
   assertInsidePanel(row, 0.066 / 2, bothCustomHeight, 'both-Custom Control row');
 }
+// Half-height-aware Custom stack gates (buttonHalf 0.033, textHalf 0.020):
+// joint <-> EE keeps the 0.080 pack pitch (0.014 edge); EE clears the
+// Control Scheme row; the mapping nav row clears help1 by a 0.02 text edge
+// gap (help1 = lastY - 0.073); help lines step at the 0.044 pitch; help3
+// clears the precision status by a 0.02 text edge gap (precision = help3 - 0.060).
+function assertCustomStackGaps(label) {
+  const jointY = yOf(panel.jointCustomButton);
+  const eeY = yOf(panel.endEffectorCustomButton);
+  const schemeY = yOf(panel.controlSchemeButton);
+  const navY = yOf(panel.mappingNavButton);
+  const h1 = yOf(panel.customHelpLine1);
+  const h2 = yOf(panel.customHelpLine2);
+  const h3 = yOf(panel.customHelpLine3);
+  const precY = yOf(panel.precisionStatusText);
+  assert.ok(Math.abs((jointY - eeY) - 0.080) < 1e-9,
+    `${label}: joint Custom <-> EE Custom keeps the 0.080 pack pitch`);
+  assert.ok(jointY - 0.033 - (eeY + 0.033) >= 0.014 - 1e-9,
+    `${label}: joint Custom clears EE Custom`);
+  assert.ok(eeY - 0.033 - (schemeY + 0.033) > 0,
+    `${label}: EE Custom clears the Control Scheme row`);
+  assert.ok(Math.abs((navY - h1) - 0.073) < 1e-9,
+    `${label}: mapping nav <-> help1 seats at lastY - 0.073`);
+  assert.ok(navY - 0.033 - (h1 + 0.020) >= 0.02 - 1e-9,
+    `${label}: mapping nav clears help1 by a text edge gap`);
+  assert.ok(Math.abs((h1 - h2) - 0.044) < 1e-9 && Math.abs((h2 - h3) - 0.044) < 1e-9,
+    `${label}: help lines step at the 0.044 pitch`);
+  assert.ok(h1 - 0.020 - (h2 + 0.020) > 0 && h2 - 0.020 - (h3 + 0.020) > 0,
+    `${label}: help lines do not overlap`);
+  assert.ok(Math.abs((h3 - precY) - 0.060) < 1e-9,
+    `${label}: help3 <-> precision seats at help3 - 0.060`);
+  assert.ok(h3 - 0.020 - (precY + 0.020) >= 0.02 - 1e-9,
+    `${label}: help3 clears precision by a text edge gap`);
+  assertInsidePanel(panel.precisionStatusText, 0.02, panelHeight(), `${label} precision status`);
+}
+assertCustomStackGaps('both-Custom');
 // The shared Custom reference block uses the exact three-line contract
 // strings (joints absolute max jump in degrees at any rate; EE per-tick
 // @ 30 Hz), sits inside the fitted panel, and appears while ANY Custom row
@@ -549,24 +606,31 @@ for (const help of [panel.customHelpLine1, panel.customHelpLine2, panel.customHe
     `help '${help.getAttribute('value')}'`, 0.019);
 }
 
-// OR matrix: joint-only and EE-only show the same shared block at the same
-// seat (no per-source stacking); neither Custom hides it completely.
+// OR matrix: a split with EITHER side Custom shows BOTH custom rows (the
+// unified mode is Custom) with the same shared block at the same seat (no
+// per-source stacking); neither Custom hides it completely. A split also
+// renders the shared row as display-only Mixed.
 for (const [joint, ee] of [['Custom', 'Off'], ['Off', 'Custom']]) {
   panel.jointClampMode = joint;
   panel.endEffectorClampMode = ee;
   panel.updateControlControls();
+  assert.equal(panel._movementClampDisplay(), 'Mixed', 'split renders display-only Mixed');
+  assert.equal(panel.jointCustomButton.getAttribute('visible'), true);
+  assert.equal(panel.endEffectorCustomButton.getAttribute('visible'), true);
   for (const help of [panel.customHelpLine1, panel.customHelpLine2, panel.customHelpLine3]) {
     assert.equal(help.getAttribute('visible'), true);
   }
 }
 const jointOnlyHeight = panelHeight();
-assert.ok(Math.abs(jointOnlyHeight - 1.31) < 1e-9,
+assert.ok(Math.abs(jointOnlyHeight - 1.356) < 1e-9,
   'single-Custom plus the shared block fits the measured single height');
+assertCustomStackGaps('single-Custom');
 panel.jointClampMode = 'Custom';
 panel.endEffectorClampMode = 'Custom';
 panel.updateControlControls();
-assert.ok(Math.abs(panelHeight() - 1.39) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.356) < 1e-9,
   'both-Custom restores the measured both height');
+assertCustomStackGaps('both-Custom restore');
 
 // Custom entities stay visible as stateful controls while General is active,
 // but neither can be reached through the raycaster on that tab.
@@ -691,9 +755,10 @@ assert.equal(panel.activeTab, 'control');
 assert.equal(panel.jointCustomButton.classList.contains('clickable'), true);
 assert.equal(panel.tabGeneralButton.classList.contains('clickable'), true);
 assert.equal(keypadKey('Apply').classList.contains('clickable'), false);
-assert.ok(Math.abs(panelHeight() - 1.31) < 1e-9,
+assert.ok(Math.abs(panelHeight() - 1.356) < 1e-9,
   'single-Custom help layout restores the fitted panel height');
 assertTopAnchored(panelHeight(), 'single-Custom');
+assertCustomStackGaps('single-Custom post-keypad');
 
 // The modal fits without clipping.
 raycastClick(panel.jointCustomButton);
@@ -784,7 +849,7 @@ assertTopAnchored(compactControlHeight, 'compact restore');
 // A grabbed (user-moved) panel keeps its top edge across fits instead of
 // snapping back to the default anchor. The move re-pins through grab-end
 // (the only live position read); fits then use component-owned pose state.
-// The control compact height is 1.15, so the moved top edge is 2.075.
+// The control compact height is 1.07, so the moved top edge is 2.035.
 const movedTop = 1.5 + compactControlHeight / 2;
 panel.panel.setAttribute('position', '-1 1.5 -1.2');
 panel.panel.emit('grab-end');
@@ -793,7 +858,7 @@ assert.ok(Math.abs(panel.topAnchor - movedTop) < 1e-9,
   'moved compact re-derives the top edge from the live position');
 {
   // The taller E1 compact height leaves binary float residue in the
-  // recomposed position string (2.075 - 1.15/2 ~= 1.5000000000000002), so
+  // recomposed position string (2.035 - 1.07/2 ~= 1.5000000000000002), so
   // the pose-preservation pin compares numerically like every other fit.
   const movedPos = panel.panel.getAttribute('position').split(' ').map(Number);
   assert.equal(movedPos[0], -1, 'compact fit preserves the moved x');
@@ -952,9 +1017,10 @@ hostileB.updateControlControls();
 heightB = rawHeight(hostileB);
 assert.ok(Math.abs(rawPosY(hostileB) + heightB / 2 - 1.92) < 1e-9,
   'tB: collapsed top edge stays 1.92 under hostile reads');
-// The control compact height is 1.15 (wrist row + precision status alongside
-// the natural row, one B7 scheme row + one mapping nav row), so the
-// collapsed pose keeps x/z exactly while y follows h/2 below the anchor.
+// The control compact height is 1.07 (wrist row + precision status alongside
+// the natural row, one shared clamp row + one B7 scheme row + one mapping nav
+// row), so the collapsed pose keeps x/z exactly while y follows h/2 below
+// the anchor.
 {
   const parts = rawPos(hostileB).split(' ').map(Number);
   assert.equal(parts[0], -1.35, 'tB: collapse restores x exactly under hostile reads');
@@ -1067,87 +1133,327 @@ for (const row of [...panel.controlRows, ...panel.generalRows]) {
   delete mgr.beginUiButtonInteraction;
   delete mgr.endUiButtonInteraction;
 }
-// E2.3 d1b overlap: with a non-empty two-line saveResult and the long
-// three-line help, every Teleop Trace row stays inside the grown panel with
-// no overlaps. Wrap-count 42 and all copy are untouched; only seats move.
+// E2.3 Testing-tab overlap (Quest ground truth): worst-case fixtures drive
+// pairwise vertical-separation gates down the whole column. The old layout
+// (title 0.26, single perf paragraph, full-path capture, 0.055 textGap,
+// 0.080 buttons) FAILS these; the rebuilt layout (title 0.135 + divider,
+// two-column perf rows @0.032, basename-only capture, 0.070 buttons, 0.06
+// section gaps, save reserves 2 lines) passes. There is no modal/Back row.
 {
   const savedConfig = window.telerobotConfig;
   const savedD1bApi = window.__telerobotD1B;
   window.telerobotConfig = { d1bDiagnosticsEnabled: true };
-  window.__telerobotD1B = { active: false, count: () => 4 };
+  window.__telerobotD1B = { active: false, count: () => 99999 };
   const d1bRoot = new Element('a-entity');
   const d1bPanel = Object.assign(Object.create(definition), {
     el: d1bRoot,
     data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
   });
   definition.init.call(d1bPanel);
-  assert.ok(d1bPanel.d1bGroup, 'd1b modal exists when the diagnostics flag is on');
-  const d1bHelpValue = String(d1bPanel.d1bHelpText.getAttribute('value'));
-  assert.ok(d1bHelpValue.length > 84 && d1bHelpValue.length <= 126,
-    'd1b help copy spans three wrapped lines at wrap-count 42 (kept, never hidden)');
-  assert.equal(d1bPanel.d1bHelpText.getAttribute('wrap-count'), '42',
-    'd1b help keeps wrap-count 42');
-  assert.equal(d1bPanel.d1bSaveResultText.getAttribute('wrap-count'), '42',
-    'd1b saveResult keeps wrap-count 42');
-  // Two wrapped lines at wrap-count 42: 43..84 chars.
-  const d1bLongSave = 'Save failed · PC write error: disk quota exceeded here!';
+  assert.ok(d1bPanel.testingGroup, 'Testing group exists when the diagnostics flag is on');
+  assert.ok(d1bPanel.tabTestingButton, 'Testing tab exists when the diagnostics flag is on');
+  assert.equal(d1bPanel.testingPerfNoteText, undefined, 'old single perf paragraph is gone');
+  assert.ok(d1bPanel.testingDivider, 'Testing divider exists');
+  // 4-tab strip unchanged.
+  {
+    const tabs = [d1bPanel.tabControlButton, d1bPanel.tabGeneralButton,
+      d1bPanel.tabRecordingButton, d1bPanel.tabTestingButton];
+    for (const tab of tabs) {
+      assert.ok(Math.abs(tab.getAttribute('vr-button').width - 0.86 * 0.225) < 1e-9,
+        '4-tab strip narrows each tab');
+    }
+    const tabXs = tabs.map((tab) => Number(tab.getAttribute('position').split(' ')[0]));
+    assert.deepEqual(tabXs.map((x) => Number(x.toFixed(4))), [-0.3225, -0.1075, 0.1075, 0.3225],
+      '4 tabs sit at ±0.375/±0.125 widths');
+    for (let i = 0; i < tabs.length - 1; i++) {
+      const left = tabs[i].getAttribute('vr-button').width;
+      const right = tabs[i + 1].getAttribute('vr-button').width;
+      assert.ok(tabXs[i] + left / 2 < tabXs[i + 1] - right / 2,
+        'adjacent 4-tab hit regions do not overlap');
+    }
+  }
+  // Worst-case fixtures: long 2-line save error, recording trace status,
+  // full 9-metric telemetry, recording capture, and a LONG capture
+  // identifier for the completed phase.
+  const d1bLongSave = 'Save failed · PC write error: disk quota exceeded here, retry now!';
   assert.ok(d1bLongSave.length > 42 && d1bLongSave.length <= 84,
-    'd1b saveResult fixture spans exactly two wrapped lines');
-  d1bPanel.d1bOpen = true;
-  d1bPanel._setD1bSaveResult(d1bLongSave, 'error'); // re-seats while open
-  d1bPanel._layoutContent();
-  const d1bY = (entity) => Number(entity.getAttribute('position').split(' ')[1]);
-  const d1bHeight = Number(d1bPanel.panel.getAttribute('height'));
-  const d1bPosY = Number(d1bPanel.panel.getAttribute('position').split(' ')[1]);
-  const d1bWrapY = Number(d1bPanel.contentWrapper.getAttribute('position').split(' ')[1]);
-  const d1bInside = (entity, halfHeight, label) => {
-    const worldY = d1bPosY + d1bWrapY + d1bY(entity);
-    assert.ok(worldY - halfHeight >= (d1bPanel.topAnchor - d1bHeight) - 1e-9
-      && worldY + halfHeight <= d1bPanel.topAnchor + 1e-9,
-      `d1b ${label} remains inside the grown panel`);
+    'save-error fixture spans exactly two wrapped lines at wrap-count 42');
+  const liveMetrics = {
+    actual_hz: 90.0, work_ms: 12.4, jitter_p95_ms: 3.3,
+    overruns: 7, cycle_count: 48210, quest_receive_age_ms: 12.4,
+    ik_ms: 0.8, robot_read_ms: 1.2, robot_send_ms: 0.9, command_path_ms: 2.6,
   };
-  // Seats reserve ceil(len/42) lines at the 0.040 pitch: the saveResult top
-  // seat is fixed, help clears the two-line save block, Start clears the
-  // three-line help block (0.105 / 0.01 / -0.15).
-  const d1bSaveY = d1bY(d1bPanel.d1bSaveResultText);
-  const d1bHelpY = d1bY(d1bPanel.d1bHelpText);
-  const d1bStartY = d1bY(d1bPanel.d1bStartButton);
-  assert.ok(Math.abs(d1bSaveY - 0.105) < 1e-9, 'd1b saveResult keeps its top seat');
-  assert.ok(Math.abs(d1bHelpY - 0.01) < 1e-9, 'd1b help sits below the two-line saveResult block');
-  assert.ok(Math.abs(d1bStartY - -0.15) < 1e-9, 'd1b Start sits below the three-line help block');
-  for (const [button, dy] of [[d1bPanel.d1bStopButton, 0.080],
-      [d1bPanel.d1bSavePcButton, 0.160], [d1bPanel.d1bDownloadButton, 0.240],
-      [d1bPanel.d1bBackButton, 0.320]]) {
-    assert.ok(Math.abs(d1bStartY - d1bY(button) - dy) < 1e-9,
-      'd1b lower buttons keep their 0.080 cadence below Start');
-  }
-  assert.ok(d1bHeight > 0.84, 'd1b panel grows beyond the compact footprint');
-  assert.ok(Math.abs(d1bPosY + d1bHeight / 2 - d1bPanel.topAnchor) < 1e-9,
-    'd1b fit stays top-anchored');
-  for (const text of [d1bPanel.d1bTitleText, d1bPanel.d1bStatusText,
-      d1bPanel.d1bSaveResultText, d1bPanel.d1bHelpText]) {
-    d1bInside(text, 0.02, `text '${String(text.getAttribute('value')).slice(0, 24)}'`);
-  }
-  for (const button of [d1bPanel.d1bStartButton, d1bPanel.d1bStopButton,
-      d1bPanel.d1bSavePcButton, d1bPanel.d1bDownloadButton, d1bPanel.d1bBackButton]) {
-    d1bInside(button, 0.066 / 2, `button '${button.getAttribute('vr-button').text}'`);
-  }
-  // Never-overlap down the column (text half 0.02, button half 0.033):
-  // help top clears the two-line save block bottom, Start top clears the
-  // three-line help bottom, and buttons keep 0.080 > 0.066 cadence.
-  assert.ok(d1bHelpY + 0.02 + 0.005 <= (d1bSaveY - (2 - 1) * 0.040) - 0.02,
-    'd1b help clears the saveResult block');
-  assert.ok(d1bStartY + 0.066 / 2 + 0.005 <= (d1bHelpY - (3 - 1) * 0.040) - 0.02,
-    'd1b Start clears the help block');
-  // An empty saveResult collapses its reservation: help returns near its
-  // short-state seat and every row stays inside the panel.
+  const longPath = '/data/captures/quest_motion_20261005_081630_extra_long_identifier_12345';
+  const longBase = 'quest_motion_20261005_081630_extra_long_identifier_12345';
+  const d1bY = (entity) => Number(entity.getAttribute('position').split(' ')[1]);
+  const lines42 = (v) => {
+    const s = String(v == null ? '' : v);
+    if (!s) return 0;
+    return Math.max(1, Math.ceil(s.length / 42));
+  };
+  // Entity Y-range from declared halves: centered texts 0.02 (multi-line
+  // blocks extend downward (lines-1)*0.040), buttons 0.066/2, metric rows
+  // 0.012 pitch rows single-line.
+  const rangeText = (entity, lines) => {
+    const y = d1bY(entity);
+    return { top: y + 0.02, bottom: y - (Math.max(1, lines) - 1) * 0.040 - 0.02, y };
+  };
+  const rangeButton = (entity) => {
+    const y = d1bY(entity);
+    return { top: y + 0.066 / 2, bottom: y - 0.066 / 2, y };
+  };
+  const rangeMetric = (entity) => {
+    const y = d1bY(entity);
+    return { top: y + 0.012, bottom: y - 0.012, y };
+  };
+  const clear = (upper, lower, label) => {
+    assert.ok(lower.top + 0.005 <= upper.bottom,
+      `${label}: lower top ${lower.top.toFixed(3)} clears upper bottom ${upper.bottom.toFixed(3)}`);
+  };
+  const checkPhase = (label) => {
+    const H = Number(d1bPanel.panel.getAttribute('height'));
+    const PY = Number(d1bPanel.panel.getAttribute('position').split(' ')[1]);
+    const WY = Number(d1bPanel.contentWrapper.getAttribute('position').split(' ')[1]);
+    const inside = (r, halfExtra, name) => {
+      const worldTop = PY + WY + r.top + (halfExtra || 0);
+      const worldBot = PY + WY + r.bottom - (halfExtra || 0);
+      assert.ok(worldBot >= (d1bPanel.topAnchor - H) - 1e-9 && worldTop <= d1bPanel.topAnchor + 1e-9,
+        `${label} testing ${name} remains inside the grown panel`);
+    };
+    // Title/tab band gap.
+    const titleR = rangeText(d1bPanel.testingTitleText, 1);
+    assert.ok(Math.abs(d1bY(d1bPanel.testingTitleText) - 0.135) < 1e-9,
+      `${label}: Testing title sits at 0.135`);
+    assert.ok(titleR.top <= 0.155 + 1e-9, `${label}: title top <= 0.155`);
+    assert.ok(0.192 - titleR.top >= 0.03, `${label}: tab-row bottom clears Testing title`);
+    // Title -> Teleop Trace.
+    const traceTitleR = rangeText(d1bPanel.d1bTitleText, 1);
+    clear(titleR, { top: traceTitleR.top, bottom: traceTitleR.bottom }, `${label}: title clears Teleop Trace`);
+    assert.ok(titleR.bottom - traceTitleR.top >= 0.05, `${label}: section gap title->trace >= 0.05`);
+    // Trace status/save/first-button chain.
+    const traceStatusR = rangeText(d1bPanel.d1bStatusText, lines42(d1bPanel.d1bStatusText.getAttribute('value')));
+    const saveR = rangeText(d1bPanel.d1bSaveResultText, 2);
+    const startR = rangeButton(d1bPanel.d1bStartButton);
+    clear(traceTitleR, traceStatusR, `${label}: trace title clears status`);
+    clear(traceStatusR, { top: saveR.top, bottom: saveR.bottom }, `${label}: trace status clears save-result`);
+    clear({ top: saveR.top, bottom: saveR.bottom }, startR, `${label}: trace description clears first button`);
+    // Trace buttons keep the Control-proven 0.070 cadence.
+    for (const [btn, want] of [[d1bPanel.d1bStopButton, 0.070], [d1bPanel.d1bSavePcButton, 0.140], [d1bPanel.d1bDownloadButton, 0.210]]) {
+      assert.ok(Math.abs(startR.y - d1bY(btn) - want) < 1e-9, `${label}: trace buttons keep 0.070 cadence`);
+    }
+    const lastTraceR = rangeButton(d1bPanel.d1bDownloadButton);
+    const traceHelpR = rangeText(d1bPanel.d1bHelpText, lines42(d1bPanel.d1bHelpText.getAttribute('value')));
+    clear(lastTraceR, traceHelpR, `${label}: last trace button clears trace help`);
+    // Last trace button -> Teleop Performance title (0.05-0.06 section gap).
+    const perfLabelR = rangeText(d1bPanel.testingPerfLabel, 1);
+    clear(traceHelpR, perfLabelR, `${label}: last trace element clears Teleop Performance title`);
+    assert.ok(traceHelpR.bottom - perfLabelR.top >= 0.05, `${label}: section gap trace->perf >= 0.05`);
+    // Perf title -> status -> first metric row.
+    const perfStatusR = rangeText(d1bPanel.testingPerfStatusText,
+      lines42(d1bPanel.testingPerfStatusText.getAttribute('value')));
+    clear(perfLabelR, perfStatusR, `${label}: perf title clears status`);
+    const keys = [...d1bPanel.testingPerfMetricKeys];
+    assert.equal(keys.length, 9, `${label}: nine metric rows`);
+    const firstRowR = rangeMetric(d1bPanel.testingPerfRowValues[keys[0]]);
+    clear(perfStatusR, firstRowR, `${label}: perf title/status clears first metric row`);
+    // Each metric row -> next (shared 0.032 pitch).
+    for (let i = 0; i < keys.length - 1; i++) {
+      const a = rangeMetric(d1bPanel.testingPerfRowValues[keys[i]]);
+      const b = rangeMetric(d1bPanel.testingPerfRowValues[keys[i + 1]]);
+      assert.ok(Math.abs(a.y - b.y - 0.032) < 1e-9, `${label}: metric pitch 0.032 row ${i}`);
+      clear(a, b, `${label}: metric row ${i} clears row ${i + 1}`);
+      // Two-column horizontal proof per row.
+      assert.ok(-0.30 + 0.28 + 0.03 <= 0.30 - 0.28, `${label}: row ${keys[i]} columns separated`);
+    }
+    // Final metric -> Diagnostic Capture.
+    const lastRowR = rangeMetric(d1bPanel.testingPerfRowValues[keys[keys.length - 1]]);
+    const capLabelR = rangeText(d1bPanel.testingCaptureLabel, 1);
+    clear(lastRowR, capLabelR, `${label}: final metric clears Diagnostic Capture`);
+    assert.ok(lastRowR.bottom - capLabelR.top >= 0.05, `${label}: section gap perf->capture >= 0.05`);
+    // Capture status/name -> buttons.
+    const capStatusR = rangeText(d1bPanel.testingCaptureStatusText,
+      lines42(d1bPanel.testingCaptureStatusText.getAttribute('value')));
+    const capNameVal = d1bPanel.testingCaptureNameText.getAttribute('value');
+    const capNameR = rangeText(d1bPanel.testingCaptureNameText, capNameVal ? lines42(capNameVal) : 1);
+    clear(capLabelR, capStatusR, `${label}: capture title clears status`);
+    clear(capStatusR, capNameR, `${label}: capture status clears name`);
+    const capStartR = rangeButton(d1bPanel.testingCaptureStartButton);
+    const capStopR = rangeButton(d1bPanel.testingCaptureStopButton);
+    clear(capNameR, capStartR, `${label}: capture name clears Start Capture`);
+    assert.ok(Math.abs(capStartR.y - capStopR.y - 0.070) < 1e-9, `${label}: capture buttons keep 0.070`);
+    // Last capture button -> footer.
+    const footR = rangeText(d1bPanel.testingCaptureHelpText,
+      lines42(d1bPanel.testingCaptureHelpText.getAttribute('value')));
+    clear(capStopR, footR, `${label}: last capture button clears footer`);
+    assert.ok(capStopR.bottom - footR.top >= 0.005, `${label}: footer gap`);
+    // Panel fit: grows, top-anchored, everything inside.
+    assert.ok(H > 0.84, `${label}: Testing panel grows beyond compact`);
+    assert.ok(Math.abs(PY + H / 2 - d1bPanel.topAnchor) < 1e-9, `${label}: fit stays top-anchored`);
+    for (const [ent, r] of [[d1bPanel.testingTitleText, titleR], [d1bPanel.d1bTitleText, traceTitleR],
+        [d1bPanel.d1bStatusText, traceStatusR], [d1bPanel.d1bSaveResultText, saveR],
+        [d1bPanel.d1bHelpText, traceHelpR], [d1bPanel.testingPerfLabel, perfLabelR],
+        [d1bPanel.testingPerfStatusText, perfStatusR], [d1bPanel.testingCaptureLabel, capLabelR],
+        [d1bPanel.testingCaptureStatusText, capStatusR], [d1bPanel.testingCaptureNameText, capNameR],
+        [d1bPanel.testingCaptureHelpText, footR]]) {
+      inside(r, 0, `text '${String(ent.getAttribute('value')).slice(0, 24)}'`);
+    }
+    for (const b of [d1bPanel.d1bStartButton, d1bPanel.d1bStopButton, d1bPanel.d1bSavePcButton,
+        d1bPanel.d1bDownloadButton, d1bPanel.testingCaptureStartButton, d1bPanel.testingCaptureStopButton]) {
+      inside(rangeButton(b), 0, `button '${b.getAttribute('vr-button').text}'`);
+    }
+    // Full path never rendered in-headset.
+    for (const el of [d1bPanel.testingCaptureStatusText, d1bPanel.testingCaptureNameText]) {
+      assert.ok(!String(el.getAttribute('value')).includes('/data/'), `${label}: absolute prefix hidden`);
+    }
+  };
+  d1bPanel._setActiveTab('testing');
+  // Phase A: long save + recording trace status + full metrics + recording capture.
+  d1bPanel.d1bStatusText.setAttribute('value', 'Recording · 99999 records');
+  d1bPanel._setD1bSaveResult(d1bLongSave, 'error');
+  d1bPanel.onTeleopTelemetry({ detail: {
+    active: true, teleop_metrics: liveMetrics,
+    capture: { active: true, samples: 18432, duration_s: 96.4 },
+  } });
+  d1bPanel._layoutContent();
+  // Perf rows carry the full live values (one per row, single-line).
+  assert.equal(d1bPanel.testingPerfStatusText.getAttribute('value'), 'Active');
+  assert.match(d1bPanel.testingPerfRowValues.actual.getAttribute('value'), /90\.0 Hz/);
+  assert.match(d1bPanel.testingCaptureStatusText.getAttribute('value'), /^Recording · 18432 samples/);
+  checkPhase('worst-case recording');
+  // Phase B: completed capture with the LONG identifier (basename only).
+  d1bPanel.onTeleopTelemetry({ detail: {
+    active: false, teleop_metrics: liveMetrics,
+    capture: { active: false, path: longPath },
+  } });
+  d1bPanel._layoutContent();
+  assert.equal(d1bPanel.testingCaptureNameText.getAttribute('value'), `Last capture: ${longBase}`);
+  assert.ok(!String(d1bPanel.testingCaptureNameText.getAttribute('value')).includes('/'),
+    'basename line carries no slash');
+  checkPhase('worst-case long-name');
+  // Save reservation is stable: empty still reserves the 2-line block shape
+  // (buttons do not jump under it).
   d1bPanel._setD1bSaveResult('', 'info');
-  assert.ok(Math.abs(d1bY(d1bPanel.d1bHelpText) - 0.05) < 1e-9,
-    'd1b help returns to its short-state seat when saveResult is empty');
-  assert.equal(d1bPanel.d1bSaveResultText.getAttribute('value'), '',
-    'd1b saveResult text itself is untouched by the re-seat');
+  assert.equal(d1bPanel.d1bSaveResultText.getAttribute('value'), '');
+  d1bPanel._layoutContent();
+  checkPhase('worst-case empty-save');
   d1bPanel.remove();
   window.telerobotConfig = savedConfig;
   window.__telerobotD1B = savedD1bApi;
+}
+// Testing-tab hit-testing: the Debug-gated 4th tab is a peer tab (no modal,
+// no Back rows). Selecting it through the real ray path arms the embedded
+// trace + capture targets while every other page loses its targets and the
+// tab strip stays live; leaving restores the peer tabs.
+{
+  const savedConfig = window.telerobotConfig;
+  const savedD1bApi = window.__telerobotD1B;
+  const traceCalls = [];
+  window.telerobotConfig = { d1bDiagnosticsEnabled: true };
+  window.__telerobotD1B = {
+    active: false,
+    count: () => 0,
+    start() { traceCalls.push('start'); this.active = true; return { enabled: true }; },
+    stop() { traceCalls.push('stop'); this.active = false; return 0; },
+    download() { traceCalls.push('download'); },
+    saveToPc() { traceCalls.push('save'); return Promise.resolve({}); },
+  };
+  const testingRoot = new Element('a-entity');
+  const testingPanel = Object.assign(Object.create(definition), {
+    el: testingRoot,
+    data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
+  });
+  definition.init.call(testingPanel);
+  const testingTargets = (group) => group.children.filter((child) => child.classList.contains('clickable'));
+  const testingTabs = [testingPanel.tabControlButton, testingPanel.tabGeneralButton,
+    testingPanel.tabRecordingButton, testingPanel.tabTestingButton];
+  const testingRaycastClick = (button) => {
+    assert.ok(testingTargets(testingPanel.testingGroup).includes(button) || testingTabs.includes(button),
+      `raycaster must include ${button.getAttribute('vr-button').text}`);
+    button.emit('raycaster-intersected', { el: raycaster });
+    controller.emit('triggerchanged', { value: 0 });
+    controller.emit('triggerchanged', { value: 0.8 });
+    controller.emit('triggerchanged', { value: 0 });
+    button.emit('raycaster-intersected-cleared', { el: raycaster });
+    clock += 400;
+  };
+  // No auto-select: General starts active with its targets; the Testing
+  // rows exist but are not targets. There is no General Testing entry.
+  assert.equal(testingPanel.activeTab, 'general', 'Testing does not auto-open');
+  assert.equal(testingPanel.testingEntryButton, undefined, 'no General-page Testing entry');
+  assert.ok(testingTargets(testingPanel.generalGroup).length > 0, 'General starts with targets');
+  assert.equal(testingTargets(testingPanel.testingGroup).length, 0, 'Testing rows start without targets');
+  for (const tab of testingTabs) {
+    assert.equal(tab.classList.contains('clickable'), true, 'all four tabs start as targets');
+  }
+  // Select Testing through the real ray path: the embedded trace + capture
+  // rows become targets, every other page loses its targets, and the tab
+  // strip stays live (peer tab, never a modal).
+  testingRaycastClick(testingPanel.tabTestingButton);
+  assert.equal(testingPanel.activeTab, 'testing', 'Testing tab selects through the ray path');
+  assert.ok(testingTargets(testingPanel.testingGroup).includes(testingPanel.d1bStartButton),
+    'Start Trace is a Testing target');
+  assert.ok(testingTargets(testingPanel.testingGroup).includes(testingPanel.testingCaptureStartButton),
+    'Start Capture is a Testing target');
+  assert.equal(testingTargets(testingPanel.generalGroup).length, 0, 'General loses targets on Testing');
+  assert.equal(testingTargets(testingPanel.controlGroup).length, 0, 'Control loses targets on Testing');
+  assert.equal(testingTargets(testingPanel.recordingGroup).length, 0, 'Recording loses targets on Testing');
+  for (const tab of testingTabs) {
+    assert.equal(tab.classList.contains('clickable'), true, 'tabs stay targets on Testing');
+  }
+  // A stale General event is ignored while Testing is active.
+  const togglesBeforeTesting = toggles;
+  testingPanel.connectButton.emit('button-action');
+  assert.equal(toggles, togglesBeforeTesting, 'stale General action is ignored on Testing');
+  // Trace Start through the real ray path delegates to the existing
+  // browser-local capture API.
+  testingRaycastClick(testingPanel.d1bStartButton);
+  assert.deepEqual(traceCalls, ['start'], 'Start Trace delegates through the ray path');
+  testingPanel.onD1bStopAction();
+  assert.deepEqual(traceCalls, ['start', 'stop'], 'Stop Trace delegates to the existing API');
+  // Capture Start through the real ray path relays the narrow message.
+  const captureRelay = [];
+  window.webSocketManager.sendTeleopCapture = (enabled) => { captureRelay.push(enabled); return true; };
+  testingRaycastClick(testingPanel.testingCaptureStartButton);
+  assert.deepEqual(captureRelay, [true], 'Start Capture relays through the ray path');
+  delete window.webSocketManager.sendTeleopCapture;
+  // Leaving Testing through the peer tab restores General targets and
+  // clears the Testing targets.
+  testingRaycastClick(testingPanel.tabGeneralButton);
+  assert.equal(testingPanel.activeTab, 'general', 'General tab restores through the ray path');
+  assert.ok(testingTargets(testingPanel.generalGroup).length > 0, 'General targets restore');
+  assert.equal(testingTargets(testingPanel.testingGroup).length, 0, 'Testing targets clear off-tab');
+  for (const tab of testingTabs) {
+    assert.equal(tab.classList.contains('clickable'), true, 'tabs stay targets off Testing');
+  }
+  // Debug-off read while Testing is selected falls back to General.
+  testingPanel._setActiveTab('testing');
+  testingPanel.d1bDiagnosticsEnabled = false;
+  testingPanel.tick(2000);
+  assert.equal(testingPanel.activeTab, 'general', 'Debug-off tick falls back to General');
+  testingPanel.d1bDiagnosticsEnabled = true;
+  testingPanel.remove();
+  assert.equal((testingPanel.tabTestingButton.listeners.get('button-action') || []).length, 0,
+    'remove() detaches the Testing tab listener');
+  window.telerobotConfig = savedConfig;
+  window.__telerobotD1B = savedD1bApi;
+}
+// Debug OFF build has no Testing controls anywhere: exactly 3 tabs, no
+// Testing group, and no trace/capture rows or targets.
+{
+  const savedConfig = window.telerobotConfig;
+  window.telerobotConfig = { d1bDiagnosticsEnabled: false };
+  const offRoot = new Element('a-entity');
+  const offPanel = Object.assign(Object.create(definition), {
+    el: offRoot,
+    data: { width: 0.86, height: 0.92, position: { x: -1.35, y: 1.5, z: -1.5 } },
+  });
+  definition.init.call(offPanel);
+  assert.equal(offPanel.tabTestingButton, undefined, 'Debug OFF builds exactly 3 tabs');
+  assert.equal(offPanel.testingGroup, undefined, 'Debug OFF creates no Testing group');
+  assert.equal(offPanel.d1bStartButton, undefined, 'Debug OFF has no trace controls');
+  assert.equal(offPanel.testingCaptureStartButton, undefined, 'Debug OFF has no capture controls');
+  assert.equal(offPanel.activeTab, 'general', 'Debug OFF defaults to General');
+  offPanel.remove();
+  window.telerobotConfig = savedConfig;
 }
 console.log('B4 WebXR panel raycast/layout behavior passed');

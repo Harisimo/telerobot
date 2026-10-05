@@ -14,9 +14,11 @@ action on the eligible rows with no global selector; exactly-one-engage is
 the ONLY hard rule (duplicate holders of any other action are legal and
 only warn; the resolver arbitrates them deterministically).
 
-Draft contract under test: entering the sub-page copies the applied mapping
-into a local draft VERBATIM (no auto-repair, no notice); row/scheme edits
-POST nothing and mutate ONLY the edited row (no auto-transfer); the draft
+Draft contract under test: entering the Custom-only sub-page copies the
+applied mapping into a local draft VERBATIM (no auto-repair, no notice);
+row edits POST nothing and mutate ONLY the edited row (no auto-transfer);
+scheme selection lives on the main-page Control Scheme select (one change
+stages one update and POSTs once, and never opens the editor); the draft
 may transiently hold zero or two Clutches, which blocks Apply with an
 inline human-readable reason; warnings (duplicates, mixed analog+button)
 never block Apply; only an explicit Apply of a locally-valid complete
@@ -122,10 +124,15 @@ class ControllerMappingStructureTests(unittest.TestCase):
         stack_end = html.index('<p class="hint">Joint clamp caps each send')
         stack = html[stack_start:stack_end]
         self.assertIn('<h3 class="wrist-section-heading">Custom Controller Mapping</h3>', stack)
+        # Single main-page scheme control: a Control Scheme select in a label
+        # row (Standard->Alternative->Custom per the server list, one POST per
+        # change). The old cycle button is gone.
         self.assertIn(
-            '<label class="wrist-row">Control Scheme: <select id="teleop-control-scheme"',
+            '<label class="wrist-row">Control Scheme: '
+            '<select id="teleop-control-scheme"',
             stack,
         )
+        self.assertNotIn('teleop-control-scheme-cycle', stack)
         self.assertIn('<div id="teleop-control-bindings" class="wrist-row" hidden>', stack)
         self.assertIn(
             '<p id="teleop-control-mapping-status" class="status-line wrist-row"',
@@ -138,8 +145,9 @@ class ControllerMappingStructureTests(unittest.TestCase):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         # Teleoperation Controls, Camera Roles, Calibration, System Health.
         self.assertEqual(html.count('<details class="panel">'), 4)
-        # No fourth top-level tab: the mapping page is a sub-page of Controls.
-        self.assertEqual(html.count('role="tab"'), 2)
+        # Three top-level tabs (Control Center, Training & AI, Debug-only
+        # Testing): the mapping page is still a sub-page of Controls.
+        self.assertEqual(html.count('role="tab"'), 3)
         script = _dashboard_script()
         self.assertIn('document.querySelector("#control-panel > details.panel")', script)
 
@@ -147,11 +155,14 @@ class ControllerMappingStructureTests(unittest.TestCase):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         stack_start = html.index('<div class="settings-stack">')
         stack = html[stack_start:]
-        # Visually separated nav entry on the uncluttered Controls page: the
-        # Custom heading with the ">" nav form.
+        # Main page keeps one scheme select plus the Custom-only
+        # editor entry ("Edit Custom Mapping", enabled only for Custom).
         self.assertIn('id="teleop-mapping-open"', stack)
         self.assertIn("Custom Controller Mapping", stack)
-        self.assertIn("Custom Controller Mapping  &gt;", stack)
+        self.assertIn("Edit Custom Mapping", stack)
+        self.assertIn('id="teleop-control-scheme"', stack)
+        self.assertNotIn("teleop-control-scheme-cycle", stack)
+        self.assertNotIn("Custom Controller Mapping  &gt;", stack)
         # Dedicated sub-page with an explicit way back; hidden until opened.
         self.assertIn('id="teleop-mapping-subpage"', stack)
         self.assertIn('id="teleop-mapping-back"', stack)
@@ -159,9 +170,12 @@ class ControllerMappingStructureTests(unittest.TestCase):
         self.assertRegex(
             html, r'<div id="teleop-mapping-subpage"[^>]*\bhidden\b'
         )
-        # Draft controls: scheme, six binding rows, apply, and a change
-        # notice line. There is no clutch selector: clutch is an ordinary
-        # row action, so neither its id nor its label text may appear.
+        # Draft controls: the six binding rows, apply, and a change notice
+        # line. Scheme selection lives on the main-page Control Scheme
+        # select, so no cycle button remains anywhere. There is no clutch
+        # selector: clutch is an ordinary row action, so neither its id nor
+        # its label text may appear.
+        self.assertNotIn('teleop-control-scheme-cycle', stack)
         self.assertIn('id="teleop-mapping-apply"', stack)
         self.assertIn('id="teleop-mapping-notice"', stack)
         self.assertIn('id="teleop-controls-main"', stack)
@@ -301,9 +315,16 @@ class ControllerMappingRenderTests(unittest.TestCase):
         render = view.split("function renderControlMapping")[1].split(
             "function renderTeleop", 1
         )[0]
-        # Draft-aware Custom-only editor: follows the draft scheme while the
-        # sub-page is open, the applied scheme otherwise.
-        self.assertIn("schemeSelect.value", render)
+        # Single main-page scheme control: the select value follows the
+        # applied scheme; the canonical order is the server-provided option
+        # list (an empty list disables, never invents tokens). The Custom-only
+        # editor opens only for the applied Custom scheme; the grid shows
+        # only while the draft is open.
+        self.assertIn('const schemeSelect = byId("teleop-control-scheme")', render)
+        self.assertIn("applyServerControl(schemeSelect, appliedScheme, revision)", render)
+        self.assertIn("schemeSelect.disabled = mappingDisabled || draftActive || schemeOrder.length === 0", render)
+        self.assertIn('openButton.disabled = mappingDisabled || appliedScheme !== "Custom"', render)
+        self.assertIn("editor.hidden = !draftActive", render)
         self.assertIn('"Custom"', render)
         self.assertIn("state.mappingDraftActive", render)
         # Every row offers its full snapshot compatibility list: no engage
@@ -392,7 +413,11 @@ class ControllerMappingRenderTests(unittest.TestCase):
 
     def test_mapping_controls_share_the_teleop_guard_transaction(self):
         view = (DASHBOARD / "dashboard_view.js").read_text(encoding="utf-8")
+        # The scheme select carries the applied scheme token in .value (clamp
+        # parity) so a fresh pick bridges the admission gap in the guard; the
+        # payload scheme itself rides the same teleop transaction.
         self.assertIn('"teleop-control-scheme"', view)
+        self.assertNotIn('"teleop-control-scheme-cycle"', view)
         self.assertIn('values["teleop-control-scheme"] = desired.control_scheme', view)
         for binding_id in BINDING_IDS:
             self.assertIn(f'"{binding_id}"', view)
@@ -404,10 +429,20 @@ class ControllerMappingPayloadTests(unittest.TestCase):
         self.assertIn("const TELEOP_MAPPING_IDS", app)
         self.assertIn("const TELEOP_AUTO_IDS", app)
         mapping_literal = app.split("const TELEOP_MAPPING_IDS", 1)[1].split("];", 1)[0]
-        self.assertIn('"teleop-control-scheme"', mapping_literal)
+        # Custom-only editor: the draft is exactly the six binding rows. The
+        # scheme itself is never drafted in-DOM (the main-page select stages
+        # it through the mapping-draft machinery).
+        self.assertNotIn('"teleop-control-scheme"', mapping_literal)
         for binding_id in BINDING_IDS:
             self.assertIn(f'"{binding_id}"', mapping_literal)
-        # Exactly the scheme plus the six binding selects, in editor order.
+        # The scheme select auto-saves (one change stages one update through
+        # the shared teleop path); the old cycle button is gone.
+        auto_literal = app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0]
+        self.assertIn('"teleop-control-scheme"', auto_literal)
+        self.assertNotIn('teleop-control-scheme-cycle', auto_literal)
+        self.assertNotIn('teleop-control-scheme-cycle', app)
+        self.assertNotIn("function onDraftSchemeChange(", app)
+        # Exactly the six binding selects, in editor order.
         self.assertEqual(mapping_literal.count("teleop-binding-"), len(BINDING_IDS))
         positions = [mapping_literal.index(f'"{binding_id}"') for binding_id in BINDING_IDS]
         self.assertEqual(positions, sorted(positions))
@@ -525,31 +560,49 @@ class ControllerMappingPayloadTests(unittest.TestCase):
         self.assertNotIn("Mapping invalid — fix and Apply", app)
         self.assertNotIn("preset loaded into the draft", app)
 
-    def test_no_auto_repair_on_open_or_scheme_switch(self):
+    def test_no_auto_repair_on_open_or_scheme_select(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         # Drafts seed verbatim; nothing sanitizes them on open, on scheme
-        # switch, or on row edits.
+        # select, or on row edits. The editor is Custom-only: scheme selection
+        # lives on the main-page select and never enters the draft.
         self.assertNotIn("sanitizeCustomDraftBindings", app)
         self.assertNotIn("engageCapableInputs", app)
         self.assertNotIn("sanitizeNoticeText", app)
         self.assertNotIn("Custom draft sanitized", app)
+        self.assertNotIn("function onDraftSchemeChange(", app)
+        self.assertNotIn("function cycleControlScheme(", app)
+        self.assertNotIn("function stageAndSaveScheme(", app)
+        self.assertIn("function onControlSchemeChange()", app)
         self.assertIn("function openMappingSubpage()", app)
         opener = app.split("function openMappingSubpage()")[1].split("function ", 1)[0]
         self.assertIn("(applied.bindings || {})[input]", opener)
-        scheme_body = app.split("function onDraftSchemeChange()")[1].split("function ", 1)[0]
-        self.assertNotIn("sanitizeCustomDraftBindings", scheme_body)
-        self.assertNotIn("setMappingNotice", scheme_body)
+        # The Custom-only open refuses a non-Custom applied scheme outright,
+        # so the draft can never seed from a preset scheme.
+        self.assertIn('if ((applied.scheme || "Standard") !== "Custom") return;', opener)
+        select_body = app.split("function onControlSchemeChange()")[1].split("function ", 1)[0]
+        self.assertNotIn("sanitizeCustomDraftBindings", select_body)
+        self.assertNotIn("setMappingNotice", select_body)
 
-    def test_scheme_selection_never_opens_the_mapping_subpage(self):
+    def test_scheme_select_never_opens_the_mapping_subpage(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
         self.assertIn(
             'byId("teleop-mapping-open").addEventListener("click", openMappingSubpage);',
             app,
         )
-        scheme_body = app.split("function onDraftSchemeChange()")[1].split("function ", 1)[0]
-        self.assertNotIn("openMappingSubpage", scheme_body)
-        self.assertNotIn("mappingDraftActive = true", scheme_body)
-        self.assertIn("if (!state.mappingDraftActive) return;", scheme_body)
+        # The scheme select has no direct click listener: it routes through
+        # the delegated teleop change gate to onControlSchemeChange.
+        self.assertIn('if (target.id === "teleop-control-scheme") {', app)
+        self.assertIn("void onControlSchemeChange();", app)
+        self.assertNotIn("function cycleControlScheme(", app)
+        self.assertNotIn("function stageAndSaveScheme(", app)
+        self.assertNotIn("teleop-control-scheme-cycle", app)
+        select_body = app.split("function onControlSchemeChange()")[1].split("function ", 1)[0]
+        self.assertNotIn("openMappingSubpage", select_body)
+        self.assertNotIn("mappingDraftActive = true", select_body)
+        # While the editor is open (or a save is in flight) the select path
+        # bails out instead of queuing a divergent send behind the draft.
+        self.assertIn("if (state.mappingDraftActive) return;", select_body)
+        self.assertIn("if (state.teleopPending) return;", select_body)
 
     def test_save_payload_appends_mapping_keys_through_one_endpoint(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
@@ -613,18 +666,26 @@ class ControllerMappingPayloadTests(unittest.TestCase):
         self.assertIn("retry", apply)
         self.assertLess(apply.index("retry"), apply.index("validateMappingDraftLocal"))
 
-    def test_scheme_and_row_changes_stay_in_the_draft(self):
+    def test_row_changes_stay_in_the_draft_while_the_select_posts_once(self):
         app = (DASHBOARD / "app.js").read_text(encoding="utf-8")
-        self.assertIn("function onDraftSchemeChange()", app)
+        self.assertNotIn("function onDraftSchemeChange(", app)
         self.assertIn("function onDraftBindingChange(", app)
         self.assertIn("function openMappingSubpage()", app)
         self.assertIn("function discardMappingDraft()", app)
         self.assertNotIn("function onClutchChange(", app)
-        scheme_body = app.split("function onDraftSchemeChange()")[1].split("function ", 1)[0]
+        # Row edits mutate only the local draft: no save, no POST.
         row_body = app.split("function onDraftBindingChange(event)")[1].split("async function ", 1)[0]
-        for body in (scheme_body, row_body):
-            self.assertNotIn("saveTeleop", body)
-            self.assertNotIn("postCommand", body)
+        self.assertNotIn("saveTeleop", row_body)
+        self.assertNotIn("postCommand", row_body)
+        # The scheme select is the only in-place scheme writer: it stages
+        # exactly one update and posts once through the shared teleop save
+        # with the unchanged payload keys (never opens the editor).
+        self.assertIn("function onControlSchemeChange()", app)
+        self.assertNotIn("function cycleControlScheme(", app)
+        self.assertNotIn("function stageAndSaveScheme(", app)
+        select_body = app.split("function onControlSchemeChange()")[1].split("function ", 1)[0]
+        self.assertIn("state.pendingMappingDraft = { scheme: next, bindings };", select_body)
+        self.assertIn("await saveTeleop();", select_body)
 
 
 class ControllerMappingSnapshotMetadataTests(unittest.TestCase):
@@ -877,12 +938,17 @@ seedSelect("teleop-gripper-trigger", "Press Trigger to Open");
 seedSelect("teleop-motion-smoothing", "Balanced");
 seedSelect("teleop-gripper-speed", "Normal");
 seedSelect("teleop-natural-wrist-arc", "Off");
-seedSelect("teleop-joint-movement-clamp", "High");
-seedSelect("teleop-end-effector-movement-clamp", "High");
+// Shared Movement Clamps select: a fixed High mode offering the canonical
+// order, so unrelated saves post it verbatim for BOTH backend fields.
+seedSelect("teleop-movement-clamps", "High");
+buildRowOptions("teleop-movement-clamps", ["Off", "Low", "Medium", "High", "Custom"]);
 byId("teleop-joint-custom-deg").value = "10";
 byId("teleop-end-effector-custom-cm").value = "100";
 byId("teleop-frequency").value = "30";
-seedSelect("teleop-control-scheme", "Standard");
+// Single main-page scheme control: the Control Scheme select (scheme
+// selection never enters the draft DOM).
+seedSelect("teleop-control-scheme", "Custom");
+buildRowOptions("teleop-control-scheme", ["Standard", "Alternative", "Custom"]);
 for (const input of BINDING_ORDER) seedSelect(`teleop-binding-${input}`, STANDARD[input]);
 // Union option lists (see above); there is no clutch selector: clutch is an
 // ordinary action on the eligible rows.
@@ -923,7 +989,7 @@ core.state.teleopOptions = {
     Alternative: { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" },
   },
 };
-core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD } };
+core.state.appliedMapping = { scheme: "Custom", bindings: { ...STANDARD } };
 core.state.mappingDraftActive = false;
 for (const el of registry.values()) el.disabled = false;
 byId("teleop-controls-main").hidden = false;
@@ -952,14 +1018,27 @@ const expectDraft = (expected, where) => {
 const labelHasClutchSuffix = (input) => byId(`teleop-binding-${input}-label`).textContent.includes("Clutch");
 const mappingStatus = () => byId("teleop-control-mapping-status").textContent;
 const mappingNotice = () => byId("teleop-mapping-notice").textContent;
-// 0: scheme selection outside the draft opens nothing and posts nothing.
+// 0: a binding change outside the draft posts nothing and enters nothing
+// (scheme selection lives on the main-page Control Scheme select and never
+// enters the draft DOM).
 {
-  const delta = await change("teleop-control-scheme", "Custom");
-  if (delta !== 0) fail(`scheme selection outside the draft posted ${delta}`);
-  if (byId("teleop-mapping-subpage").hidden !== true) fail("scheme selection opened the mapping sub-page");
-  if (byId("teleop-controls-main").hidden !== false) fail("scheme selection hid the main page");
-  if (core.state.mappingDraftActive !== false) fail("scheme selection entered draft mode");
-  byId("teleop-control-scheme")._value = "Standard";
+  const delta = await change("teleop-binding-face_primary", "gripper_close");
+  if (delta !== 0) fail(`binding change outside the draft posted ${delta}`);
+  if (byId("teleop-mapping-subpage").hidden !== true) fail("binding change opened the mapping sub-page");
+  if (byId("teleop-controls-main").hidden !== false) fail("binding change hid the main page");
+  if (core.state.mappingDraftActive !== false) fail("binding change entered draft mode");
+  byId("teleop-binding-face_primary").value = STANDARD.face_primary;
+}
+// 0b: opening while the applied scheme is not Custom refuses outright
+// (Custom-only editor): no POST, no draft, pages untouched.
+{
+  core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD } };
+  const delta = await click("teleop-mapping-open");
+  if (delta !== 0) fail(`non-Custom open posted ${delta}`);
+  if (byId("teleop-mapping-subpage").hidden !== true) fail("non-Custom open showed the sub-page");
+  if (byId("teleop-controls-main").hidden !== false) fail("non-Custom open hid the main page");
+  if (core.state.mappingDraftActive !== false) fail("non-Custom open entered draft mode");
+  core.state.appliedMapping = { scheme: "Custom", bindings: { ...STANDARD } };
 }
 // 1: opening the sub-page copies applied state into the draft VERBATIM; no
 // POST, no sanitize, no notice. Every row offers its full compat list
@@ -998,16 +1077,20 @@ const mappingNotice = () => byId("teleop-mapping-notice").textContent;
   if (mappingStatus() !== "No unsaved changes") fail(`pristine status wrong: ${mappingStatus()}`);
   if (mappingNotice() !== "") fail(`pristine notice wrong: ${mappingNotice()}`);
 }
-// 1b: switching the draft to Custom keeps the rows verbatim (no sanitize,
-// no notice); the editor follows the draft scheme and the scheme difference
-// alone makes the draft dirty.
+// 1b: while the editor is open the staged select path stays out: a scheme
+// select change posts nothing, enters nothing new, and leaves the draft
+// verbatim.
 {
-  if (await change("teleop-control-scheme", "Custom") !== 0) fail("scheme switch posted");
-  expectDraft(STANDARD, "custom switch seed");
-  if (byId("teleop-control-bindings").hidden !== false) fail("Custom editor hidden for a Custom draft");
-  if (mappingNotice() !== "") fail(`switch notice wrong: ${mappingNotice()}`);
-  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`switch status wrong: ${mappingStatus()}`);
-  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for a valid Custom draft");
+  if (await change("teleop-control-scheme", "Standard") !== 0) fail("scheme change inside the draft posted");
+  byId("teleop-control-scheme").value = "Custom";
+  expectDraft(STANDARD, "scheme-change-inside-draft seed");
+  if (core.state.mappingDraftActive !== true) fail("scheme change left the draft");
+  if (byId("teleop-mapping-subpage").hidden !== false) fail("scheme change closed the sub-page");
+  if (byId("teleop-controls-main").hidden !== true) fail("scheme change showed the main page");
+  if (byId("teleop-control-bindings").hidden !== false) fail("Custom editor hidden for the Custom draft");
+  if (mappingNotice() !== "") fail(`scheme-change notice wrong: ${mappingNotice()}`);
+  if (mappingStatus() !== "No unsaved changes") fail(`scheme-change status wrong: ${mappingStatus()}`);
+  if (byId("teleop-mapping-apply").disabled !== false) fail("Apply disabled for the pristine Custom draft");
 }
 // 2: draft row edits mutate ONLY the edited row and post nothing; the
 // clutch is preserved and the draft turns dirty (amber prompt, no warning).
@@ -1145,7 +1228,7 @@ const mappingNotice = () => byId("teleop-mapping-notice").textContent;
   if (byId("teleop-mapping-subpage").hidden !== true) fail("sub-page did not close on Back");
   if (byId("teleop-controls-main").hidden !== false) fail("main page did not return on Back");
   expectDraft(STANDARD, "back discard");
-  if (byId("teleop-control-scheme").value !== "Standard") fail("back did not restore the applied scheme");
+  if (core.state.mappingDraftActive !== false) fail("back left draft mode active");
 }
 // 9: reopening a pristine draft is quiet again.
 {
@@ -1174,14 +1257,15 @@ const mappingNotice = () => byId("teleop-mapping-notice").textContent;
   for (const input of BINDING_ORDER) {
     if (payload?.control_bindings?.[input] !== STANDARD[input]) fail(`leak: draft ${input}=${draft[input]} reached the backend (got ${payload?.control_bindings?.[input]})`);
   }
-  if (payload?.control_scheme !== "Standard") fail(`leak: draft scheme reached the backend: ${payload?.control_scheme}`);
+  if (payload?.control_scheme !== "Custom") fail(`leak: non-applied scheme reached the backend: ${payload?.control_scheme}`);
   if (await click("teleop-mapping-back") !== 0) fail("leak back posted");
 }
 // 11: a confirmed Apply briefly reports "Mapping applied" and closes the
 // editor; reopening re-seeds verbatim from the adopted map and is quiet.
+// (Custom-only editor: no scheme switch exists; the draft is Custom by
+// construction.)
 {
   if (await click("teleop-mapping-open") !== 0) fail("apply-sequence open posted");
-  if (await change("teleop-control-scheme", "Custom") !== 0) fail("apply-sequence scheme posted");
   if (await change("teleop-binding-face_primary", "gripper_close") !== 0) fail("apply-sequence edit posted");
   if (await change("teleop-binding-face_secondary", "gripper_open") !== 0) fail("apply-sequence edit posted");
   const VALID_CUSTOM = { grip: "engage", trigger: "gripper_analog", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
@@ -1223,7 +1307,7 @@ const mappingNotice = () => byId("teleop-mapping-notice").textContent;
   }
   if (await click("teleop-mapping-back") !== 0) fail("post-apply back posted");
 }
-console.log(`MAPPING-DRAFT PASS posts=${posts.length} draft=local nondestructive walk=two-clutch-blocked zero-clutch=blocked dupe=warned-once mixed=warned pairs=silent back=discard applied=flash leak=none`);
+console.log(`MAPPING-DRAFT PASS posts=${posts.length} draft=local nondestructive walk=two-clutch-blocked zero-clutch=blocked dupe=warned-once mixed=warned pairs=silent back=discard applied=flash leak=none custom-gated select-guarded`);
 '''
 MAPPING_EDGE_HARNESS = r'''
 const BINDING_ORDER = __BINDING_ORDER__;
@@ -1327,12 +1411,17 @@ seedSelect("teleop-gripper-trigger", "Press Trigger to Open");
 seedSelect("teleop-motion-smoothing", "Balanced");
 seedSelect("teleop-gripper-speed", "Normal");
 seedSelect("teleop-natural-wrist-arc", "Off");
-seedSelect("teleop-joint-movement-clamp", "High");
-seedSelect("teleop-end-effector-movement-clamp", "High");
+// Shared Movement Clamps select: a fixed High mode offering the canonical
+// order, so unrelated saves post it verbatim for BOTH backend fields.
+seedSelect("teleop-movement-clamps", "High");
+buildRowOptions("teleop-movement-clamps", ["Off", "Low", "Medium", "High", "Custom"]);
 byId("teleop-joint-custom-deg").value = "10";
 byId("teleop-end-effector-custom-cm").value = "100";
 byId("teleop-frequency").value = "30";
-seedSelect("teleop-control-scheme", "Standard");
+// Single main-page scheme control: the Control Scheme select (scheme
+// selection never enters the draft DOM).
+seedSelect("teleop-control-scheme", "Custom");
+buildRowOptions("teleop-control-scheme", ["Standard", "Alternative", "Custom"]);
 for (const input of BINDING_ORDER) seedSelect(`teleop-binding-${input}`, STANDARD[input]);
 // Union row lists (legacy seeds stick); there is no clutch selector.
 for (const input of BINDING_ORDER) buildRowOptions(`teleop-binding-${input}`, ALL_ACTIONS);
@@ -1428,11 +1517,12 @@ const mappingNotice = () => byId("teleop-mapping-notice").textContent;
   byId("teleop-binding-trigger").value = STANDARD.trigger;
 }
 // EDGE 2: missing rules metadata fails Custom closed (invalid + no POST);
-// presets need no metadata.
+// presets need no metadata. (Custom-only editor: the draft is Custom by
+// construction; no scheme switch exists.)
 {
+  core.state.appliedMapping = { scheme: "Custom", bindings: { ...STANDARD } };
   core.state.teleopOptions = {};
   if (await click("teleop-mapping-open") !== 0) fail("open posted");
-  if (await change("teleop-control-scheme", "Custom") !== 0) fail("scheme draft posted");
   const reason = mappingStatus();
   if (reason !== "mapping rules unavailable — reconnect/refresh") fail(`no fail-closed reason: ${reason}`);
   if (byId("teleop-mapping-apply").disabled !== true) fail("Apply stayed enabled without rules metadata");
@@ -1494,11 +1584,13 @@ const mappingNotice = () => byId("teleop-mapping-notice").textContent;
 }
 // EDGE 3: Apply while a teleop save is in flight rejects loudly with
 // nothing staged; retry after the flight posts exactly once (six keys).
+// (Custom-only editor: the pristine Custom draft is quiet; no scheme
+// switch exists.)
 {
+  core.state.appliedMapping = { scheme: "Custom", bindings: { ...STANDARD } };
   await click("teleop-mapping-open");
-  await change("teleop-control-scheme", "Custom");
-  if (mappingNotice() !== "") fail(`preset switch should warn nothing: ${mappingNotice()}`);
-  if (mappingStatus() !== "Unsaved changes — Apply to save") fail(`preset-switch status wrong: ${mappingStatus()}`);
+  if (mappingNotice() !== "") fail(`pristine draft should warn nothing: ${mappingNotice()}`);
+  if (mappingStatus() !== "No unsaved changes") fail(`pristine status wrong: ${mappingStatus()}`);
   const VALID = { grip: "engage", trigger: "none", face_primary: "gripper_close", face_secondary: "gripper_open", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
   for (const input of BINDING_ORDER) {
     if (input === "grip") continue;
@@ -1544,7 +1636,10 @@ globalThis.window = {};
 const core = await import("./dashboard_core.js");
 const { renderTeleop } = await import("./dashboard_view.js");
 const fail = (message) => { console.log(`MAPPING-VIEW FAIL ${message}`); process.exit(1); };
-for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-natural-wrist-arc", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp", "teleop-control-scheme", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
+for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
+// Shared clamp + scheme controls are selects (no per-field clamp selects,
+// no cycle button, no editor scheme select remain).
+for (const id of ["teleop-movement-clamps", "teleop-control-scheme"]) { const el = byId(id); el.tagName = "SELECT"; el.type = "select-one"; }
 for (const id of ["teleop-binding-grip-label", "teleop-binding-trigger-label", "teleop-binding-face_primary-label", "teleop-binding-face_secondary-label", "teleop-binding-thumbstick_y-label", "teleop-binding-thumbstick_x-label"]) byId(id);
 for (const id of ["teleop-joint-custom-deg", "teleop-end-effector-custom-cm", "teleop-frequency"]) { const el = byId(id); el.tagName = "INPUT"; el.type = "number"; }
 for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-controls-main", "teleop-mapping-open", "teleop-mapping-subpage", "teleop-mapping-back", "teleop-mapping-apply", "teleop-mapping-notice", "teleop-control-bindings", "teleop-mapping-summary", "teleop-gripper-trigger-row", "teleop-gripper-speed-row", "teleop-control-mapping-status", "teleop-status"]) byId(id);
@@ -1606,9 +1701,15 @@ renderTeleop({ ...BASE, control_scheme: "Standard", control_bindings: { ...STAND
   for (const input of ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"]) {
     if (byId(`teleop-binding-${input}`).disabled !== true) fail(`row ${input} interactive outside the draft`);
   }
-  if (byId("teleop-mapping-summary").textContent !== "Applied: Standard. Custom controller mapping is edited on a dedicated page.") {
+  if (byId("teleop-mapping-summary").textContent !== "Applied: Standard. Control Scheme options: Standard → Alternative → Custom. Select Custom to edit bindings.") {
     fail(`summary wrong: ${byId("teleop-mapping-summary").textContent}`);
   }
+  const schemeOptions = byId("teleop-control-scheme").options.map((option) => option.value);
+  if (JSON.stringify(schemeOptions) !== JSON.stringify(["Standard", "Alternative", "Custom"])) fail(`scheme options wrong: ${JSON.stringify(schemeOptions)}`);
+  if (byId("teleop-control-scheme").value !== "Standard") fail(`scheme value wrong: ${byId("teleop-control-scheme").value}`);
+  if (byId("teleop-control-scheme").disabled !== false) fail("scheme select disabled for Standard");
+  if (byId("teleop-movement-clamps").value !== "High") fail(`clamp value wrong: ${byId("teleop-movement-clamps").value}`);
+  if (byId("teleop-mapping-open").disabled !== true) fail("open enabled for Standard");
   if (registry.has("teleop-clutch-input") || registry.has("teleop-clutch-input-label")) fail("view touched the removed clutch selector");
   if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for Standard");
   if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select disabled for Standard");
@@ -1626,12 +1727,22 @@ if (registry.has("teleop-wrist-pivot-compensation") || registry.has("teleop-wris
 // 3: Alternative — no analog gripper: trigger row stays VISIBLE with its
 // select disabled (never hidden); speed row stays visible as before.
 renderTeleop({ ...BASE, control_scheme: "Alternative", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Alternative", effective_control_bindings: { ...ALTERNATIVE_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 3);
-if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden for Alternative (must stay visible)");
+if (byId("teleop-control-scheme").value !== "Alternative") fail(`scheme value wrong: ${byId("teleop-control-scheme").value}`);
+if (byId("teleop-control-scheme").disabled !== false) fail("scheme select disabled for Alternative");
+if (byId("teleop-mapping-open").disabled !== true) fail("open enabled for Alternative");
+if (byId("teleop-mapping-summary").textContent !== "Applied: Alternative. Control Scheme options: Standard → Alternative → Custom. Select Custom to edit bindings.") {
+  fail(`summary wrong: ${byId("teleop-mapping-summary").textContent}`);
+}
 if (byId("teleop-gripper-trigger").disabled !== true) fail("trigger select interactive without an analog gripper");
 if (byId("teleop-gripper-speed-row").hidden !== false) fail("speed row hidden for Alternative");
 // 4: Custom invalid draft — Standard fallback effective, fallback notice;
 // the trigger row follows the fallback (visible AND interactive again).
 renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS, grip: "none" }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: false, control_bindings_errors: [{ input: "grip", message: "exactly one input must map to engage, found 0" }] }, OPTIONS, 4);
+if (byId("teleop-control-scheme").value !== "Custom") fail(`scheme value wrong: ${byId("teleop-control-scheme").value}`);
+if (byId("teleop-mapping-open").disabled !== false) fail("open disabled for Custom");
+if (byId("teleop-mapping-summary").textContent !== "Applied: Custom. Select Edit Custom Mapping to change bindings.") {
+  fail(`summary wrong: ${byId("teleop-mapping-summary").textContent}`);
+}
 if (byId("teleop-gripper-trigger-row").hidden !== false) fail("trigger row hidden under Standard fallback");
 if (byId("teleop-gripper-trigger").disabled !== false) fail("trigger select disabled under the analog Standard fallback");
 {
@@ -1657,6 +1768,13 @@ core.state.mappingAppliedFlash = false;
 renderTeleop({ ...BASE, control_scheme: "Custom", control_bindings: { ...STANDARD_BINDINGS }, effective_control_scheme: "Standard", effective_control_bindings: { ...STANDARD_BINDINGS }, control_bindings_valid: true, control_bindings_errors: [] }, OPTIONS, 42);
 if (byId("teleop-control-mapping-status").textContent !== "Custom mapping valid.") {
   fail(`flash clear wrong: ${byId("teleop-control-mapping-status").textContent}`);
+}
+// 4c: Custom valid — the Custom summary case: the select value follows the
+// applied Custom scheme and the Custom-only editor entry is enabled.
+if (byId("teleop-control-scheme").value !== "Custom") fail(`valid scheme value wrong: ${byId("teleop-control-scheme").value}`);
+if (byId("teleop-mapping-open").disabled !== false) fail("open disabled for valid Custom");
+if (byId("teleop-mapping-summary").textContent !== "Applied: Custom. Select Edit Custom Mapping to change bindings.") {
+  fail(`valid summary wrong: ${byId("teleop-mapping-summary").textContent}`);
 }
 // 5: draft mode — holder row carries the suffix but is NOT locked, every
 // eligible row still offers engage, gripper rows stay effective-derived,

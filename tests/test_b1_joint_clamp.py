@@ -85,16 +85,18 @@ class SettingsAndPresentationTests(unittest.TestCase):
         snapshot = (ROOT / "launcher" / "supervisor_snapshot.py").read_text(encoding="utf-8")
         self.assertIn("JOINT_MOVEMENT_CLAMP_OPTIONS", snapshot)
         html = (ROOT / "launcher" / "web_dashboard" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("Joint Movement Clamp", html)
+        self.assertIn("Movement Clamps", html)
         self.assertIn("absolute max jump", html)
         self.assertIn("normalized per tick from its 30 Hz reference", html)
         self.assertNotIn("deg/tick @ 30 Hz", html)
         self.assertNotIn("Gripper Clamp", html)
         app = (ROOT / "launcher" / "web_dashboard" / "app.js").read_text(encoding="utf-8")
         view = (ROOT / "launcher" / "web_dashboard" / "dashboard_view.js").read_text(encoding="utf-8")
-        self.assertIn("teleop-joint-movement-clamp", app)
+        self.assertIn("teleop-movement-clamps", app)
         self.assertIn("joint_movement_clamp", app)
+        self.assertIn("end_effector_movement_clamp", app)
         self.assertIn("joint_movement_clamp", view)
+        self.assertIn("sharedClampDisplay", view)
         self.assertIn('function serverIsStopped(status) { return ["idle", "failed", "succeeded", "cancelled"].includes(status); }', view)
         self.assertNotIn("joint_movement_clamp", (ROOT / "src" / "telerobot" / "server" / "webxr_server.py").read_text(encoding="utf-8"))
 
@@ -468,32 +470,42 @@ class DashboardClampWiringTests(unittest.TestCase):
 
         return re.findall(r'"([^"]+)"', source)
 
-    def test_clamp_change_listener_registered_with_teleop_save(self):
+    def test_clamp_listener_registered_with_teleop_save(self):
         app = self._read("app.js")
         # The current dashboard uses one delegated listener so the same
         # edit-guard/save path covers the legacy controls and B4 clamp fields.
         # Mapping draft controls are routed away from that path (local draft,
         # explicit Apply only); clamp fields stay on the auto-save branch.
+        # The shared clamp select stages its own save through the same
+        # delegated change router (one save per selection); there is no
+        # click listener on the select.
         self.assertIn('document.addEventListener("change", (event) =>', app)
         self.assertIn("TELEOP_MAPPING_IDS.includes(target.id)", app)
         self.assertIn("TELEOP_AUTO_IDS.includes(target.id)", app)
         self.assertIn("teleopChanged(event)", app)
+        self.assertIn('if (target.id === "teleop-movement-clamps") {', app)
+        self.assertIn("function onClampSelectChange()", app)
+        self.assertNotIn('teleop-movement-clamps").addEventListener("click"', app)
         auto_literal = app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0]
-        self.assertIn('"teleop-joint-movement-clamp"', app)
-        self.assertIn('"teleop-joint-movement-clamp"', auto_literal)
+        self.assertIn('"teleop-movement-clamps"', app)
+        self.assertIn('"teleop-movement-clamps"', auto_literal)
         # The custom clamp inputs join the same auto-save transaction through
         # the shared safety-ids push.
         self.assertIn("TELEOP_AUTO_IDS.push(...SAFETY_CUSTOM_IDS)", app)
         for control_id in (
             '"teleop-joint-custom-deg"',
-            '"teleop-end-effector-movement-clamp"',
             '"teleop-end-effector-custom-cm"',
         ):
             self.assertIn(control_id, app)
             self.assertIn(
                 control_id, app.split("const SAFETY_CUSTOM_IDS", 1)[1].split("];", 1)[0]
             )
-        for mapping_id in ('"teleop-control-scheme"', '"teleop-binding-grip"'):
+        # The scheme select auto-saves through the shared path, while the
+        # six Custom binding selects stay draft-scoped (explicit Apply only).
+        self.assertIn(
+            '"teleop-control-scheme"', app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0]
+        )
+        for mapping_id in ('"teleop-binding-grip"', '"teleop-binding-trigger"'):
             self.assertNotIn(
                 mapping_id, app.split("const TELEOP_AUTO_IDS", 1)[1].split("];", 1)[0]
             )
@@ -501,7 +513,14 @@ class DashboardClampWiringTests(unittest.TestCase):
     def test_clamp_value_reaches_teleop_settings_post_payload(self):
         app = self._read("app.js")
         save_teleop = app.split("async function saveTeleop()")[1].split("async function ")[0]
-        self.assertIn('joint_movement_clamp: values["teleop-joint-movement-clamp"]', save_teleop)
+        # One shared select writes the same token to BOTH backend fields; a
+        # Mixed (or missing) display posts the tracked per-field pair, never
+        # the display-only Mixed token.
+        self.assertIn('joint_movement_clamp: values["teleop-movement-clamps"]', save_teleop)
+        self.assertIn('end_effector_movement_clamp: values["teleop-movement-clamps"]', save_teleop)
+        self.assertIn('values["teleop-movement-clamps-joint"]', save_teleop)
+        self.assertIn('values["teleop-movement-clamps-ee"]', save_teleop)
+        self.assertIn('=== "Mixed"', save_teleop)
         # Auto-saves submit the non-mapping controls; the validated mapping
         # draft joins the same endpoint only through the staged Apply payload.
         self.assertIn("elements: saveElements", save_teleop)
@@ -510,16 +529,28 @@ class DashboardClampWiringTests(unittest.TestCase):
         self.assertIn("[...TELEOP_AUTO_IDS, ...TELEOP_MAPPING_IDS]", save_teleop)
 
     def test_clamp_select_supports_live_apply_capability(self):
-        import re
-
         view = self._read("dashboard_view.js")
-        self.assertIn('key === "joint_movement_clamp"', view)
+        # The shared Movement Clamps select shares the live-update/disabled/
+        # pending gating the surrounding selects use: running without
+        # teleop_live disables it, and its mode order comes from the server
+        # option lists.
+        self.assertIn("function renderClampSelect(select, jointOptions, eeOptions, jointValue, eeValue, revision)", view)
+        self.assertIn("options.joint_movement_clamp", view)
+        self.assertIn("options.end_effector_movement_clamp", view)
         self.assertIn('supportsFeature("teleop_live")', view)
+        self.assertIn("const clampDisabled = state.teleopPending || (state.serverStatus", view)
+        self.assertIn("sharedSelect.disabled = clampDisabled", view)
 
     def test_clamp_render_uses_persisted_value(self):
         view = self._read("dashboard_view.js")
-        self.assertIn('["teleop-joint-movement-clamp", "joint_movement_clamp"]', view)
-        self.assertIn('desired.joint_movement_clamp || "Medium"', view)
+        # The shared select renders the persisted server pair through the
+        # guard (fresh picks survive the poll) and carries whichever mode
+        # is selected; a split pair renders the transient Mixed option.
+        self.assertIn("renderClampSelect(sharedSelect, options.joint_movement_clamp, options.end_effector_movement_clamp, settings.joint_movement_clamp", view)
+        self.assertIn('values["teleop-movement-clamps"] = sharedClampDisplay(desired.joint_movement_clamp, desired.end_effector_movement_clamp)', view)
+        self.assertIn("function syncClampMixedOption(select, display)", view)
+        self.assertIn("function sharedClampDisplay(jointValue, eeValue)", view)
+        self.assertNotIn("[ ${", view)
 
     def test_custom_clamp_rows_are_hidden_by_default_and_compact(self):
         import re
@@ -528,19 +559,34 @@ class DashboardClampWiringTests(unittest.TestCase):
         css = self._read("styles.css")
         self.assertRegex(html, r'<label id="teleop-joint-custom-row"[^>]*\bhidden\b')
         self.assertRegex(html, r'<label id="teleop-ee-custom-row"[^>]*\bhidden\b')
-        self.assertRegex(html, re.compile(r'<div class="clamp-setting">\s*<label>Joint Movement Clamp:.*teleop-joint-custom-row', re.S))
-        self.assertRegex(html, re.compile(r'<div class="clamp-setting">\s*<label>End-Effector Movement Clamp:.*teleop-ee-custom-row', re.S))
-        self.assertIn(".clamp-custom-row { width: min(160px, 100%); }", css)
-        self.assertIn(".clamp-custom-row input { width: 100%; }", css)
+        # The clamp control is one shared select inside a real <label> (label
+        # activation focuses the select); both Custom rows live in the same
+        # full-width wrapping lane and can render together when the shared
+        # mode is Custom. Custom rows stay real <label> elements.
+        self.assertRegex(html, re.compile(r'<div class="clamp-setting">\s*<label class="clamp-mode-label">Movement Clamps: <select id="teleop-movement-clamps".*teleop-joint-custom-row.*teleop-ee-custom-row', re.S))
+        self.assertIn(".clamp-setting { grid-column: 1 / -1; display: flex; flex-wrap: wrap;", css)
+        self.assertIn(".clamp-custom-row { flex: 1 1 240px; min-width: 0; max-width: 100%;", css)
+        self.assertIn(".clamp-custom-row input { width: min(200px, 100%); max-width: 100%; min-width: 0; }", css)
 
     def test_custom_clamp_rows_toggle_without_changing_save_wiring(self):
         view = self._read("dashboard_view.js")
         app = self._read("app.js")
         self.assertIn("function syncClampCustomVisibility()", app)
-        self.assertIn('jointRow.hidden = !joint || joint.value !== "Custom"', app)
-        self.assertIn('eeRow.hidden = !ee || ee.value !== "Custom"', app)
-        self.assertIn('target.id === "teleop-joint-movement-clamp"', app)
-        self.assertIn('target.id === "teleop-end-effector-movement-clamp"', app)
+        self.assertIn("function syncClampCustomVisibility()", view)
+        # Visibility follows the shared select value: both rows show
+        # together only when the shared mode is Custom.
+        self.assertIn('const custom = shared && clampSelectValue(shared) === "Custom"', app)
+        self.assertIn("jointRow.hidden = !custom", app)
+        self.assertIn("eeRow.hidden = !custom", app)
+        self.assertIn('const custom = shared && clampSelectValue(shared) === "Custom"', view)
+        # Selecting reuses the existing auto-save path: the delegated change
+        # router calls onClampSelectChange over the server-provided option
+        # list, writing the same token to both backend fields, then saves.
+        self.assertIn("function onClampSelectChange()", app)
+        self.assertIn('joint_movement_clamp: values["teleop-movement-clamps"]', app)
+        self.assertIn('end_effector_movement_clamp: values["teleop-movement-clamps"]', app)
+        self.assertIn("function clampOptionsFor(select)", app)
+        self.assertIn('if (target.id === "teleop-movement-clamps") {', app)
         self.assertIn('elements: saveElements', app)
 
 
@@ -548,19 +594,48 @@ DASHBOARD_JS_FILES = ("dashboard_core.js", "dashboard_view.js", "edit_guard.js",
 
 CLAMP_EVENT_HARNESS = r'''
 // Real event-driven proof: load the ACTUAL app.js with a minimal DOM,
-// dispatch a genuine `change` event on the clamp select, and verify the
-// normal teleop save path POSTs joint_movement_clamp. Snapshot/log polls
-// stay offline (fetch rejects GETs); only command POSTs succeed.
+// dispatch a genuine `change` on the shared Movement Clamps select, and
+// verify the normal teleop save path POSTs the same token to BOTH clamp
+// fields. Custom-input `change` events still post through the same path
+// with the unchanged conversions. Snapshot/log polls stay offline (fetch
+// rejects GETs); only command POSTs succeed.
+const ORDER = ["Off", "Low", "Medium", "High", "Custom"];
+const STANDARD_BINDINGS = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
 const posts = [];
 const registry = new Map();
 const documentListeners = new Map();
 const teleopPanel = { contains: (target) => typeof target?.id === "string" && target.id.startsWith("teleop-") };
+class FakeOption {
+  constructor(value, text) {
+    this.tagName = "OPTION";
+    this.value = String(value);
+    this.textContent = String(text);
+    this._select = null;
+  }
+  remove() {
+    if (this._select) this._select.options = this._select.options.filter((item) => item !== this);
+  }
+}
 class FakeElement {
   constructor(id) {
     this.id = id; this.listeners = {}; this.dataset = {};
     this.disabled = false; this.hidden = false; this.textContent = "";
-    this.value = ""; this.checked = false; this.type = ""; this.tagName = "DIV";
+    this._value = ""; this.checked = false; this.type = ""; this.tagName = "DIV";
+    this.options = [];
     this.classList = { toggle() {}, add() {}, remove() {} };
+    Object.defineProperty(this, "value", {
+      get: () => this._value,
+      set: (next) => {
+        const text = next === undefined || next === null ? "" : String(next);
+        if (text !== "" && this.tagName === "SELECT" && this.options.length
+            && !this.options.some((option) => String(option.value) === text)) {
+          this._value = "";
+          return;
+        }
+        this._value = text;
+      },
+      configurable: true,
+    });
   }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
   dispatchEvent(event) {
@@ -569,13 +644,17 @@ class FakeElement {
     return true;
   }
   matches(selector) { return selector.split(",").map((item) => item.trim()).includes(this.tagName.toLowerCase()) || selector.includes(this.tagName.toLowerCase()); }
-  setAttribute() {} closest() { return null; } replaceChildren() {} append() {} remove() {} click() {}
+  setAttribute() {} closest() { return null; }
+  replaceChildren() { this.options = []; }
+  append(...children) { for (const child of children) { if (child && child.tagName === "OPTION") { child._select = this; this.options.push(child); } } }
+  remove() {} click() {}
 }
 function byIdStub(id) { if (!registry.has(id)) registry.set(id, new FakeElement(id)); return registry.get(id); }
 globalThis.document = {
   getElementById: byIdStub,
   addEventListener(type, fn) { (documentListeners.get(type) ?? documentListeners.set(type, []).get(type)).push(fn); },
-  createElement: () => new FakeElement(""), createTextNode: (t) => ({ textContent: t }),
+  createElement: (tag) => (String(tag).toUpperCase() === "OPTION" ? new FakeOption("", "") : new FakeElement("")),
+  createTextNode: (t) => ({ textContent: t }),
   querySelector: (selector) => selector === "#control-panel > details.panel" ? teleopPanel : null,
   querySelectorAll: () => [],
   body: new FakeElement("body"), title: "",
@@ -591,68 +670,96 @@ globalThis.fetch = async (url, options = {}) => {
   }
   throw new Error("poll unavailable");
 };
-function seedTeleop(id, value, type = "select-one") {
+function seedTeleop(id, value, type = "select-one", values = []) {
   const el = byIdStub(id); el.type = type;
-  el.tagName = type === "select-one" ? "SELECT" : "INPUT"; el.value = value;
+  el.tagName = type === "select-one" ? "SELECT" : "INPUT";
+  if (el.tagName === "SELECT") {
+    el.replaceChildren();
+    for (const item of values) el.append(new FakeOption(item, item));
+  }
+  el.value = value;
 }
-seedTeleop("teleop-workspace-scale", "1:1 (Normal)");
-seedTeleop("teleop-gripper-trigger", "Press Trigger to Open");
-seedTeleop("teleop-motion-smoothing", "Balanced");
-seedTeleop("teleop-gripper-speed", "Normal");
-seedTeleop("teleop-joint-movement-clamp", "Off");
-byIdStub("teleop-joint-movement-clamp").options = [{ value: "Off" }, { value: "Medium" }];
+seedTeleop("teleop-workspace-scale", "1:1 (Normal)", ["1:1 (Normal)"]);
+seedTeleop("teleop-gripper-trigger", "Press Trigger to Open", ["Press Trigger to Open"]);
+seedTeleop("teleop-motion-smoothing", "Balanced", ["Balanced"]);
+seedTeleop("teleop-gripper-speed", "Normal", ["Normal"]);
+seedTeleop("teleop-wrist-roll-speed", "Normal", ["Normal"]);
+seedTeleop("teleop-natural-wrist-arc", "Off", ["Off"]);
+seedTeleop("teleop-movement-clamps", "Off", ORDER);
 byIdStub("teleop-joint-custom-row").hidden = true;
 seedTeleop("teleop-joint-custom-deg", "7.5", "number");
-seedTeleop("teleop-end-effector-movement-clamp", "High");
 byIdStub("teleop-ee-custom-row").hidden = true;
 seedTeleop("teleop-end-effector-custom-cm", "100", "number");
 seedTeleop("teleop-frequency", "30", "number");
+seedTeleop("teleop-control-scheme", "Standard", ["Standard", "Alternative", "Custom"]);
 await import("./app.js");
+const core = await import("./dashboard_core.js");
+for (let turn = 0; turn < 25; turn += 1) await Promise.resolve();
+core.state.serverStatus = "idle";
+core.state.revision = 1;
+core.state.teleopOptions = {
+  joint_movement_clamp: [...ORDER],
+  end_effector_movement_clamp: [...ORDER],
+  control_scheme: ["Standard", "Alternative", "Custom"],
+  control_scheme_presets: { Standard: { ...STANDARD_BINDINGS } },
+};
+core.state.appliedMapping = { scheme: "Standard", bindings: { ...STANDARD_BINDINGS } };
+core.state.mappingDraftActive = false;
+for (const el of registry.values()) el.disabled = false;
 posts.length = 0;
-const clamp = byIdStub("teleop-joint-movement-clamp");
 const fail = (msg) => { console.log(`CLAMP-EVENT FAIL ${msg}`); process.exit(1); };
-const ee = byIdStub("teleop-end-effector-movement-clamp");
-const eeCustom = byIdStub("teleop-end-effector-custom-cm");
-const jointRow = byIdStub("teleop-joint-custom-row");
-const eeRow = byIdStub("teleop-ee-custom-row");
-if (!jointRow.hidden || !eeRow.hidden) fail("custom rows should start hidden");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const settingPosts = () => posts.filter((post) => post.url === "/api/v1/teleop/settings");
+async function selectShared(value) {
+  const before = settingPosts().length;
+  for (const node of registry.values()) node.disabled = false;
+  const el = byIdStub("teleop-movement-clamps");
+  el.value = value;
+  if (el.value !== value) fail(`${value} is not an offered option`);
+  el.dispatchEvent({ type: "change", target: el, isTrusted: true });
+  await sleep(150);
+  const fresh = settingPosts().slice(before);
+  if (fresh.length !== 1) fail(`shared select ${value} expected exactly 1 POST, saw ${fresh.length}`);
+  return JSON.parse(fresh[0].body).payload;
+}
 const sendChange = async (control, value) => {
-  const before = posts.length;
+  const before = settingPosts().length;
+  for (const node of registry.values()) node.disabled = false;
   control.value = value;
   control.dispatchEvent({ type: "change", target: control, isTrusted: true });
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  if (posts.length !== before + 1) fail(`expected exactly 1 POST for ${control.id}=${value}, saw ${posts.length - before}`);
-  const post = posts[posts.length - 1];
-  if (post.url !== "/api/v1/teleop/settings") fail(`unexpected POST target ${post.url}`);
+  await sleep(150);
+  const fresh = settingPosts().slice(before);
+  if (fresh.length !== 1) fail(`expected exactly 1 POST for ${control.id}=${value}, saw ${fresh.length}`);
+  const post = settingPosts()[settingPosts().length - 1];
+  if (!post || post.url !== "/api/v1/teleop/settings") fail(`unexpected POST target for ${control.id}=${value}`);
   try { return JSON.parse(post.body).payload; } catch { fail(`POST body is not JSON for ${control.id}=${value}`); }
 };
-for (const mode of ["Off", "Low", "Medium", "High", "Custom"]) {
-  const payload = await sendChange(clamp, mode);
-  if (payload?.joint_movement_clamp !== mode) fail(`joint mode ${mode} missing/wrong: ${JSON.stringify(payload)}`);
-  if (payload?.joint_movement_clamp_custom_deg !== 7.5) fail(`joint custom missing for ${mode}: ${JSON.stringify(payload)}`);
-  if (jointRow.hidden !== (mode !== "Custom")) fail(`joint row visibility incorrect for ${mode}`);
-}
-for (const mode of ["Off", "Low", "Medium", "High", "Custom"]) {
-  const payload = await sendChange(ee, mode);
-  if (payload?.end_effector_movement_clamp !== mode) fail(`EE mode ${mode} missing/wrong: ${JSON.stringify(payload)}`);
-  if (payload?.end_effector_movement_clamp_custom_cm !== 10) fail(`EE custom missing for ${mode}: ${JSON.stringify(payload)}`);
-  if (eeRow.hidden !== (mode !== "Custom")) fail(`EE row visibility incorrect for ${mode}`);
-}
-let payload = await sendChange(byIdStub("teleop-joint-custom-deg"), "7.5");
+// One shared selection writes the same token to BOTH backend fields.
+let payload = await selectShared("Low");
+if (payload?.joint_movement_clamp !== "Low") fail(`joint token wrong: ${JSON.stringify(payload)}`);
+if (payload?.end_effector_movement_clamp !== "Low") fail(`EE token wrong: ${JSON.stringify(payload)}`);
+if (payload?.joint_movement_clamp_custom_deg !== 7.5) fail(`joint custom missing: ${JSON.stringify(payload)}`);
+if (payload?.end_effector_movement_clamp_custom_cm !== 10) fail(`EE custom missing: ${JSON.stringify(payload)}`);
+if (byIdStub("teleop-movement-clamps").value !== "Low") fail("shared select did not take Low");
+// Both custom editors still post through the same path with unchanged keys.
+payload = await sendChange(byIdStub("teleop-joint-custom-deg"), "7.5");
 if (payload?.joint_movement_clamp_custom_deg !== 7.5) fail(`joint Custom value missing/wrong: ${JSON.stringify(payload)}`);
 if (byIdStub("teleop-joint-custom-deg").value !== "7.5") fail("joint Custom value was not preserved");
-eeCustom.value = "25";
-payload = await sendChange(eeCustom, "25");
+payload = await sendChange(byIdStub("teleop-end-effector-custom-cm"), "25");
 if (payload?.end_effector_movement_clamp_custom_cm !== 2.5) fail(`EE Custom mm->cm conversion missing/wrong: ${JSON.stringify(payload)}`);
-if (eeCustom.value !== "25") fail("EE Custom mm value was not preserved");
-console.log(`CLAMP-EVENT PASS joint+ee Off-Low-Medium-High-Custom plus custom values posts=${posts.length}`);
+if (byIdStub("teleop-end-effector-custom-cm").value !== "25") fail("EE Custom mm value was not preserved");
+// Selecting Custom reveals both rows together.
+await selectShared("Custom");
+if (byIdStub("teleop-movement-clamps").value !== "Custom") fail("shared select did not reach Custom");
+if (byIdStub("teleop-joint-custom-row").hidden !== false || byIdStub("teleop-ee-custom-row").hidden !== false) fail("both custom rows should show for Custom");
+console.log(`CLAMP-EVENT PASS shared select writes both fields plus custom values posts=${settingPosts().length}`);
 '''
 
 
-class DashboardClampChangeEventTests(unittest.TestCase):
-    """Real change-event proof: clamp select -> teleop save POST (node)."""
+class DashboardClampClickEventTests(unittest.TestCase):
+    """Real change-event proof: shared clamp select -> teleop save POST (node)."""
 
-    def test_clamp_change_event_triggers_teleop_save_post(self):
+    def test_clamp_click_event_triggers_teleop_save_post(self):
         if shutil.which("node") is None:
             self.skipTest("node is not available")
         with tempfile.TemporaryDirectory(prefix="clamp-event-") as tmp:
@@ -674,7 +781,7 @@ class DashboardClampChangeEventTests(unittest.TestCase):
         self.assertEqual(
             completed.returncode, 0, f"harness failed:\n{completed.stdout}\n{completed.stderr}"
         )
-        self.assertIn("CLAMP-EVENT PASS joint+ee Off-Low-Medium-High-Custom plus custom values posts=12", completed.stdout)
+        self.assertIn("CLAMP-EVENT PASS shared select writes both fields plus custom values posts=4", completed.stdout)
 
 
 DOM_RENDER_HARNESS = r'''
@@ -682,21 +789,66 @@ const registry = new Map();
 class El {
   constructor(id, tag = "DIV", type = "") { this.id=id; this.tagName=tag; this.type=type; this.value=""; this.checked=false; this.disabled=false; this.hidden=false; this.textContent=""; this.dataset={}; this.options=[]; this.classList={toggle(){}}; }
   replaceChildren(...children) { this.options=[]; this.children=[]; for (const child of children) this.append(child); }
-  append(...children) { for (const child of children) { (this.children ??= []).push(child); if (child.tagName === "OPTION") this.options.push(child); } }
+  append(...children) { for (const child of children) { (this.children ??= []).push(child); if (child.tagName === "OPTION") { child._select = this; this.options.push(child); } } }
+}
+function removeOption(option) {
+  for (const el of registry.values()) {
+    const index = el.options.indexOf(option);
+    if (index !== -1) el.options.splice(index, 1);
+  }
 }
 const byId = (id) => { if (!registry.has(id)) registry.set(id, new El(id)); return registry.get(id); };
-globalThis.document = { getElementById: byId, createElement: (tag) => new El("", tag.toUpperCase()), querySelectorAll: () => [] };
+globalThis.document = {
+  getElementById: byId,
+  createElement: (tag) => {
+    const el = new El("", tag.toUpperCase());
+    if (el.tagName === "OPTION") el.remove = () => removeOption(el);
+    return el;
+  },
+  querySelectorAll: () => [],
+};
 globalThis.window = {};
 const { renderCameraProfile, renderTeleop } = await import("./dashboard_view.js");
 for (const id of ["camera-resolution", "camera-fps"]) { const el=byId(id); el.tagName="SELECT"; el.type="select-one"; }
 byId("camera-profile-apply"); byId("camera-profile-status");
 renderCameraProfile({resolution_options:["640x480", "1280x720"], fps_options:[15,30,60], resolution:"640x480", fps:30}, "idle", 1);
 if (byId("camera-resolution").options.length !== 2 || byId("camera-fps").options.length !== 3 || byId("camera-fps").value !== "30") throw new Error("camera options were not populated");
-for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-joint-movement-clamp", "teleop-end-effector-movement-clamp"]) { const el=byId(id); el.tagName="SELECT"; el.type="select-one"; }
+for (const id of ["teleop-workspace-scale", "teleop-gripper-trigger", "teleop-motion-smoothing", "teleop-gripper-speed", "teleop-wrist-roll-speed", "teleop-natural-wrist-arc", "teleop-control-scheme"]) { const el=byId(id); el.tagName="SELECT"; el.type="select-one"; }
+// The clamp control is one shared select: its mode order arrives via the
+// server option lists and the select value mirrors the shared snapshot mode
+// (the transient Mixed option while the pair disagrees).
+{ const el=byId("teleop-movement-clamps"); el.tagName="SELECT"; el.type="select-one"; }
+for (const id of ["teleop-binding-grip", "teleop-binding-trigger", "teleop-binding-face_primary", "teleop-binding-face_secondary", "teleop-binding-thumbstick_y", "teleop-binding-thumbstick_x"]) { const el=byId(id); el.tagName="SELECT"; el.type="select-one"; }
+for (const id of ["teleop-binding-grip-label", "teleop-binding-trigger-label", "teleop-binding-face_primary-label", "teleop-binding-face_secondary-label", "teleop-binding-thumbstick_y-label", "teleop-binding-thumbstick_x-label"]) byId(id);
 for (const id of ["teleop-joint-custom-deg", "teleop-end-effector-custom-cm", "teleop-frequency"]) { const el=byId(id); el.tagName="INPUT"; el.type="number"; }
-for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-status"]) byId(id);
-renderTeleop({workspace_scale:"1:1 (Normal)", gripper_trigger_mode:"Press Trigger to Open", motion_smoothing:"Balanced", gripper_speed_mode:"Normal", joint_movement_clamp:"Off", end_effector_movement_clamp:"High", joint_movement_clamp_custom_deg:10, end_effector_movement_clamp_custom_cm:10, teleop_frequency:30}, {workspace_scale:["1:1 (Normal)"], gripper_trigger_mode:["Press Trigger to Open"], motion_smoothing:["Balanced"], gripper_speed_mode:["Normal"], joint_movement_clamp:["Off","Low","Medium","High","Custom"], end_effector_movement_clamp:["Off","Low","Medium","High","Custom"]}, 1);
-if (byId("teleop-joint-movement-clamp").options.length !== 5 || byId("teleop-end-effector-movement-clamp").options.length !== 5 || byId("teleop-end-effector-movement-clamp").value !== "High") throw new Error("teleop options were not populated");
+for (const id of ["teleop-joint-custom-row", "teleop-ee-custom-row", "teleop-status", "teleop-controls-main", "teleop-mapping-subpage", "teleop-control-bindings", "teleop-mapping-notice", "teleop-control-mapping-status", "teleop-mapping-summary", "teleop-mapping-open", "teleop-mapping-back", "teleop-mapping-apply", "teleop-gripper-trigger-row", "teleop-gripper-speed-row", "teleop-wrist-roll-speed-row"]) byId(id);
+const CLAMP_OPTIONS = ["Off","Low","Medium","High","Custom"];
+const BINDINGS = { grip: "engage", trigger: "gripper_analog", face_primary: "none", face_secondary: "none", thumbstick_y: "none", thumbstick_x: "wrist_roll_analog" };
+const MAPPING_OPTIONS = {
+  control_scheme: ["Standard", "Alternative", "Custom"],
+  control_scheme_labels: { Standard: "Standard", Alternative: "Alternative", Custom: "Custom" },
+  control_binding_inputs: ["grip", "trigger", "face_primary", "face_secondary", "thumbstick_y", "thumbstick_x"],
+  control_binding_input_labels: { grip: "Grip", trigger: "Trigger", face_primary: "A / X", face_secondary: "B / Y", thumbstick_y: "Thumbstick Up / Down", thumbstick_x: "Thumbstick Left / Right" },
+  control_binding_actions: ["none", "engage", "gripper_analog", "gripper_open", "gripper_close", "wrist_roll_analog", "wrist_roll_left", "wrist_roll_right"],
+  control_action_labels: { none: "None (no action)", engage: "Clutch" },
+  control_binding_compatibility: {
+    grip: ["none", "engage", "gripper_analog"],
+    trigger: ["none", "engage", "gripper_analog"],
+    face_primary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+    face_secondary: ["none", "engage", "gripper_open", "gripper_close", "wrist_roll_left", "wrist_roll_right"],
+    thumbstick_y: ["none", "gripper_analog", "wrist_roll_analog"],
+    thumbstick_x: ["none", "gripper_analog", "wrist_roll_analog"],
+  },
+  control_scheme_presets: { Standard: { ...BINDINGS }, Alternative: { ...BINDINGS } },
+};
+renderTeleop({workspace_scale:"1:1 (Normal)", gripper_trigger_mode:"Press Trigger to Open", motion_smoothing:"Balanced", gripper_speed_mode:"Normal", wrist_roll_speed_mode:"Normal", natural_wrist_arc:"Off", joint_movement_clamp:"Off", end_effector_movement_clamp:"Off", joint_movement_clamp_custom_deg:10, end_effector_movement_clamp_custom_cm:10, teleop_frequency:30, control_scheme:"Standard", control_bindings:{...BINDINGS}, effective_control_bindings:{...BINDINGS}, control_bindings_valid:true, control_bindings_errors:[]}, {workspace_scale:["1:1 (Normal)"], gripper_trigger_mode:["Press Trigger to Open"], motion_smoothing:["Balanced"], gripper_speed_mode:["Normal"], wrist_roll_speed_mode:["Normal"], natural_wrist_arc:["Off"], joint_movement_clamp:CLAMP_OPTIONS, end_effector_movement_clamp:CLAMP_OPTIONS, ...MAPPING_OPTIONS}, 1);
+const shared = byId("teleop-movement-clamps");
+if (shared.options.map((option) => String(option.value)).join(",") !== "Off,Low,Medium,High,Custom") throw new Error(`shared clamp options wrong: ${shared.options.map((option) => option.value)}`);
+if (shared.value !== "Off") throw new Error(`shared select misvalued: ${shared.value}`);
+if (byId("teleop-joint-custom-row").hidden !== true || byId("teleop-ee-custom-row").hidden !== true) throw new Error("custom rows should start hidden for Off/Off");
+renderTeleop({workspace_scale:"1:1 (Normal)", gripper_trigger_mode:"Press Trigger to Open", motion_smoothing:"Balanced", gripper_speed_mode:"Normal", wrist_roll_speed_mode:"Normal", natural_wrist_arc:"Off", joint_movement_clamp:"High", end_effector_movement_clamp:"Medium", joint_movement_clamp_custom_deg:10, end_effector_movement_clamp_custom_cm:10, teleop_frequency:30, control_scheme:"Standard", control_bindings:{...BINDINGS}, effective_control_bindings:{...BINDINGS}, control_bindings_valid:true, control_bindings_errors:[]}, {workspace_scale:["1:1 (Normal)"], gripper_trigger_mode:["Press Trigger to Open"], motion_smoothing:["Balanced"], gripper_speed_mode:["Normal"], wrist_roll_speed_mode:["Normal"], natural_wrist_arc:["Off"], joint_movement_clamp:CLAMP_OPTIONS, end_effector_movement_clamp:CLAMP_OPTIONS, ...MAPPING_OPTIONS}, 2);
+if (shared.value !== "Mixed") throw new Error(`split pair should render Mixed: ${shared.value}`);
+if (!shared.options.some((option) => String(option.value) === "Mixed")) throw new Error("split pair should carry the transient Mixed option");
 console.log("DOM-RENDER PASS camera+teleop options populated");
 '''
 

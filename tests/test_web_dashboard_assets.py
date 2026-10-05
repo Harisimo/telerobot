@@ -335,6 +335,20 @@ class WebDashboardAssetTests(unittest.TestCase):
         index = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         self.assertIn(">Control Center<", index)
         self.assertIn(">Training &amp; AI<", index)
+        # The Debug-only Testing tab rides the same tablist: hidden until
+        # Debug Mode is on, with its panel hidden alongside it.
+        self.assertIn(">Testing<", index)
+        self.assertRegex(
+            index, r'<button[^>]*id="testing-tab"[^>]*role="tab"'
+        )
+        self.assertRegex(
+            index, r'<button[^>]*id="testing-tab"[^>]*\bhidden\b'
+        )
+        self.assertRegex(
+            index, r'<section[^>]*id="testing-panel"[^>]*\bhidden\b'
+        )
+        self.assertIn('aria-controls="testing-panel"', index)
+        self.assertIn('aria-labelledby="testing-tab"', index)
         self.assertIn(">Startup Options<", index)
         self.assertIn(">Dataset Recording<", index)
         self.assertIn(">Dataset Selection &amp; Validation<", index)
@@ -980,22 +994,80 @@ class WebDashboardAssetTests(unittest.TestCase):
         # test_gh_diagnostic_capture_ui pins the full path text.
         styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
         self.assertIn(
-            ".status-line, .hint, .settings-stack label { overflow-wrap: anywhere; }",
+            ".status-line, .hint, .settings-stack label, .settings-stack .clamp-mode-label { overflow-wrap: anywhere; }",
             styles,
         )
         self.assertIn(
             ".settings-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; row-gap: 4px; }",
             styles,
         )
+        # Clamp rows are full-width wrapping flex rows: each clamp (button +
+        # its Custom row) spans the settings grid and wraps instead of
+        # squeezing or overlapping at any viewport width.
         self.assertIn(
-            ".clamp-setting { display: grid; gap: 2px; align-content: start; min-width: 0; }",
+            ".clamp-setting { grid-column: 1 / -1; display: flex; flex-wrap: wrap;",
             styles,
         )
+        self.assertIn("min-width: 0; max-width: 100%;", styles)
         self.assertIn(
             "@media (max-width: 600px) { .settings-stack { grid-template-columns: 1fr; } }",
             styles,
         )
-        # The Custom width contract stays with the clamp lane (160px pin in
-        # test_b1_joint_clamp): the narrow-width squeeze is resolved by the
-        # single-column collapse above, not by widening.
-        self.assertIn(".clamp-custom-row { width: min(160px, 100%); }", styles)
+        # The Custom width contract stays responsive with the clamp lane
+        # (pins live in test_b1_joint_clamp and the Part 16 suite below):
+        # the narrow-width squeeze is resolved by flex-wrap plus the
+        # single-column collapse above, not by hiding.
+        self.assertIn(".clamp-custom-row { flex: 1 1 240px; min-width: 0; max-width: 100%;", styles)
+        self.assertIn(".clamp-custom-row input { width: min(200px, 100%); max-width: 100%; min-width: 0; }", styles)
+
+    def test_part16_clamp_layout_contract_at_normal_and_narrow_widths(self):
+        # Part 16 (structural — no desktop layout engine exists in this
+        # repo, so these assertions pin the stylesheet contract plus DOM
+        # behavior instead of pixel hit-testing):
+        # normal width (two-column settings grid) and narrow width
+        # (single-column collapse) share one contract: full-width clamp
+        # rows that wrap, never clip, and keep both Custom rows renderable
+        # at once with values intact (the DOM half lives in
+        # tests/test_clamp_cycle_buttons.py).
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(".clamp-setting { grid-column: 1 / -1;", styles)
+        self.assertIn("display: flex; flex-wrap: wrap;", styles)
+        self.assertIn(
+            ".clamp-setting > label, .clamp-setting > .clamp-mode-label { min-width: 0; max-width: 100%; flex: 1 1 240px; }",
+            styles,
+        )
+        # Select era: the shared clamp <select> lives in .clamp-mode-label,
+        # which spans the full clamp lane; the removed .clamp-cycle-button
+        # touch-target floor must not come back.
+        self.assertIn(
+            ".clamp-mode-label { flex: 1 1 100%; }",
+            styles,
+        )
+        self.assertNotIn(".clamp-cycle-button", styles)
+        self.assertIn(
+            "@media (max-width: 600px) { .settings-stack { grid-template-columns: 1fr; } }",
+            styles,
+        )
+        # Both Custom rows share the same lane rules, so Joint=Custom and
+        # EE=Custom render simultaneously without competing for space.
+        self.assertEqual(styles.count(".clamp-custom-row {"), 1)
+        self.assertIn("width: min(260px, 100%);", styles)
+
+    def test_part16_clamp_rows_never_clip_or_use_fixed_offsets(self):
+        # Clamp custom rows must not hide, truncate, or absolutely position
+        # their content, and must not be pinned with fixed pixel offsets:
+        # the only pixel floor is the cycle-button touch target, which is
+        # capped by max-width:100% inside a wrapping flex row.
+        styles = (DASHBOARD / "styles.css").read_text(encoding="utf-8")
+        clamp_rules = "\n".join(
+            line
+            for line in styles.splitlines()
+            if "clamp" in line.lower()
+        )
+        self.assertNotIn("overflow: hidden", clamp_rules)
+        self.assertNotIn("overflow:hidden", clamp_rules)
+        self.assertNotIn("text-overflow", clamp_rules)
+        self.assertNotIn("position: absolute", clamp_rules)
+        self.assertNotIn("position:absolute", clamp_rules)
+        for forbidden in ("margin-left:", "margin-right:", "left:", "top:"):
+            self.assertNotIn(forbidden, clamp_rules)

@@ -74,17 +74,19 @@ assert.equal(terminal.schema.height.default, 0.8, 'terminal height unchanged');
 // bundle instead of running a stale cached copy.
 const indexHtml = fs.readFileSync('src/telerobot/web_ui/index.html', 'utf8');
 for (const tag of [
-  'src="js/websocket-manager.js?v=10"',
+  'src="js/websocket-manager.js?v=13"',
   'src="js/components/controller-axes.js?v=10"',
   'src="js/components/vr-button.js?v=3"',
-  'src="js/components/websocket-panel.js?v=10"',
+  'src="js/components/websocket-panel.js?v=13"',
   'src="js/components/terminal-panel.js?v=6"',
 ]) {
   assert.ok(indexHtml.includes(tag), `index.html ships fresh bundle ${tag}`);
 }
 for (const stale of [
   'websocket-manager.js?v=dataset-state-3"',
+  'websocket-manager.js?v=12"',
   'vr-button.js?v=2"',
+  'websocket-panel.js?v=12"',
   'websocket-panel.js?v=14"',
   'websocket-panel.js?v=15"',
   'websocket-panel.js?v=16"',

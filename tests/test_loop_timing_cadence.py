@@ -53,8 +53,9 @@ _POSITIONAL_ARGS = {
     "camera_stats",
 }
 
-# Metrics-line emission is wall-clock throttled process-wide (~5 s) with
-# no-samples repeats suppressed, so metrics-asserting tests isolate their
+# Metrics-line emission is transition-triggered process-wide (first sample
+# in a validity state, then only valid<->unavailable crossings, with a
+# short anti-flap debounce), so metrics-asserting tests isolate their
 # emission state instead of sharing it across cases.  ``now_monotonic``
 # flows through ``_emit`` as an ordinary keyword-only logger argument.
 
@@ -143,47 +144,68 @@ class LoopTimingWindowMathTests(unittest.TestCase):
         self.assertTrue(message.startswith("⏱ Recording loop 100 | robot 30.0 Hz |"))
 
 
-class IdleTimingLineTests(unittest.TestCase):
-    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
-    def test_idle_line_reports_measured_cadence_not_work_rate(self):
-        logger = Mock()
-        # Regression for the misleading "loop fps: 815.1" output: a 1.2 ms
-        # work iteration inside a 33.3 ms period is a 30 Hz loop.
-        message = _emit(logger, avg_period_s=1 / 30.0, avg_work_s=0.0012)
-        self.assertTrue(message.startswith("⏱ Loop 4500 | "))
-        self.assertIn("robot: 30.0 Hz", message)
-        self.assertNotIn("loop fps", message)
-        self.assertNotIn("815", message)
+class IdleBranchSilenceTests(unittest.TestCase):
+    """The idle (non-recording) branch emits no ``⏱ Loop`` cadence line.
+
+    Robot rate stays available via the recording line, the Teleop
+    Performance metrics transitions, the trace, and the stop summary.
+    Historical idle lines still parse and coalesce (see
+    RetentionCompatTests); only the backend emission is gone.
+    """
 
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
-    def test_idle_line_keeps_prefix_and_camera_segment(self):
+    def test_idle_branch_emits_no_cadence_line(self):
         logger = Mock()
-        message = _emit(
+        maybe_log_loop_timing(
             logger,
-            camera_stats={"overhead": {"reader_fps": 16.7}},
+            4500,
+            10.0,
+            None,
+            None,
+            10.0012,
+            None,
+            avg_period_s=1 / 30.0,
+            avg_work_s=0.0012,
+        )
+        logger.info.assert_not_called()
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
+    def test_idle_branch_emits_no_camera_segment_line(self):
+        logger = Mock()
+        maybe_log_loop_timing(
+            logger,
+            4500,
+            10.0,
+            None,
+            None,
+            10.0012,
+            {"overhead": {"reader_fps": 16.7}},
             avg_period_s=1 / 30.0,
         )
-        # The idle segment is explicitly a content-change rate, never a
-        # camera delivery/source label, while ``robot:`` keeps the
-        # live-telemetry recognizer working.
-        self.assertIn("cameras: overhead 16.7 FPS", message)
-        self.assertNotIn("camera source", message)
-        self.assertIn("robot: 30.0 Hz", message)
-        self.assertTrue(message.startswith("⏱ Loop 4500 | "))
+        logger.info.assert_not_called()
 
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
-    def test_empty_period_window_omits_cadence_segment(self):
+    def test_idle_branch_stays_silent_without_averages(self):
         logger = Mock()
-        message = _emit(logger, avg_period_s=None, avg_work_s=0.0012)
-        self.assertNotIn("actual", message)
-        self.assertNotIn("loop fps", message)
+        maybe_log_loop_timing(
+            logger,
+            4500,
+            10.0,
+            None,
+            None,
+            10.0012,
+            None,
+            avg_period_s=None,
+            avg_work_s=0.0012,
+        )
+        logger.info.assert_not_called()
 
     @patch("telerobot.logger.time.perf_counter", return_value=10.0)
     @patch.dict("os.environ", {"TELEROBOT_DEBUG": "1"})
-    def test_debug_idle_line_keeps_all_legacy_segments(self, _clock):
+    def test_debug_idle_branch_emits_no_legacy_segments(self, _clock):
         logger = Mock()
-        # Mirrors the WIP positional shape so the legacy debug breakdown
-        # stays intact while the misleading suffix becomes a measured cadence.
+        # The legacy debug breakdown positionally mirrors the old call
+        # shape; none of its segments are emitted anymore.
         maybe_log_loop_timing(
             logger,
             100,
@@ -194,14 +216,37 @@ class IdleTimingLineTests(unittest.TestCase):
             t_dataset=9.96,
             avg_period_s=1 / 30.0,
         )
+        logger.info.assert_not_called()
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
+    def test_idle_branch_still_emits_metrics_transitions(self):
+        logger = Mock()
+        reset_metrics_emit_state()
+        try:
+            maybe_log_loop_timing(
+                logger,
+                100,
+                10.0,
+                None,
+                None,
+                10.0012,
+                None,
+                teleop_metrics={
+                    "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
+                    "jitter_p95_ms": 0.2, "overruns": 0, "cycle_count": 100,
+                    "control_attempts": 100, "control_completed": 100,
+                    "input_stats": {},
+                },
+                now_monotonic=1000.0,
+            )
+        finally:
+            reset_metrics_emit_state()
+        # Exactly the one transition metrics line: no idle Loop line
+        # alongside it.
+        self.assertEqual(logger.info.call_count, 1)
         message = logger.info.call_args.args[0]
-        self.assertIn("control+IK: 20.0ms", message)
-        self.assertIn("rerun: 10.0ms", message)
-        self.assertIn("recording: 30.0ms", message)
-        self.assertIn("frame update: 20.0ms", message)
-        self.assertIn("total: 100.0ms", message)
-        self.assertIn("robot: 30.0 Hz", message)
-        self.assertNotIn("loop fps", message)
+        self.assertTrue(message.startswith("⏱ Teleop metrics | "))
+        self.assertNotIn("⏱ Loop", message)
 
 
 class RecordingTimingLineTests(unittest.TestCase):
@@ -324,6 +369,112 @@ class RecordingTimingLineTests(unittest.TestCase):
         metrics_line = logger.info.call_args_list[1].args[0]
         self.assertIn("capture_active=1", metrics_line)
         self.assertIn("capture_samples=42", metrics_line)
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
+    def test_recording_second_window_with_steady_valid_stays_silent(self):
+        logger = Mock()
+        reset_metrics_emit_state()
+        metrics = {
+            "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
+            "jitter_p95_ms": 0.2, "overruns": 0, "cycle_count": 100,
+            "control_attempts": 100, "control_completed": 100,
+            "input_stats": {},
+        }
+        _emit(
+            logger,
+            now_monotonic=1000.0,
+            recording=True,
+            teleop_metrics=metrics,
+            capture_active=True,
+            capture_samples=42,
+            capture_duration_s=3.5,
+        )
+        # First valid window is a transition: recording line + metrics line.
+        self.assertEqual(logger.info.call_count, 2)
+        # Steady valid on the next window: recording line only, no periodic
+        # metrics line.
+        _emit(
+            logger,
+            now_monotonic=2000.0,
+            recording=True,
+            teleop_metrics=metrics,
+            capture_active=True,
+            capture_samples=84,
+            capture_duration_s=7.0,
+        )
+        self.assertEqual(logger.info.call_count, 3)
+        self.assertTrue(
+            logger.info.call_args_list[2].args[0].startswith("⏱ Recording loop")
+        )
+        metrics_lines = [
+            call.args[0]
+            for call in logger.info.call_args_list
+            if call.args[0].startswith("⏱ Teleop metrics")
+        ]
+        self.assertEqual(len(metrics_lines), 1)
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
+    def test_recording_valid_to_unavailable_transition_still_emits(self):
+        logger = Mock()
+        reset_metrics_emit_state()
+        valid = {
+            "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
+            "jitter_p95_ms": 0.2, "overruns": 0, "cycle_count": 100,
+            "control_attempts": 100, "control_completed": 100,
+            "input_stats": {},
+        }
+        empty = dict(valid, actual_hz=None, work_ms=None,
+                     jitter_p95_ms=None, cycle_count=0,
+                     control_attempts=0, control_completed=0)
+        _emit(logger, now_monotonic=1000.0, recording=True, teleop_metrics=valid)
+        # The terminal crossing carries active capture progress, so it still
+        # emits (a progress-free terminal window would stay silent).
+        _emit(
+            logger,
+            now_monotonic=1010.0,
+            recording=True,
+            teleop_metrics=empty,
+            capture_active=True,
+            capture_samples=11,
+            capture_duration_s=2.5,
+        )
+        metrics_lines = [
+            call.args[0]
+            for call in logger.info.call_args_list
+            if call.args[0].startswith("⏱ Teleop metrics")
+        ]
+        self.assertEqual(len(metrics_lines), 2)
+        self.assertIn("actual=unavailable", metrics_lines[1])
+        self.assertIn("capture_active=1", metrics_lines[1])
+
+    @patch.dict("os.environ", {"TELEROBOT_DEBUG": "0"})
+    def test_recording_terminal_window_without_capture_stays_silent(self):
+        logger = Mock()
+        reset_metrics_emit_state()
+        valid = {
+            "target_hz": 30.0, "actual_hz": 30.0, "work_ms": 5.0,
+            "jitter_p95_ms": 0.2, "overruns": 0, "cycle_count": 100,
+            "control_attempts": 100, "control_completed": 100,
+            "input_stats": {},
+        }
+        empty = dict(valid, actual_hz=None, work_ms=None,
+                     jitter_p95_ms=None, cycle_count=0,
+                     control_attempts=0, control_completed=0)
+        _emit(logger, now_monotonic=1000.0, recording=True, teleop_metrics=valid)
+        _emit(logger, now_monotonic=1010.0, recording=True, teleop_metrics=empty)
+        metrics_lines = [
+            call.args[0]
+            for call in logger.info.call_args_list
+            if call.args[0].startswith("⏱ Teleop metrics")
+        ]
+        self.assertEqual(len(metrics_lines), 1)
+        # The recording line itself still emits on every cadence tick.
+        recording = [
+            call.args[0]
+            for call in logger.info.call_args_list
+            if call.args[0].startswith("⏱ Recording loop")
+        ]
+        self.assertEqual(len(recording), 2)
 
 
 class TeleopMetricsPresentationTests(unittest.TestCase):

@@ -105,15 +105,18 @@ class WebXRStartupHandshakeTests(unittest.TestCase):
 
         self.assertIs(returned, camera_server)
         camera_server.start_in_thread.assert_called_once_with(timeout=0.25)
+        # One user-facing milestone: the ready line.  The protocol/startup
+        # detail is debug/internal and the duplicate access-address echo is
+        # gone.
         self.assertEqual(
             logger.info.call_args_list,
             [
-                unittest.mock.call("🔒 HTTPS WebXR server started"),
                 unittest.mock.call("🌐 WebXR ready: https://192.168.1.2:8765"),
-                unittest.mock.call("🌐 Access address: https://192.168.1.2:8765"),
             ],
         )
+        logger.debug.assert_called_once_with("🔒 HTTPS WebXR server started")
         emitted = [call.args[0] for call in logger.info.call_args_list]
+        emitted += [call.args[0] for call in logger.debug.call_args_list]
         self.assertEqual(
             [line for line in emitted if not should_hide_log_line(line)],
             ["🌐 WebXR ready: https://192.168.1.2:8765"],

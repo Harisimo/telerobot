@@ -27,7 +27,9 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -36,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -117,6 +120,46 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         # empty revision/lines payload. Any other console/network error
         # remains fatal.
         path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            # Production parity: the real WebXR server injects
+            # window.telerobotConfig per GET from its own process env
+            # (see webxr_server.index: TELEROBOT_D1B_DIAGNOSTICS=1 turns the
+            # Debug-only Testing/Teleop-Trace pages on). The bare static
+            # server would otherwise always render Debug OFF, so mirror
+            # that injection here, read from THIS process env. The injected
+            # script is inert JSON assignment; with the flag unset the page
+            # behaves exactly as before (flag reads false instead of
+            # undefined, both falsy).
+            try:
+                web_ui = Path(self.directory) if getattr(self, "directory", None) else None
+                html_path = (web_ui / "index.html") if web_ui is not None else None
+                html = Path(str(html_path)).read_text(encoding="utf-8")
+                flag = "true" if os.environ.get("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1" else "false"
+                config_script = (
+                    "<script>window.telerobotConfig = "
+                    '{"datasetConfigured": false, '
+                    f'"d1bDiagnosticsEnabled": {flag}}};</script>\n'
+                )
+                html, count = re.subn(
+                    r'<script src="js/websocket-manager\.js(\?[^"]*)?"></script>',
+                    config_script + r'    <script src="js/websocket-manager.js\1"></script>',
+                    html)
+                if not count:
+                    raise ValueError("websocket-manager script tag not found")
+                body = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as exc:
+                body = f"harness index injection failed: {exc!r}".encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            return
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -576,6 +619,384 @@ def propagate_recapture_required(manifest_path, entries,
             "flagged": sorted(flagged)}
 
 
+TESTING_VISUAL_ON_NAMES = {
+    "testing-debug-on-controls",
+    "testing-clamps-high",
+    "testing-clamps-custom",
+    "testing-clamps-custom-long-values",
+    "testing-clamps-custom-scheme",
+    "testing-clamps-custom-narrow",
+    "testing-clamps-mixed",
+    "testing-page",
+    "testing-trace-stopped",
+    "testing-trace-section",
+    "testing-trace-recording",
+    "testing-trace-save-blocked",
+    "testing-perf-live-values",
+    "testing-capture-stopped",
+    "testing-capture-recording",
+    "testing-capture-short-name",
+    "testing-capture-long-name",
+    "testing-trace-long-save",
+    "testing-narrow",
+    "testing-back-to-controls",
+}
+TESTING_VISUAL_OFF_NAMES = {
+    "testing-debug-off-controls",
+}
+
+
+def _analyze_testing_visual(driver, failures, expects):
+    """Suite-side checks for the Debug Testing-tab visual scenario.
+
+    Name/set/state-pin gates only (no pixel diffs, no framing invariants:
+    the framing thresholds are calibrated for the mapping-page captures and
+    visualAudit's element inventory is mapping/tab-oriented, so the Testing
+    renders are human-review evidence via visual_report.html, not gated
+    captures). The driver pins activeTab/testingOpen/status/perf/capture
+    per capture in snapshots.testingStates (activeTab-derived tab model:
+    Testing is a 4th peer tab, the trace is embedded, and no modal ever
+    opens, so d1bOpen reads False on every pin).
+    Clamp cases pin the unified row label + custom-row visibility via
+    snapshots.testingClamps (clampAudit probe); the trace section pins the
+    visible embedded rows via snapshots.testingTraceSection; telemetry
+    fixtures pin perf/captureStatus strings. Every manifest entry must say
+    how it was produced (real vs injected-fixture).
+    """
+    visual = driver.get("visual") or {}
+    entries = visual.get("entries") or []
+    dbg = ((driver.get("snapshots") or {}).get("testingDebug")) or {}
+    minimum = 1 if dbg.get("debug") is False else expects.get("visual_min", 1)
+    check("visual:manifest-captures", len(entries) >= minimum,
+          "testing visual scenario captured too few screenshots", failures,
+          {"captured": len(entries), "minimum": minimum})
+    warnings = visual.get("warnings") or []
+    check("visual:layout-sanity", not warnings,
+          "visual layout sanity warnings observed", failures,
+          {"warnings": warnings[:20]})
+    by_name = {entry.get("name"): entry for entry in entries}
+    expected_names = (TESTING_VISUAL_OFF_NAMES
+                      if dbg.get("debug") is False
+                      else TESTING_VISUAL_ON_NAMES)
+    check("visual:exact-capture-names", set(by_name) == expected_names,
+          "testing visual scenario did not produce the exact named capture set",
+          failures, {"expected": sorted(expected_names),
+                     "actual": sorted(by_name),
+                     "debug": dbg.get("debug")})
+    if dbg.get("debug") is False:
+        return
+    pins = ((driver.get("snapshots") or {}).get("testingStates")) or {}
+
+    def state_is(name, *, active_tab=None, testing_open=None):
+        pin = pins.get(name) or {}
+        ok = True
+        if active_tab is not None:
+            ok = ok and pin.get("activeTab") == active_tab
+        if testing_open is not None:
+            ok = ok and pin.get("testingOpen") is testing_open
+        # The trace is embedded in the Testing tab: no modal ever opens.
+        ok = ok and pin.get("d1bOpen") is False
+        return ok
+
+    for name, tab, t_open in (
+        ("testing-debug-on-controls", "general", False),
+        ("testing-clamps-high", "control", False),
+        ("testing-clamps-custom", "control", False),
+        ("testing-clamps-custom-long-values", "control", False),
+        ("testing-clamps-custom-scheme", "control", False),
+        ("testing-clamps-custom-narrow", "control", False),
+        ("testing-clamps-mixed", "control", False),
+        ("testing-page", "testing", True),
+        ("testing-trace-stopped", "testing", True),
+        ("testing-trace-section", "testing", True),
+        ("testing-trace-recording", "testing", True),
+        ("testing-trace-save-blocked", "testing", True),
+        ("testing-perf-live-values", "testing", True),
+        ("testing-capture-stopped", "testing", True),
+        ("testing-capture-recording", "testing", True),
+        ("testing-capture-short-name", "testing", True),
+        ("testing-capture-long-name", "testing", True),
+        ("testing-trace-long-save", "testing", True),
+        ("testing-narrow", "testing", True),
+        ("testing-back-to-controls", "general", False),
+    ):
+        check(f"visual:state:{name}",
+              state_is(name, active_tab=tab, testing_open=t_open),
+              f"{name} has the wrong Testing tab state", failures,
+              pins.get(name))
+    stopped = (pins.get("testing-trace-stopped") or {}).get("status") or ""
+    check("visual:trace-stopped-status",
+          stopped.startswith("Stopped"),
+          "embedded trace does not read Stopped on the Testing tab", failures,
+          {"status": stopped})
+    recording = (pins.get("testing-trace-recording") or {}).get("status") or ""
+    check("visual:trace-recording-status",
+          recording.startswith("Recording"),
+          "embedded trace does not read Recording after Start", failures,
+          {"status": recording})
+    # The fake stack cannot inject trace records (records come only from
+    # real connected sends), so with zero records Save stays disabled by
+    # production convention (vr-button swallows disabled presses): the
+    # scenario pins the disabled affordance instead of clicking it.
+    save_pin = pins.get("testing-trace-save-blocked") or {}
+    check("visual:trace-save-blocked",
+          save_pin.get("saveDisabled") is True,
+          "Save Trace to PC is not disabled at 0 records", failures,
+          save_pin)
+    # No backend is connected in this visual-only scenario, so no telemetry
+    # push ever arrives: performance stays unavailable and the Diagnostic
+    # Capture status stays truthfully Stopped (the harness-safe Start press
+    # no-ops in the relay and the disabled Stop press is never clicked).
+    page_pin = pins.get("testing-page") or {}
+    check("visual:trace-perf-unavailable",
+          (page_pin.get("perfStatus") or page_pin.get("perf") or "") == "unavailable",
+          "performance line claims live values with no backend push",
+          failures, {"perf": page_pin.get("perfStatus", page_pin.get("perf"))})
+    capture_status = save_pin.get("captureStatus") or ""
+    check("visual:capture-stopped-status",
+          capture_status == "Stopped",
+          "diagnostic capture status is not truthfully Stopped without a backend push",
+          failures, {"captureStatus": capture_status})
+    # Movement Clamps pins (Control tab): High via one real unified-row
+    # press, Custom with both custom rows visible via a second real press,
+    # Mixed from a synthetic runtime_settings joint!=EE adoption.
+    clamps = ((driver.get("snapshots") or {}).get("testingClamps")) or {}
+    high = clamps.get("testing-clamps-high") or {}
+    check("visual:clamps-high-label",
+          high.get("clampLabel") == "Movement Clamps: High",
+          "clamp row does not read High after the real press", failures,
+          high)
+    custom = clamps.get("testing-clamps-custom") or {}
+    check("visual:clamps-custom-rows",
+          custom.get("clampLabel") == "Movement Clamps: Custom"
+          and custom.get("jointCustomVisible") is True
+          and custom.get("eeCustomVisible") is True,
+          "Custom clamps do not show both custom rows", failures,
+          custom)
+    long_values = clamps.get("testing-clamps-custom-long-values") or {}
+    check("visual:clamps-custom-long-values",
+          long_values.get("clampLabel") == "Movement Clamps: Custom"
+          and long_values.get("jointCustomText") == "Joint Custom: 87.5 degrees"
+          and long_values.get("eeCustomText") == "EE Custom: 875 mm",
+          "long Custom values did not adopt via state adoption", failures,
+          long_values)
+    scheme_custom = clamps.get("testing-clamps-custom-scheme") or {}
+    check("visual:clamps-custom-scheme",
+          scheme_custom.get("clampLabel") == "Movement Clamps: Custom"
+          and scheme_custom.get("scheme") == "Custom"
+          and scheme_custom.get("jointCustomVisible") is True
+          and scheme_custom.get("eeCustomVisible") is True,
+          "Custom clamps + Custom scheme did not adopt", failures,
+          scheme_custom)
+    narrow = clamps.get("testing-clamps-custom-narrow") or {}
+    check("visual:clamps-custom-narrow-rows",
+          narrow.get("clampLabel") == "Movement Clamps: Custom"
+          and narrow.get("jointCustomVisible") is True
+          and narrow.get("eeCustomVisible") is True,
+          "Custom clamp rows missing in the constrained layout", failures,
+          narrow)
+    # Custom-stack geometry gating from the clampAudit probe: the four
+    # adjacencies must each keep a strict >= 0.005 m edge gap
+    # (buttonHalf 0.033 pairs, textHalf 0.020 pairs). A capture whose
+    # probe carries no geometry at all is skipped with a warning (a
+    # driver older than the geometry probe); a present-but-incomplete
+    # probe is a hard failure.
+    def _clamp_geom_ok(name):
+        audit = clamps.get(name) or {}
+        geom = audit.get("geometry") if isinstance(audit, dict) else None
+        if not isinstance(geom, dict) or not isinstance(geom.get("entities"), list):
+            return None, {"reason": "clamp geometry probe unavailable"}
+        by_name = {e.get("name"): e for e in geom["entities"] if isinstance(e, dict) and e.get("name")}
+        needed = ("jointCustom", "endEffectorCustom", "controlScheme",
+                  "mappingNav", "help1", "help2", "help3", "precision")
+        missing = [n for n in needed
+                   if n not in by_name or by_name[n].get("y") is None]
+        if missing:
+            return False, {"missing": missing}
+        for upper, lower in (("jointCustom", "endEffectorCustom"),
+                             ("endEffectorCustom", "controlScheme"),
+                             ("mappingNav", "help1"),
+                             ("help3", "precision")):
+            try:
+                gap = float(by_name[upper].get("bottom")) - float(by_name[lower].get("top"))
+            except (TypeError, ValueError):
+                return False, {"missingEdge": (upper, lower)}
+            if not gap >= 0.005 - 1e-9:
+                return False, {"overlap": (upper, lower, gap)}
+        return True, {"entities": len(by_name)}
+    for _name in ("testing-clamps-custom", "testing-clamps-custom-long-values",
+                  "testing-clamps-custom-scheme", "testing-clamps-custom-narrow"):
+        _ok, _ctx = _clamp_geom_ok(_name)
+        if _ok is None:
+            warnings.warn(f"visual:clamp-geometry-no-overlap:{_name} skipped ({_ctx.get('reason')})",
+                          RuntimeWarning)
+            continue
+        check(f"visual:clamp-geometry-no-overlap:{_name}", _ok,
+              f"{_name} Custom clamp stack overlaps or misses probes",
+              failures, dict({"pin": _name}, **_ctx))
+    mixed = clamps.get("testing-clamps-mixed") or {}
+    check("visual:clamps-mixed-label",
+          mixed.get("clampLabel") == "Movement Clamps: Mixed",
+          "clamp row does not read Mixed for the joint!=EE split",
+          failures, mixed)
+    # Trace-section inventory: the embedded Start/Stop/Save rows are
+    # visible on the Testing tab while the trace reads Stopped.
+    section = ((driver.get("snapshots") or {}).get("testingTraceSection")) or {}
+    check("visual:trace-section-rows",
+          (section.get("status") or "").startswith("Stopped")
+          and all(row in (section.get("labels") or [])
+                  for row in ("Start Trace", "Stop Trace",
+                              "Save Trace to PC")),
+          "trace section misses embedded rows", failures, section)
+    # Synthetic telemetry fixtures (same window event the manager emits):
+    # live numeric performance rows, stopped capture on a completed sample
+    # with retained last-valid perf, a recording capture line (both
+    # telemetry + capture populated), short/long basename captures, and a
+    # long save-error reservation.
+    def _row(pin, key):
+        for row in (pin.get("perfRows") or []):
+            if row.get("key") == key:
+                return row.get("value")
+        return None
+    live = pins.get("testing-perf-live-values") or {}
+    check("visual:perf-live-values",
+          (live.get("perfStatus") or "") == "Active"
+          and (_row(live, "actual") or "").find("90.0 Hz") != -1
+          and (_row(live, "work") or "").find("ms") != -1
+          and (_row(live, "command_path") or "").find("ms") != -1,
+          "performance does not show the injected live values",
+          failures, {"perfStatus": live.get("perfStatus"),
+                     "actual": _row(live, "actual")})
+    stopped_cap = pins.get("testing-capture-stopped") or {}
+    check("visual:capture-stopped-fixture",
+          stopped_cap.get("captureStatus") == "Stopped"
+          and (stopped_cap.get("perfStatus") or stopped_cap.get("perf") or "")
+          == "Last session (completed)",
+          "stopped capture fixture lacks Stopped status + retained perf",
+          failures, {"captureStatus": stopped_cap.get("captureStatus"),
+                     "perfStatus": stopped_cap.get("perfStatus")})
+    recording_cap = pins.get("testing-capture-recording") or {}
+    check("visual:capture-recording-fixture",
+          (recording_cap.get("captureStatus") or "").startswith("Recording")
+          and (recording_cap.get("perfStatus") or "") == "Active"
+          and (_row(recording_cap, "actual") or "").find("90.0 Hz") != -1,
+          "capture recording fixture lacks Recording status + live rows (both populated)",
+          failures,
+          {"captureStatus": recording_cap.get("captureStatus"),
+           "perfStatus": recording_cap.get("perfStatus")})
+    short_cap = pins.get("testing-capture-short-name") or {}
+    check("visual:capture-short-name-fixture",
+          short_cap.get("captureName") == "Last capture: quest_motion_20261005_081630"
+          and short_cap.get("captureStatus") == "Stopped"
+          and "/" not in (short_cap.get("captureName") or ""),
+          "short capture name is not basename-only",
+          failures, {"captureName": short_cap.get("captureName")})
+    long_cap = pins.get("testing-capture-long-name") or {}
+    check("visual:capture-long-name-fixture",
+          long_cap.get("captureName")
+          == "Last capture: quest_motion_20261005_081630_extra_long_identifier_12345"
+          and long_cap.get("captureStatus") == "Stopped"
+          and "/" not in (long_cap.get("captureName") or "")
+          and "data" not in (long_cap.get("captureName") or ""),
+          "long capture name is not basename-only",
+          failures, {"captureName": long_cap.get("captureName")})
+    long_save = pins.get("testing-trace-long-save") or {}
+    check("visual:trace-long-save-fixture",
+          isinstance(long_save.get("saveResult"), str)
+          and len(long_save.get("saveResult")) > 42,
+          "long save-error fixture not pinned",
+          failures, {"saveResult": long_save.get("saveResult")})
+    # Full path must never appear in any in-headset Testing text.
+    for _name in ("testing-perf-live-values", "testing-capture-stopped",
+                  "testing-capture-recording", "testing-capture-short-name",
+                  "testing-capture-long-name", "testing-trace-long-save"):
+        _pin = pins.get(_name) or {}
+        _texts = [str(_pin.get("captureStatus") or ""),
+                  str(_pin.get("captureName") or ""),
+                  str(_pin.get("perfStatus") or _pin.get("perf") or "")]
+        for _row2 in (_pin.get("perfRows") or []):
+            _texts.append(str(_row2.get("value") or ""))
+        check(f"visual:no-full-path:{_name}",
+              not any(("captures/" in t and "Last capture: quest_motion" not in t)
+                      or "/data/" in t for t in _texts),
+              f"{_name} renders a full capture path in-headset",
+              failures, {"texts": _texts[:6]})
+    # Geometry overlap gating from the probe (where feasible): sequential
+    # entities must not overlap vertically (0.005 m), metric label/value
+    # pairs share Y with horizontal separation instead. Adjacent full-width
+    # buttons are the one exception: they sit at the Control-proven 0.070 m
+    # pitch with the shared 0.066 m button height (0.004 m edge gap by
+    # design, asserted exactly in test_b4_webxr_panel_hit_testing.js), so a
+    # 0.005 m readability gap can never hold between two buttons. Those
+    # pairs gate on strict non-overlap only (a real overlap still fails);
+    # every text/button adjacency keeps the full 0.005 m gap.
+    _BUTTON_PAIR_NAMES = {"traceStart", "traceStop", "traceSavePc",
+                          "traceDownload", "captureStart", "captureStop"}
+    def _geom_ok(name):
+        pin = pins.get(name) or {}
+        geom = pin.get("geometry") or {}
+        ents = geom.get("entities") or []
+        if len(ents) < 10:
+            return False, {"entities": len(ents)}
+        by_name = {e.get("name"): e for e in ents if e.get("name")}
+        # Title/tab band gap.
+        title = by_name.get("testingTitle")
+        if not title or title.get("y") is None:
+            return False, {"missing": "testingTitle"}
+        if abs(float(title.get("y")) - 0.135) > 1e-6:
+            return False, {"titleY": title.get("y")}
+        if float(geom.get("tabBottom", 0.192)) - float(title.get("top")) < 0.03 - 1e-9:
+            return False, {"tabGap": float(geom.get("tabBottom", 0.192)) - float(title.get("top"))}
+        order = [e.get("name") for e in ents]
+        for i in range(len(ents) - 1):
+            a, b = ents[i], ents[i + 1]
+            if a.get("y") is None or b.get("y") is None:
+                return False, {"missingY": (a.get("name"), b.get("name"))}
+            an, bn = a.get("name") or "", b.get("name") or ""
+            if an.startswith("perfRowLabel:") and bn == "perfRowValue:" + an.split(":", 1)[1]:
+                if abs(float(a.get("y")) - float(b.get("y"))) > 1e-9:
+                    return False, {"metricY": (an, bn)}
+                ax = float(a.get("x") if a.get("x") is not None else -0.30)
+                bx = float(b.get("x") if b.get("x") is not None else 0.30)
+                aw = float(a.get("width") if a.get("width") is not None else 0.28)
+                bw = float(b.get("width") if b.get("width") is not None else 0.28)
+                # Label right edge (ax+aw = -0.02) clears value left (bx-bw = +0.02).
+                if not ((ax + aw) <= (bx - bw) - 0.03 + 1e-9):
+                    return False, {"metricGap": (an, ax + aw, bx - bw)}
+                continue
+            # Save reservation uses 2 lines worst case.
+            a_bottom = float(a.get("bottom"))
+            b_top = float(b.get("top"))
+            if a.get("name") == "traceSave":
+                a_bottom = min(a_bottom, float(a.get("y")) - 0.040 - 0.02)
+            if an in _BUTTON_PAIR_NAMES and bn in _BUTTON_PAIR_NAMES:
+                if not (b_top <= a_bottom + 1e-9):
+                    return False, {"overlap": (an, bn, a_bottom, b_top), "order": order}
+                continue
+            if not (b_top + 0.005 <= a_bottom + 1e-9):
+                return False, {"overlap": (an, bn, a_bottom, b_top), "order": order}
+        return True, {"entities": len(ents)}
+    for _name in ("testing-page", "testing-trace-recording",
+                  "testing-perf-live-values", "testing-capture-recording",
+                  "testing-capture-short-name", "testing-capture-long-name",
+                  "testing-trace-long-save", "testing-narrow"):
+        _ok, _ctx = _geom_ok(_name)
+        check(f"visual:geometry-no-overlap:{_name}", _ok,
+              f"{_name} Testing geometry overlaps or misses probes",
+              failures, dict({"pin": _name}, **_ctx))
+    # Manifest honesty: every capture says how its state was produced
+    # (real interaction vs injected fixture) so the visual report cannot
+    # mislead the analyst.
+    for entry in entries:
+        meta = entry.get("metadata") or {}
+        check(f"visual:manifest-how:{entry.get('name')}",
+              meta.get("producedBy") in ("real", "injected-fixture")
+              and isinstance(meta.get("how"), str) and len(meta["how"]) > 0,
+              "capture manifest entry does not say how it was produced",
+              failures, {"name": entry.get("name"),
+                         "producedBy": meta.get("producedBy")})
+
+
 def phase_window(frames, seq_start, seq_end, failures, phase_name,
                  epoch=1, span_reset=False):
     # Production resets controllerSequence to 0 on every (re)connect
@@ -675,17 +1096,26 @@ def analyze(scenario, driver, entries, failures):
           isinstance(drift, (int, float)) and drift <= 20,
           "listener add/remove drift too large", failures, {"drift": drift})
 
-    check("server:frames", len(frames) >= 5, "too few accepted frames", failures, stats)
-    if frames:
-        # The explicit post-connect handshake (sendNeutralControllerHandshake)
-        # pins both hands at trigger 0.5, disabled; live frames after it
-        # carry the real polled rest values instead (evidence: browser_load
-        # server JSONL seq 0 vs seq 1+).
-        first = frames[0].get("right") or {}
-        check("server:handshake", first.get("enabled") is False
-              and abs(float(first.get("trigger", -1)) - 0.5) < 1e-9,
-              "first accepted frame is not the neutral handshake", failures,
-              {"first": first})
+    meta = BROWSER_SCENARIOS[scenario]
+    expects = meta.get("expects", {})
+    # Visual-only scenarios (b7_testing_visual) capture pure client-side UI
+    # through the same captureVisual/CDP path without ever connecting: the
+    # Testing tab (embedded Teleop Trace) renders with zero backend traffic, so the
+    # frame/handshake gates below do not apply. driver:ok + fatal
+    # console/page/network + drift gates above still apply to every
+    # scenario.
+    if not expects.get("visual_only"):
+        check("server:frames", len(frames) >= 5, "too few accepted frames", failures, stats)
+        if frames:
+            # The explicit post-connect handshake (sendNeutralControllerHandshake)
+            # pins both hands at trigger 0.5, disabled; live frames after it
+            # carry the real polled rest values instead (evidence: browser_load
+            # server JSONL seq 0 vs seq 1+).
+            first = frames[0].get("right") or {}
+            check("server:handshake", first.get("enabled") is False
+                  and abs(float(first.get("trigger", -1)) - 0.5) < 1e-9,
+                  "first accepted frame is not the neutral handshake", failures,
+                  {"first": first})
     # Sequence epochs: production restarts controllerSequence at 0 on every
     # (re)connect (websocket-manager connect() + sendNeutralControllerHandshake),
     # so the smoke scenario (which reconnects mid-run) has two log-order
@@ -717,12 +1147,12 @@ def analyze(scenario, driver, entries, failures):
               all(b > a for a, b in zip(seqs, seqs[1:])),
               "frame sequences not strictly monotonic", failures, {"seqs": seqs[:8]})
 
-    meta = BROWSER_SCENARIOS[scenario]
-    expects = meta.get("expects", {})
     if "applies_min" in expects:
         check("server:applies", len(acked) >= expects["applies_min"],
               "too few acked runtime applies", failures, stats)
-    if "visual_min" in expects:
+    if expects.get("testing_visual"):
+        _analyze_testing_visual(driver, failures, expects)
+    elif "visual_min" in expects:
         visual = driver.get("visual") or {}
         entries = visual.get("entries") or []
         check("visual:manifest-captures", len(entries) >= expects["visual_min"],
@@ -2276,7 +2706,7 @@ def run_one(args, scenario, artifacts_root):
                                              "artifact": str(visual_artifact)}})
                 visual_artifact = run.visual_dir
                 cleanup_workdir = False
-    elif scenario == "b7_visual" and run.visual_dir.exists():
+    elif scenario in ("b7_visual", "b7_testing_visual") and run.visual_dir.exists():
         # Successful visual runs are retained as first-class test artifacts;
         # ordinary functional scenarios continue to use the compact temp
         # workdir lifecycle below.
@@ -2285,7 +2715,7 @@ def run_one(args, scenario, artifacts_root):
             root.mkdir(parents=True, exist_ok=True)
             for _ in range(8):
                 candidate = root / (
-                    f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-b7_visual-"
+                    f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{scenario}-"
                     f"{args.seed}-{secrets.token_hex(4)}")
                 if not candidate.exists():
                     candidate.mkdir(parents=False, exist_ok=False)

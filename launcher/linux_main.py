@@ -551,6 +551,7 @@ def build_application(
         public_base_url=f"https://{public_host}:{port}" if port else None,
         asset_dir=root / "launcher" / "web_dashboard",
         calibration_export_provider=calibration.export,
+        trace_file_provider=supervisor.read_teleop_trace_file,
         authentication_required=False,
         secure_cookie=False,
         request_activity=presence_monitor.mark_seen,

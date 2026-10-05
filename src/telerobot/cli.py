@@ -8,10 +8,12 @@ import logging
 import os
 import time
 import threading
+import uuid
 import yaml
 
 import cv2
 import numpy as np
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lerobot.utils.robot_utils import precise_sleep
@@ -43,9 +45,11 @@ from telerobot.dataset import (
 from telerobot.logger import (
     TIMING_INTERVAL,
     LoopTimingWindow,
+    format_teleop_summary,
     get_logger,
     log_message,
     maybe_log_loop_timing,
+    teleop_metrics_have_samples,
 )
 from telerobot.server import setup_webxr_server, setup_websocket_server
 from telerobot.quest_motion_capture import (
@@ -99,6 +103,348 @@ def clear_stale_quest_capture_command(path: Path) -> bool:
     except OSError:
         return False
     return True
+
+
+# Server-side D1B teleop-trace bridge (desktop dashboard action
+# ``POST /api/v1/teleop/trace``). The supervisor writes a one-shot
+# ``.teleop_trace_command.json`` next to the config; the CLI polls it on the
+# same cadence as the quest-capture file. The trace reuses the existing
+# merged receive+tick ring dump (schema ``teleop_d1b_diagnostics`` v1) — no
+# second format — and never touches headset/browser capture behavior.
+TELEOP_TRACE_ACTIONS = frozenset({"start", "stop", "save"})
+TELEOP_TRACE_COMMAND_NAME = ".teleop_trace_command.json"
+TELEOP_TRACE_STATUS_NAME = ".teleop_trace_status.json"
+# Explicit desktop trace sessions. Background D1B collection (both rings)
+# always appends while the rings exist, independent of this state; only a
+# Testing Start arms a session window, Stop freezes it, Save exports it.
+TELEOP_TRACE_SESSIONS = frozenset({"idle", "recording", "stopped"})
+
+
+def clear_stale_teleop_trace_command(path: Path) -> bool:
+    """Discard a one-shot trace request left by a stopped backend.
+
+    Same one-shot semantics as the quest-capture command: a request that
+    was never consumed must not leak into a later server launch.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
+def clear_stale_teleop_trace_status(path: Path) -> bool:
+    """Discard a trace status sidecar left by a stopped backend.
+
+    A stale ``recording: true`` from a killed process would mislead the
+    dashboard; the running loop rewrites the sidecar after every command
+    and periodically while recording.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
+def dump_d1b_teleop_trace(d1b_ring, teleop_device, *, runtime_dir="_runtime", logger=None):
+    """Merge the receive + tick D1B rings into one timestamped trace dump.
+
+    Legacy full-background export for the shutdown path: same merge order,
+    same ``_runtime/teleop_trace_<UTC>.json`` name, same
+    ``teleop_d1b_diagnostics`` v1 schema. Explicit desktop Save uses
+    ``dump_teleop_trace_records`` (session window only) instead. Never
+    raises; returns the dump path, or None when skipped/failed.
+    """
+    try:
+        receive_records = teleop_device.get_d1b_diagnostic_snapshot() if teleop_device is not None else []
+        tick_records = d1b_ring.snapshot() if d1b_ring is not None else []
+        export_ring = DiagnosticRing(maxlen=max(len(tick_records) + len(receive_records), 1))
+        combined_records = receive_records + tick_records
+        combined_records.sort(key=lambda record: record.get("accepted_perf_ns", record.get("perf_counter_ns", 0)) or 0)
+        for record in combined_records:
+            export_ring.append(record)
+        path = export_ring.dump(Path(runtime_dir) / f"teleop_trace_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json")
+        log_message(logger, f"Teleop trace saved: {path}")
+        return path
+    except Exception as exc:
+        log_message(logger, f"Teleop trace export failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def read_teleop_trace_command(path: Path):
+    """Read + unlink one one-shot trace command; never raises.
+
+    Returns the parsed document (possibly not a dict), or None when there
+    is no command or it cannot be read/parsed.
+    """
+    try:
+        if not path.exists():
+            return None
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return document
+    except Exception:
+        return None
+
+
+def _teleop_trace_record_stamp(record):
+    """Best-effort monotonic stamp for one merged D1B record; never raises.
+
+    Prefers ``accepted_perf_ns``, then ``perf_counter_ns``, then
+    ``receive_perf_ns``; returns None when no usable stamp exists.
+    """
+    try:
+        if not isinstance(record, dict):
+            return None
+        for key in ("accepted_perf_ns", "perf_counter_ns", "receive_perf_ns"):
+            try:
+                value = record.get(key)
+            except Exception:
+                continue
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                return int(value)
+    except Exception:
+        pass
+    return None
+
+
+def teleop_trace_merged_snapshot(d1b_ring, teleop_device):
+    """Merged receive + tick snapshot sorted by stamp; never raises.
+
+    Uses ``.snapshot()`` copies only — the live rings are never iterated
+    or mutated — so background appends can continue concurrently.
+    """
+    try:
+        receive_records = teleop_device.get_d1b_diagnostic_snapshot() if teleop_device is not None else []
+    except Exception:
+        receive_records = []
+    try:
+        tick_records = d1b_ring.snapshot() if d1b_ring is not None else []
+    except Exception:
+        tick_records = []
+    try:
+        combined = list(receive_records or []) + list(tick_records or [])
+    except Exception:
+        return []
+    try:
+        combined.sort(key=lambda record: _teleop_trace_record_stamp(record) or 0)
+    except Exception:
+        pass
+    return combined
+
+
+def teleop_trace_session_slice(d1b_ring, teleop_device, start_ns):
+    """Live explicit-session window of the merged snapshot; never raises.
+
+    Keeps only records stamped at or after *start_ns*; a None boundary
+    keeps the whole merged snapshot (legacy-shaped state only).
+    """
+    try:
+        merged = teleop_trace_merged_snapshot(d1b_ring, teleop_device)
+        if start_ns is None:
+            return merged
+        try:
+            boundary = int(start_ns)
+        except Exception:
+            return merged
+        selected = []
+        for record in merged:
+            stamp = _teleop_trace_record_stamp(record)
+            if stamp is not None and stamp >= boundary:
+                selected.append(record)
+        return selected
+    except Exception:
+        return []
+
+
+def dump_teleop_trace_records(records, *, runtime_dir="_runtime", logger=None):
+    """Dump one explicit record selection with the established schema; never raises.
+
+    Explicit desktop-session export: ``_runtime/teleop_trace_session_<UTC>_<8hex>.json``
+    (8 lowercase hex from a Save-time ``uuid4``, matching the browser upload
+    suffix convention) with the ``teleop_d1b_diagnostics`` v1 schema, via a
+    throwaway ``DiagnosticRing``. The suffix is generated here at Save time
+    only — no polling or control-loop work — so repeated Saves in the same UTC
+    second never collide with each other or with the legacy
+    ``teleop_trace_<UTC>.json`` shutdown dump. Saved files are never
+    overwritten or deleted afterwards. Returns the dump path, or None.
+    """
+    try:
+        selected = list(records or [])
+    except Exception:
+        selected = []
+    try:
+        export_ring = DiagnosticRing(maxlen=max(len(selected), 1))
+        for record in selected:
+            try:
+                export_ring.append(record)
+            except Exception:
+                pass
+        path = export_ring.dump(Path(runtime_dir) / f"teleop_trace_session_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}.json")
+        log_message(logger, f"Teleop trace saved: {path}")
+        return path
+    except Exception as exc:
+        log_message(logger, f"Teleop trace export failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def teleop_trace_session_record_count(d1b_ring, teleop_device, trace_state) -> int:
+    """Explicit-session record count for the status sidecar; never raises.
+
+    Frozen length when stopped, live start-filtered count while recording
+    (bounded snapshot work at the status cadence only), 0 when idle.
+    """
+    try:
+        session = trace_state.get("session", "idle") if isinstance(trace_state, dict) else "idle"
+    except Exception:
+        session = "idle"
+    try:
+        if session == "stopped":
+            frozen = trace_state.get("session_records") if isinstance(trace_state, dict) else None
+            return len(frozen) if frozen is not None else 0
+        if session == "recording":
+            start_ns = trace_state.get("start_ns") if isinstance(trace_state, dict) else None
+            return len(teleop_trace_session_slice(d1b_ring, teleop_device, start_ns))
+    except Exception:
+        pass
+    return 0
+
+
+def teleop_trace_record_count(d1b_ring, teleop_device) -> int:
+    """Count buffered trace records cheaply (no record copies)."""
+    total = 0
+    try:
+        total += len(d1b_ring) if d1b_ring is not None else 0
+    except Exception:
+        pass
+    try:
+        counter = getattr(teleop_device, "get_d1b_diagnostic_count", None)
+        if callable(counter):
+            total += int(counter() or 0)
+        elif teleop_device is not None:
+            total += len(teleop_device.get_d1b_diagnostic_snapshot())
+    except Exception:
+        pass
+    return total
+
+
+def write_teleop_trace_status(path: Path, *, recording, records, last_path, logger=None, session="idle") -> None:
+    """Atomically write the trace status sidecar; never raises."""
+    try:
+        session_value = session if session in TELEOP_TRACE_SESSIONS else "idle"
+    except Exception:
+        session_value = "idle"
+    payload = {
+        "recording": bool(recording),
+        "session": session_value,
+        "records": int(records or 0),
+        "last_path": str(last_path) if last_path is not None else None,
+        "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    try:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        temporary.replace(path)
+    except Exception as exc:
+        log_message(logger, f"Teleop trace status write failed: {type(exc).__name__}: {exc}")
+
+
+def apply_teleop_trace_action(action, *, d1b_ring, teleop_device, trace_state, runtime_dir="_runtime", logger=None) -> None:
+    """Apply one validated trace action; unknown actions are ignored.
+
+    *trace_state* is the explicit-session state machine owned by the
+    teleop loop: ``{"session": "idle"|"recording"|"stopped",
+    "start_ns": int|None, "session_records": list|None,
+    "recording": bool, "last_path": str|None}`` where ``recording`` mirrors
+    ``session == "recording"`` for UI back-compat. Background D1B rings are
+    never cleared, armed, or disarmed here — they always append while they
+    exist. Never raises.
+    """
+    try:
+        if action == "start":
+            try:
+                start_ns = time.perf_counter_ns()
+            except Exception:
+                start_ns = None
+            trace_state["session"] = "recording"
+            trace_state["start_ns"] = start_ns
+            trace_state["session_records"] = None
+            trace_state["recording"] = True
+            log_message(logger, "Teleop trace started: session boundary armed (background rings retained)")
+        elif action == "stop":
+            try:
+                session = trace_state.get("session", "idle")
+            except Exception:
+                session = "idle"
+            if session == "stopped":
+                log_message(logger, "Teleop trace stop ignored: session already frozen")
+            elif session == "recording":
+                try:
+                    start_ns = trace_state.get("start_ns")
+                except Exception:
+                    start_ns = None
+                try:
+                    frozen = teleop_trace_session_slice(d1b_ring, teleop_device, start_ns)
+                except Exception:
+                    frozen = []
+                try:
+                    frozen_count = len(frozen)
+                except Exception:
+                    frozen_count = 0
+                trace_state["session_records"] = frozen
+                trace_state["session"] = "stopped"
+                trace_state["recording"] = False
+                log_message(logger, f"Teleop trace stopped: session frozen with {frozen_count} records (background collection continues)")
+            else:
+                log_message(logger, "Teleop trace stop ignored: no active session")
+        elif action == "save":
+            try:
+                session = trace_state.get("session", "idle")
+            except Exception:
+                session = "idle"
+            if session not in TELEOP_TRACE_SESSIONS:
+                try:
+                    session = "recording" if trace_state.get("recording") else "idle"
+                except Exception:
+                    session = "idle"
+            if session == "idle":
+                log_message(logger, "Teleop trace save rejected: no trace session started")
+            elif session == "stopped":
+                try:
+                    frozen = trace_state.get("session_records") or []
+                except Exception:
+                    frozen = []
+                path = dump_teleop_trace_records(
+                    frozen, runtime_dir=runtime_dir, logger=logger
+                )
+                if path is not None:
+                    trace_state["last_path"] = str(path)
+            else:
+                try:
+                    start_ns = trace_state.get("start_ns")
+                except Exception:
+                    start_ns = None
+                try:
+                    selected = teleop_trace_session_slice(d1b_ring, teleop_device, start_ns)
+                except Exception:
+                    selected = []
+                path = dump_teleop_trace_records(
+                    selected, runtime_dir=runtime_dir, logger=logger
+                )
+                if path is not None:
+                    trace_state["last_path"] = str(path)
+        else:
+            log_message(logger, f"Ignoring unknown teleop trace action: {action!r}")
+    except Exception as exc:
+        log_message(logger, f"Teleop trace command failed: {type(exc).__name__}: {exc}")
 
 
 def configure_logging_verbosity(debug_logs: bool) -> None:
@@ -1050,8 +1396,16 @@ def main():
     quest_capture_command_path = (
         Path(args.config).resolve().parent / ".quest_motion_capture_command.json"
     )
+    teleop_trace_command_path = (
+        Path(args.config).resolve().parent / TELEOP_TRACE_COMMAND_NAME
+    )
+    teleop_trace_status_path = (
+        Path(args.config).resolve().parent / TELEOP_TRACE_STATUS_NAME
+    )
     verify_active_checkout_provenance(args.config)
     clear_stale_quest_capture_command(quest_capture_command_path)
+    clear_stale_teleop_trace_command(teleop_trace_command_path)
+    clear_stale_teleop_trace_status(teleop_trace_status_path)
     action_secret = _load_action_secret()
 
     debug_logs = os.getenv("TELEROBOT_DEBUG", "0") == "1"
@@ -1082,11 +1436,23 @@ def main():
     controller_input_active = False
     robot_connected = False
     teleop_loop_started = False
+    # Last valid teleop-metrics window retained for the single teleop-stop
+    # summary line.  Updated only from emission-tick window results
+    # that carry real samples; never touches control, telemetry push, or
+    # trace/diagnostic paths.
+    last_valid_teleop_metrics = None
     quest_capture = None
     d1b_enabled = os.getenv("TELEROBOT_D1B_DIAGNOSTICS", "0") == "1"
     d1b_ring = DiagnosticRing() if d1b_enabled else None
     d1b_last_tick_ns = None
     d1b_last_fresh_sequence = None
+    # Desktop trace bridge: the D1B rings are background collectors that
+    # always append while they exist (Debug on), independent of any
+    # explicit session. The explicit session starts idle; only a Testing
+    # Start arms a window. Shutdown still dumps the full merged rings.
+    trace_state = {"session": "idle", "recording": False, "start_ns": None, "session_records": None, "last_path": None}
+    last_trace_command_check = 0.0
+    last_trace_status_write = 0.0
     # D4B diagnostic-only Feetech read-attempt telemetry. Installed only
     # under the D1B gate; the install itself is guarded so control can
     # never be affected when diagnostics are off or unavailable.
@@ -1161,6 +1527,7 @@ def main():
             action_secret=action_secret,
             action_lock=robot_action_lock,
             local_only=inference_only,
+            quest_capture_command_path=quest_capture_command_path,
         )
         controller = build_controller(duo_robot, cfg)
         # Apply the effective persisted tuple before any physical connect. The
@@ -2185,6 +2552,55 @@ def main():
                 except Exception as exc:
                     log_message(logger, f"Quest capture command failed: {type(exc).__name__}: {exc}")
 
+            # Desktop trace commands are one-shot files written by the
+            # supervisor (POST /api/v1/teleop/trace). Polled beside the
+            # quest-capture file; skipped entirely when Debug/D1B is off.
+            if d1b_ring is not None:
+                if now_runtime_check - last_trace_command_check >= 0.25:
+                    last_trace_command_check = now_runtime_check
+                    try:
+                        document = read_teleop_trace_command(teleop_trace_command_path)
+                        if document is not None:
+                            action = document.get("action") if isinstance(document, dict) else None
+                            if action in TELEOP_TRACE_ACTIONS:
+                                apply_teleop_trace_action(
+                                    action,
+                                    d1b_ring=d1b_ring,
+                                    teleop_device=teleop_device,
+                                    trace_state=trace_state,
+                                    runtime_dir="_runtime",
+                                    logger=logger,
+                                )
+                            else:
+                                log_message(logger, f"Ignoring unknown teleop trace command: {action!r}")
+                            write_teleop_trace_status(
+                                teleop_trace_status_path,
+                                recording=trace_state["recording"],
+                                session=trace_state.get("session", "idle"),
+                                records=teleop_trace_session_record_count(d1b_ring, teleop_device, trace_state),
+                                last_path=trace_state["last_path"],
+                                logger=logger,
+                            )
+                            last_trace_status_write = now_runtime_check
+                    except Exception as exc:
+                        log_message(logger, f"Teleop trace command failed: {type(exc).__name__}: {exc}")
+                if (
+                    trace_state["recording"]
+                    and now_runtime_check - last_trace_status_write >= 1.0
+                ):
+                    last_trace_status_write = now_runtime_check
+                    try:
+                        write_teleop_trace_status(
+                            teleop_trace_status_path,
+                            recording=True,
+                            session=trace_state.get("session", "idle"),
+                            records=teleop_trace_session_record_count(d1b_ring, teleop_device, trace_state),
+                            last_path=trace_state["last_path"],
+                            logger=logger,
+                        )
+                    except Exception as exc:
+                        log_message(logger, f"Teleop trace status failed: {type(exc).__name__}: {exc}")
+
             # Get only the active owner's fresh teleop action. A timeout or
             # disconnect produces one transition, so mapper state is reset once.
             was_controller_input_active = controller_input_active
@@ -2235,7 +2651,9 @@ def main():
                         if isinstance(vr_obs, dict)
                         else "unknown"
                     )
-                    logger.debug(f"control.resume first_sequence={first_sequence}")
+                    # The resume sequence is reported once by the concise
+                    # first-command event below (paired 1:1 via
+                    # pending_first_command_diagnostic), not here.
                     sent_reader = getattr(controller, "last_sent_action", None)
                     try:
                         last_command_before_resume = (
@@ -2601,6 +3019,9 @@ def main():
                             control_completed = True
                             obs, action = result
                             telemetry_frame_index += 1
+                            # Background D1B collection: memory-only append whenever
+                            # the ring exists, independent of the explicit
+                            # desktop session (a Stop never disables this).
                             if d1b_ring is not None:
                                 try:
                                     now_ns = time.perf_counter_ns()
@@ -2843,14 +3264,54 @@ def main():
                                     else:
                                         diag_enabled_sides_str = "none"
                                     diag_frame_enabled = 1 if diag_enabled_sides else 0
+                                    # Presentation-only summary: the per-joint
+                                    # maps above stay out of the terminal but
+                                    # are preserved verbatim as ONE structured
+                                    # ``rearm_detail`` event in the Teleop
+                                    # Trace ring (appended below).
+                                    max_abs_delta = None
+                                    for _delta_map in (per_joint_delta, first_req_vs_meas, first_sent_vs_meas):
+                                        if not isinstance(_delta_map, dict):
+                                            continue
+                                        for _delta_value in _delta_map.values():
+                                            try:
+                                                _magnitude = abs(float(_delta_value))
+                                            except (TypeError, ValueError):
+                                                continue
+                                            if max_abs_delta is None or _magnitude > max_abs_delta:
+                                                max_abs_delta = _magnitude
                                     logger.debug(
-                                        "control.first_command_after_rearm "
-                                        f"per_joint_delta={per_joint_delta} clamped={diag_clamped} "
-                                        f"clamped_joints={diag_clamped_joints} ee_clamped={diag_ee_clamped} "
-                                        f"first_req_vs_meas={first_req_vs_meas} first_sent_vs_meas={first_sent_vs_meas} "
-                                        f"frame={diag_frame} frame_enabled={diag_frame_enabled} "
-                                        f"enabled_sides={diag_enabled_sides_str}"
+                                        "control.rearmed safely seq=%s frame=%s max_abs_delta=%s clamped=%s ee_clamped=%s",
+                                        first_sequence,
+                                        diag_frame,
+                                        f"{max_abs_delta:.3f}" if max_abs_delta is not None else "unknown",
+                                        diag_clamped,
+                                        diag_ee_clamped,
                                     )
+                                    # Teleop Trace detail (one-shot): preserve
+                                    # the full per-joint diagnostic maps as ONE
+                                    # structured ring event. Terminal output
+                                    # stays the concise scalar line above;
+                                    # this append is memory-only (no FS, no
+                                    # per-tick work, no control changes).
+                                    try:
+                                        if d1b_ring is not None:
+                                            d1b_ring.append({
+                                                "kind": "rearm_detail",
+                                                "sequence": first_sequence,
+                                                "perf_counter_ns": time.perf_counter_ns(),
+                                                "frame": diag_frame,
+                                                "frame_enabled": diag_frame_enabled,
+                                                "enabled_sides": list(diag_enabled_sides) if isinstance(diag_enabled_sides, (list, tuple)) else diag_enabled_sides,
+                                                "per_joint_delta": per_joint_delta,
+                                                "first_req_vs_meas": first_req_vs_meas,
+                                                "first_sent_vs_meas": first_sent_vs_meas,
+                                                "clamped": diag_clamped,
+                                                "clamped_joints": list(diag_clamped_joints) if isinstance(diag_clamped_joints, (list, tuple)) else diag_clamped_joints,
+                                                "ee_clamped": diag_ee_clamped,
+                                            })
+                                    except Exception:
+                                        pass
                                 except Exception:
                                     pass
                             if quest_capture is not None and quest_capture.active:
@@ -3188,6 +3649,31 @@ def main():
             if loop_count % TIMING_INTERVAL == 0:
                 ee_clamp_event_reader = getattr(controller, "ee_clamp_event_count", None)
                 ee_clamp_events = int(ee_clamp_event_reader()) if callable(ee_clamp_event_reader) else None
+                # Single consume-and-clear per emission (take folds in the
+                # current iteration; never also note it). The same result
+                # feeds the log line AND the headset telemetry push below,
+                # so both surfaces describe the identical window.
+                timing_take = loop_timing.take(
+                    work_s=timing_work_s,
+                    control_s=timing_control_s,
+                    record_s=timing_record_s,
+                    camera_s=timing_camera_s,
+                    quest_age_s=input_age_s,
+                    ik_s=ik_s,
+                    robot_read_s=robot_read_s,
+                    robot_send_s=robot_send_s,
+                    command_path_s=command_path_s,
+                    input_stats=input_stats,
+                    control_attempted=control_attempted,
+                    control_completed=control_completed,
+                )
+                # Retain the last valid window for the single teleop-stop
+                # summary emitted in the ``finally:`` block.  Display-only
+                # retention: the WebXR push below keeps its own cadence and
+                # data source untouched.
+                _take_metrics = timing_take.get("teleop_metrics")
+                if teleop_metrics_have_samples(_take_metrics):
+                    last_valid_teleop_metrics = dict(_take_metrics)
                 maybe_log_loop_timing(
                     logger,
                     loop_count,
@@ -3213,21 +3699,37 @@ def main():
                     capture_samples=capture_progress[1],
                     capture_duration_s=capture_progress[2],
                     ee_clamp_events=ee_clamp_events,
-                        **loop_timing.take(
-                            work_s=timing_work_s,
-                            control_s=timing_control_s,
-                            record_s=timing_record_s,
-                            camera_s=timing_camera_s,
-                            quest_age_s=input_age_s,
-                            ik_s=ik_s,
-                            robot_read_s=robot_read_s,
-                            robot_send_s=robot_send_s,
-                            command_path_s=command_path_s,
-                            input_stats=input_stats,
-                            control_attempted=control_attempted,
-                            control_completed=control_completed,
-                        ),
-                    )
+                    **timing_take,
+                )
+                # Headset Testing-tab telemetry: reuse the already-computed
+                # window above (no second timing computation). Emission lives
+                # on this TIMING_INTERVAL branch, so the push is <=1 Hz by
+                # construction (100 loops ≈ 3.3 s at 30 Hz). Gated on the
+                # diagnostics ring: nothing is pushed while Debug/D1B is off.
+                if d1b_ring is not None and teleop_device is not None:
+                    try:
+                        _telemetry_metrics = (timing_take.get("teleop_metrics") or {})
+                        _telemetry_valid = (
+                            isinstance(_telemetry_metrics.get("actual_hz"), (int, float))
+                            or isinstance(_telemetry_metrics.get("work_ms"), (int, float))
+                        )
+                        _capture_path = (
+                            str(quest_capture.path)
+                            if quest_capture is not None and quest_capture.path is not None
+                            else None
+                        )
+                        teleop_device.publish_teleop_telemetry({
+                            "active": bool(_telemetry_valid),
+                            "teleop_metrics": dict(_telemetry_metrics),
+                            "capture": {
+                                "active": bool(capture_progress[0]),
+                                "samples": int(capture_progress[1]),
+                                "duration_s": capture_progress[2],
+                                "path": _capture_path,
+                            },
+                        })
+                    except Exception:
+                        pass
             else:
                 loop_timing.note(
                     work_s=timing_work_s,
@@ -3269,6 +3771,18 @@ def main():
                 log_message(logger, f"Quest capture stopped: samples={quest_capture.sample_count} path={capture_path}")
             except Exception as exc:
                 log_message(logger, f"Quest capture close failed: {type(exc).__name__}: {exc}")
+        # Teleop-stop summary: exactly one display-only line from the last
+        # valid sample.  Guarded by ``teleop_loop_started`` (never on a
+        # cancelled startup) and by the retained sample (never when no
+        # valid window was observed).  The ``Teleop summary`` prefix is
+        # ignored by ``RuntimeTelemetry.consume`` by design.
+        if teleop_loop_started and last_valid_teleop_metrics is not None:
+            try:
+                _teleop_summary = format_teleop_summary(last_valid_teleop_metrics)
+            except Exception:
+                _teleop_summary = None
+            if _teleop_summary:
+                log_message(logger, _teleop_summary)
         # Also runs when startup was cancelled before every resource
         # existed: skip what was never created so partial startup is
         # released resource by resource.
@@ -3334,17 +3848,9 @@ def main():
                         f"Failed to disconnect robot during shutdown: {type(e).__name__}: {e}",
                     )
             if d1b_ring is not None:
-                try:
-                    receive_records = teleop_device.get_d1b_diagnostic_snapshot() if teleop_device is not None else []
-                    export_ring = DiagnosticRing(maxlen=max(len(d1b_ring) + len(receive_records), 1))
-                    combined_records = receive_records + d1b_ring.snapshot()
-                    combined_records.sort(key=lambda record: record.get("accepted_perf_ns", record.get("perf_counter_ns", 0)) or 0)
-                    for record in combined_records:
-                        export_ring.append(record)
-                    path = export_ring.dump(Path("_runtime") / f"teleop_trace_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json")
-                    log_message(logger, f"D1B diagnostics saved: {path}")
-                except Exception as exc:
-                    log_message(logger, f"D1B diagnostics export failed: {type(exc).__name__}: {exc}")
+                dump_d1b_teleop_trace(
+                    d1b_ring, teleop_device, runtime_dir="_runtime", logger=logger
+                )
             if not shutdown_errors:
                 log_message(logger, "✅ TeLeRobot shut down correctly. Recording, cameras, servers, and robot resources are released.")
 
